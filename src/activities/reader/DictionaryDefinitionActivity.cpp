@@ -522,8 +522,8 @@ bool DictionaryDefinitionActivity::headwordIsCjk() const {
 }
 
 void DictionaryDefinitionActivity::planHeadBand() {
-  // Glyphs are drawn with each pixel replicated (GfxRenderer::drawGlyphScaled): there is no larger
-  // font to draw with, and this costs no heap and no extra font size.
+  // A TTF glyph is rasterized at the band's size (GfxRenderer::drawTtfGlyphScaled); any other font
+  // is drawn with each pixel replicated (drawGlyphScaled). Neither loads another font size.
   constexpr int kMaxHeadBandScale = 3;
   headBandScale_ = 0;
   headBandLines_ = 0;
@@ -575,7 +575,11 @@ void DictionaryDefinitionActivity::drawHeadBand() const {
   const int yTop = bodyStartY + (headInkAbove_ - renderer.getFontAscenderSize(defFontId_)) * headBandScale_;
   int x = leftPadding;
   const auto* p = reinterpret_cast<const unsigned char*>(headword.c_str());
-  while (*p) x += renderer.drawGlyphScaled(defFontId_, utf8NextCodepoint(&p), x, yTop, headBandScale_, true);
+  while (*p) {
+    const uint32_t cp = utf8NextCodepoint(&p);
+    const int drawn = renderer.drawTtfGlyphScaled(defFontId_, cp, x, yTop, headBandScale_, true);
+    x += drawn > 0 ? drawn : renderer.drawGlyphScaled(defFontId_, cp, x, yTop, headBandScale_, true);
+  }
 }
 
 // ---------------------------------------------------------------------------

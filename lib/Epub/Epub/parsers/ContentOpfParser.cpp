@@ -125,7 +125,9 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
     return;
   }
 
-  if (self->state == IN_METADATA && xmlLocalNameEquals(name, "language")) {
+  // A bilingual book lists one dc:language per language; the first is the book's own. Taking
+  // every one joined them ("zh-Hans" + "en" = "zh-Hansen").
+  if (self->state == IN_METADATA && xmlLocalNameEquals(name, "language") && self->language.empty()) {
     self->state = IN_BOOK_LANGUAGE;
     return;
   }

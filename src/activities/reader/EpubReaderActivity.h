@@ -15,6 +15,7 @@
 #include "CrossPointState.h"  // NO_ORIENTATION_REQUEST
 #include "EndOfBookOptions.h"
 #include "EpubReaderMenuActivity.h"
+#include "ImageViewerActivity.h"  // ViewerImage
 #include "OpenBookRecord.h"
 #include "ProgressMapper.h"
 #include "ReaderSession.h"
@@ -227,8 +228,6 @@ class EpubReaderActivity final : public Activity {
   // loop task (background build) or the render task (silent next-chapter index), cleared by
   // the render task.
   std::atomic<bool> pageBufferStale{false};
-  // Render task only: silentIndexNextChapterIfNeeded() lent the framebuffer this pass.
-  bool silentIndexLentBuffer = false;
   int autoTurnOption = 0;  // current auto page-turn rate index (More panel)
   std::vector<EpubReaderMenuActivity::MenuItem> moreItems;
   // Armed in onEnter() when the "sync prompt on open" gate passes; consumed once in loop() after
@@ -295,12 +294,15 @@ class EpubReaderActivity final : public Activity {
   bool highlightPageTurn_ = false;
   // Translate Page was picked: loop() repaints the page under the menu, then opens the panel.
   bool translatePending_ = false;
+  // View Image was picked from the menu: opened from loop() once the menu is gone.
+  bool viewImagePending_ = false;
   // The translation panel for this page (names follow matcha-reader).
   void openTranslationPanel();
   void openTranslationFor(std::string text, StrId title);
   int glossCursorSpine_ = -1;
   int glossCursorPage_ = -1;
   int glossCursorPageCount_ = -1;
+  bool glossCursorBuilding_ = false;  // the chapter was still laying out when the memory was keyed
   // Progress-save debounce state. lastSaved{Spine,Page}_ track what is currently persisted in
   // /progress.bin (-1 = unknown). turnsSinceProgressSave_ counts position changes since the last
   // write; when it reaches SETTINGS.PROGRESS_SAVE_PAGES[...] a write fires. onExit() flushes any
@@ -346,6 +348,10 @@ class EpubReaderActivity final : public Activity {
   // windowed FAST_REFRESH applies the LUT to the full panel and gradually
   // darkens grayscale particles. Cleared at the start of each new render.
   bool lastPageUsedGrayscale = false;
+  // Page (spine << 16 | page) whose large image left residue on the glass; the next render of
+  // a different page takes the HALF cleanup. NO_IMAGE_RESIDUE when none is pending.
+  static constexpr uint32_t NO_IMAGE_RESIDUE = UINT32_MAX;
+  uint32_t imageResiduePageKey_ = NO_IMAGE_RESIDUE;
 
   // True when the current page contains an image. No partial/fast refresh can update
   // the status-bar strip without darkening the grayscale image (any FAST_REFRESH
@@ -376,6 +382,10 @@ class EpubReaderActivity final : public Activity {
   static constexpr int MAX_FOOTNOTE_DEPTH = 3;
   SavedPosition savedPositions[MAX_FOOTNOTE_DEPTH] = {};
   int footnoteDepth = 0;
+  // Page turns since the last link was followed or returned from. Reading on this many pages
+  // means the reader stayed: the return stack is dropped and the status-bar Back goes with it.
+  static constexpr int LINK_BACK_MAX_TURNS = 3;
+  int turnsSinceLink_ = 0;
 
   // Viewport of the last render(), captured so loop()'s lazy partial-extension start
   // builds with IDENTICAL layout parameters to the pages already rendered (a mismatch
@@ -534,16 +544,16 @@ class EpubReaderActivity final : public Activity {
   // deserialization (TextBlock word vectors/strings) and glyph caching allocate
   // through throwing paths that abort() on OOM; skip deferrable work below it.
   static constexpr size_t RENDER_MIN_FREE_HEAP = 24 * 1024;
-  // Silent (background) next-chapter pre-index runs createSectionFile WITHOUT a
+  // The next-chapter lookahead build runs WITHOUT a
   // FrameBufferLoan -- the on-screen reading page still owns the framebuffer, so
   // this path's ZIP inflate window (a fixed 32 KB tinfl dictionary) must come
   // from the fragmented heap instead of the lent 48 KB scratch. When the largest
   // free block can't supply it the inflate init fails, thrashes 3 SD retries, and
   // logs an error for a chapter that will build fine on open (with the loan
-  // active). Gate the optional pre-index on a largest-block floor above the 32 KB
+  // active). Gate the optional lookahead on a largest-block floor above the 32 KB
   // window so it skips cleanly rather than failing loudly. Pure optimization: a
-  // skipped pre-index just means the chapter lays out when the reader opens it.
-  static constexpr size_t SILENT_INDEX_MIN_MAX_ALLOC = 36 * 1024;
+  // skipped lookahead just means the chapter lays out when the reader opens it.
+  static constexpr size_t LOOKAHEAD_MIN_MAX_ALLOC = 36 * 1024;
   // Reopening a partial does NOT immediately restart its extension build (a whole-chapter
   // re-layout from page 0 -- minutes of background CPU + SD writes on a giant spine, wasted
   // when the reader never crosses the watermark that session). Instead loop() starts it once
@@ -575,6 +585,9 @@ class EpubReaderActivity final : public Activity {
   // build consumes HTML. lastIndexingPct_ throttles the (full-panel FAST) e-ink refresh so the bar
   // repaints at most once every INDEXING_PROGRESS_STEP percent instead of on every chunk.
   Rect indexingPopupRect_{};
+  // The popup a setting change drew before its relayout (showRelayoutPopup), handed to the next
+  // render pass so the build fills its bar instead of drawing a second one.
+  Rect relayoutPopupRect_{};
   int lastIndexingPct_ = -1;
   static constexpr int INDEXING_PROGRESS_STEP = 10;
   // Draw the indexing popup and arm its progress bar: records the popup rect, resets the throttle,
@@ -606,7 +619,17 @@ class EpubReaderActivity final : public Activity {
   bool resolveResumeOffset();
   // Builds the next chapter's section cache in the background while the penultimate page of the
   // current chapter is on screen, so the forward turn into it is instant. No-op if already cached.
-  void silentIndexNextChapterIfNeeded(uint16_t viewportWidth, uint16_t viewportHeight);
+  // The next chapter, laid out a step per idle loop frame once the reader is within
+  // LOOKAHEAD_START_PAGES of this chapter's end. render() adopts it as `section` when a turn enters
+  // that chapter, so the turn waits only for the pages it shows, never the whole chapter.
+  std::unique_ptr<Section> lookahead_;
+  ReaderRenderSpec lookaheadSpec_{};
+  // Next spine already cached, or whose lookahead failed: not started again for this section.
+  int lookaheadDoneSpine_ = -1;
+  static constexpr int LOOKAHEAD_START_PAGES = 5;
+  void lookaheadTick();
+  // Discard the lookahead build. Under the render lock (or on the render task).
+  void dropLookahead();
   bool saveProgress(int spineIndex, int currentPage, int pageCount);
   // Debounced progress save for the per-render path: writes only every PROGRESS_SAVE_PAGES[...]
   // position changes. Skips when the position is unchanged from the last write.
@@ -628,7 +651,7 @@ class EpubReaderActivity final : public Activity {
   // Text panel rows: the fixed ones plus Book Language, and Vertical Text / Furigana on a CJK book.
   int textPanelRowCount() const;
   // The Text panel's rows for this book, as TextRowIds (.cpp), in display order.
-  static constexpr int kTextPanelMaxRows = 8;
+  static constexpr int kTextPanelMaxRows = 9;
   int textPanelRows(uint8_t (&out)[kTextPanelMaxRows]) const;
   // What Text panel row `row` edits, or -1.
   int textRowId(int row) const;
@@ -652,7 +675,8 @@ class EpubReaderActivity final : public Activity {
   // re-paginate the current chapter so changes apply without re-opening the book.
   void applyReaderTextSettings();
   // More panel rows.
-  void buildMoreActions();
+  // pageHasImage: pageHasViewableImage(), probed by the caller before it takes the render lock.
+  void buildMoreActions(bool pageHasImage);
   std::string moreRowName(int row) const;
   std::string moreRowValue(int row) const;
   void activateMoreRow(int row);
@@ -682,7 +706,8 @@ class EpubReaderActivity final : public Activity {
   void openWordSelect(bool framebufferContainsPage, int pointX = -1, int pointY = -1, bool phrase = false);
   // Hands word select the gloss cursor memory for this page, forgetting it first when the page
   // (or its layout) differs from the one it was left on.
-  void attachGlossCursorMemory(DictionaryWordSelectActivity& wordSelect, int page, int pageCount);
+  void attachGlossCursorMemory(DictionaryWordSelectActivity& wordSelect, int page, int pageCount,
+                               bool stillBuilding = false);
   // Highlight entry point (hold-Back on button boards, the page long-press menu on touch
   // ones). If the current page already has a quote, shows a confirm dialog (existing text +
   // Delete/Add-new/Cancel) and acts on the choice; with no existing quote, launches the
@@ -707,6 +732,25 @@ class EpubReaderActivity final : public Activity {
   // is not resolved to a word for the first two -- the activity each choice opens does that,
   // against the page it re-renders itself -- so this cannot fail and always opens.
   void openPageActionMenu(int x, int y);
+  // The current page's images, in page order. With a point (screen coordinates), hitIndex is the
+  // image under it that is big enough to view, else -1.
+  bool collectPageImages(std::vector<ViewerImage>& out, int hitX, int hitY, int& hitIndex);
+  bool pageHasViewableImage();
+  // Loads the reader-font sizes `sec`'s lines are laid out at (BookFontSizes). Under the render
+  // lock. False when one could not be loaded.
+  bool ensureSectionFontSizes(const Section& sec);
+  // Text panel input is ignored from a setting change until the page under it is drawn again
+  // (finishPageRender), so taps made during the relayout cannot hit rows of the old frame.
+  // 0 = not held; a cap frees input if no redraw ever comes.
+  void holdOverlayInputUntilRedrawn();
+  // Puts the indexing popup up at once for a setting change that lays the book out again; under
+  // the render lock. The relayout then shows on screen right away instead of looking stuck.
+  void showRelayoutPopup();
+  std::atomic<unsigned long> overlayInputHeldSinceMs_{0};
+  static constexpr unsigned long kOverlayInputHoldMaxMs = 30000;
+  // Opens the image viewer on the image under the point, or on the page's first image when no
+  // point is given (x < 0). False when there is nothing there to view.
+  bool openImageViewer(int x = -1, int y = -1);
   // Confirm, then delete the flashcard behind `pageActionMark_`, dropping the word's page
   // underline with it. The mark carries hashes, not text, so the card's own key is recovered by
   // streaming the deck -- see the definition for why it cannot simply be the printed word.
@@ -830,6 +874,7 @@ class EpubReaderActivity final : public Activity {
   void saveLinkStack() const;
   void loadLinkStack();
   bool handleHomeGesture() override;
+  void renderIdleWork() override;
   // A tap on the status bar band, where "« Back" shows after following a link.
   bool isStatusBarBackTap() const;
   static constexpr int kStatusBarTapSlack = 12;  // px above the band, for a finger landing short
@@ -844,6 +889,9 @@ class EpubReaderActivity final : public Activity {
   void sniffLanguageIfNeeded();
   // Recomputed where the language settles: bookScript() sits on the render path.
   void refreshBookScript();
+  // First open only: switch the freshly seeded per-book font to the one set for the book's
+  // language (SETTINGS.bookLangFont), when one is set and still installed.
+  void applyBookLanguageFont();
   CjkScript bookScript() const { return bookScript_; }
   bool isCjkBook() const { return bookScript_ != CjkScript::None; }
   bool isJapaneseBook() const { return bookScript_ == CjkScript::Japanese; }
@@ -947,6 +995,7 @@ class EpubReaderActivity final : public Activity {
            (verticalSection && verticalSection->isBuilding());
   }
   bool isReaderActivity() const override { return true; }
+  bool homeKeyLeavesBook() const override { return overlay == Overlay::None && !pageActionPopup.isActive(); }
   bool hasFootnoteAction() const override { return footnoteDepth > 0 || (section && !currentPageLinks.empty()); }
   bool onManualSleepRequested() override;
   bool wantsManualSleepPrompt() const override;

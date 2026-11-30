@@ -18,6 +18,7 @@
 #include <cctype>
 #include <vector>
 
+#include "CrossPointState.h"
 #include "MappedInputManager.h"
 #include "SdCardFontSystem.h"
 #include "SilentRestart.h"
@@ -155,14 +156,22 @@ std::vector<std::string> bookFileNameCandidates(const OpdsEntry& book) {
 // ("/" and "/read") from before per-server folders existed.
 // Note: a finished book that collided on move may be "name (2).epub", which this
 // base-name check won't catch — the common case is covered.
-bool isBookOnDevice(const std::string& folder, const OpdsEntry& book) {
+// Returns the card path of the first match, or "" when the book is not on the card.
+std::string findBookOnDevice(const std::string& folder, const OpdsEntry& book) {
   const std::string base = folder.empty() ? "" : folder;  // "/readeck" or ""
   for (const std::string& name : bookFileNameCandidates(book)) {
-    if (Storage.exists((base + "/" + name).c_str()) || Storage.exists((base + "/read/" + name).c_str())) return true;
-    // Legacy root locations (books downloaded before per-server folders).
-    if (Storage.exists(("/" + name).c_str()) || Storage.exists(("/read/" + name).c_str())) return true;
+    const std::string paths[] = {base + "/" + name, base + "/read/" + name,
+                                 // Legacy root locations (books downloaded before per-server folders).
+                                 "/" + name, "/read/" + name};
+    for (const std::string& path : paths) {
+      if (Storage.exists(path.c_str())) return path;
+    }
   }
-  return false;
+  return "";
+}
+
+bool isBookOnDevice(const std::string& folder, const OpdsEntry& book) {
+  return !findBookOnDevice(folder, book).empty();
 }
 // Feed cache: the parsed-and-discarded feed body, kept on SD so returning to a page
 // already visited re-parses it instead of re-downloading it.
@@ -250,6 +259,7 @@ void OpdsBookBrowserActivity::onEnter() {
   consumeConfirm = false;
   consumeBack = false;
   leftSearchPending = false;
+  openAfterExit = false;
   errorMessage.clear();
   statusMessage = tr(STR_CHECKING_WIFI);
 
@@ -279,8 +289,32 @@ void OpdsBookBrowserActivity::onExit() {
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
     delay(30);
-    silentRestart(HomeMenuItem::OPDS_BROWSER);
+    if (openAfterExit) {
+      silentRestartToReader();  // APP_STATE.openEpubPath was saved by openDownloadedBook()
+    } else {
+      silentRestart(HomeMenuItem::OPDS_BROWSER);
+    }
   }
+}
+
+bool OpdsBookBrowserActivity::openDownloadedBook() {
+  if (selectorIndex < 0 || selectorIndex >= static_cast<int>(entries.size())) return false;
+  const auto& entry = entries[selectorIndex];
+  if (entry.type != OpdsEntryType::BOOK) return false;
+  // Re-resolved rather than trusting downloadedCache: the card may have changed since the feed loaded.
+  std::string path = findBookOnDevice(serverFolder(server.name), entry);
+  if (path.empty()) return false;
+  LOG_DBG("OPDS", "Open downloaded book: %s", path.c_str());
+  APP_STATE.openEpubPath = path;
+  APP_STATE.saveToFile();
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
+    // onExit() reboots with Wi-Fi on; it reboots into the reader instead of back here.
+    openAfterExit = true;
+    onGoHome();
+  } else {
+    activityManager.goToReader(std::move(path));
+  }
+  return true;
 }
 
 void OpdsBookBrowserActivity::activateSelected() {
@@ -398,6 +432,39 @@ void OpdsBookBrowserActivity::loop() {
     // Left on the top row opens search on release; the press must not also step the selection.
     if (mappedInput.wasPressed(MappedInputManager::Button::Left)) {
       leftSearchPending = !searchTemplate.empty() && selectorIndex == 0;
+    }
+    // Hold on a downloaded book opens it; a hold anywhere else acts as a tap.
+    // wasScreenLongPress fires while the finger is down and swallows its lift.
+    int holdX = 0;
+    int holdY = 0;
+    if (mappedInput.wasScreenLongPress(holdX, holdY)) {
+      int heldRow = -1;
+      {
+        RenderLock lock;
+        fui::Interaction hit;
+        if (routingReady()) {
+          if (app.hitPublished(static_cast<int16_t>(holdX), static_cast<int16_t>(holdY), ACTION_ROW, hit)) {
+            heldRow = hit.value;
+          }
+          // The lift is swallowed, so end the press the app is tracking here.
+          app.route(fui::InputSnapshot{.touchReleased = true, .touchX = -1, .touchY = -1});
+        }
+      }
+      app.clearTapFlash();
+      if (heldRow >= 0 && heldRow < static_cast<int>(entries.size())) {
+        selectorIndex = heldRow;
+        if (!openDownloadedBook()) activateSelected();
+      }
+      return;
+    }
+    // Confirm hold, queried only on a downloaded book so "hold Confirm = Refresh Screen"
+    // keeps working on every other row. wasLongPressed swallows the release.
+    const bool selectedOnDevice = !consumeConfirm && selectorIndex >= 0 &&
+                                  selectorIndex < static_cast<int>(downloadedCache.size()) &&
+                                  downloadedCache[selectorIndex];
+    if (selectedOnDevice && mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, GO_HOME_MS)) {
+      if (!openDownloadedBook()) activateSelected();
+      return;
     }
     if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
       activateSelected();
@@ -571,6 +638,8 @@ void OpdsBookBrowserActivity::screenHeader(UiScreen& screen, const bool withSear
     // one baseline — the small font's shallower descender left the count
     // hanging below the server name and the search icon.
     header.subtitleText = tokens.titleText;
+    // header() leaves only 8 px before the search button, so the count read as part of the icon.
+    if (header.trailingAction != fui::NO_ACTION) header.rightReserve = static_cast<int16_t>(tokens.spaceMd * 2);
   }
   // Compact band. The theme's headerHeight also reserves the battery strip
   // that GUI.drawHeader draws on the other screens (Lyra: 84px for a 40px strip

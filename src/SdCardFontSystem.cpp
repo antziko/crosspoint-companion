@@ -1,11 +1,15 @@
 #include "SdCardFontSystem.h"
 
+#include <Epub/blocks/BookFontSizes.h>
 #include <GfxRenderer.h>
+#include <LayoutProfile.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <SdDebugLog.h>
 #include <TtfEpdFont.h>
 #include <esp_heap_caps.h>
 
+#include <algorithm>
 #include <iterator>
 
 #include "CrossPointSettings.h"
@@ -357,9 +361,22 @@ int SdCardFontSystem::ensureFontSize(const char* familyName, const uint8_t point
   return id;
 }
 
+void SdCardFontSystem::releaseBookSizes(GfxRenderer& renderer) {
+#if CROSSPOINT_VECTOR_FONTS
+  // The dictionary size is the reader's to keep between lookups (releaseExtraSizes leaves it);
+  // it goes with the book.
+  releaseTtfDict(renderer);
+  if (!ttfBookIds_.empty()) resetBookSizes(renderer);
+#else
+  (void)renderer;
+#endif
+}
+
 void SdCardFontSystem::releaseExtraSizes(GfxRenderer& renderer) {
 #if CROSSPOINT_VECTOR_FONTS
-  releaseTtfDict(renderer);
+  // The TTF dictionary size stays, like the book sizes: it shares the reader face's FreeType
+  // face, so it costs an FT_Size and its glyph cache in PSRAM, while dropping it re-rasterizes
+  // every definition glyph on the next lookup. releaseBookSizes (reader exit) frees both.
 #endif
   const uint32_t freeBefore = ESP.getFreeHeap();
   const int unloaded = manager_.unloadExtraSizes(renderer);
@@ -408,8 +425,31 @@ int SdCardFontSystem::loadFamilyForPreview(const char* familyName, uint8_t point
 
 #if CROSSPOINT_VECTOR_FONTS
 
-void SdCardFontSystem::freeTtfSources() {
+namespace {
+constexpr uint32_t kFontBlockBytes = 1024;  // a CJK outline is a few hundred bytes
+constexpr uint32_t kFontBlockWays = 4;
+}  // namespace
+
+void SdCardFontSystem::releaseFontBlockCaches() {
+  freeink::font::FtFont::LibraryLock lock;
+  size_t freed = 0;
   for (auto& s : ttfSources_) {
+    freed += static_cast<size_t>(s.blockSets) * kFontBlockWays * kFontBlockBytes;
+    s.blockSets = 0;  // prefixRead reads SD directly from here on
+    heap_caps_free(s.blocks);
+    heap_caps_free(s.blockTag);
+    heap_caps_free(s.blockUse);
+    s.blocks = nullptr;
+    s.blockTag = nullptr;
+    s.blockUse = nullptr;
+  }
+  if (freed) SdDebugLog::log("SDFS", "font block caches released %u KB", (unsigned)(freed / 1024));
+}
+
+void SdCardFontSystem::freeTtfSources() {
+  releaseFontBlockCaches();
+  for (auto& s : ttfSources_) {
+    s.hits = s.misses = 0;
     s.bytes.clear();
     freeink::font::PsramVector<uint8_t>().swap(s.bytes);  // actually release
     if (s.file) s.file.close();
@@ -428,9 +468,98 @@ void SdCardFontSystem::releaseTtfDict(GfxRenderer& renderer) {
   ttfDictSize_ = 0;
 }
 
+void SdCardFontSystem::resetBookSizes(GfxRenderer& renderer) {
+  for (const int id : ttfBookIds_) {
+    renderer.unregisterTtfFont(id);
+    renderer.removeFont(id);
+  }
+  ttfBookIds_.clear();
+  ttfBook_.clear();
+  bookSizeRenderer_ = &renderer;
+  // Extra faces are PSRAM-funded; without PSRAM the book keeps one size (the table stays built-in).
+  const bool havePsram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) > 0;
+  if (ttf_ && ttfFontId_ != 0 && havePsram) {
+    BookFontSizes::installVector(ttfFontId_, ttfPointSize_, BookFontSizes::Loader{this, &loadBookSizeThunk});
+  } else {
+    BookFontSizes::clear();
+  }
+}
+
+static_assert(BookFontSizes::MIN_VECTOR_PT == VECTOR_READER_POINT_SIZES[0] &&
+                  BookFontSizes::MAX_VECTOR_PT == VECTOR_READER_POINT_SIZES[std::size(VECTOR_READER_POINT_SIZES) - 1],
+              "book sizes span the reader's vector size range");
+
+int SdCardFontSystem::loadBookSizeThunk(void* ctx, const uint8_t pt) {
+  return static_cast<SdCardFontSystem*>(ctx)->loadBookSize(pt);
+}
+
+int SdCardFontSystem::loadBookSize(const uint8_t pt) {
+  if (!ttf_ || !bookSizeRenderer_ || ttfFamily_.empty()) return 0;
+  GfxRenderer& renderer = *bookSizeRenderer_;
+  // A size shares the reader's FreeType face (FtFont shared faces), so it costs its FT_Size and
+  // its glyph arena of up to 256 KB. Keep 1.5 MB free beyond it for the reader face's glyph cache, images and
+  // the dictionary; PSRAM fragments as sizes come and go, so the largest block only has to hold
+  // one arena with room to spare.
+  constexpr size_t kFaceBytes = 320 * 1024;
+  constexpr size_t kMinPsramFreeAfter = 1024 * 1024;
+  constexpr size_t kMinPsramLargest = 512 * 1024;
+  const auto enoughPsram = [] {
+    return heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >= kFaceBytes + kMinPsramFreeAfter &&
+           heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) >= kMinPsramLargest;
+  };
+  if (!enoughPsram()) {
+    // The glyph caches are what fills PSRAM while a chapter lays out; they refill on demand, a
+    // missing size would leave the text at the wrong size. Shed the cheap ones first.
+    const size_t before = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    releaseTtfDict(renderer);
+    releaseFontBlockCaches();
+    for (auto& f : ttfUi_) f->releaseResidentCaches();
+    for (auto& f : ttfBook_) f->releaseResidentCaches();
+    if (!enoughPsram()) ttf_->releaseResidentCaches();
+    SdDebugLog::log("MEM", "book-size %upt: font caches released psram %u->%u", pt, (unsigned)before,
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  }
+  if (!enoughPsram()) {
+    SdDebugLog::log("MEM", "book-size %upt skipped: psram free=%u largest=%u", pt,
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+    return 0;
+  }
+  const uint32_t freeBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  const uint32_t psramBefore = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  const unsigned long startMs = millis();
+  auto f = makeUniqueNoThrow<TtfEpdFont>();
+  if (!f) {
+    LOG_ERR("SDFS", "OOM: TtfEpdFont for book size %upt", pt);
+    return 0;
+  }
+  addTtfSources(*f);
+  f->setTextWeight(ttfTextWeight_);
+  // Glyph arenas are PSRAM-backed. Smaller than the reader face's: these sizes carry the book's
+  // secondary text (headings, the other language), not the whole page.
+  if (!f->load(pt, /*twoBit=*/true, /*glyphCacheBytes=*/256 * 1024, /*maxGlyphs=*/1024)) {
+    LOG_ERR("SDFS", "%s failed to load at %upt for the book", ttfFamily_.c_str(), pt);
+    return 0;
+  }
+  f->build(" ");
+  const int id = computeTtfFontId((ttfFamily_ + "\x01book").c_str(), pt);
+  renderer.insertFont(id, f->family());
+  renderer.registerTtfFont(id, f.get());
+  ttfBook_.push_back(std::move(f));
+  ttfBookIds_.push_back(id);
+  SdDebugLog::log("MEM", "book-size %s @%upt id=%d ms=%lu internal %u->%u psram %u->%u", ttfFamily_.c_str(), pt, id,
+                  millis() - startMs, (unsigned)freeBefore, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)psramBefore, (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  return id;
+}
+
 void SdCardFontSystem::unloadTtf(GfxRenderer& renderer) {
   if (ttfFamily_.empty() && ttfFontId_ == 0 && ttfUiIds_.empty()) return;
   releaseTtfDict(renderer);  // borrows ttfSources_
+  // Book sizes borrow ttfSources_ too; with the reader id cleared first, the table empties.
+  const int readerId = ttfFontId_;
+  ttfFontId_ = 0;
+  resetBookSizes(renderer);
   // UI-size fallbacks first (they borrow ttfSources_).
   for (const int id : ttfUiIds_) {
     renderer.unregisterTtfFont(id);
@@ -439,9 +568,9 @@ void SdCardFontSystem::unloadTtf(GfxRenderer& renderer) {
   ttfUiIds_.clear();
   ttfUi_.clear();
   renderer.clearFallbackFonts();
-  if (ttfFontId_ != 0) {
-    renderer.unregisterTtfFont(ttfFontId_);
-    renderer.removeFont(ttfFontId_);  // drop from the renderer's fontMap
+  if (readerId != 0) {
+    renderer.unregisterTtfFont(readerId);
+    renderer.removeFont(readerId);  // drop from the renderer's fontMap
   }
   ttf_.reset();  // frees the FT faces first (they read ttfSources_)
   freeTtfSources();
@@ -517,6 +646,31 @@ bool SdCardFontSystem::openTtfSource(const uint8_t style, const std::string& pat
         s.bytes.clear();  // fall back to pure streaming
       }
     }
+    // Block cache for the rest: 1 MB for the regular file (the one every size reads), 256 KB for
+    // the others, only while PSRAM keeps 3 MB free beyond it for the glyph arenas, book sizes and
+    // images that grow later. releaseFontBlockCaches() gives it back when PSRAM runs short.
+    const size_t cacheBytes = style == 0 ? 1024 * 1024 : 256 * 1024;
+    const uint32_t sets = static_cast<uint32_t>(cacheBytes / kFontBlockBytes / kFontBlockWays);
+    if (len > prefix && heap_caps_get_free_size(MALLOC_CAP_SPIRAM) > cacheBytes + 3 * 1024 * 1024 &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) > cacheBytes) {
+      const size_t slots = static_cast<size_t>(sets) * kFontBlockWays;
+      s.blocks = static_cast<uint8_t*>(heap_caps_malloc(slots * kFontBlockBytes, MALLOC_CAP_SPIRAM));
+      s.blockTag = static_cast<uint32_t*>(heap_caps_calloc(slots, sizeof(uint32_t), MALLOC_CAP_SPIRAM));
+      s.blockUse = static_cast<uint32_t*>(heap_caps_calloc(slots, sizeof(uint32_t), MALLOC_CAP_SPIRAM));
+      if (s.blocks && s.blockTag && s.blockUse) {
+        s.blockSets = sets;
+      } else {
+        heap_caps_free(s.blocks);
+        heap_caps_free(s.blockTag);
+        heap_caps_free(s.blockUse);
+        s.blocks = nullptr;
+        s.blockTag = s.blockUse = nullptr;
+      }
+    }
+    SdDebugLog::log("SDFS", "TTF style=%u %u KB: prefix=%u KB block cache=%u KB psram free=%u", style,
+                    static_cast<unsigned>(len / 1024), static_cast<unsigned>(s.bytes.size() / 1024),
+                    static_cast<unsigned>(s.blockSets * kFontBlockWays * kFontBlockBytes / 1024),
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     LOG_DBG("SDFS", "Streaming TTF %s (%u KB) from SD", path.c_str(), static_cast<unsigned>(len / 1024));
   }
   s.size = static_cast<unsigned long>(len);
@@ -536,10 +690,72 @@ unsigned long SdCardFontSystem::prefixRead(void* ctx, const unsigned long offset
     if (count == 0) return 0;  // seek probe
     memcpy(buffer, s->bytes.data() + offset, fromCache);
     if (fromCache == count) return count;
+    if (LayoutProfile::active) ++LayoutProfile::totals.sdReads;
+    LayoutProfile::Scope profScope(LayoutProfile::totals.sdReadUs);
     return fromCache +
            SdCardFontRegistry::halFileRead(&s->file, offset + fromCache, buffer + fromCache, count - fromCache);
   }
+  if (count == 0) return SdCardFontRegistry::halFileRead(&s->file, offset, buffer, count);
+  if (s->blockSets != 0 && count <= 16 * kFontBlockBytes) return blockRead(*s, offset, buffer, count);
+  if (LayoutProfile::active) ++LayoutProfile::totals.sdReads;
+  LayoutProfile::Scope profScope(LayoutProfile::totals.sdReadUs);
   return SdCardFontRegistry::halFileRead(&s->file, offset, buffer, count);
+}
+
+unsigned long SdCardFontSystem::blockRead(TtfSource& s, const unsigned long offset, unsigned char* buffer,
+                                          const unsigned long count) {
+  unsigned long done = 0;
+  while (done < count) {
+    const unsigned long pos = offset + done;
+    if (pos >= s.size) break;
+    const uint32_t block = static_cast<uint32_t>(pos / kFontBlockBytes);
+    const uint32_t set = block % s.blockSets;
+    uint32_t* tags = s.blockTag + set * kFontBlockWays;
+    uint32_t* uses = s.blockUse + set * kFontBlockWays;
+    int way = -1;
+    for (uint32_t w = 0; w < kFontBlockWays; ++w) {
+      if (tags[w] == block + 1) {
+        way = static_cast<int>(w);
+        break;
+      }
+    }
+    uint8_t* data;
+    if (way >= 0) {
+      ++s.hits;
+      data = s.blocks + (static_cast<size_t>(set) * kFontBlockWays + way) * kFontBlockBytes;
+    } else {
+      // Least recently used way (an empty one has use 0, so it goes first).
+      way = 0;
+      for (uint32_t w = 1; w < kFontBlockWays; ++w) {
+        if (uses[w] < uses[way]) way = static_cast<int>(w);
+      }
+      data = s.blocks + (static_cast<size_t>(set) * kFontBlockWays + way) * kFontBlockBytes;
+      const unsigned long start = static_cast<unsigned long>(block) * kFontBlockBytes;
+      const unsigned long want = std::min<unsigned long>(kFontBlockBytes, s.size - start);
+      unsigned long got;
+      {
+        ++s.misses;
+        if (LayoutProfile::active) ++LayoutProfile::totals.sdReads;
+        LayoutProfile::Scope profScope(LayoutProfile::totals.sdReadUs);
+        got = SdCardFontRegistry::halFileRead(&s.file, start, data, want);
+      }
+      if (got != want) {
+        tags[way] = 0;  // a short read is not cached; hand back what arrived
+        const unsigned long inBlock = pos - start;
+        const unsigned long avail = got > inBlock ? got - inBlock : 0;
+        const unsigned long n = std::min(avail, count - done);
+        memcpy(buffer + done, data + inBlock, n);
+        return done + n;
+      }
+      tags[way] = block + 1;
+    }
+    uses[way] = ++s.useClock;
+    const unsigned long inBlock = pos - static_cast<unsigned long>(block) * kFontBlockBytes;
+    const unsigned long n = std::min<unsigned long>(kFontBlockBytes - inBlock, count - done);
+    memcpy(buffer + done, data + inBlock, n);
+    done += n;
+  }
+  return done;
 }
 
 void SdCardFontSystem::addTtfSources(TtfEpdFont& font) {
@@ -643,6 +859,7 @@ void SdCardFontSystem::loadTtfFace(const SdCardFontFamilyInfo& family, GfxRender
       renderer.registerTtfFont(ttfFontId_, ttf_.get());
       ttfPointSize_ = size;
       ttfTextWeight_ = weight;
+      resetBookSizes(renderer);  // sized against the old reader size and weight
       return;
     }
     // Resize failed: fall through to a clean full reload.
@@ -708,6 +925,7 @@ void SdCardFontSystem::loadTtfFace(const SdCardFontFamilyInfo& family, GfxRender
   ttfFamily_ = family.name;
   ttfPointSize_ = size;
   ttfTextWeight_ = weight;
+  resetBookSizes(renderer);
   LOG_DBG("SDFS", "Reader TTF face loaded (heap free %u, max block %u)", (unsigned)ESP.getFreeHeap(),
           (unsigned)ESP.getMaxAllocHeap());
   setupTtfUiFallbacks(renderer);  // CJK/script UI fallback at the built-in UI sizes
@@ -715,3 +933,52 @@ void SdCardFontSystem::loadTtfFace(const SdCardFontFamilyInfo& family, GfxRender
 }
 
 #endif  // CROSSPOINT_VECTOR_FONTS
+
+void SdCardFontSystem::logFontMemory(const char* tag) const {
+  size_t reader = 0, dict = 0, ui = 0, book = 0, src = 0;
+  int live = 0;
+#if CROSSPOINT_VECTOR_FONTS
+  if (ttf_) {
+    reader = ttf_->cacheBytes();
+    live += ttf_->liveFaces();
+  }
+  if (ttfDict_) {
+    dict = ttfDict_->cacheBytes();
+    live += ttfDict_->liveFaces();
+  }
+  for (const auto& f : ttfUi_) {
+    ui += f->cacheBytes();
+    live += f->liveFaces();
+  }
+  for (const auto& f : ttfBook_) {
+    book += f->cacheBytes();
+    live += f->liveFaces();
+  }
+  uint32_t hits = 0, misses = 0, blockKb = 0;
+  for (const auto& s : ttfSources_) {
+    src += s.bytes.capacity();
+    hits += s.hits;
+    misses += s.misses;
+    blockKb += s.blockSets * kFontBlockWays * kFontBlockBytes / 1024;
+  }
+  SdDebugLog::log("MEM",
+                  "fonts %s: psram free=%u largest=%u internal free=%u largest=%u | KB reader=%u dict=%u(%upt) "
+                  "ui=%u(x%u) book=%u(x%u) src=%u liveFtFaces=%d blocks=%uKB hit=%u miss=%u",
+                  tag, (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)(reader / 1024),
+                  (unsigned)(dict / 1024), (unsigned)ttfDictSize_, (unsigned)(ui / 1024), (unsigned)ttfUi_.size(),
+                  (unsigned)(book / 1024), (unsigned)ttfBook_.size(), (unsigned)(src / 1024), live, (unsigned)blockKb,
+                  (unsigned)hits, (unsigned)misses);
+#else
+  (void)reader, (void)dict, (void)ui, (void)book, (void)src, (void)live;
+  SdDebugLog::log("MEM", "fonts %s: internal free=%u largest=%u", tag,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+#endif
+}
+
+#if !CROSSPOINT_VECTOR_FONTS
+void SdCardFontSystem::releaseFontBlockCaches() {}
+#endif

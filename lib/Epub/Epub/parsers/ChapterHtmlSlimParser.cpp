@@ -3,6 +3,7 @@
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
+#include <LayoutProfile.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <SdDebugLog.h>
@@ -19,6 +20,7 @@
 
 #include "../../../../src/fontIds.h"
 #include "Epub.h"
+#include "Epub/OtherLanguage.h"
 #include "Epub/Page.h"
 #include "Epub/ReaderRenderSpec.h"
 #include "Epub/VisibleTextUtils.h"
@@ -836,12 +838,9 @@ void ChapterHtmlSlimParser::fallbackTableRowToStacked() {
   tableRowStacked = true;
   deferRowAnchorsToNextLine();  // onto the first stacked cell's first line
 
-  for (auto& cell : tableRowCells) {
-    currentTextBlock = std::move(cell);
-    wordsExtractedInBlock = 0;
-    if (currentTextBlock && !currentTextBlock->isEmpty()) {
-      makePages();
-    }
+  for (size_t column = 0; column < tableRowCells.size(); ++column) {
+    auto& cell = tableRowCells[column];
+    if (cell && !cell->isEmpty()) makeCellPages(std::move(cell), tableRowCellLangs[column]);
   }
   tableRowCells.clear();
   currentTextBlock = std::move(activeCell);
@@ -849,9 +848,14 @@ void ChapterHtmlSlimParser::fallbackTableRowToStacked() {
 }
 
 void ChapterHtmlSlimParser::noteTableCellBreak() {
-  if (tableRowCellIndex != 1 || !currentTextBlock || tableCellBreakCount >= MAX_TABLE_CELL_BREAKS) return;
+  if (!currentTextBlock) return;
   const size_t at = currentTextBlock->size();
   if (at == 0 || at > UINT16_MAX) return;
+  if (cellBreaks.count < CellBreaks::MAX_BREAKS &&
+      (cellBreaks.count == 0 || cellBreaks.at[cellBreaks.count - 1] < at)) {
+    cellBreaks.at[cellBreaks.count++] = static_cast<uint16_t>(at);
+  }
+  if (tableRowCellIndex != 1 || tableCellBreakCount >= MAX_TABLE_CELL_BREAKS) return;
   if (tableCellBreakCount > 0 && tableCellBreaks[tableCellBreakCount - 1] >= at) return;
   tableCellBreaks[tableCellBreakCount++] = static_cast<uint16_t>(at);
 }
@@ -859,6 +863,22 @@ void ChapterHtmlSlimParser::noteTableCellBreak() {
 // A soft flush laid out (and consumed) the cell's first words: keep the breaks pointing at the
 // same words, dropping the ones already behind the flushed lines.
 void ChapterHtmlSlimParser::shiftTableCellBreaks(const size_t consumed) {
+  if (consumed != 0 && cellLang.any()) {
+    // The flushed words were laid out in the language they had; the rest keep theirs.
+    CellLangRuns shifted;
+    shifted.startsOther = cellLang.otherAt(consumed);
+    for (uint8_t i = 0; i < cellLang.count; i++) {
+      if (cellLang.at[i] > consumed) shifted.at[shifted.count++] = static_cast<uint16_t>(cellLang.at[i] - consumed);
+    }
+    cellLang = shifted;
+  }
+  if (consumed != 0) {
+    uint8_t keptBreaks = 0;
+    for (uint8_t i = 0; i < cellBreaks.count; i++) {
+      if (cellBreaks.at[i] > consumed) cellBreaks.at[keptBreaks++] = static_cast<uint16_t>(cellBreaks.at[i] - consumed);
+    }
+    cellBreaks.count = keptBreaks;
+  }
   if (consumed == 0 || tableCellBreakCount == 0) return;
   uint8_t kept = 0;
   for (uint8_t i = 0; i < tableCellBreakCount; i++) {
@@ -872,16 +892,14 @@ void ChapterHtmlSlimParser::shiftTableCellBreaks(const size_t consumed) {
 void ChapterHtmlSlimParser::emitPendingFirstCellJoined() {
   tableCellBreakCount = 0;
   if (!pendingFirstCell) return;
-  currentTextBlock = std::move(pendingFirstCell);
-  wordsExtractedInBlock = 0;
-  makePages();
+  makeCellPages(std::move(pendingFirstCell), pendingFirstCellLang);
   currentTextBlock.reset();
 }
 
 // The row ended with only this cell: lay it out one paragraph per recorded break. Each piece is
 // cut off the front just before it is laid out, so at most one extra word chunk is alive. On OOM
 // the remainder stays one block.
-void ChapterHtmlSlimParser::emitTableCellParagraphs(std::unique_ptr<ParsedText> cell) {
+void ChapterHtmlSlimParser::emitTableCellParagraphs(std::unique_ptr<ParsedText> cell, const CellLangRuns& runs) {
   auto outer = std::move(currentTextBlock);  // e.g. a caption block still open around the row
   currentTextBlock = std::move(cell);
   wordsExtractedInBlock = 0;  // cumulative across the pieces, so footnote word indices still match
@@ -892,6 +910,7 @@ void ChapterHtmlSlimParser::emitTableCellParagraphs(std::unique_ptr<ParsedText> 
     if (at <= taken) continue;
     auto piece = currentTextBlock->takePrefix(at - taken);
     if (!piece) break;
+    if (runs.any()) applyPieceLanguage(*piece, runs.otherAt(taken));
     auto rest = std::move(currentTextBlock);
     currentTextBlock = std::move(piece);
     makePages();
@@ -900,7 +919,96 @@ void ChapterHtmlSlimParser::emitTableCellParagraphs(std::unique_ptr<ParsedText> 
   }
   splittingTableCell = false;
   tableCellBreakCount = 0;
-  if (currentTextBlock && !currentTextBlock->isEmpty()) makePages();
+  if (currentTextBlock && !currentTextBlock->isEmpty()) {
+    if (runs.any()) applyPieceLanguage(*currentTextBlock, runs.otherAt(taken));
+    makePages();
+  }
+  currentTextBlock = std::move(outer);
+}
+
+void ChapterHtmlSlimParser::beginCellLanguage(const char* cellLangAttr) {
+  cellLang = CellLangRuns{};
+  cellLangDepth = 0;
+  cellLangOverflow = 0;
+  if (!cellLanguagesOn()) return;
+  const uint16_t code = OtherLanguage::code(cellLangAttr);
+  const bool other = code != 0 ? code != bookLanguage : (!blockStyleStack.empty() && blockStyleStack.back().otherLang);
+  cellLangStack[0] = other;
+  cellLangDepth = 1;
+  cellLang.startsOther = other;
+}
+
+void ChapterHtmlSlimParser::noteCellLanguage(const bool other) {
+  const size_t at = currentTextBlock ? currentTextBlock->size() : 0;
+  const bool current = cellLang.otherAt(at);
+  if (other == current) return;
+  if (at == 0) {
+    cellLang.startsOther = other;  // nothing laid down yet in the old language
+    return;
+  }
+  if (cellLang.count > 0 && cellLang.at[cellLang.count - 1] == at) {
+    cellLang.count--;  // flipped back before any word: the earlier flip never happened
+    return;
+  }
+  if (cellLang.count < CellLangRuns::MAX_FLIPS && at <= UINT16_MAX) {
+    cellLang.at[cellLang.count++] = static_cast<uint16_t>(at);
+  }
+}
+
+void ChapterHtmlSlimParser::openCellBlockLanguage(const char* lang) {
+  if (cellLangDepth == 0) return;  // off, or no cell
+  if (cellLangDepth >= MAX_CELL_LANG_DEPTH) {
+    cellLangOverflow++;
+    return;
+  }
+  const uint16_t code = OtherLanguage::code(lang);
+  const bool other = code != 0 ? code != bookLanguage : cellLangStack[cellLangDepth - 1];
+  cellLangStack[cellLangDepth++] = other;
+  noteCellLanguage(other);
+}
+
+void ChapterHtmlSlimParser::closeCellBlockLanguage() {
+  if (cellLangOverflow > 0) {
+    cellLangOverflow--;
+    return;
+  }
+  if (cellLangDepth <= 1) return;  // the cell's own level closes with the cell
+  cellLangDepth--;
+  noteCellLanguage(cellLangStack[cellLangDepth - 1]);
+}
+
+void ChapterHtmlSlimParser::applyPieceLanguage(ParsedText& piece, const bool other) const {
+  BlockStyle& style = piece.getBlockStyle();
+  style.otherLang = other;
+  style.otherLangDefined = true;
+  // Table cells take no CSS size, so the other language is the setting's share of the reader size.
+  style.fontScale = other ? static_cast<float>(otherLangPercent) / 100.0f : 1.0f;
+  style.fontScaleDefined = other;
+}
+
+void ChapterHtmlSlimParser::makeCellPages(std::unique_ptr<ParsedText> cell, const CellLangRuns& runs) {
+  auto outer = std::move(currentTextBlock);
+  currentTextBlock = std::move(cell);
+  wordsExtractedInBlock = 0;  // cumulative across the pieces, as in emitTableCellParagraphs
+  size_t taken = 0;
+  splittingTableCell = true;
+  for (uint8_t i = 0; i < runs.count && currentTextBlock; i++) {
+    const size_t at = runs.at[i];
+    if (at <= taken) continue;
+    auto piece = currentTextBlock->takePrefix(at - taken);
+    if (!piece) break;
+    applyPieceLanguage(*piece, runs.otherAt(taken));
+    auto rest = std::move(currentTextBlock);
+    currentTextBlock = std::move(piece);
+    makePages();
+    currentTextBlock = std::move(rest);
+    taken = at;
+  }
+  splittingTableCell = false;
+  if (currentTextBlock && !currentTextBlock->isEmpty()) {
+    if (runs.any()) applyPieceLanguage(*currentTextBlock, runs.otherAt(taken));
+    makePages();
+  }
   currentTextBlock = std::move(outer);
 }
 
@@ -922,16 +1030,19 @@ void ChapterHtmlSlimParser::closeTableCell() {
   if (tableRowStacked) {
     if (tableRowCellIndex == 1 && tableCellBreakCount > 0 && !currentTextBlock->isEmpty()) {
       pendingFirstCell = std::move(currentTextBlock);  // resolved by the next cell or the row end
+      pendingFirstCellLang = cellLang;
       return;
     }
     wordsExtractedInBlock = 0;
     if (!currentTextBlock->isEmpty()) {
-      makePages();
+      makeCellPages(std::move(currentTextBlock), cellLang);
     }
     currentTextBlock.reset();
     return;
   }
 
+  tableRowCellLangs[tableRowCells.size()] = cellLang;
+  tableRowCellBreaks[tableRowCells.size()] = cellBreaks;
   tableRowCells.push_back(std::move(currentTextBlock));
 }
 
@@ -971,8 +1082,19 @@ void ChapterHtmlSlimParser::sizeTableColumns(const size_t columnCount, const uin
     widths[column] = equalWidth;
     uint16_t minW = 0;
     uint16_t maxW = 0;
-    tableRowCells[column]->measureNaturalWidths(renderer, fontId, characterSpacing, wordSpacingPercent, paragraphIndent,
-                                                minW, maxW);
+    // Measured as laid out: the other language in its own size, each run on its own lines.
+    ParsedText& cell = *tableRowCells[column];
+    const CellLangRuns& runs = tableRowCellLangs[column];
+    int otherFont = 0;
+    if (runs.any()) {
+      const BlockStyle saved = cell.getBlockStyle();
+      applyPieceLanguage(cell, true);
+      otherFont = layoutFontFor(cell);
+      cell.getBlockStyle() = saved;
+    }
+    const CellPieces pieces{&runs, &tableRowCellBreaks[column]};
+    cell.measureNaturalWidths(renderer, fontId, characterSpacing, wordSpacingPercent, paragraphIndent, minW, maxW,
+                              otherFont, &CellPieces::runAt, &pieces);
     minWidths[column] = std::min<int>(minW + padding, viewportWidth);
     maxWidths[column] = std::min<int>(maxW + padding, viewportWidth);
     minTotal += minWidths[column];
@@ -1015,14 +1137,14 @@ void ChapterHtmlSlimParser::finishTableRow() {
 
   if (pendingFirstCell) {
     deferRowAnchorsToNextLine();
-    emitTableCellParagraphs(std::move(pendingFirstCell));
+    emitTableCellParagraphs(std::move(pendingFirstCell), pendingFirstCellLang);
   } else if (tableRowCells.size() == 1 && tableCellBreakCount > 0) {
     deferRowAnchorsToNextLine();
     // A one-column grid row stacks anyway (columnCount < 2 below); this keeps its paragraphs.
     auto cell = std::move(tableRowCells.front());
     tableRowCells.clear();
     tableRowStacked = true;
-    if (cell && !cell->isEmpty()) emitTableCellParagraphs(std::move(cell));
+    if (cell && !cell->isEmpty()) emitTableCellParagraphs(std::move(cell), tableRowCellLangs[0]);
   }
   tableCellBreakCount = 0;
   tableRowCellIndex = 0;
@@ -1053,36 +1175,50 @@ void ChapterHtmlSlimParser::finishTableRow() {
 
   std::array<uint16_t, MAX_GRID_TABLE_COLUMNS> columnWidths{};
   sizeTableColumns(columnCount, cellWidth, columnWidths);
+  gridRowBit ^= BlockStyle::GRID_ROW_BIT;
   for (auto& lines : tableCellLines) {
     lines.clear();
   }
   tableLineVisibleOffsets.clear();
-  if (tableLineVisibleOffsets.capacity() < MAX_GRID_TABLE_CELL_WORDS * 2) {
-    tableLineVisibleOffsets.reserve(MAX_GRID_TABLE_CELL_WORDS * 2);
+  // One offset per line of every column: a line holds at least one word, bar hyphenated halves.
+  if (tableLineVisibleOffsets.capacity() < MAX_GRID_TABLE_CELL_WORDS * MAX_GRID_TABLE_COLUMNS) {
+    tableLineVisibleOffsets.reserve(MAX_GRID_TABLE_CELL_WORDS * MAX_GRID_TABLE_COLUMNS);
   }
-  size_t maxLineCount = 0;
   const bool rowRtl = tableRowRtl;
+  // Where each column's line offsets begin in tableLineVisibleOffsets (columns are laid out in turn).
+  std::array<size_t, MAX_GRID_TABLE_COLUMNS> offsetBase{};
 
   for (size_t column = 0; column < columnCount; ++column) {
     auto& lines = tableCellLines[column];
+    offsetBase[column] = tableLineVisibleOffsets.size();
     // Two wrapped lines per buffered word avoids normal vector growth (max 64).
     if (lines.capacity() < MAX_GRID_TABLE_CELL_WORDS * 2) {
       lines.reserve(MAX_GRID_TABLE_CELL_WORDS * 2);
     }
     const uint16_t textWidth = static_cast<uint16_t>(columnWidths[column] - TABLE_CELL_HORIZONTAL_PADDING * 2);
-    tableRowCells[column]->layoutAndExtractLines(
-        renderer, fontId, textWidth,
-        [this, &lines](const std::shared_ptr<TextBlock>& line, const uint32_t offset) {
-          const size_t lineIndex = lines.size();
-          lines.push_back(line);
-          if (tableLineVisibleOffsets.size() <= lineIndex) {
-            tableLineVisibleOffsets.resize(lineIndex + 1, UINT32_MAX);
-          }
-          tableLineVisibleOffsets[lineIndex] = std::min(tableLineVisibleOffsets[lineIndex], offset);
-        },
-        true, characterSpacing, wordSpacingPercent, paragraphIndent);
-    if (tableRowCells[column]->hadDroppedWords()) signalOutOfMemory("layout: word arena (table cell)");
-    maxLineCount = std::max(maxLineCount, lines.size());
+    const auto collect = [this, &lines](const std::shared_ptr<TextBlock>& line, const uint32_t offset) {
+      lines.push_back(line);
+      tableLineVisibleOffsets.push_back(offset);
+    };
+    // One piece per language run, each in its own size (the column was sized at the reader size,
+    // which a smaller other language always fits).
+    const CellLangRuns& runs = tableRowCellLangs[column];
+    const auto layOut = [&](ParsedText& piece, const size_t firstWord) {
+      if (runs.any()) applyPieceLanguage(piece, runs.otherAt(firstWord));
+      piece.layoutAndExtractLines(renderer, layoutFontFor(piece), textWidth, collect, true, characterSpacing,
+                                  wordSpacingPercent, paragraphIndent);
+      if (piece.hadDroppedWords()) signalOutOfMemory("layout: word arena (table cell)");
+    };
+    auto& cell = tableRowCells[column];
+    const CellPieces pieces{&runs, &tableRowCellBreaks[column]};
+    size_t taken = 0;
+    for (size_t cut = pieces.nextCut(taken); cut != SIZE_MAX && cell; cut = pieces.nextCut(taken)) {
+      auto piece = cell->takePrefix(cut - taken);
+      if (!piece) break;
+      layOut(*piece, taken);
+      taken = cut;
+    }
+    if (cell && !cell->isEmpty()) layOut(*cell, taken);
   }
   tableRowCells.clear();
   const auto clearLayoutLines = [this]() {
@@ -1092,65 +1228,106 @@ void ChapterHtmlSlimParser::finishTableRow() {
     tableLineVisibleOffsets.clear();
   };
 
-  for (size_t lineIndex = 0; lineIndex < maxLineCount; ++lineIndex) {
-    const uint32_t lineVisibleOffset =
-        lineIndex < tableLineVisibleOffsets.size() ? tableLineVisibleOffsets[lineIndex] : visibleTextOffset;
-    int16_t rowLineHeight = lineHeight;
-    for (size_t column = 0; column < columnCount; ++column) {
-      if (lineIndex < tableCellLines[column].size()) {
-        rowLineHeight = std::max<int16_t>(
-            rowLineHeight, static_cast<int16_t>(lineHeight + tableCellLines[column][lineIndex]->getRubyShift(
-                                                                 renderer.getFontAscenderSize(fontId))));
-      }
+  // Each column stacks its own lines at their own heights, and the row ends below its tallest
+  // column. A page takes the columns one after another, so a column's lines sit together in the
+  // page's order and a CJK word wrapped inside a column still selects as one. A column that runs
+  // out of room continues at the top of the next page, as does every other unfinished column.
+  std::array<size_t, MAX_GRID_TABLE_COLUMNS> nextLine{};
+  const auto heightOf = [this, lineHeight](TextBlock& line) {
+    const int lineFont = line.blockFontId(fontId);
+    const int height =
+        renderer.getLineHeight(lineFont, lineCompression) + line.getRubyShift(renderer.getFontAscenderSize(lineFont));
+    return static_cast<int16_t>(height > 0 ? height : lineHeight);
+  };
+  const auto offsetOf = [&](const size_t c, const size_t i) {
+    const size_t at = offsetBase[c] + i;
+    return at < tableLineVisibleOffsets.size() ? tableLineVisibleOffsets[at] : visibleTextOffset;
+  };
+  size_t remaining = 0;
+  for (size_t column = 0; column < columnCount; ++column) remaining += tableCellLines[column].size();
+  // The row starts on a new page when any column's first line misses this one.
+  bool rowFits = true;
+  if (currentPage && !currentPage->elements.empty()) {
+    for (size_t column = 0; column < columnCount && rowFits; ++column) {
+      if (tableCellLines[column].empty()) continue;
+      rowFits = currentPageNextY + heightOf(*tableCellLines[column][0]) <= viewportHeight;
     }
-
-    const bool pageFull =
-        currentPage && !currentPage->elements.empty() && currentPageNextY + rowLineHeight > viewportHeight;
-    if (!currentPage || pageFull) {
-      if (pageFull) {
-        setCurrentPageVisibleOffset(lineVisibleOffset);
+  }
+  int16_t rowTop = currentPage && rowFits ? currentPageNextY : 0;
+  int16_t rowBottom = rowTop;
+  bool rowStarted = false;
+  bool newPage = !currentPage || !rowFits;
+  while (remaining > 0) {
+    if (newPage) {
+      if (currentPage && !currentPage->elements.empty()) {
+        // The new page starts at the earliest text still to place, in whichever column it is.
+        uint32_t pageStart = UINT32_MAX;
+        for (size_t c = 0; c < columnCount; ++c) {
+          if (nextLine[c] < tableCellLines[c].size()) pageStart = std::min(pageStart, offsetOf(c, nextLine[c]));
+        }
+        setCurrentPageVisibleOffset(pageStart);
         emitCurrentPage();
         completedPageCount++;
+        currentPage = makeUniqueNoThrow<Page>();
+        if (!currentPage) {
+          LOG_ERR("EHP", "OOM: page for table row");
+          clearLayoutLines();
+          return;
+        }
+        currentPageNextY = 0;
+        currentPageVisibleOffsetSet = false;
+        setCurrentPageVisibleOffset(pageStart);
+      } else if (!currentPage) {
+        currentPage = makeUniqueNoThrow<Page>();
+        if (!currentPage) {
+          LOG_ERR("EHP", "OOM: page for table row");
+          clearLayoutLines();
+          return;
+        }
+        currentPageNextY = 0;
+        currentPageVisibleOffsetSet = false;
       }
-      currentPage = makeUniqueNoThrow<Page>();
-      if (!currentPage) {
-        LOG_ERR("EHP", "OOM: page for table row");
-        clearLayoutLines();
-        return;
-      }
-      currentPageNextY = 0;
-      currentPageVisibleOffsetSet = false;
+      rowTop = 0;
+      rowBottom = 0;
+      newPage = false;
+    }
+    if (!rowStarted) flushRowAnchors();  // after any page break the row's first line takes
+    rowStarted = true;
+    if (currentPage->elements.capacity() < currentPage->elements.size() + remaining) {
+      currentPage->elements.reserve(currentPage->elements.size() + std::min<size_t>(remaining, 64));
     }
 
-    if (lineIndex == 0) flushRowAnchors();  // after any page break the row's first line takes
-    const int16_t rowY = currentPageNextY;
-    const size_t requiredCapacity = currentPage->elements.size() + columnCount;
-    if (currentPage->elements.capacity() < requiredCapacity) {
-      const size_t linesThatFit =
-          std::max<size_t>(1, static_cast<size_t>((viewportHeight - currentPageNextY) / rowLineHeight));
-      const size_t linesToReserve = std::min(maxLineCount - lineIndex, linesThatFit);
-      currentPage->elements.reserve(currentPage->elements.size() + linesToReserve * columnCount + 1);
-    }
     for (size_t column = 0; column < columnCount; ++column) {
-      if (lineIndex >= tableCellLines[column].size()) {
-        continue;
-      }
-
-      auto& line = tableCellLines[column][lineIndex];
-      auto style = line->getBlockStyle();
       int columnX = 0;
       for (size_t c = 0; c < column; ++c) columnX += columnWidths[c];
       if (rowRtl) columnX = viewportWidth - columnX - columnWidths[column];
-      style.marginLeft = static_cast<int16_t>(columnX + TABLE_CELL_HORIZONTAL_PADDING);
-      style.paddingLeft = 0;
-      line->setBlockStyle(style);
-
-      // Reset Y so every cell in this slice shares one baseline.
-      currentPageNextY = rowY;
-      addLineToPage(line, lineVisibleOffset);
+      int16_t y = rowTop;
+      auto& lines = tableCellLines[column];
+      while (nextLine[column] < lines.size()) {
+        const size_t lineIndex = nextLine[column];
+        auto& line = lines[lineIndex];
+        const int16_t height = heightOf(*line);
+        // A page always takes at least one line, so even a line taller than the page moves on.
+        if (!currentPage->elements.empty() && y + height > viewportHeight) {
+          newPage = true;
+          break;
+        }
+        auto style = line->getBlockStyle();
+        style.marginLeft = static_cast<int16_t>(columnX + TABLE_CELL_HORIZONTAL_PADDING);
+        style.paddingLeft = 0;
+        style.gridCell = static_cast<uint8_t>(gridRowBit | (column + 1));
+        line->setBlockStyle(style);
+        currentPageNextY = y;
+        addLineToPage(line, offsetOf(column, lineIndex));
+        y = static_cast<int16_t>(y + height);
+        rowBottom = std::max(rowBottom, y);
+        ++nextLine[column];
+        --remaining;
+      }
     }
-    currentPageNextY = static_cast<int16_t>(rowY + rowLineHeight);
+    if (!newPage) break;
   }
+  if (rowStarted) currentPageNextY = rowBottom;
   flushRowAnchors();  // a row with no lines
 
   addTableRowSeparator();
@@ -1184,10 +1361,16 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
   std::string classAttr;
   std::string styleAttr;
   std::string dirAttr;
+  // Points into atts, which outlives this call. lang wins over xml:lang when both are set.
+  const char* langAttr = nullptr;
   bool hasHiddenAttr = false;
   if (atts != nullptr) {
     for (int i = 0; atts[i]; i += 2) {
-      if (strcmp(atts[i], "class") == 0) {
+      if (strcmp(atts[i], "lang") == 0) {
+        langAttr = atts[i + 1];
+      } else if (!langAttr && strcmp(atts[i], "xml:lang") == 0) {
+        langAttr = atts[i + 1];
+      } else if (strcmp(atts[i], "class") == 0) {
         classAttr = atts[i + 1];
       } else if (strcmp(atts[i], "style") == 0) {
         styleAttr = atts[i + 1];
@@ -1409,6 +1592,8 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
       return;
     }
     self->insideTableCell = true;
+    self->beginCellLanguage(langAttr);
+    self->cellBreaks = CellBreaks{};
     self->tableCellTextBytes = 0;
     self->wordsExtractedInBlock = 0;
     if (!self->tableRowStacked && !self->pendingAnchorId.empty() && !self->isTocAnchor(self->pendingAnchorId)) {
@@ -1440,6 +1625,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
       self->flushPartWordBuffer();
     }
     self->noteTableCellBreak();
+    self->openCellBlockLanguage(langAttr);
     self->nextWordContinues = false;
     self->depth += 1;
     return;
@@ -1517,8 +1703,12 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
               // image-heavy chapter from stalling for seconds per image.
               ImageDimensions dims = {0, 0};
               ImageDimsProbe headerProbe;
-              self->epub->readItemContentsToStream(resolvedPath, headerProbe, 1024, /*allowEarlyStop=*/true);
-              bool gotDimensions = headerProbe.getDimensions(dims);
+              bool gotDimensions;
+              {
+                LayoutProfile::Scope profScope(LayoutProfile::totals.imageUs);
+                self->epub->readItemContentsToStream(resolvedPath, headerProbe, 1024, /*allowEarlyStop=*/true);
+                gotDimensions = headerProbe.getDimensions(dims);
+              }
 
               if (!gotDimensions) {
                 // Retry with framebuffer scratch when the heap cannot fit the inflate window.
@@ -2040,7 +2230,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     }
     self->headingDepth = std::min(self->headingDepth, self->depth);
     headerBlockStyle.keepWithNext = true;
-    self->applyBlockFontScale(headerBlockStyle, cssStyle, name);
+    self->applyBlockFontScale(headerBlockStyle, cssStyle, name, langAttr);
     if (self->embeddedStyle) self->openBoxScope(headerBlockStyle, cssStyle);
     const auto accumulated =
         self->blockStyleStack.back().getCombinedBlockStyle(headerBlockStyle, BlockStyle::CombineAxis::Horizontal);
@@ -2082,7 +2272,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
       }
       self->currentCssStyle = cssStyle;
       auto ownBlockStyle = userAlignmentBlockStyle;
-      self->applyBlockFontScale(ownBlockStyle, cssStyle, name);
+      self->applyBlockFontScale(ownBlockStyle, cssStyle, name, langAttr);
       if (self->embeddedStyle && strcmp(name, "pre") != 0) self->openBoxScope(ownBlockStyle, cssStyle);
       const auto accumulated =
           self->blockStyleStack.back().getCombinedBlockStyle(ownBlockStyle, BlockStyle::CombineAxis::Horizontal);
@@ -2633,6 +2823,7 @@ void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* n
       self->flushPartWordBuffer();
     }
     self->noteTableCellBreak();
+    self->closeCellBlockLanguage();
     self->nextWordContinues = false;
     self->depth -= 1;
     return;
@@ -2893,8 +3084,9 @@ bool ChapterHtmlSlimParser::beginParse() {
   return true;
 }
 
-ChapterHtmlSlimParser::ParseStatus ChapterHtmlSlimParser::parseStep() {
-  void* const buf = XML_GetBuffer(xmlParser_, PARSE_BUFFER_SIZE);
+ChapterHtmlSlimParser::ParseStatus ChapterHtmlSlimParser::parseStep(const size_t chunkBytes) {
+  const size_t want = chunkBytes == 0 || chunkBytes > PARSE_BUFFER_SIZE ? PARSE_BUFFER_SIZE : chunkBytes;
+  void* const buf = XML_GetBuffer(xmlParser_, static_cast<int>(want));
   if (!buf) {
     LOG_ERR("EHP", "Couldn't allocate memory for buffer");
     SdDebugLog::log("EHP", "PARSE-FAIL buffer OOM at=%lu free=%u largest8=%u",
@@ -2904,7 +3096,7 @@ ChapterHtmlSlimParser::ParseStatus ChapterHtmlSlimParser::parseStep() {
     return ParseStatus::Error;
   }
 
-  const size_t len = parseFile_.read(buf, PARSE_BUFFER_SIZE);
+  const size_t len = parseFile_.read(buf, want);
 
   if (len == 0 && parseFile_.available() > 0) {
     LOG_ERR("EHP", "File read error");
@@ -2959,7 +3151,7 @@ bool ChapterHtmlSlimParser::finishParse() {
   // An unclosed table can leave its first cell held: hand it to the last-page flush as one block.
   if (pendingFirstCell) {
     if (currentTextBlock) {
-      emitTableCellParagraphs(std::move(pendingFirstCell));
+      emitTableCellParagraphs(std::move(pendingFirstCell), pendingFirstCellLang);
     } else {
       currentTextBlock = std::move(pendingFirstCell);
     }
@@ -3302,15 +3494,16 @@ void ChapterHtmlSlimParser::breakPageCarryingLines(const size_t carry, const siz
   keepWithNextLines = 0;  // what moved is now at the top of its page
 }
 
-void ChapterHtmlSlimParser::applyBlockFontScale(BlockStyle& ownStyle, const CssStyle& cssStyle,
-                                                const char* tagName) const {
-  if (!embeddedStyle || blockStyleStack.empty()) return;
+void ChapterHtmlSlimParser::applyBlockFontScale(BlockStyle& ownStyle, const CssStyle& cssStyle, const char* tagName,
+                                                const char* lang) const {
+  if (blockStyleStack.empty()) return;
   // The reader's chosen size is the user's: the root elements and absolute sizes never move it.
   if (strcmp(tagName, "html") == 0 || strcmp(tagName, "body") == 0) return;
-  const float parent = blockStyleStack.back().fontScale;
+  const BlockStyle& parentStyle = blockStyleStack.back();
+  const float parent = parentStyle.fontScale;
   float scale = parent;
   bool defined = false;
-  if (cssStyle.hasFontSize()) {
+  if (embeddedStyle && cssStyle.hasFontSize()) {
     const CssLength& size = cssStyle.fontSize;
     if (size.unit == CssUnit::Em) {
       scale = parent * size.value;
@@ -3323,24 +3516,58 @@ void ChapterHtmlSlimParser::applyBlockFontScale(BlockStyle& ownStyle, const CssS
       defined = true;
     }
   }
-  if (!defined && tagName[0] == 'h' && tagName[1] >= '1' && tagName[1] <= '6' && tagName[2] == '\0') {
+  if (embeddedStyle && !defined && tagName[0] == 'h' && tagName[1] >= '1' && tagName[1] <= '6' && tagName[2] == '\0') {
     // Browser defaults: h1 2em down to h6 0.67em.
     static constexpr float HEADING_SCALES[] = {2.0f, 1.5f, 1.17f, 1.0f, 0.83f, 0.67f};
     scale = parent * HEADING_SCALES[tagName[1] - '1'];
     defined = true;
+  }
+  // A lang attribute starts or ends a run in the other language. The run takes the setting's
+  // size of its container instead of its own CSS size, once: a nested element in the same
+  // language keeps it rather than shrinking again.
+  const uint16_t langCode = OtherLanguage::code(lang);
+  if (otherLangPercent != 0 && bookLanguage != 0) {
+    const float share = static_cast<float>(otherLangPercent) / 100.0f;
+    const bool other = langCode != 0 ? langCode != bookLanguage : parentStyle.otherLang;
+    if (langCode != 0) {
+      ownStyle.otherLang = other;
+      ownStyle.otherLangDefined = true;
+    }
+    if (other) {
+      // One size per run: CSS sizes nested in the run (small print, notes) would compound with
+      // the setting and each take a face of its own.
+      scale = parentStyle.otherLang ? parent : parent * share;
+      defined = true;
+    } else if (parentStyle.otherLang) {
+      // Back to the book's language inside a run: undo the run's share, then the element's CSS.
+      const float base = parent / share;
+      scale = defined ? scale / share : base;
+      defined = true;
+    }
   }
   if (!defined) return;
   ownStyle.fontScale = std::clamp(scale, 0.5f, 3.0f);
   ownStyle.fontScaleDefined = true;
 }
 
-int ChapterHtmlSlimParser::layoutFontFor(ParsedText& block) const {
+int ChapterHtmlSlimParser::layoutFontFor(ParsedText& block) {
   BlockStyle& style = block.getBlockStyle();
-  // Tables, <pre> and the reader without book styles keep the section font.
-  style.fontPt = embeddedStyle && tableDepth == 0 && !insideTableCell && !insidePre()
-                     ? BuiltinFontSizes::variantPt(fontId, style.fontScale)
+  // Tables and <pre> keep the section font, and so does everything when neither book styles nor
+  // the other-language size give a block a size of its own.
+  // Table cells take only the other-language size (applyPieceLanguage), never the book's CSS.
+  const bool langSized = style.otherLang && otherLangPercent != 0;
+  // Saved with the line: word select skips the other language's lines in a lookup.
+  style.otherLang = langSized;
+  const bool inTable = tableDepth > 0 || insideTableCell;
+  style.fontPt = (embeddedStyle || otherLangPercent != 0) && (!inTable || langSized) && !insidePre()
+                     ? BookFontSizes::layoutPt(fontId, style.fontScale, /*fromCss=*/!langSized)
                      : 0;
-  const int sized = style.fontPt ? BuiltinFontSizes::fontIdForPt(style.fontPt) : 0;
+  if (style.fontPt != 0 && BookFontSizes::vectorActive(fontId)) {
+    bool seen = false;
+    for (uint8_t i = 0; i < usedPtCount; ++i) seen = seen || usedPts[i] == style.fontPt;
+    if (!seen && usedPtCount < BookFontSizes::MAX_VECTOR_SIZES) usedPts[usedPtCount++] = style.fontPt;
+  }
+  const int sized = BookFontSizes::fontIdForPt(fontId, style.fontPt);
   return sized ? sized : fontId;
 }
 
@@ -3611,7 +3838,15 @@ void ChapterHtmlSlimParser::applyPendingPageBreak() {
 
 void ChapterHtmlSlimParser::applyBlockTopSpacing() {
   const BlockStyle& blockStyle = currentTextBlock->getBlockStyle();
-  if (blockStyle.marginTop > 0) {
+  // With the other-language size on, a translation sits right under the text it follows: the
+  // gap the original left after itself and the translation's own top margin are dropped, on
+  // the same page only.
+  const bool tuckUnder = otherLangPercent != 0 && blockStyle.otherLang && !lastBlockGap.otherLang &&
+                         lastBlockGap.page == completedPageCount && currentPage && !currentPage->elements.empty();
+  if (tuckUnder) {
+    currentPageNextY -= lastBlockGap.px;
+    lastBlockGap.px = 0;
+  } else if (blockStyle.marginTop > 0) {
     currentPageNextY += blockStyle.marginTop;
   }
   if (blockStyle.paddingTop > 0) {
@@ -3683,12 +3918,19 @@ void ChapterHtmlSlimParser::makePages() {
   carryWordAnchorsToNextBlock();
 
   // Apply bottom spacing after the paragraph (stored in pixels)
+  int trailingGap = 0;
   if (blockStyle.marginBottom > 0) {
     currentPageNextY += blockStyle.marginBottom;
+    trailingGap += blockStyle.marginBottom;
   }
   if (blockStyle.paddingBottom > 0) {
     currentPageNextY += blockStyle.paddingBottom;
   }
 
-  if (!suppressParagraphGap) currentPageNextY += paragraphGapPx(lineHeight, paragraphSpacing);
+  if (!suppressParagraphGap) {
+    const int gap = paragraphGapPx(lineHeight, paragraphSpacing);
+    currentPageNextY += gap;
+    trailingGap += gap;
+  }
+  lastBlockGap = {trailingGap, completedPageCount, blockStyle.otherLang};
 }

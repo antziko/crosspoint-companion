@@ -3,8 +3,10 @@
 #include <HalStorage.h>
 #include <expat.h>
 
+#include <algorithm>
 #include <array>
 #include <climits>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -88,6 +90,21 @@ class ChapterHtmlSlimParser {
   uint8_t imageBleed = 0;                           // see setImageBleed()
   bool furiganaEnabled = true;                      // see setFuriganaEnabled()
   uint8_t paragraphIndent = PARAGRAPH_INDENT_BOOK;  // see setParagraphIndent()
+  // Other-language size (setOtherLanguageSize): percent of the reader size, 0 = the book's CSS.
+  uint8_t otherLangPercent = 0;
+  // The book's primary language subtag, packed by OtherLanguage::code(); 0 = unknown.
+  uint16_t bookLanguage = 0;
+  // Sizes of the reader font the laid-out lines use (BlockStyle::fontPt), for the section header.
+  uint8_t usedPts[BookFontSizes::MAX_VECTOR_SIZES] = {};
+  uint8_t usedPtCount = 0;
+  // The spacing the last laid-out block left below itself (bottom margin + paragraph gap), the
+  // page it is on, and whether it was in the other language; see applyBlockTopSpacing.
+  struct BlockGap {
+    int px = 0;
+    int page = -1;
+    bool otherLang = false;
+  };
+  BlockGap lastBlockGap;
   const CssParser* cssParser;
   bool embeddedStyle;
   uint8_t imageRendering;
@@ -131,6 +148,7 @@ class ChapterHtmlSlimParser {
   int tableDepth = 0;
   bool insideTableCell = false;
   bool tableRowStacked = false;
+  uint8_t gridRowBit = 0;  // BlockStyle::GRID_ROW_BIT on every other grid row
   bool tableRowRtl = false;
   // Column widths set by the table's first grid row (see sizeTableColumns); 0 columns = none yet.
   std::array<uint16_t, MAX_GRID_TABLE_COLUMNS> tableColumnWidths{};
@@ -148,10 +166,66 @@ class ChapterHtmlSlimParser {
   uint8_t tableCellBreakCount = 0;
   uint8_t tableRowCellIndex = 0;                 // 1-based index of the latest cell opened in the row
   std::unique_ptr<ParsedText> pendingFirstCell;  // stacked first cell held until the row's column count is known
+  // Language runs of a table cell, for the other-language size: the language of its first word,
+  // then the word indices where it flips (at block boundaries inside the cell).
+  struct CellLangRuns {
+    static constexpr uint8_t MAX_FLIPS = 8;
+    bool startsOther = false;
+    uint8_t count = 0;
+    std::array<uint16_t, MAX_FLIPS> at{};
+    bool any() const { return startsOther || count > 0; }
+    // Whether word `word` is in the other language.
+    bool otherAt(const size_t word) const {
+      bool other = startsOther;
+      for (uint8_t i = 0; i < count && at[i] <= word; ++i) other = !other;
+      return other;
+    }
+  };
+  CellLangRuns cellLang;                                                 // the cell being built
+  std::array<CellLangRuns, MAX_GRID_TABLE_COLUMNS> tableRowCellLangs{};  // parallel to tableRowCells
+  CellLangRuns pendingFirstCellLang;                                     // pendingFirstCell's
+  // Block boundaries inside a grid cell: word indices where a block element began or ended. Each
+  // piece between them lays out as a paragraph of its own within the column.
+  struct CellBreaks {
+    static constexpr uint8_t MAX_BREAKS = 16;
+    uint8_t count = 0;
+    std::array<uint16_t, MAX_BREAKS> at{};
+  };
+  CellBreaks cellBreaks;                                                // the cell being built
+  std::array<CellBreaks, MAX_GRID_TABLE_COLUMNS> tableRowCellBreaks{};  // parallel to tableRowCells
+  // A grid cell's pieces: cut at every language flip and block boundary.
+  struct CellPieces {
+    const CellLangRuns* runs;
+    const CellBreaks* breaks;
+    // The first cut after word `taken`, or SIZE_MAX when none.
+    size_t nextCut(size_t taken) const {
+      size_t cut = SIZE_MAX;
+      for (uint8_t i = 0; i < runs->count; ++i) {
+        if (runs->at[i] > taken) cut = std::min<size_t>(cut, runs->at[i]);
+      }
+      for (uint8_t i = 0; i < breaks->count; ++i) {
+        if (breaks->at[i] > taken) cut = std::min<size_t>(cut, breaks->at[i]);
+      }
+      return cut;
+    }
+    // ParsedText::measureNaturalWidths run key: the word's piece index, with bit 0 = other language.
+    static uint16_t runAt(const void* ctx, const size_t word) {
+      const auto* p = static_cast<const CellPieces*>(ctx);
+      uint16_t cuts = 0;
+      for (uint8_t i = 0; i < p->runs->count; ++i) cuts += p->runs->at[i] <= word;
+      for (uint8_t i = 0; i < p->breaks->count; ++i) cuts += p->breaks->at[i] <= word;
+      return static_cast<uint16_t>(cuts << 1 | (p->runs->otherAt(word) ? 1u : 0u));
+    }
+  };
+  // Other-language state of the blocks open inside the cell; [0] is the cell's own.
+  static constexpr uint8_t MAX_CELL_LANG_DEPTH = 8;
+  std::array<bool, MAX_CELL_LANG_DEPTH> cellLangStack{};
+  uint8_t cellLangDepth = 0;
+  uint8_t cellLangOverflow = 0;  // blocks opened past the stack's depth, closed without a pop
   void noteTableCellBreak();
   void shiftTableCellBreaks(size_t consumed);
   void emitPendingFirstCellJoined();
-  void emitTableCellParagraphs(std::unique_ptr<ParsedText> cell);
+  void emitTableCellParagraphs(std::unique_ptr<ParsedText> cell, const CellLangRuns& runs);
   bool listItemBulletOnly = false;  // true when currentTextBlock has only the <li> bullet
 
   // Tracks the innermost open <ul>/<ol> so <li> knows whether to number itself,
@@ -332,6 +406,16 @@ class ChapterHtmlSlimParser {
   void fallbackTableRowToStacked();
   void closeTableCell();
   void sizeTableColumns(size_t columnCount, uint16_t equalWidth, std::array<uint16_t, MAX_GRID_TABLE_COLUMNS>& widths);
+  // Other-language size in table cells. Off unless the setting and the book language are set.
+  bool cellLanguagesOn() const { return otherLangPercent != 0 && bookLanguage != 0; }
+  void beginCellLanguage(const char* cellLang);
+  void openCellBlockLanguage(const char* lang);
+  void closeCellBlockLanguage();
+  void noteCellLanguage(bool other);
+  // Marks a piece of a cell as in the other language or not, and sizes it to match.
+  void applyPieceLanguage(ParsedText& piece, bool other) const;
+  // Lays `cell` out as stacked paragraphs, one per language run (just the cell when it has one).
+  void makeCellPages(std::unique_ptr<ParsedText> cell, const CellLangRuns& runs);
   void finishTableRow();
   void addTableRowSeparator();
   void setCurrentPageVisibleOffset(uint32_t offset);
@@ -349,10 +433,11 @@ class ChapterHtmlSlimParser {
   void openBoxScope(BlockStyle& ownStyle, const CssStyle& cssStyle);
   void closeBoxScope();
   void emitBoxSegment(const BoxScope& box, bool closing);
-  // CSS font-size and heading defaults onto an element's own block style (book styles only).
-  void applyBlockFontScale(BlockStyle& ownStyle, const CssStyle& cssStyle, const char* tagName) const;
-  // Font to lay the current text block out in; records its built-in size on the block.
-  int layoutFontFor(ParsedText& block) const;
+  // CSS font-size and heading defaults (book styles only), then the other-language size for an
+  // element whose `lang` (attribute value, may be null) is not the book's, onto its own block style.
+  void applyBlockFontScale(BlockStyle& ownStyle, const CssStyle& cssStyle, const char* tagName, const char* lang) const;
+  // Font to lay the current text block out in; records its size on the block.
+  int layoutFontFor(ParsedText& block);
   bool insidePre() const { return preDepth != INT_MAX && tableDepth == 0; }
   void breakPreLine();
   void emitPreBox();
@@ -414,6 +499,16 @@ class ChapterHtmlSlimParser {
   void setFuriganaEnabled(const bool enabled) { furiganaEnabled = enabled; }
   // Paragraph indent level, see PARAGRAPH_INDENT_BOOK.
   void setParagraphIndent(const uint8_t level) { paragraphIndent = level; }
+  // Blocks whose lang names another language than `bookLanguageCode` (OtherLanguage::code) are
+  // laid out at `percent` of the reader size; 0 leaves them to the book's CSS.
+  void setOtherLanguageSize(const uint8_t percent, const uint16_t bookLanguageCode) {
+    otherLangPercent = percent;
+    bookLanguage = bookLanguageCode;
+    // Its face is loaded first, ahead of the sizes the book's CSS asks for.
+    BookFontSizes::reserveOtherLanguage(fontId, percent != 0 && bookLanguageCode != 0 ? percent / 100.0f : 0.0f);
+  }
+  // The reader-font sizes the lines laid out so far use; 0-terminated when fewer than the max.
+  const uint8_t* usedFontPts() const { return usedPts; }
   bool parseAndBuildPages();
 
   // Resumable parse, for the incremental section builder. Drive as:
@@ -423,7 +518,9 @@ class ChapterHtmlSlimParser {
   // the caller can stop once enough pages are built and resume on a later tick.
   enum class ParseStatus { More, Done, Error };
   bool beginParse();
-  ParseStatus parseStep();
+  // chunkBytes = 0 parses the default 1 KB; background builds pass less so a yield check
+  // comes before a dense CJK chunk's many glyph faults, not after them.
+  ParseStatus parseStep(size_t chunkBytes = 0);
   // True when the last Error was a graceful stop after the heap could no longer grow a
   // text block's word vectors (see flushPartWordBuffer), not a malformed-markup error.
   // The caller reports it as a low-heap build failure rather than a parse failure.

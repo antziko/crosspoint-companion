@@ -47,6 +47,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 #include "EpdFont.h"
 #include "EpdFontData.h"
@@ -74,11 +75,9 @@ class TtfEpdFont {
 
   EpdFontFamily family() const;
 
-  // Per-scope reset (mirrors SdCardFont::clearCache): drop every face's cached
-  // page glyphs but KEEP the allocations (byte arena + vector capacity), so a
-  // page turn re-faults into buffers already sized to the book and stops touching
-  // the allocator once converged. Driven by FontCacheManager::clearCache() /
-  // PrewarmScope, symmetrically with the SD fonts.
+  // Per-scope reset hook, driven by FontCacheManager::clearCache() / PrewarmScope. Unlike
+  // SdCardFont it keeps the glyphs: rasterizing from outlines is the expensive part, and the
+  // caches are already bounded by the load() cap (see the .cpp).
   void clearCache();
 
   // Heap-critical teardown (mirrors SdCardFont::releaseResidentCaches): free
@@ -92,6 +91,15 @@ class TtfEpdFont {
   // Optional batch pre-warm of the REGULAR face (other styles fault lazily).
   bool build(const char* utf8);
   bool addCoverage(const char* utf8);
+
+  // One codepoint of the regular face rasterized at `scale` times this font's size, bypassing the
+  // glyph cache (8-bit coverage, valid until this font's next glyph load). For a one-off large glyph.
+  const freeink::font::GlyphBitmap* rasterizeScaled(uint32_t cp, int scale);
+
+  // Bytes held by the glyph/kern caches of every face (capacity, not use), and how many faces
+  // have FreeType live. FreeType's own face state is not counted.
+  size_t cacheBytes() const;
+  int liveFaces() const;
 
  private:
   // A borrowed source file (one per style role that the caller supplies).
@@ -114,11 +122,11 @@ class TtfEpdFont {
     uint16_t maxGlyphs = 0;
     bool twoBit = true;
     uint16_t sizePx = 0;
-    uint8_t srcIndex = 0;     // which Source this face initializes from
-    int weight = 400;         // design weight requested (wght axis / faux bold)
-    bool wantItalic = false;  // request italic from the source (axis or oblique)
-    bool inited = false;      // init attempted (lazy)
-    bool ready = false;       // FreeType face live
+    uint8_t srcIndex = 0;      // which Source this face initializes from
+    int weight = 400;          // design weight requested (wght axis / faux bold)
+    bool wantItalic = false;   // request italic from the source (axis or oblique)
+    bool inited = false;       // init attempted (lazy)
+    bool ready = false;        // FreeType face live
     uint8_t initFailures = 0;  // consecutive failed initFace attempts
     // GSUB 'liga' resolution (fi fl ff ffi ffl), resolved once at initFace():
     // ligGid[i] is the raw glyph ID for U+FB00+i (0 = none), and ligPairs is
@@ -151,6 +159,10 @@ class TtfEpdFont {
   void setupFace(Face& f);         // wire data handlers + metrics
   void resolveLigatures(Face& f);  // query GSUB once, build ligGid/ligPairs
   const EpdGlyph* faultGlyph(Face& f, uint32_t codepoint);
+  // ™ / ℠ for a font without them: its own capitals at 55%, raised to the capital height, into
+  // `out` (pixels owned by `pixels`). False when the font has no such letters either.
+  bool composeSign(Face& f, uint32_t cp, uint32_t size26_6, freeink::font::GlyphBitmap& out,
+                   std::unique_ptr<uint8_t[]>& pixels, int32_t& advance26_6);
   int8_t faultKern(Face& f, uint32_t leftCp, uint32_t rightCp);
   static void flushFace(Face& f);
 

@@ -9,7 +9,7 @@
 
 #include "Block.h"
 #include "BlockStyle.h"
-#include "BuiltinFontSizes.h"
+#include "BookFontSizes.h"
 #include "Epub/FootnoteEntry.h"
 
 // Represents a line of text on a page.
@@ -115,9 +115,9 @@ class TextBlock final : public Block {
   const std::vector<std::string>& getRubyTexts() const { return rubyTexts; }
   std::vector<LinkSpan> takeLinkSpans() { return std::move(linkSpans); }
 
-  // The font this line was laid out in: its own built-in size, else the section font.
+  // The font this line was laid out in: its own size of the reader font, else the section font.
   int blockFontId(const int sectionFontId) const {
-    const int sized = blockStyle.fontPt ? BuiltinFontSizes::fontIdForPt(blockStyle.fontPt) : 0;
+    const int sized = BookFontSizes::fontIdForPt(sectionFontId, blockStyle.fontPt);
     return sized ? sized : sectionFontId;
   }
 

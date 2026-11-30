@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 
 #include "MappedInputManager.h"
 #include "components/UIScale.h"
@@ -86,9 +87,21 @@ void EpubReaderChapterSelectionActivity::refreshTocWindow(const int start) {
     const auto tocItem = epub->getTocItem(clamped + i);
     std::string indent(tocItem.level > 0 ? (tocItem.level - 1) * 2 : 0, ' ');
     windowLabels[i] = indent + tocItem.title;
+    // The UI fonts have no trademark signs; spell them as the letters they stand for.
+    for (const auto& [sign, letters] : {std::pair<const char*, const char*>{"\xE2\x84\xA2", "TM"},
+                                        std::pair<const char*, const char*>{"\xE2\x84\xA0", "SM"}}) {
+      for (size_t at = windowLabels[i].find(sign); at != std::string::npos; at = windowLabels[i].find(sign, at)) {
+        windowLabels[i].replace(at, 3, letters);
+      }
+    }
     fui::ListItem item;
     item.label = windowLabels[i].c_str();
     item.actionValue = static_cast<int16_t>(clamped + i);
+    // The chapter being read stays marked while the selection moves away from it.
+    if (clamped + i == currentTocIndex) {
+      item.bold = true;
+      item.value = "\xE2\x80\xA2";  // U+2022 bullet
+    }
     windowItems[i] = item;
   }
   windowStart = clamped;

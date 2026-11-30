@@ -270,6 +270,13 @@ bool HalPowerManager::onEinkBusyWaitSlice(const int8_t busyPin, const uint8_t bu
   return false;  // see lightSleep(): fall back to the SDK's plain busy poll
 #endif
   // Same exclusions as lightSleep(). No LOG here — this runs ~50x/s mid-refresh.
+  // A finger on the glass: stay awake so the main loop keeps sampling the contact. Asleep, a
+  // swipe made during a refresh is read only every ~90 ms, which shortens its measured travel
+  // and delays its release. Unsynchronized read of the touch state; stale costs one slice.
+  {
+    float nx = 0, ny = 0;
+    if (gpio.hasTouch() && gpio.isTouchHeldAt(nx, ny)) return false;
+  }
 #ifdef FREEINK_FRONTLIGHT_LS
   if (WiFi.getMode() != WIFI_MODE_NULL || gpio.isUsbConnectedCached()) {
     return false;

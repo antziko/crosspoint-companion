@@ -186,7 +186,12 @@ void HalGPIO::dropEdges(const uint8_t buttonIndex) {
 }
 
 void HalGPIO::pumpButtons() {
-  if (inputMgr.hasTouch()) return;
+  // Touch boards: sample the touch controller only. A full update() here would clear the
+  // frame's touch one-shots; pumpTouch() parks its edges for the next update() instead.
+  if (inputMgr.hasTouch()) {
+    inputMgr.pumpTouch();
+    return;
+  }
   inputMgr.update();
   for (uint8_t i = 0; i <= BTN_POWER; i++) {
     const uint8_t bit = 1 << i;
@@ -276,6 +281,8 @@ unsigned long HalGPIO::getHeldTime() const { return inputMgr.getHeldTime(); }
 unsigned long HalGPIO::getPowerButtonHeldTime() const { return inputMgr.getPowerButtonHeldTime(); }
 
 bool HalGPIO::hasTouch() const { return inputMgr.hasTouch(); }
+
+bool HalGPIO::isTouchContactDown() const { return inputMgr.isTouchPressed(); }
 
 bool HalGPIO::hasHomeKey() const { return BoardConfig::hasHomeKey(); }
 

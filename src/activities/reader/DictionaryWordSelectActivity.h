@@ -300,6 +300,12 @@ class DictionaryWordSelectActivity final : public Activity {
   // indices are character indices. Saved highlights and the gloss cursor memory are kept in
   // character indices, so they stay valid whatever the merge does.
   std::vector<CjkWordMerge::Span> spans_;
+  // Character-index ranges of the other-language lines a lookup passes over (extractWords).
+  WordSelectNavigator::Range skipChars_[WordSelectNavigator::kMaxSkipRanges] = {};
+  uint8_t skipCharCount_ = 0;
+  // The page's lines in reading order, in character indices (extractWords); 0 = flat order.
+  WordSelectNavigator::Range orderChars_[WordSelectNavigator::kMaxOrderRanges] = {};
+  uint8_t orderCharCount_ = 0;
   size_t mergedScanWords_ = 0;  // scan words the current merge was built from
   unsigned long lastMergeMs_ = 0;
   // Last refused merge: largest block then, and when (0 = none); see stepWordScan's back-off.
@@ -357,6 +363,8 @@ class DictionaryWordSelectActivity final : public Activity {
   int charLoOf(int flat) const;
   int charHiOf(int flat) const;
   int flatOfChar(int charIdx) const;
+  // Hand skipChars_ and orderChars_ to the navigator in its current (merged) word numbering.
+  void applyNavRanges();
 
   // Force the next render() to take the full-repaint path. Used after the lookup controller
   // or a sub-activity (e.g. DictionaryDefinitionActivity) has drawn directly to the
@@ -457,14 +465,16 @@ class DictionaryWordSelectActivity final : public Activity {
     // Enlarged-character columns, re-decided on every peek because they depend on the token as
     // well as the font. cellScale == 0 is the flowed layout — the whole box is text, exactly as
     // it was before the columns existed, and every gate below falls back to it.
-    uint32_t tokenCp = 0;    // selected character, when it is a single CJK codepoint
+    uint32_t tokenCp = 0;    // selected character (first of a 2-character CJK word)
+    uint32_t tokenCp2 = 0;   // second character of a 2-character word, drawn in the same cell
     uint32_t variantCp = 0;  // the entry's script variant, when it differs and there is room
     bool dropField = false;  // the entry's headword field is a cell, or repeats the token: not text
     int cellScale = 0;
     int cellCount = 0;
-    int cellW = 0;      // one cell; both are drawn the same width so the glyphs line up
-    int textX = 0;      // left edge of the text column
-    int wrapWidth = 0;  // usable width inside it
+    bool cellPathLogged = false;  // which cell path was taken, logged once per session
+    int cellW = 0;                // one cell; both are drawn the same width so the glyphs line up
+    int textX = 0;                // left edge of the text column
+    int wrapWidth = 0;            // usable width inside it
   };
   std::unique_ptr<GlossState> gloss_;
 
@@ -472,6 +482,9 @@ class DictionaryWordSelectActivity final : public Activity {
   // there rather than re-scanning costs nothing: the tokeniser already computes both.
   int selectableTokenCount_ = 0;
   int cjkTokenCount_ = 0;
+  // Enter timing split (TouchDiag, temporary): extractWords' counting pass and advance-table prebuild.
+  unsigned long extractCountMs_ = 0;
+  unsigned long extractAdvanceMs_ = 0;
 
   // Open the dictionary handles, compute the band geometry and allocate gloss_ — or leave it
   // null, which is the "feature off, behave exactly as before" state every gate falls back to.
@@ -522,6 +535,12 @@ class DictionaryWordSelectActivity final : public Activity {
   }
   // Whether `hit` is what the screen already shows selected: the single cursor, or inside the
   // auto-selected card word.
+  // True when (x, y) lands on the gloss box the framebuffer currently shows. A touch there is
+  // aimed at the box, so it acts on the selection the box describes, not the word underneath.
+  bool glossBoxHit(const int x, const int y) const {
+    return gloss_ && gloss_->drawnY != kGlossNotDrawn && x >= gloss_->x && x < gloss_->x + gloss_->width &&
+           y >= gloss_->drawnY && y < gloss_->drawnY + gloss_->height;
+  }
   bool isSelectedHit(const int hit) const {
     if (autoRangeActive()) return hit >= autoLo_ && hit <= autoHi_;
     return !navigator.isMultiSelecting() && hit == navigator.getCurrentFlatIndex();
@@ -532,6 +551,9 @@ class DictionaryWordSelectActivity final : public Activity {
   // The touch-down edge moves the cursor before the tap arrives, so the verdict is taken there.
   bool touchDownSeen_ = false;
   bool touchDownWasSelected_ = false;
+  // The contact landed on the gloss box. Decided at touch-down, against the box then on screen:
+  // the touch-down moves the cursor and with it the box, which may then lie under the lift.
+  bool touchDownOnBox_ = false;
   // After a navigation step taken out of an auto range: settle the cursor as single-token select.
   void leaveAutoRange();
   // Select the card word under the cursor, if any. True when it did.

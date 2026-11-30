@@ -29,6 +29,7 @@
 #include "settings/OpdsServerListActivity.h"
 #include "settings/SettingsListActivity.h"
 #include "util/HangTrace.h"
+#include "util/TouchDiag.h"
 #if FREEINK_CAP_FRONTLIGHT
 #include "util/FrontlightPanelActivity.h"
 #endif
@@ -73,9 +74,22 @@ void ActivityManager::renderTaskTrampoline(void* param) {
 }
 
 void ActivityManager::renderTaskLoop() {
+  // Quiet spell after a render before renderIdleWork(): rapid page flips skip it.
+  constexpr TickType_t kIdleWorkDelay = pdMS_TO_TICKS(400);
+  bool idleWorkDue = false;
   while (true) {
     HangTrace::mark(HangTrace::Render, HangTrace::RenderWait);
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    if (ulTaskNotifyTake(pdTRUE, idleWorkDue ? kIdleWorkDelay : portMAX_DELAY) == 0) {
+      idleWorkDue = false;
+      HangTrace::mark(HangTrace::Render, HangTrace::RenderRun);
+      RenderLock lock;
+      if (currentActivity) {
+        HalPowerManager::Lock powerLock;
+        currentActivity->renderIdleWork();
+      }
+      continue;
+    }
+    idleWorkDue = true;
     HangTrace::mark(HangTrace::Render, HangTrace::RenderRun);
     // Acquire the lock before reading currentActivity to avoid a TOCTOU race
     // where the main task deletes the activity between the null-check and render().
@@ -170,6 +184,7 @@ void ActivityManager::loop() {
 #endif
 
     // Note: do not hold a lock here, the loop() method must be responsible for acquire one if needed
+    TouchDiag::Scope diagScope("loop");
     currentActivity->loop();
   }
 
@@ -508,6 +523,13 @@ bool ActivityManager::isInReaderContext() const {
                      [](const auto& activity) { return activity && activity->isReaderActivity(); });
 }
 
+const char* ActivityManager::foregroundName() const { return currentActivity ? currentActivity->name.c_str() : "-"; }
+
+bool ActivityManager::homeKeyActsAsBack() const {
+  return currentActivity && !currentActivity->homeKeyLeavesBook() && !currentActivity->isHomeActivity() &&
+         isInReaderContext();
+}
+
 bool ActivityManager::isReaderInForeground() const { return currentActivity && currentActivity->isReaderActivity(); }
 
 bool ActivityManager::foregroundHasFootnoteAction() const {
@@ -571,6 +593,7 @@ void ActivityManager::requestUpdateAndWait() {
   // render finishes, so the BUSY-wait slice hook should not yield to it meanwhile.
   powerManager.noteRenderWaitBegin();
   if (xTaskGetCurrentTaskHandle() == mainTaskHandle) {
+    TouchDiag::Scope diagScope("renderWait");
     // Same 10 ms button sampling as a blocking RenderLock: the wait spans a whole refresh.
     while (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10)) == 0) {
       gpio.pumpButtons();
@@ -611,6 +634,7 @@ RenderLock::RenderLock(const Mode mode) {
     // The render task holds this lock through a whole e-ink refresh (up to ~3 s on X3),
     // and the main loop samples no buttons while parked here. Keep sampling at the
     // loop's 100 Hz cadence so a click inside the wait still reaches the next frame.
+    TouchDiag::Scope diagScope("lockWait");
     while (xSemaphoreTake(activityManager.renderingMutex, pdMS_TO_TICKS(10)) != pdTRUE) {
       gpio.pumpButtons();
     }

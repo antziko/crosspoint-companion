@@ -10,6 +10,7 @@
 #include <Memory.h>
 #include <SdCardFont.h>
 #include <SdDebugLog.h>
+#include <TtfEpdFont.h>
 #include <Utf8.h>
 
 #include <algorithm>
@@ -800,6 +801,42 @@ int GfxRenderer::drawGlyphScaled(const int fontId, const uint32_t cp, const int 
 
   renderCharUpscaled(*this, font, cp, x, yTop + getFontAscenderSize(resolvedFontId) * scale, scale, black, style);
   return advance;
+}
+
+int GfxRenderer::drawTtfGlyphScaled(const int fontId, const uint32_t cp, const int x, const int yTop, const int scale,
+                                    const bool black) const {
+#if CROSSPOINT_VECTOR_FONTS
+  if (cp == 0 || scale < 1) return 0;
+  char utf8[5] = {};
+  utf8EncodeCodepoint(cp, utf8);
+  const int resolvedFontId = resolveTextFontId(fontId, utf8, EpdFontFamily::REGULAR);
+  const auto it = ttfFonts_.find(resolvedFontId);
+  if (it == ttfFonts_.end() || it->second == nullptr) return 0;
+  // A scan pass draws nothing; there is nothing to prewarm either, the glyph is never cached.
+  if (fontCacheManager_ && fontCacheManager_->isScanning()) return 0;
+
+  const freeink::font::GlyphBitmap* g = it->second->rasterizeScaled(cp, scale);
+  if (g == nullptr) return 0;
+  const int baseline = yTop + getFontAscenderSize(resolvedFontId) * scale;
+  // 8-bit coverage to 1 bit from 25%, the level the BW pass inks for a TTF face (TtfEpdFont::faultGlyph).
+  const int left = x + g->xoff;
+  const int top = baseline + g->yoff;
+  for (int row = 0; row < g->height; row++) {
+    const uint8_t* line = g->pixels + static_cast<size_t>(row) * g->width;
+    for (int col = 0; col < g->width; col++) {
+      if (line[col] >= 64) drawPixel(left + col, top + row, black);
+    }
+  }
+  return g->advance;
+#else
+  (void)fontId;
+  (void)cp;
+  (void)x;
+  (void)yTop;
+  (void)scale;
+  (void)black;
+  return 0;
+#endif
 }
 
 int GfxRenderer::getTextWidth(const int fontId, const char* text, const EpdFontFamily::Style style,

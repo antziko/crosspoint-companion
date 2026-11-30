@@ -50,15 +50,23 @@ constexpr uint32_t kScanFloorLargest = 4 * 1024;
 // No scan slice this soon after a cursor step, so a run of presses never waits behind one.
 constexpr unsigned long kScanQuietAfterStepMs = 1500;
 
-// The scan's words as the merge takes them: first cell and length, in cells.
+// The scan's words as the merge takes them: first cell and length, in cells. The scan counts a
+// number before a word into it (15人, 14威力), but the dictionary holds the word alone, so the
+// digits are left out: the page keeps them as their own token.
 bool collectScanWords(const WordSelectionScan& scan, std::vector<CjkWordMerge::ScanWord>& out) {
   const size_t found = scan.selectableGlyphs.size();
   if (!reserveNoThrow(out, found)) return false;
   for (size_t i = 0; i < found && i < scan.selectToAllIdx.size(); i++) {
-    const size_t cell = scan.selectToAllIdx[i];
+    size_t cell = scan.selectToAllIdx[i];
     if (cell >= CjkWordMerge::TokenGlyphs::kNoGlyph) continue;
-    const uint8_t len = scan.selectableGlyphs[i].matchLen;
-    out.push_back({static_cast<uint16_t>(cell), static_cast<uint8_t>(len == 0 ? 1 : len)});
+    size_t len = scan.selectableGlyphs[i].matchLen;
+    if (len == 0) len = 1;
+    while (len > 1 && cell < scan.allGlyphs.size() && WordSelectionScan::isDigitCp(scan.allGlyphs[cell].codepoint)) {
+      cell++;
+      len--;
+    }
+    if (cell >= CjkWordMerge::TokenGlyphs::kNoGlyph) continue;
+    out.push_back({static_cast<uint16_t>(cell), static_cast<uint8_t>(len)});
   }
   return true;
 }
@@ -199,6 +207,7 @@ bool DictionaryWordSelectActivity::remergeWords(int cursorChar) {
     if (!CjkWordMerge::merge(inWords, inRows, inPool, glyphs, onPage, scanWords, verticalCellPx_ > 0, words, rows, pool,
                              spans)) {
       navigator.replaceWords(std::move(inWords), std::move(inRows), std::move(inPool), cursorBefore);
+      applyNavRanges();
       LOG_ERR("DWS", "Word merge skipped: heap");
       return false;
     }
@@ -208,8 +217,16 @@ bool DictionaryWordSelectActivity::remergeWords(int cursorChar) {
     inRows = {};
     inPool = {};
     const int cursor = std::max(0, CjkWordMerge::mergedIndexOf(spans, std::max(0, cursorChar)));
+    // The skip ranges are flat indices of the list being replaced; left in place, they can cover
+    // the cursor's new index and refuse it, which leaves the cursor on the page's first word.
+    navigator.setSkipRanges(nullptr, 0);
     navigator.replaceWords(std::move(words), std::move(rows), std::move(pool), cursor);
     spans_ = std::move(spans);
+    applyNavRanges();
+    if (navigator.getCurrentFlatIndex() != cursor && !navigator.selectFlatIndex(cursor)) {
+      SdDebugLog::log("DWS", "merge cursor char=%d -> %d refused (skipped), now %d", cursorChar, cursor,
+                      navigator.getCurrentFlatIndex());
+    }
     autoLo_ = autoHi_ = -1;
     suppressLo_ = suppressHi_ = -1;
   }

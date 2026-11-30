@@ -49,7 +49,9 @@ int FontCacheManager::prewarmCache(int fontId, const char* utf8Text, uint8_t sty
   // all. styleMask is ignored: a TTF face synthesizes bold/italic from the same source.
   auto tit = ttfFonts_.find(fontId);
   if (tit != ttfFonts_.end() && tit->second) {
-    tit->second->build(utf8Text);
+    // addCoverage, not build(): build() flushes the regular face first, which threw away the
+    // glyphs every page shares and re-rasterized ~1 s of CJK outlines per prewarm.
+    tit->second->addCoverage(utf8Text);
     return 0;
   }
 #endif

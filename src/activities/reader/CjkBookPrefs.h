@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Epub/OtherLanguage.h>
 #include <HalStorage.h>
 #include <Logging.h>
 
@@ -20,6 +21,8 @@ struct CjkBookPrefs {
   // -1 = auto, 0 = off, 1 = on.
   int8_t verticalOverride = -1;
   int8_t furiganaOverride = -1;
+  // Other-language size, percent of the reader size (OtherLanguage::PERCENTS); 0 = the book's CSS.
+  uint8_t otherLangPercent = 0;
 
   static constexpr uint8_t SNIFFED_NONE = 0xFF;
   // Bumped when the sniff learns something new (v1: Cantonese), so a book sniffed before is
@@ -60,7 +63,7 @@ struct CjkBookPrefs {
     HalFile f;
     if (!Storage.exists(path(cachePath).c_str())) return false;
     if (!Storage.openFileForRead("CJK", path(cachePath), f)) return false;
-    uint8_t data[5] = {0, 0, 0xFF, 0xFF, 0};
+    uint8_t data[6] = {0, 0, 0xFF, 0xFF, 0, 0};
     const int n = f.read(data, sizeof(data));
     if (n < 1) return false;
     if (data[0] < cjk::LANGUAGE_CHOICE_COUNT) languageOverride = data[0];
@@ -71,6 +74,7 @@ struct CjkBookPrefs {
     const auto tri = [](const uint8_t b) -> int8_t { return b <= 1 ? static_cast<int8_t>(b) : -1; };
     verticalOverride = tri(data[2]);
     furiganaOverride = tri(data[3]);
+    if (n >= 6 && OtherLanguage::isValidPercent(data[5])) otherLangPercent = data[5];
     return true;
   }
 
@@ -80,8 +84,12 @@ struct CjkBookPrefs {
       LOG_ERR("CJK", "Cannot save cjk.bin");
       return false;
     }
-    const uint8_t data[5] = {languageOverride, detectedLanguage, static_cast<uint8_t>(verticalOverride),
-                             static_cast<uint8_t>(furiganaOverride), SNIFF_VERSION};
+    const uint8_t data[6] = {languageOverride,
+                             detectedLanguage,
+                             static_cast<uint8_t>(verticalOverride),
+                             static_cast<uint8_t>(furiganaOverride),
+                             SNIFF_VERSION,
+                             otherLangPercent};
     return f.write(data, sizeof(data)) == sizeof(data);
   }
 };

@@ -86,6 +86,13 @@ class Activity {
   // header carries content rather than chrome, as the dictionary definition's headword does.
   virtual bool keepsTopBar() const { return isHomeActivity(); }
   virtual bool handleHomeGesture() { return false; }
+  // Optional work for the render task, under RenderLock, once a render has been followed by a
+  // short quiet spell. Work done here instead of in loop() leaves the main loop free to keep
+  // reading input. Must not paint.
+  virtual void renderIdleWork() {}
+  // True for a book's own page with nothing open over it. Anywhere else in a book (a screen
+  // pushed over the reader, or the reader's own toolbar or popup) the Home key acts as Back.
+  virtual bool homeKeyLeavesBook() const { return false; }
   virtual ScreenshotInfo getScreenshotInfo() const { return {}; }
 
   // Start a new activity without destroying the current one

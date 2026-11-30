@@ -539,6 +539,8 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss) {
 
   if (textBook) return loadTextBook(buildIfMissing);
   if (!openProtection()) return false;
+  // Only a real open: a metadata-only load must not empty the cache it was asked to read.
+  if (buildIfMissing) dropCacheIfSourceChanged();
 
   // The last build could not read the TOC; drop its index so this open retries.
   if (buildIfMissing && Storage.exists((cachePath + TOC_RETRY_FILE).c_str())) {
@@ -1551,7 +1553,69 @@ uint32_t sourceSizeOf(const std::string& path) {
   return Storage.openFileForRead("EBP", path, file) ? static_cast<uint32_t>(file.size()) : 0;
 }
 
+constexpr char SOURCE_SIZE_FILE[] = "/source.size";
+
 }  // namespace
+
+void Epub::dropCacheIfSourceChanged() const {
+  const uint32_t size = sourceSizeOf(filepath);
+  if (size == 0) return;
+  const std::string stampPath = cachePath + SOURCE_SIZE_FILE;
+  bool stamped = false;
+  uint32_t stampedSize = 0;
+  if (Storage.exists(stampPath.c_str())) {
+    HalFile stamp;
+    uint8_t data[4];
+    if (Storage.openFileForRead("EBP", stampPath, stamp) && stamp.read(data, 4) == 4) {
+      stampedSize = data[0] | (data[1] << 8) | (data[2] << 16) | (static_cast<uint32_t>(data[3]) << 24);
+      stamped = true;
+    }
+  }
+  if (stamped && stampedSize == size) return;
+
+  // No stamp: a cache from before the stamp existed, or a first open. It is taken as current.
+  if (stamped) {
+    LOG_INF("EBP", "Book replaced (%u -> %u bytes): dropping its derived caches", static_cast<unsigned>(stampedSize),
+            static_cast<unsigned>(size));
+    SdDebugLog::log("EBP", "book replaced %u -> %u bytes: derived caches dropped", static_cast<unsigned>(stampedSize),
+                    static_cast<unsigned>(size));
+    static constexpr const char* FILES[] = {"/book.bin",   "/css_rules.cache", "/cover.bmp",
+                                            "/.cover.jpg", "/.cover.png",      "/.cover.gif",
+                                            "/wlscan.bin", TOC_RETRY_FILE,     TOC_CHECKED_FILE};
+    for (const char* name : FILES) {
+      const std::string path = cachePath + name;
+      if (Storage.exists(path.c_str())) Storage.remove(path.c_str());
+    }
+    static constexpr const char* DIRS[] = {"/html", "/sections", "/vsections"};
+    for (const char* name : DIRS) {
+      const std::string path = cachePath + name;
+      if (Storage.exists(path.c_str())) Storage.removeDir(path.c_str());
+    }
+    // Extracted images and cover thumbnails. Names are collected first: removing entries while
+    // the directory is being walked is not safe.
+    std::vector<std::string> extracted;
+    extracted.reserve(32);
+    {
+      HalFile dir = Storage.open(cachePath.c_str());
+      if (dir && dir.isDirectory()) {
+        for (HalFile entry = dir.openNextFile(); entry; entry = dir.openNextFile()) {
+          char name[96];
+          if (entry.isDirectory() || entry.getName(name, sizeof(name)) == 0) continue;
+          if (strncmp(name, "img_", 4) == 0 || strncmp(name, "thumb_", 6) == 0) extracted.emplace_back(name);
+        }
+      }
+    }
+    for (const auto& name : extracted) Storage.remove((cachePath + "/" + name).c_str());
+  }
+
+  setupCacheDir();
+  HalFile stamp;
+  if (Storage.openFileForWrite("EBP", stampPath, stamp)) {
+    const uint8_t data[4] = {static_cast<uint8_t>(size), static_cast<uint8_t>(size >> 8),
+                             static_cast<uint8_t>(size >> 16), static_cast<uint8_t>(size >> 24)};
+    stamp.write(data, sizeof(data));
+  }
+}
 
 std::string Epub::textItemPath(const std::string& itemHref) const {
   if (textbook::isPartHref(itemHref)) return cachePath + TEXT_PARTS_DIR + "/" + itemHref;

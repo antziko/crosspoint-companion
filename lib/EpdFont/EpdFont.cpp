@@ -4,6 +4,8 @@
 
 #include <algorithm>
 
+#include "MissingGlyphLog.h"
+
 void EpdFont::getTextBounds(const char* string, const int startX, const int startY, int* minX, int* minY, int* maxX,
                             int* maxY) const {
   *minX = startX;
@@ -251,7 +253,7 @@ uint32_t EpdFont::applyLigatures(uint32_t cp, const char*& text) const {
   return cp;
 }
 
-const EpdGlyph* EpdFont::getGlyph(const uint32_t cp) const {
+const EpdGlyph* EpdFont::findGlyph(const uint32_t cp) const {
   const int count = data->intervalCount;
   if (count == 0 && !data->glyphMissHandler) return nullptr;
 
@@ -274,15 +276,83 @@ const EpdGlyph* EpdFont::getGlyph(const uint32_t cp) const {
   }
 
   // Codepoint not in interval table — try on-demand loading (SD card fonts).
-  if (data->glyphMissHandler) {
-    const EpdGlyph* loaded = data->glyphMissHandler(data->glyphMissCtx, cp);
-    if (loaded) return loaded;
-  }
-
-  if (cp != REPLACEMENT_GLYPH) {
-    return getGlyph(REPLACEMENT_GLYPH);
-  }
+  if (data->glyphMissHandler) return data->glyphMissHandler(data->glyphMissCtx, cp);
   return nullptr;
+}
+
+namespace {
+struct ScriptSample {
+  uint32_t first;
+  uint32_t last;
+  uint32_t sample;  // a common letter of the script: a font with the script has it
+  const char* name;
+};
+constexpr ScriptSample kScripts[] = {
+    {0x0000, 0x024F, 'a', "Latin"},
+    {0x1E00, 0x1EFF, 'a', "Latin"},
+    {0x0370, 0x03FF, 0x03B1, "Greek"},
+    {0x0400, 0x04FF, 0x0430, "Cyrillic"},
+    {0x0590, 0x05FF, 0x05D0, "Hebrew"},
+    {0x0600, 0x06FF, 0x0627, "Arabic"},
+    {0x0900, 0x097F, 0x0915, "Devanagari"},
+    {0x0E00, 0x0E7F, 0x0E01, "Thai"},
+    {0x3040, 0x309F, 0x3042, "Hiragana"},
+    {0x30A0, 0x30FF, 0x30A2, "Katakana"},
+    {0x3000, 0x303F, 0x3002, "CJK punctuation"},
+    {0xFF00, 0xFFEF, 0xFF0C, "Fullwidth"},
+    {0x1100, 0x11FF, 0xAC00, "Hangul"},
+    {0xAC00, 0xD7AF, 0xAC00, "Hangul"},
+};
+
+bool isSymbolBlock(const uint32_t cp) {
+  return (cp >= 0x2000 && cp <= 0x2BFF) || (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0xE000 && cp <= 0xF8FF);
+}
+
+bool isHan(const uint32_t cp) {
+  return (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+         (cp >= 0x20000 && cp <= 0x3134F);
+}
+}  // namespace
+
+void EpdFont::recordMissing(const uint32_t cp) const {
+  if (MissingGlyphLog::contains(this, cp)) return;
+  MissingGlyphLog::Entry entry{this, cp, MissingGlyphLog::Kind::Other, nullptr};
+  if (isHan(cp)) {
+    // 一 is in every CJK font; 这 only in fonts that carry simplified Chinese, so a Japanese or
+    // traditional-only font lacking it is the wrong font for the book, not missing one character.
+    entry.script = "Han";
+    if (!hasCodepoint(0x4E00)) {
+      entry.kind = MissingGlyphLog::Kind::Script;
+    } else if (!hasCodepoint(0x8FD9)) {
+      entry.kind = MissingGlyphLog::Kind::Script;
+      entry.script = "Han (simplified)";
+    } else {
+      entry.kind = MissingGlyphLog::Kind::Glyph;
+    }
+  } else if (isSymbolBlock(cp)) {
+    entry.kind = MissingGlyphLog::Kind::Symbol;
+  } else {
+    for (const auto& script : kScripts) {
+      if (cp < script.first || cp > script.last) continue;
+      entry.script = script.name;
+      entry.kind = hasCodepoint(script.sample) ? MissingGlyphLog::Kind::Glyph : MissingGlyphLog::Kind::Script;
+      break;
+    }
+  }
+  MissingGlyphLog::record(entry);
+}
+
+const EpdGlyph* EpdFont::getGlyph(const uint32_t cp) const {
+  if (const EpdGlyph* glyph = findGlyph(cp)) return glyph;
+  if (cp == REPLACEMENT_GLYPH) return nullptr;
+  // nullptr draws nothing and advances nothing; a static stand-in glyph would not be safe, as
+  // the bitmap lookups index the font's own glyph table by pointer.
+  if (syntheticGlyph::isInvisible(cp)) return nullptr;
+  for (uint32_t alike = syntheticGlyph::lookAlike(cp); alike != 0; alike = syntheticGlyph::lookAlike(alike)) {
+    if (const EpdGlyph* glyph = findGlyph(alike)) return glyph;
+  }
+  recordMissing(cp);
+  return findGlyph(REPLACEMENT_GLYPH);
 }
 
 bool EpdFont::hasCodepoint(const uint32_t cp) const {

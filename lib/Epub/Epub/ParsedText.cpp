@@ -2,6 +2,7 @@
 
 #include <BidiUtils.h>
 #include <GfxRenderer.h>
+#include <LayoutProfile.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <Utf8.h>
@@ -752,6 +753,7 @@ void ParsedText::prepareLayout(const GfxRenderer& renderer, const int fontId, co
       segments.push_back(data);
       segmentLens.push_back(wordStore.chunkUsed(i));
     }
+    LayoutProfile::Scope profScope(LayoutProfile::totals.ensureUs);
     renderer.ensureSdCardFontReady(fontId, segments.data(), segmentLens.data(), segments.size(), words.size() > 1,
                                    hyphenationEnabled, styleMask);
   }
@@ -759,35 +761,58 @@ void ParsedText::prepareLayout(const GfxRenderer& renderer, const int fontId, co
 
 void ParsedText::measureNaturalWidths(const GfxRenderer& renderer, const int fontId, const int8_t characterSpacing,
                                       const uint8_t wordSpacingPercent, const uint8_t paragraphIndent,
-                                      uint16_t& minWidth, uint16_t& maxWidth) {
+                                      uint16_t& minWidth, uint16_t& maxWidth, const int otherFontId,
+                                      uint16_t (*runAt)(const void* ctx, size_t word), const void* ctx) {
   minWidth = 0;
   maxWidth = 0;
   if (words.empty()) {
     return;
   }
   prepareLayout(renderer, fontId, characterSpacing, wordSpacingPercent, paragraphIndent);
-  const auto wordWidths = calculateWordWidths(renderer, fontId);
+  auto wordWidths = calculateWordWidths(renderer, fontId);
+  const auto runOf = [runAt, ctx](const size_t j) -> uint16_t { return runAt ? runAt(ctx, j) : 0; };
+  const auto fontOf = [&](const uint16_t run) { return (run & 1u) != 0 && otherFontId != 0 ? otherFontId : fontId; };
+  if (runAt != nullptr && otherFontId != 0 && otherFontId != fontId) {
+    prepareLayout(renderer, otherFontId, characterSpacing, wordSpacingPercent, paragraphIndent);
+    for (size_t j = 0; j < wordWidths.size(); ++j) {
+      if ((runOf(j) & 1u) == 0) continue;
+      wordWidths[j] = measureFocusWordWidth(renderer, otherFontId, wordAt(j), wordStyles[j], wordFocusBoundary[j],
+                                            blockStyle.characterSpacing, wordSpacingPercent);
+    }
+  }
   // The same gaps computeLineBreaks puts between words kept on one line.
   int lineWidth = resolveFirstLineIndent(true, renderer, fontId);
+  int longest = 0;
   int widest = 0;
+  uint16_t prevRun = runOf(0);
   for (size_t j = 0; j < wordWidths.size(); ++j) {
     widest = std::max<int>(widest, wordWidths[j]);
-    if (j > 0) {
+    const uint16_t run = runOf(j);
+    const int font = fontOf(run);
+    if (j > 0 && run != prevRun) {
+      // A run lays out as a paragraph of its own.
+      longest = std::max(longest, lineWidth);
+      lineWidth = 0;
+    } else if (j > 0) {
+      int gap;
       if (wordContinues[j]) {
-        lineWidth += renderer.getKerning(fontId, lastCodepoint(wordAt(j - 1)), firstCodepoint(wordAt(j)),
-                                         wordStyles[j - 1], blockStyle.characterSpacing);
+        gap = renderer.getKerning(font, lastCodepoint(wordAt(j - 1)), firstCodepoint(wordAt(j)), wordStyles[j - 1],
+                                  blockStyle.characterSpacing);
       } else if (wordNoSpaceBefore[j]) {
-        lineWidth += blockStyle.characterSpacing;
+        gap = blockStyle.characterSpacing;
       } else {
-        lineWidth += scaleSpace(renderer.getSpaceAdvance(fontId, lastCodepoint(wordAt(j - 1)),
-                                                         firstCodepoint(wordAt(j)), wordStyles[j - 1]),
-                                wordSpacingPercent);
+        gap = scaleSpace(
+            renderer.getSpaceAdvance(font, lastCodepoint(wordAt(j - 1)), firstCodepoint(wordAt(j)), wordStyles[j - 1]),
+            wordSpacingPercent);
       }
+      lineWidth += gap;
     }
+    prevRun = run;
     lineWidth += wordWidths[j];
   }
+  longest = std::max(longest, lineWidth);
   minWidth = static_cast<uint16_t>(std::min<int>(widest, UINT16_MAX));
-  maxWidth = static_cast<uint16_t>(std::clamp<int>(lineWidth, widest, UINT16_MAX));
+  maxWidth = static_cast<uint16_t>(std::clamp<int>(longest, widest, UINT16_MAX));
 }
 
 void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fontId, const uint16_t viewportWidth,
@@ -798,20 +823,32 @@ void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
     return;
   }
   prepareLayout(renderer, fontId, characterSpacing, wordSpacingPercent, paragraphIndent);
+  if (LayoutProfile::active) {
+    ++LayoutProfile::totals.paragraphs;
+    LayoutProfile::totals.words += static_cast<uint32_t>(words.size());
+  }
 
   const int pageWidth = viewportWidth;
-  auto wordWidths = calculateWordWidths(renderer, fontId);
+  std::vector<uint16_t> wordWidths;
+  {
+    LayoutProfile::Scope profScope(LayoutProfile::totals.widthsUs);
+    wordWidths = calculateWordWidths(renderer, fontId);
+  }
 
   std::vector<size_t> lineBreakIndices;
-  if (hyphenationEnabled) {
-    // Use greedy layout that can split words mid-loop when a hyphenated prefix fits.
-    lineBreakIndices =
-        computeHyphenatedLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore);
-  } else {
-    lineBreakIndices = computeLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore);
+  {
+    LayoutProfile::Scope profScope(LayoutProfile::totals.breaksUs);
+    if (hyphenationEnabled) {
+      // Use greedy layout that can split words mid-loop when a hyphenated prefix fits.
+      lineBreakIndices =
+          computeHyphenatedLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore);
+    } else {
+      lineBreakIndices = computeLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore);
+    }
   }
   const size_t lineCount = includeLastLine ? lineBreakIndices.size() : lineBreakIndices.size() - 1;
 
+  LayoutProfile::Scope linesScope(LayoutProfile::totals.linesUs);
   for (size_t i = 0; i < lineCount; ++i) {
     extractingLastLine_ = includeLastLine && i + 1 == lineCount;
     extractLine(i, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore, lineBreakIndices, processLine, renderer,

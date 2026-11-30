@@ -3,6 +3,7 @@
 // across by name; see docs/matcha-sync.md.
 #include <DictIndex.h>
 #include <Epub/Kinsoku.h>
+#include <Epub/OtherLanguage.h>
 #include <Epub/Page.h>
 #include <Epub/blocks/ImageBlock.h>
 #include <FontCacheManager.h>
@@ -15,9 +16,13 @@
 #include <esp_heap_caps.h>
 
 #include <algorithm>
+#include <cstring>
 
 #include "CrossPointSettings.h"
 #include "EpubReaderActivity.h"
+#include "ReaderFontSizes.h"
+#include "ReaderSettingsIO.h"
+#include "SdCardFontSystem.h"
 #include "WordSelectionScan.h"
 #include "util/DictionaryRegistry.h"
 
@@ -58,6 +63,34 @@ void EpubReaderActivity::refreshBookScript() {
                             : bookScript_ == CjkScript::None   ? DictLang::Other
                                                                : DictLang::Chinese;
   applyBookDictLang(static_cast<uint8_t>(dictLang));
+}
+
+void EpubReaderActivity::applyBookLanguageFont() {
+  if (!epub) return;
+  const uint8_t slot = bookScript_ == CjkScript::Japanese ? CrossPointSettings::BOOK_FONT_LANG_JA
+                       : bookScript_ == CjkScript::None   ? CrossPointSettings::BOOK_FONT_LANG_OTHER
+                                                          : CrossPointSettings::BOOK_FONT_LANG_ZH;
+  const char* key = SETTINGS.bookLangFont[slot];
+  if (key[0] == '\0') return;
+  CrossPointSettings::ReaderOverride ov = SETTINGS.getReaderOverride();
+  char sdName[sizeof(ov.sdFontFamilyName)] = "";
+  if (strncmp(key, "@s", 2) == 0) {
+    if (!sdFontSystem.registry().findFamily(key + 2)) {
+      LOG_INF("ERS", "Book font %s not installed, keeping the default", key);
+      return;
+    }
+    strncpy(sdName, key + 2, sizeof(sdName) - 1);
+  } else if (strcmp(key, "@b1") != 0) {
+    return;
+  }
+  if (strcmp(sdName, ov.sdFontFamilyName) == 0) return;  // already the seeded font (Noto Sans is the one built-in)
+  ov.fontFamily = CrossPointSettings::NOTOSANS;
+  memcpy(ov.sdFontFamilyName, sdName, sizeof(sdName));
+  ov.fontPointSize = snapToNearestPointSize(readerFontPointSizes(&sdFontSystem.registry(), sdName), ov.fontPointSize);
+  if (!ReaderSettingsIO::write(epub->getCachePath(), ov)) LOG_ERR("ERS", "Failed to save the book's language font");
+  SETTINGS.setReaderOverride(ov);
+  sdFontSystem.ensureLoaded(renderer);
+  LOG_INF("ERS", "Book font for language slot %u: %s", slot, key);
 }
 
 void EpubReaderActivity::sniffLanguageIfNeeded() {
@@ -117,6 +150,9 @@ void EpubReaderActivity::sniffLanguageIfNeeded() {
 ReaderRenderSpec EpubReaderActivity::readerSpec(const uint16_t viewportWidth, const uint16_t viewportHeight) const {
   ReaderRenderSpec spec = SETTINGS.readerRenderSpec(viewportWidth, viewportHeight);
   spec.furiganaEnabled = useFurigana();
+  spec.otherLangPercent = cjkPrefs.otherLangPercent;
+  // Judged against the language the book is read as (Book Language override included).
+  spec.bookLanguage = OtherLanguage::code(effectiveLanguage_.c_str());
   return spec;
 }
 
@@ -127,6 +163,9 @@ void EpubReaderActivity::applyCjkPrefsChange(const bool languageChanged) {
     RenderLock lock(*this);
     rememberPositionForReflow();
     resetSections();
+    // The other-language size may have changed: free the old sizes so the relayout loads its own.
+    sdFontSystem.releaseBookSizes(renderer);
+    showRelayoutPopup();
     // Vertical caches bake in the language's punctuation and are keyed by font and viewport
     // only, so a re-tagged book must lay out afresh.
     if (languageChanged) Storage.removeDir((epub->getCachePath() + "/vsections").c_str());
@@ -136,6 +175,7 @@ void EpubReaderActivity::applyCjkPrefsChange(const bool languageChanged) {
   }
   // The stored page is the old layout; renderBook() redraws the page with the panel on top.
   discardOverlayPage();
+  holdOverlayInputUntilRedrawn();
   requestUpdate();
 }
 

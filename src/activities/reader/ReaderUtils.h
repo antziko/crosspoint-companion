@@ -1,5 +1,6 @@
 #pragma once
 
+#include <BoardConfig.h>
 #include <CrossPointSettings.h>
 #include <CrossPointState.h>
 #include <GfxRenderer.h>
@@ -7,6 +8,7 @@
 #include <HalGPIO.h>
 #include <HalTiltSensor.h>
 #include <Logging.h>
+#include <Memory.h>
 #include <SdDebugLog.h>
 #include <components/bars/tap-zones.h>
 
@@ -464,6 +466,72 @@ inline bool handleBackNavigation(const MappedInputManager& mappedInput, Activity
     return true;
   }
   return false;
+}
+
+// Boards that render images as a 1-bit halftone instead of 4-level grayscale.
+//
+// X3: its 4-level grayscale waveform is too weak to carry an image.
+//
+// X4 Pro: grouped here on MEASURED BEHAVIOUR, not on a known hardware limit. A tone
+// ramp photographed on device came back with source grays 0..170 all flat black and
+// only 255 white -- levels 1 and 2 move no charge, so two thirds of the tone range is
+// spent on levels that never reach the panel. Note this board shares the X4's
+// controller, panel and grayscale LUT, so the root cause is more likely an X4 Pro
+// init/waveform defect than a panel property; SettingsActivity drops fadingFix here
+// for a related reason ("plain OTP waveform, no custom grayscale LUT"). Revisit this
+// entry if the grayscale planes are ever made to drive on this board -- 4 working
+// levels would beat the halftone.
+inline bool oneBitImagePanel(const GfxRenderer& renderer) {
+  return renderer.isX3() || BoardConfig::isX4Pro() || BoardConfig::isEegoA4();
+}
+
+// Adds the 4-level gray of a frame whose B/W base is already on the panel: `draw` repaints the
+// frame's content once per plane. A strip panel streams each plane in bands and keeps the B/W
+// framebuffer; any other parks it and restores it. False when the memory for either is not there,
+// leaving the frame B/W.
+inline bool paintGrayPlanes(GfxRenderer& renderer, void (*draw)(void*), void* ctx) {
+  if (renderer.supportsStripGrayscale()) {
+    constexpr int kStripRows = 80;
+    const int gh = renderer.getDisplayHeight();
+    const int gwBytes = renderer.getDisplayWidthBytes();
+    auto scratch = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(gwBytes) * kStripRows);
+    if (!scratch) {
+      LOG_ERR("RDR", "OOM: grayscale strip scratch (%d bytes)", gwBytes * kStripRows);
+      return false;
+    }
+    for (int plane = 0; plane < 2; plane++) {
+      const bool lsb = plane == 0;
+      renderer.setRenderMode(lsb ? GfxRenderer::GRAYSCALE_LSB : GfxRenderer::GRAYSCALE_MSB);
+      for (int y = 0; y < gh; y += kStripRows) {
+        const int rows = gh - y < kStripRows ? gh - y : kStripRows;
+        renderer.beginStripTarget(scratch.get(), y, rows);
+        renderer.clearScreen(0x00);
+        draw(ctx);
+        renderer.endStripTarget();
+        renderer.writeGrayscalePlaneStrip(lsb, scratch.get(), y, rows);
+      }
+    }
+    renderer.setRenderMode(GfxRenderer::BW);
+    renderer.displayGrayBuffer();
+    renderer.cleanupGrayscaleWithFrameBuffer();
+    return true;
+  }
+  if (!renderer.storeBwBuffer()) {
+    LOG_ERR("RDR", "Gray pass skipped: B/W frame could not be parked");
+    return false;
+  }
+  renderer.clearScreen(0x00);
+  renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
+  draw(ctx);
+  renderer.copyGrayscaleLsbBuffers();
+  renderer.clearScreen(0x00);
+  renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
+  draw(ctx);
+  renderer.copyGrayscaleMsbBuffers();
+  renderer.displayGrayBuffer();
+  renderer.setRenderMode(GfxRenderer::BW);
+  renderer.restoreBwBuffer();
+  return true;
 }
 
 }  // namespace ReaderUtils

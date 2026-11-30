@@ -275,4 +275,24 @@ namespace syntheticGlyph {
 constexpr uint32_t FULL_BLOCK = 0x2588;
 constexpr uint32_t BLACK_SQUARE = 0x25A0;
 constexpr bool isSolid(uint32_t cp) { return cp == FULL_BLOCK || cp == BLACK_SQUARE; }
+// Format characters with no visible form (zero-width space and joiners, word joiner, BOM). A font
+// lacking them draws nothing for them rather than the replacement box.
+constexpr bool isInvisible(uint32_t cp) {
+  return (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x2060 && cp <= 0x2064) || cp == 0xFEFF;
+}
+// The next look-alike to try when a font lacks `cp`, or 0: large black circles fall back to the
+// bullet, the bullet to the middle dot.
+constexpr uint32_t lookAlike(uint32_t cp) {
+  switch (cp) {
+    case 0x25CF:  // BLACK CIRCLE
+    case 0x26AB:  // MEDIUM BLACK CIRCLE
+    case 0x2B24:  // BLACK LARGE CIRCLE
+    case 0x2219:  // BULLET OPERATOR
+      return 0x2022;
+    case 0x2022:
+      return 0x00B7;
+    default:
+      return 0;
+  }
+}
 }  // namespace syntheticGlyph

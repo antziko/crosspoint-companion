@@ -1904,7 +1904,7 @@ static void testSizedWordUsesItsOwnLineHeight() {
   WordSelectNavigator::WordInfo heading = mkWord("Title", 10, 0, 60, 0);
   heading.textOffset = poolAppendString(pool, "Title");
   heading.lookupOffset = heading.textOffset;
-  heading.sizeIndex = WordSelectNavigator::sizeIndexForPt(18);
+  heading.sizeIndex = WordSelectNavigator::sizeIndexForPt(7, 18);
   WordSelectNavigator::WordInfo body = mkWord("body", 10, 40, 40, 1);
   body.textOffset = poolAppendString(pool, "body");
   body.lookupOffset = body.textOffset;
@@ -1914,16 +1914,138 @@ static void testSizedWordUsesItsOwnLineHeight() {
 
   WordSelectNavigator nav;
   nav.setFonts(7);
-  const uint8_t heights[std::size(BuiltinFontSizes::POINTS)] = {18, 21, 24, 30};
+  const uint8_t heights[BookFontSizes::MAX_SIZE_INDEX] = {18, 21, 24, 30};
   nav.setSizedLineHeights(heights);
   nav.load(std::move(words), std::move(rows), std::move(pool));
 
-  CHECK(WordSelectNavigator::sizeIndexForPt(13) == 0, "a size the font lacks has no index");
+  CHECK(WordSelectNavigator::sizeIndexForPt(7, 13) == 0, "a size the font lacks has no index");
   CHECK(nav.fontIdFor(*nav.getWordAt(0)) == NOTOSANS_18_FONT_ID, "the heading draws in its own font");
   CHECK(nav.fontIdFor(*nav.getWordAt(1)) == 7, "a body word draws in the body font");
   // y = 27 is past a 16 px body line but inside the heading's 30 px one.
   CHECK(nav.wordIndexAtPoint(20, 27, 16, 0) == 0, "a tap low on the heading still hits it");
   CHECK(nav.wordIndexAtPoint(20, 45, 16, 0) == 1, "the body word keeps the caller's height");
+}
+
+// A bilingual book's other-language line (row 1, "solo") is passed over by every way of
+// moving: the start position, Up/Down, Left/Right across the row break, taps and selects.
+static void testSkipRangesPassOverLines() {
+  std::printf("testSkipRangesPassOverLines\n");
+  WordSelectNavigator nav = makeShortRowFixture();
+  GfxRenderer renderer;
+  MappedInputManager input;
+  const WordSelectNavigator::Range skip[] = {{4, 5}};
+  nav.setSkipRanges(skip, 1);
+  CHECK(nav.getCurrentFlatIndex() == 5, "cursor moves off the skipped start word");
+  step(nav, input, renderer, MappedInputManager::Button::Up);
+  CHECK(nav.getWordAt(nav.getCurrentFlatIndex())->row == 0, "Up passes over the skipped row");
+  step(nav, input, renderer, MappedInputManager::Button::Down);
+  CHECK(nav.getWordAt(nav.getCurrentFlatIndex())->row == 2, "Down passes over the skipped row");
+  CHECK(nav.selectFlatIndex(3), "a kept word is selectable");
+  step(nav, input, renderer, MappedInputManager::Button::Right);
+  CHECK(nav.getCurrentFlatIndex() == 5, "Right at the row end passes over the skipped word");
+  step(nav, input, renderer, MappedInputManager::Button::Left);
+  CHECK(nav.getCurrentFlatIndex() == 3, "Left passes back over it");
+  CHECK(!nav.selectFlatIndex(4), "a skipped word cannot be selected");
+  CHECK(nav.wordIndexAtPoint(15, 25, 18) == -1, "a tap on a skipped word hits nothing");
+  CHECK(nav.wordIndexAtPoint(15, 45, 18) == 5, "a tap on a kept word still hits");
+  nav.setSkipRanges(nullptr, 0);
+  CHECK(nav.selectFlatIndex(4), "clearing the ranges makes the word reachable again");
+}
+
+// A two-column table row stored row-major: a b (col 1 line 1), c (col 2 line 1), d (col 1
+// line 2), e (col 2 line 2). Reading order: a b d | c e.
+static WordSelectNavigator makeGridFixture() {
+  std::string pool;
+  const char* texts[] = {"alpha", "bravo", "charlie", "delta", "echo"};
+  const int16_t xs[] = {10, 60, 200, 10, 200};
+  const int16_t ys[] = {0, 0, 0, 20, 20};
+  std::vector<WordSelectNavigator::WordInfo> words;
+  for (int i = 0; i < 5; i++) {
+    WordSelectNavigator::WordInfo w = mkWord(texts[i], xs[i], ys[i], 40, 0);
+    w.textOffset = poolAppendString(pool, texts[i]);
+    w.lookupOffset = w.textOffset;
+    words.push_back(w);
+  }
+  std::vector<WordSelectNavigator::Row> rows;
+  WordSelectNavigator::organizeIntoRows(words, rows);
+  WordSelectNavigator nav;
+  nav.load(std::move(words), std::move(rows), std::move(pool));
+  const WordSelectNavigator::Range order[] = {{0, 2}, {3, 4}, {2, 3}, {4, 5}};
+  nav.setReadingOrder(order, 4);
+  return nav;
+}
+
+static void testReadingOrderWalksAColumnFirst() {
+  std::printf("testReadingOrderWalksAColumnFirst\n");
+  WordSelectNavigator nav = makeGridFixture();
+  GfxRenderer renderer;
+  MappedInputManager input;
+  nav.selectFlatIndex(0);
+  const int forward[] = {1, 3, 2, 4, 0};
+  for (const int want : forward) {
+    step(nav, input, renderer, MappedInputManager::Button::Right);
+    CHECK(nav.getCurrentFlatIndex() == want, "Next follows the column, then the next column, then wraps");
+  }
+  const int backward[] = {4, 2, 3, 1, 0};
+  for (const int want : backward) {
+    step(nav, input, renderer, MappedInputManager::Button::Left);
+    CHECK(nav.getCurrentFlatIndex() == want, "Prev walks the same order back");
+  }
+  CHECK(nav.firstInReadingOrder() == 0 && nav.lastInReadingOrder() == 4, "first and last in reading order");
+  CHECK(nav.readingNeighbor(4, true) == -1 && nav.readingNeighbor(0, false) == -1, "no neighbour past the ends");
+}
+
+static void testReadingOrderPageEdges() {
+  std::printf("testReadingOrderPageEdges\n");
+  WordSelectNavigator nav = makeGridFixture();
+  GfxRenderer renderer;
+  MappedInputManager input;
+  nav.setStopAtPageEdges(true);
+  nav.selectFlatIndex(3);  // col 1's last word; next is c, earlier in flat order
+  step(nav, input, renderer, MappedInputManager::Button::Right);
+  CHECK(nav.getCurrentFlatIndex() == 2 && nav.takePageEdge() == 0, "moving on to the next column is not the page end");
+  nav.selectFlatIndex(4);
+  step(nav, input, renderer, MappedInputManager::Button::Right);
+  CHECK(nav.getCurrentFlatIndex() == 4 && nav.takePageEdge() == 1, "Next on the last word in reading order turns");
+  nav.selectFlatIndex(2);
+  step(nav, input, renderer, MappedInputManager::Button::Left);
+  CHECK(nav.getCurrentFlatIndex() == 3 && nav.takePageEdge() == 0, "Prev back into column 1 is not the page start");
+  nav.selectFlatIndex(2);
+  step(nav, input, renderer, MappedInputManager::Button::Down);
+  CHECK(nav.getCurrentFlatIndex() == 4 && nav.takePageEdge() == 0, "Down still moves by geometry");
+}
+
+static void testReadingOrderWithSkippedLine() {
+  std::printf("testReadingOrderWithSkippedLine\n");
+  WordSelectNavigator nav = makeGridFixture();
+  GfxRenderer renderer;
+  MappedInputManager input;
+  const WordSelectNavigator::Range skip[] = {{3, 4}};  // col 1 line 2 in the other language
+  nav.setSkipRanges(skip, 1);
+  nav.selectFlatIndex(1);
+  step(nav, input, renderer, MappedInputManager::Button::Right);
+  CHECK(nav.getCurrentFlatIndex() == 2, "Next passes the skipped line on to the next column");
+  step(nav, input, renderer, MappedInputManager::Button::Left);
+  CHECK(nav.getCurrentFlatIndex() == 1, "Prev passes it back");
+}
+
+static void testSkipNumbers() {
+  std::printf("testSkipNumbers\n");
+  // 8.  地图  12-3  ５０  ™  国
+  WordSelectNavigator nav = makeSingleRowFixture(
+      {"8.", "\xE5\x9C\xB0\xE5\x9B\xBE", "12-3", "\xEF\xBC\x95\xEF\xBC\x90", "v2", "\xE5\x9B\xBD"});
+  GfxRenderer renderer;
+  MappedInputManager input;
+  CHECK(!nav.isSkippedAt(0), "numbers are selectable until skipping is on");
+  nav.selectFlatIndex(0);
+  CHECK(nav.getCurrentFlatIndex() == 0, "fixture starts on the number");
+  nav.setSkipNumbers(true);
+  CHECK(nav.isSkippedAt(0) && nav.isSkippedAt(2) && nav.isSkippedAt(3), "8. / 12-3 / full-width 50 are numbers");
+  CHECK(!nav.isSkippedAt(1) && !nav.isSkippedAt(4) && !nav.isSkippedAt(5), "words and letter+digit tokens stay");
+  CHECK(nav.getCurrentFlatIndex() == 1, "the cursor moves off a number when skipping turns on");
+  step(nav, input, renderer, MappedInputManager::Button::Right);
+  CHECK(nav.getCurrentFlatIndex() == 4, "Next passes over both numbers");
+  CHECK(!nav.selectFlatIndex(2), "a number cannot be selected");
 }
 
 int main() {
@@ -1980,6 +2102,11 @@ int main() {
   testReplaceWordsKeepsCursorWord();
   testCjkMergeOverMergedList();
   testCjkRemergeKeepsSplitPairLookup();
+  testSkipRangesPassOverLines();
+  testReadingOrderWalksAColumnFirst();
+  testReadingOrderPageEdges();
+  testReadingOrderWithSkippedLine();
+  testSkipNumbers();
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

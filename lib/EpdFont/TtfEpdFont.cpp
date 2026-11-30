@@ -1,9 +1,12 @@
 #include "TtfEpdFont.h"
 
+#include "LayoutProfile.h"
+
 #if CROSSPOINT_VECTOR_FONTS
 
 #include <Logging.h>
 #include <Memory.h>
+#include <SdDebugLog.h>
 #include <Utf8.h>
 #include <esp_heap_caps.h>
 
@@ -150,6 +153,9 @@ void TtfEpdFont::initFace(Face& f) {
     f.inited = true;
     return;
   }
+  const uint32_t psramBefore = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  const uint32_t internalBefore = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  const int64_t initStart = LayoutProfile::nowUs();
   const auto tryInit = [&]() {
     return s.streamed ? f.ft.initStream(s.read, s.ctx, s.fileSize, f.sizePx, f.weight, f.wantItalic)
                       : f.ft.init(s.data, s.len, f.sizePx, f.weight, f.wantItalic);
@@ -164,12 +170,24 @@ void TtfEpdFont::initFace(Face& f) {
   if (!f.ready) {
     // Transient failure under heap pressure; leave f.inited false so a later fault can retry,
     // but bound retries so a persistent failure doesn't thrash the reclaim on every glyph.
+    // faultGlyph serves a failed style from the regular face meanwhile.
     f.inited = false;
     f.initFailures++;
+    SdDebugLog::log("TTF", "face init failed style=%d pt=%u try=%u why=%d err=%d internal=%u psram=%u",
+                    static_cast<int>(&f - faces_), (unsigned)pointSize_, (unsigned)f.initFailures,
+                    static_cast<int>(f.ft.lastInitFailure()), f.ft.lastInitError(),
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     return;
   }
   f.initFailures = 0;
   f.inited = true;
+  // Temporary diagnostic: users > 1 means this size joined an already-open FreeType face.
+  SdDebugLog::log("TTF", "face up style=%d pt=%u users=%d ms=%lu psram %u->%u internal %u->%u",
+                  static_cast<int>(&f - faces_), (unsigned)pointSize_, f.ft.faceUsers(),
+                  (unsigned long)((LayoutProfile::nowUs() - initStart) / 1000), (unsigned)psramBefore,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned)internalBefore,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
   if (f.ready) {
     // Full auto-hinting + stem darkening pair with the BW-aware quantizer in
     // faultGlyph: the 50% ink threshold needs stems snapped to full-coverage
@@ -272,12 +290,12 @@ void TtfEpdFont::flushFace(Face& f) {
 }
 
 void TtfEpdFont::clearCache() {
-  // Drop cached page glyphs on every inited face but keep the allocations: the
-  // vectors keep capacity (clear() does not free) and f.bmp keeps its buffer, so
-  // the next prewarm re-faults into buffers already sized to the book.
-  for (Face& f : faces_) {
-    if (f.inited) flushFace(f);
-  }
+  // Keeps the cached glyphs. Every page render and prewarm scope calls this, and a CJK page
+  // re-rasterizes ~1 s of glyphs from the outlines after a flush, most of them the same
+  // characters as the page before; dropping them also threw away the next-page prewarm and made
+  // word select re-rasterize the page it was opened on. The caches stay bounded by f.cap and
+  // f.maxGlyphs (faultGlyph flushes a face when full), load() flushes on a size or weight change,
+  // and releaseResidentCaches() still frees them under heap pressure.
 }
 
 void TtfEpdFont::releaseResidentCaches() {
@@ -309,32 +327,65 @@ void TtfEpdFont::releaseResidentCaches() {
 
 const EpdGlyph* TtfEpdFont::faultGlyph(Face& f, const uint32_t cp) {
   if (!f.inited) initFace(f);
-  if (!f.ready) return nullptr;
+  if (!f.ready) {
+    // A bold/italic face that cannot init draws as regular rather than as nothing: the styles
+    // share one source, so advances match and layout is unchanged. bitmapThunk finds the
+    // regular face's arena from the glyph pointer.
+    return &f != &faces_[0] && faces_[0].ready ? faultGlyph(faces_[0], cp) : nullptr;
+  }
   {
     const auto it = std::lower_bound(f.cps.begin(), f.cps.end(), cp);
     if (it != f.cps.end() && *it == cp) return &f.glyphs[f.slot[static_cast<size_t>(it - f.cps.begin())]];
   }
 
+  LayoutProfile::Scope profScope(LayoutProfile::totals.glyphUs);
+  if (LayoutProfile::active) ++LayoutProfile::totals.glyphFaults;
+
   // Resolve to a glyph ID: cmap first, then the GSUB result for the ligature
   // presentation codepoints (whose glyphs commonly have no cmap entry at all).
   freeink::font::FtFont::GlyphId gid = f.ft.glyphId(cp);
   if (gid == 0 && cp >= 0xFB00u && cp <= 0xFB04u) gid = f.ligGid[cp - 0xFB00u];
-  if (gid == 0 && cp != REPLACEMENT_GLYPH) return nullptr;
+  const uint32_t size26_6 = f.owner->size26_6_;
+  // A sign the font lacks but its letters can spell (CJK fonts rarely carry ™).
+  freeink::font::GlyphBitmap composed{};
+  std::unique_ptr<uint8_t[]> composedPixels;
+  int32_t composedAdvance26_6 = 0;
+  const bool isComposed = gid == 0 && composeSign(f, cp, size26_6, composed, composedPixels, composedAdvance26_6);
+  if (gid == 0 && !isComposed && cp != REPLACEMENT_GLYPH) return nullptr;
 
   // The metrics pass costs a second glyph load per miss, but retains the
   // fractional advance; GlyphBitmap.advance is whole pixels. Truncate to 12.4
   // below so only the renderer rounds advance + kerning to whole pixels.
-  const uint32_t size26_6 = f.owner->size26_6_;
+  const freeink::font::GlyphBitmap* g;
   freeink::font::FtFont::GlyphMetrics gm;
-  const bool haveMetrics = f.ft.metricsGlyph26_6(gid, size26_6, gm);
-  const freeink::font::GlyphBitmap* g = f.ft.rasterizeGlyph26_6(gid, size26_6);
+  bool haveMetrics;
+  if (isComposed) {
+    g = &composed;
+    gm.advance26_6 = composedAdvance26_6;
+    haveMetrics = true;
+  } else {
+    {
+      LayoutProfile::Scope rasterScope(LayoutProfile::totals.rasterUs);
+      g = f.ft.rasterizeGlyph26_6(gid, size26_6);
+    }
+    // The advance comes from the load the raster just did; only a failed raster loads again.
+    haveMetrics = g != nullptr;
+    if (g) {
+      gm.advance26_6 = f.ft.lastLinearAdvance26_6();
+    } else {
+      haveMetrics = f.ft.metricsGlyph26_6(gid, size26_6, gm);
+    }
+  }
   uint32_t px = (g && g->pixels) ? static_cast<uint32_t>(g->width) * g->height : 0;
   size_t bytes = px ? (f.twoBit ? (px + 3) / 4 : (px + 7) / 8) : 0;
   if (bytes > f.cap) {
     bytes = 0;
     px = 0;
   }
-  if (f.glyphs.size() >= f.maxGlyphs || f.used + bytes > f.cap) flushFace(f);
+  if (f.glyphs.size() >= f.maxGlyphs || f.used + bytes > f.cap) {
+    if (LayoutProfile::active) ++LayoutProfile::totals.glyphFlushes;
+    flushFace(f);
+  }
 
   // All growth below is exact and heap-checked (see reserveChecked). On a
   // failed grow, ask the memory manager to evict rebuildable caches (render
@@ -424,6 +475,9 @@ int8_t TtfEpdFont::faultKern(Face& f, const uint32_t leftCp, const uint32_t righ
     if (it != f.kernKeys.end() && *it == key) return f.kernVals[static_cast<size_t>(it - f.kernKeys.begin())];
   }
 
+  LayoutProfile::Scope profScope(LayoutProfile::totals.kernUs);
+  if (LayoutProfile::active) ++LayoutProfile::totals.kernFaults;
+
   // 26.6 → 4.4 (round-half-away), clamped to the int8 contract (±8px, far
   // beyond any real kern at reader sizes).
   const int32_t k26 = f.ft.kerning26_6(leftCp, rightCp, f.owner->size26_6_);
@@ -462,12 +516,20 @@ int8_t TtfEpdFont::kernThunk(void* ctx, const uint32_t leftCp, const uint32_t ri
 }
 const uint8_t* TtfEpdFont::bitmapThunk(void* ctx, const EpdGlyph* glyph) {
   if (glyph == nullptr || glyph->dataLength == 0) return nullptr;
-  return static_cast<Face*>(ctx)->bmp.data() + glyph->dataOffset;
+  const Face* f = static_cast<Face*>(ctx);
+  // A glyph borrowed from the regular face (see faultGlyph) lives in that face's arena.
+  const Face& reg = f->owner->faces_[0];
+  const bool borrowed =
+      f != &reg && !reg.glyphs.empty() && glyph >= reg.glyphs.data() && glyph < reg.glyphs.data() + reg.glyphs.size();
+  return (borrowed ? reg : *f).bmp.data() + glyph->dataOffset;
 }
 bool TtfEpdFont::coverageThunk(void* ctx, const uint32_t codepoint) {
   // All styles share one file → coverage comes from the always-live regular face.
   Face& reg = static_cast<Face*>(ctx)->owner->faces_[0];
   if (reg.ft.hasGlyph(codepoint)) return true;
+  // Signs composeSign spells from the font's own letters.
+  if (codepoint == 0x2122u) return reg.ft.hasGlyph('T') && reg.ft.hasGlyph('M');
+  if (codepoint == 0x2120u) return reg.ft.hasGlyph('S') && reg.ft.hasGlyph('M');
   // Ligature presentation codepoints resolvable through GSUB despite no cmap
   // entry (some EPUBs carry literal U+FB01/U+FB02 in their text).
   return codepoint >= 0xFB00u && codepoint <= 0xFB04u && reg.ligGid[codepoint - 0xFB00u] != 0;
@@ -487,6 +549,112 @@ bool TtfEpdFont::addCoverage(const char* utf8) {
   const auto* p = reinterpret_cast<const unsigned char*>(utf8);
   while (*p != '\0') faultGlyph(faces_[0], utf8NextCodepoint(&p));
   return true;
+}
+
+bool TtfEpdFont::composeSign(Face& f, const uint32_t cp, const uint32_t size26_6, freeink::font::GlyphBitmap& out,
+                             std::unique_ptr<uint8_t[]>& pixels, int32_t& advance26_6) {
+  // Superscript letter pairs, drawn at 55% and raised to the capital height.
+  const char* letters = cp == 0x2122 ? "TM" : cp == 0x2120 ? "SM" : nullptr;
+  if (letters == nullptr) return false;
+  const freeink::font::FtFont::GlyphId capGid = f.ft.glyphId(static_cast<uint8_t>(letters[0]));
+  if (capGid == 0) return false;
+  const freeink::font::GlyphBitmap* cap = f.ft.rasterizeGlyph26_6(capGid, size26_6);
+  if (cap == nullptr) return false;
+  const int capTop = cap->yoff;  // negative: the full-size capital's top above the baseline
+  const uint32_t small26_6 = size26_6 * 55 / 100;
+
+  struct Part {
+    int x = 0, yoff = 0, w = 0, h = 0;
+    std::unique_ptr<uint8_t[]> px;
+  } parts[2];
+  int pen = 0;
+  int32_t adv26_6 = 0;
+  int top = 0, bottom = 0, right = 0, left = 0;
+  bool any = false;
+  for (int i = 0; i < 2; ++i) {
+    const freeink::font::FtFont::GlyphId gid = f.ft.glyphId(static_cast<uint8_t>(letters[i]));
+    const freeink::font::GlyphBitmap* g = gid ? f.ft.rasterizeGlyph26_6(gid, small26_6) : nullptr;
+    if (g == nullptr) return false;
+    Part& p = parts[i];
+    p.x = pen + g->xoff;
+    p.w = g->width;
+    p.h = g->height;
+    p.yoff = g->yoff;
+    if (p.w && p.h) {
+      p.px = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(p.w) * p.h);
+      if (!p.px) return false;
+      memcpy(p.px.get(), g->pixels, static_cast<size_t>(p.w) * p.h);
+    }
+    adv26_6 += f.ft.lastLinearAdvance26_6();
+    pen = static_cast<int>(adv26_6 >> 6);
+  }
+  // Raise the pair so its capitals' tops meet the full-size capital's.
+  const int lift = capTop - std::min(parts[0].yoff, parts[1].yoff);
+  for (int i = 0; i < 2; ++i) {
+    const Part& p = parts[i];
+    if (!p.w || !p.h) continue;
+    const int pTop = p.yoff + lift;
+    if (!any) {
+      left = p.x;
+      right = p.x + p.w;
+      top = pTop;
+      bottom = pTop + p.h;
+      any = true;
+    } else {
+      left = std::min(left, p.x);
+      right = std::max(right, p.x + p.w);
+      top = std::min(top, pTop);
+      bottom = std::max(bottom, pTop + p.h);
+    }
+  }
+  if (!any) return false;
+  const int w = right - left;
+  const int h = bottom - top;
+  if (w <= 0 || h <= 0 || w > 255 || h > 255) return false;
+  pixels = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(w) * h);
+  if (!pixels) return false;
+  memset(pixels.get(), 0, static_cast<size_t>(w) * h);
+  for (const Part& p : parts) {
+    if (!p.px) continue;
+    for (int r = 0; r < p.h; ++r) {
+      uint8_t* dst = pixels.get() + static_cast<size_t>(p.yoff + lift - top + r) * w + (p.x - left);
+      const uint8_t* src = p.px.get() + static_cast<size_t>(r) * p.w;
+      for (int c = 0; c < p.w; ++c) dst[c] = std::max(dst[c], src[c]);
+    }
+  }
+  out.pixels = pixels.get();
+  out.width = static_cast<uint16_t>(w);
+  out.height = static_cast<uint16_t>(h);
+  out.xoff = static_cast<int16_t>(left);
+  out.yoff = static_cast<int16_t>(top);
+  out.advance = static_cast<int16_t>(adv26_6 >> 6);
+  // A little air after it, as the font's own sign would have.
+  advance26_6 = adv26_6 + (size26_6 / 16);
+  return true;
+}
+
+const freeink::font::GlyphBitmap* TtfEpdFont::rasterizeScaled(const uint32_t cp, const int scale) {
+  Face& f = faces_[0];
+  if (!f.inited) initFace(f);
+  if (!f.ready || scale < 1 || scale > 8) return nullptr;
+  const freeink::font::FtFont::GlyphId gid = f.ft.glyphId(cp);
+  if (gid == 0) return nullptr;
+  return f.ft.rasterizeGlyph26_6(gid, size26_6_ * static_cast<uint32_t>(scale));
+}
+
+size_t TtfEpdFont::cacheBytes() const {
+  size_t total = 0;
+  for (const Face& f : faces_) {
+    total += f.bmp.capacity() + f.glyphs.capacity() * sizeof(EpdGlyph) + f.cps.capacity() * sizeof(uint32_t) +
+             f.slot.capacity() * sizeof(uint16_t) + f.kernKeys.capacity() * sizeof(uint64_t) + f.kernVals.capacity();
+  }
+  return total;
+}
+
+int TtfEpdFont::liveFaces() const {
+  int n = 0;
+  for (const Face& f : faces_) n += f.ready ? 1 : 0;
+  return n;
 }
 
 #endif  // CROSSPOINT_VECTOR_FONTS

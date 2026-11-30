@@ -44,4 +44,5 @@ class ReaderActivity final : public Activity {
   ~ReaderActivity() override;
   void onEnter() override;
   bool isReaderActivity() const override { return true; }
+  bool homeKeyLeavesBook() const override { return true; }
 };

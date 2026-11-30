@@ -232,6 +232,10 @@ class GfxRenderer {
   // setFallbackFont maps a primary UI font id to an SD font id of the same size.
   void setFallbackFont(int primaryFontId, int fallbackFontId) { fallbackFontMap_[primaryFontId] = fallbackFontId; }
   void clearFallbackFonts() { fallbackFontMap_.clear(); }
+  // The font `text` is actually drawn from with fontId (its CJK fallback when it routes there).
+  int textFontId(int fontId, const char* text, EpdFontFamily::Style style) const {
+    return resolveTextFontId(fontId, text, style);
+  }
   // True when fontId is the TARGET of any fallback (i.e. some UI font resolves CJK through it).
   // Callers freeing individual SD fonts use this to leave the UI's fallbacks alone.
   bool isFallbackTarget(int fontId) const {
@@ -508,6 +512,11 @@ class GfxRenderer {
   /// collapse the same way BW mode already collapses them in renderCharImpl. Scaling up an
   /// anti-aliased edge would smear it into a 3x3 block of solid ink; thresholding is what keeps
   /// the enlarged strokes crisp.
+  // drawGlyphScaled's twin for a TTF face: the glyph rasterized at `scale` times its font's size
+  // (no glyph cache, no extra face) instead of pixel-replicated, placed exactly as drawGlyphScaled
+  // places it. Returns the advance, or 0 when cp does not resolve to a TTF face or cannot raster
+  // -- the caller then falls back to drawGlyphScaled.
+  int drawTtfGlyphScaled(int fontId, uint32_t cp, int x, int yTop, int scale, bool black = true) const;
   int drawGlyphScaled(int fontId, uint32_t cp, int x, int yTop, int scale, bool black = true,
                       EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
   int getSpaceWidth(int fontId, EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;

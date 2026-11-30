@@ -75,10 +75,8 @@ constexpr int kGlossTextWidthNum = 3;
 constexpr int kGlossTextWidthDen = 5;
 constexpr int kGlossMinTextWidth = 120;
 
-// The token as a single CJK codepoint, or 0 when it is anything else — a Latin word, a multi-
-// character token, punctuation. Only a single character can go in a cell: CJK layout tokenises
-// per character (see extractWords below), so this is the normal case on a Chinese page, while an
-// English token is a whole word and keeps the flowed layout.
+// The text as a single CJK codepoint, or 0 when it is anything else — a Latin word, a multi-
+// character token, punctuation.
 uint32_t singleCjkCodepoint(const char* text) {
   if (text == nullptr || *text == '\0') return 0;
   const auto* cursor = reinterpret_cast<const unsigned char*>(text);
@@ -86,6 +84,21 @@ uint32_t singleCjkCodepoint(const char* text) {
   if (*cursor != '\0') return 0;  // more than one codepoint
   if (!utf8IsCjkBreakable(cp) || utf8IsCjkPunctuation(cp)) return 0;
   return cp;
+}
+
+// The token as one or two CJK characters (a 2-character word fits a cell too), writing them to
+// out[]; returns how many, or 0 for anything else.
+int cellCjkCodepoints(const char* text, uint32_t out[2]) {
+  if (text == nullptr || *text == '\0') return 0;
+  const auto* cursor = reinterpret_cast<const unsigned char*>(text);
+  int n = 0;
+  while (*cursor != '\0') {
+    if (n == 2) return 0;
+    const uint32_t cp = utf8NextCodepoint(&cursor);
+    if (!utf8IsCjkBreakable(cp) || utf8IsCjkPunctuation(cp)) return 0;
+    out[n++] = cp;
+  }
+  return n;
 }
 
 // Screen-space vertical extent of one page element, used to decide which elements have to be
@@ -175,6 +188,7 @@ uint16_t scanCodepoints(const char* s, const size_t len) {
 
 void DictionaryWordSelectActivity::onEnter() {
   Activity::onEnter();
+  sdFontSystem.logFontMemory("word-select");
   // Instrumentation, not behaviour. This screen was the only stage of a lookup with no timing
   // line at all, which is why the ~2s between `MEM: enter DictionaryWordSelect` and
   // `DICT: lookup` could not be split into code time and the user finding their word. onEnter
@@ -195,9 +209,9 @@ void DictionaryWordSelectActivity::onEnter() {
     rows = std::move(verticalRows_);
     textPool = std::move(verticalPool_);
     navigator.setVertical(verticalCellPx_);
-  } else {
-    extractWords(words, rows, textPool);
   }
+  const unsigned long tExtractStart = millis();
+  if (verticalCellPx_ == 0) extractWords(words, rows, textPool);
   const unsigned long tExtract = millis();
   if (verticalCellPx_ == 0) mergeHyphenatedWords(words, rows, textPool);
   const unsigned long tMerge = millis();
@@ -214,10 +228,12 @@ void DictionaryWordSelectActivity::onEnter() {
   // The page's blocks were laid out at this spacing (readerRenderSpec); the highlight redraws match.
   navigator.setTracking(SETTINGS.getReaderCharacterSpacing());
   {
-    // Heading lines laid out at a built-in size of their own get that size's band height.
-    uint8_t sizedHeights[std::size(BuiltinFontSizes::POINTS)] = {};
-    for (size_t i = 0; i < std::size(sizedHeights); ++i) {
-      sizedHeights[i] = static_cast<uint8_t>(std::min(255, renderer.getLineHeight(BuiltinFontSizes::FONT_IDS[i])));
+    // Lines laid out at a size of their own (headings, the other language) get that size's band.
+    const int bodyFont = SETTINGS.getReaderFontId();
+    uint8_t sizedHeights[BookFontSizes::MAX_SIZE_INDEX] = {};
+    for (uint8_t i = 0; i < BookFontSizes::MAX_SIZE_INDEX; ++i) {
+      const int id = BookFontSizes::fontIdForSizeIndex(bodyFont, static_cast<uint8_t>(i + 1));
+      if (id != bodyFont) sizedHeights[i] = static_cast<uint8_t>(std::min(255, renderer.getLineHeight(id)));
     }
     navigator.setSizedLineHeights(sizedHeights);
   }
@@ -225,6 +241,7 @@ void DictionaryWordSelectActivity::onEnter() {
   // other word; a lookup never wants them, so there the cursor walks past them.
   navigator.setSkipStopwords(mode_ == Mode::Dictionary);
   navigator.load(std::move(words), std::move(rows), std::move(textPool), consumeInitialConfirm, initialMarker_);
+  applyNavRanges();
   // Opened by pointing at a word (the reader's page long-press): start on that word rather
   // than on initialMarker_'s band. In HighlightRange it is also the range anchor, so the
   // user's next tap picks the other end and finishes. A point that hits no word (margin,
@@ -264,6 +281,8 @@ void DictionaryWordSelectActivity::onEnter() {
   navigator.setHoldJumps(gloss_ != nullptr);
   // Past the first or last word the gloss box turns the page instead of wrapping.
   navigator.setStopAtPageEdges(gloss_ != nullptr);
+  // A number is nothing to look up: the gloss walk passes over it ("8. 地图" starts on 地图).
+  navigator.setSkipNumbers(gloss_ != nullptr);
   // A highlight range runs on past the last word instead of wrapping when a next page can take it:
   // the reader turns the page. Not on a vertical page, whose reader keeps highlights to one page.
   if (mode_ == Mode::HighlightRange && !navigator.isVertical()) {
@@ -272,7 +291,11 @@ void DictionaryWordSelectActivity::onEnter() {
   }
   glossTracksCursor_ = gloss_ && glossCursorOut_;
   if (gloss_ && startEdge_ != 0 && !pointedAtWord) {
-    const int start = startEdge_ > 0 ? findFirstBodyWord() : navigator.wordCount() - 1;
+    // A page turned forward starts on its first word, a title or section heading included.
+    int start = startEdge_ > 0 ? navigator.firstInReadingOrder() : navigator.lastInReadingOrder();
+    while (startEdge_ > 0 && start >= 0 && navigator.isSkippedAt(start)) start = navigator.readingNeighbor(start, true);
+    while (startEdge_ < 0 && start >= 0 && navigator.isSkippedAt(start))
+      start = navigator.readingNeighbor(start, false);
     if (start >= 0) navigator.selectFlatIndex(start);
   } else if (glossTracksCursor_ && !pointedAtWord) {
     // The memory is a character index, so it outlives a different merge of the same page.
@@ -280,13 +303,25 @@ void DictionaryWordSelectActivity::onEnter() {
     const int start = resume >= 0 && navigator.getWordAt(resume) ? resume : findFirstBodyWord();
     if (start >= 0) navigator.selectFlatIndex(start);
   }
+  if (gloss_) {
+    SdDebugLog::log("DWS", "gloss start=%s point=(%d,%d) edge=%d memory=%d resumeChar=%d cursor=%d",
+                    pointedAtWord                                              ? "pointed"
+                    : startEdge_ != 0                                          ? "edge"
+                    : !glossTracksCursor_                                      ? "band"
+                    : glossResumeIdx_ >= 0 && flatOfChar(glossResumeIdx_) >= 0 ? "resume"
+                                                                               : "first",
+                    initialPointX_, initialPointY_, startEdge_, glossCursorOut_ != nullptr ? 1 : 0, glossResumeIdx_,
+                    navigator.getCurrentFlatIndex());
+  }
   maybeAutoSelectCardWord();
   // words= is the page's selectable-token count, which is what extract/merge/load all scale
   // with — without it a slow entry cannot be told from a dense page.
   SdDebugLog::log("DWS",
-                  "enter extract=%lums merge=%lums load=%lums gloss=%lums total=%lums words=%u free=%u minEver=%u",
-                  tExtract - tEnter0, tMerge - tExtract, tLoad - tMerge, millis() - tLoad, millis() - tEnter0,
-                  wordCount, static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getMinFreeHeap()));
+                  "enter pre=%lums extract=%lums (count=%lu adv=%lu) merge=%lums load=%lums gloss=%lums total=%lums "
+                  "words=%u free=%u minEver=%u",
+                  tExtractStart - tEnter0, tExtract - tExtractStart, extractCountMs_, extractAdvanceMs_,
+                  tMerge - tExtract, tLoad - tMerge, millis() - tLoad, millis() - tEnter0, wordCount,
+                  static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getMinFreeHeap()));
   requestUpdate();
 }
 
@@ -396,6 +431,14 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
                                                 std::vector<WordSelectNavigator::Row>& rows, std::string& textPool) {
   words.clear();
   rows.clear();
+  skipChars_[0] = {};
+  skipCharCount_ = 0;
+  orderCharCount_ = 0;
+  uint8_t gridCells[WordSelectNavigator::kMaxOrderRanges] = {};
+  bool orderOverflow = false;
+  bool anyGrid = false;
+  // In a lookup the cursor passes over the lines a bilingual book sets in its other language.
+  const bool skipOtherLang = mode_ == Mode::Dictionary;
 
   // Count first, then make exactly one allocation each. The flat word array has to land in
   // ONE contiguous block, and CJK layout tokenises per *character* (ParsedText.cpp:399-423),
@@ -405,7 +448,9 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
   // of returning null. That is the reported crash: 8192 wanted against a 7412-byte largest
   // free block, from a Chinese book's dictionary lookup.
   size_t wantWords = 0, wantPoolBytes = 0, wantRows = 0;
+  const unsigned long tStart = millis();
   countTokens(wantWords, wantPoolBytes, wantRows);
+  extractCountMs_ = millis() - tStart;
 
   if (wantWords > 0) {
     // Probe the block before reserving. reserve() itself cannot fail safely here, so the
@@ -437,7 +482,9 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
 
   // Populate the SD font's advance table once so every getTextAdvanceX call
   // below takes the fast in-RAM path.
+  const unsigned long tAdv = millis();
   prebuildAdvanceTable();
+  extractAdvanceMs_ = millis() - tAdv;
 
   // Fallback used by blocks where we can't derive a per-line gap
   // (single-word blocks, degenerate first-word measurements).
@@ -453,11 +500,13 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
     if (!block) continue;
     const uint16_t scanLine = lineIndex++;
     uint16_t scanOrdinal = 0;
+    const size_t lineFirstWord = words.size();
+    const bool skipLine = skipOtherLang && block->getBlockStyle().otherLang;
     const int8_t tracking = block->getBlockStyle().characterSpacing;
     // A line the book sized apart (a heading) is measured in its own font.
     const int lineFont = block->blockFontId(SETTINGS.getReaderFontId());
     const uint8_t lineFontPt = lineFont == SETTINGS.getReaderFontId() ? 0 : block->getBlockStyle().fontPt;
-    const uint8_t lineSizeIndex = WordSelectNavigator::sizeIndexForPt(lineFontPt);
+    const uint8_t lineSizeIndex = WordSelectNavigator::sizeIndexForPt(SETTINGS.getReaderFontId(), lineFontPt);
     const int16_t lineSpaceWidth =
         lineFontPt ? static_cast<int16_t>(renderer.getTextAdvanceX(lineFont, " ", EpdFontFamily::REGULAR))
                    : naturalSpaceWidth;
@@ -625,9 +674,79 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
         }
       }
     }
+    if (words.size() > lineFirstWord) {
+      if (orderCharCount_ < WordSelectNavigator::kMaxOrderRanges) {
+        gridCells[orderCharCount_] = block->getBlockStyle().gridCell;
+        orderChars_[orderCharCount_++] = {static_cast<int16_t>(lineFirstWord), static_cast<int16_t>(words.size())};
+        anyGrid = anyGrid || block->getBlockStyle().gridCell != 0;
+      } else {
+        orderOverflow = true;
+      }
+    }
+    if (skipLine && words.size() > lineFirstWord) {
+      const auto lo = static_cast<int16_t>(lineFirstWord);
+      const auto hi = static_cast<int16_t>(words.size());
+      if (skipCharCount_ > 0 && skipChars_[skipCharCount_ - 1].hi == lo) {
+        skipChars_[skipCharCount_ - 1].hi = hi;  // the next line of the same run
+      } else if (skipCharCount_ < WordSelectNavigator::kMaxSkipRanges) {
+        skipChars_[skipCharCount_++] = {lo, hi};
+      }
+    }
+  }
+
+  // A grid table row's lines are stored line by line across its columns; a lookup reads each
+  // column to its end first. Highlights keep the stored order their anchors count in.
+  if (!skipOtherLang || !anyGrid || orderOverflow) {
+    orderCharCount_ = 0;
+  } else {
+    for (uint8_t i = 0; i < orderCharCount_;) {
+      uint8_t end = i + 1;
+      const uint8_t rowBit = gridCells[i] & BlockStyle::GRID_ROW_BIT;
+      while (gridCells[i] != 0 && end < orderCharCount_ && gridCells[end] != 0 &&
+             (gridCells[end] & BlockStyle::GRID_ROW_BIT) == rowBit) {
+        end++;
+      }
+      // Stable insertion sort of the row's lines by column.
+      for (uint8_t j = i + 1; j < end; ++j) {
+        const auto range = orderChars_[j];
+        const uint8_t cell = gridCells[j];
+        uint8_t k = j;
+        while (k > i && (gridCells[k - 1] & ~BlockStyle::GRID_ROW_BIT) > (cell & ~BlockStyle::GRID_ROW_BIT)) {
+          orderChars_[k] = orderChars_[k - 1];
+          gridCells[k] = gridCells[k - 1];
+          k--;
+        }
+        orderChars_[k] = range;
+        gridCells[k] = cell;
+      }
+      i = end;
+    }
   }
 
   WordSelectNavigator::organizeIntoRows(words, rows);
+}
+
+void DictionaryWordSelectActivity::applyNavRanges() {
+  WordSelectNavigator::Range flat[WordSelectNavigator::kMaxSkipRanges];
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < skipCharCount_; ++i) {
+    const int lo = flatOfChar(skipChars_[i].lo);
+    const int last = flatOfChar(skipChars_[i].hi - 1);
+    if (lo < 0 || last < lo) continue;
+    flat[count++] = {static_cast<int16_t>(lo), static_cast<int16_t>(last + 1)};
+  }
+  navigator.setSkipRanges(flat, count);
+
+  // A word merged across a line break belongs to the line it starts on.
+  WordSelectNavigator::Range order[WordSelectNavigator::kMaxOrderRanges];
+  for (uint8_t i = 0; i < orderCharCount_; ++i) {
+    int lo = flatOfChar(orderChars_[i].lo);
+    if (lo >= 0 && charLoOf(lo) < orderChars_[i].lo) lo++;
+    const int hi = flatOfChar(orderChars_[i].hi - 1) + 1;
+    order[i] = lo >= 0 && hi > lo ? WordSelectNavigator::Range{static_cast<int16_t>(lo), static_cast<int16_t>(hi)}
+                                  : WordSelectNavigator::Range{0, 0};
+  }
+  navigator.setReadingOrder(order, orderCharCount_);
 }
 
 int DictionaryWordSelectActivity::findFirstBodyWord() const {
@@ -648,12 +767,13 @@ int DictionaryWordSelectActivity::findFirstBodyWord() const {
       if ((block->wordStyle(i) & EpdFontFamily::BOLD) == 0) allBold = false;
     }
     if (!anySelectable || allBold || block->getBlockStyle().alignment == CssTextAlign::Center) continue;
+    if (mode_ == Mode::Dictionary && block->getBlockStyle().otherLang) continue;
     // Same screen-space y extractWords gives this line's words.
     const int y = line->yPos + marginTop + block->getRubyShift(rubyAscender);
     for (int i = 0;; i++) {
       const auto* w = navigator.getWordAt(i);
       if (!w) return -1;
-      if (std::abs(w->screenY - y) <= 2) return i;
+      if (std::abs(w->screenY - y) <= 2 && !navigator.isSkippedAt(i)) return i;
     }
   }
   return -1;
@@ -1008,8 +1128,9 @@ void DictionaryWordSelectActivity::loop() {
     int ty = 0;
     // wasScreenLongPress swallows the rest of the contact, so the lift cannot also tap.
     if (mode_ == Mode::Dictionary && mappedInput.wasScreenLongPress(tx, ty)) {
-      const int hit = navigator.wordIndexAtPoint(tx, ty, lineHeight);
       touchDownSeen_ = false;
+      if (glossBoxHit(tx, ty)) return;  // a hold on the box anchors nothing
+      const int hit = navigator.wordIndexAtPoint(tx, ty, lineHeight);
       if (hit >= 0) {
         // Dropping any auto card word makes this range manual, so the side buttons grow it.
         if (navigator.isMultiSelecting()) navigator.endMultiSelect();
@@ -1024,6 +1145,16 @@ void DictionaryWordSelectActivity::loop() {
     // (WordSelectNavigator.cpp), so a touch-down preview there would cost a full page
     // repaint for pixels the tap that follows is about to replace anyway.
     if ((autoRange || !navigator.isMultiSelecting()) && mappedInput.wasScreenTouchDown(tx, ty)) {
+      // wasScreenTouchDown holds for the whole contact: judge it once, before this contact's own
+      // cursor move makes the word under the finger look already selected.
+      if (touchDownSeen_) return;
+      // On the box: the cursor stays, and the tap that follows acts on the selection.
+      touchDownOnBox_ = glossBoxHit(tx, ty);
+      if (touchDownOnBox_) {
+        touchDownSeen_ = true;
+        touchDownWasSelected_ = true;
+        return;
+      }
       const int hit = navigator.wordIndexAtPoint(tx, ty, lineHeight);
       touchDownSeen_ = true;
       touchDownWasSelected_ = hit >= 0 && isSelectedHit(hit);
@@ -1039,9 +1170,16 @@ void DictionaryWordSelectActivity::loop() {
       return;
     }
     if (mappedInput.wasScreenTapped(tx, ty)) {
-      const int hit = navigator.wordIndexAtPoint(tx, ty, lineHeight);
+      // A tap on the box is a tap on the selected word: it looks up the selection (the range,
+      // or the card word, when one is open) rather than moving to the word underneath.
+      const bool onBox = touchDownSeen_ ? touchDownOnBox_ : glossBoxHit(tx, ty);
+      if (onBox || touchDownSeen_) {
+        SdDebugLog::log("DWS", "tap at (%d,%d) onBox=%d downSeen=%d downSelected=%d", tx, ty, onBox ? 1 : 0,
+                        touchDownSeen_ ? 1 : 0, touchDownWasSelected_ ? 1 : 0);
+      }
+      const int hit = onBox ? navigator.getCurrentFlatIndex() : navigator.wordIndexAtPoint(tx, ty, lineHeight);
       // A quick tap can arrive with no touch-down edge, in which case the cursor never moved.
-      const bool wasSelected = touchDownSeen_ ? touchDownWasSelected_ : (hit >= 0 && isSelectedHit(hit));
+      const bool wasSelected = onBox || (touchDownSeen_ ? touchDownWasSelected_ : (hit >= 0 && isSelectedHit(hit)));
       touchDownSeen_ = false;
       if (hit >= 0) {
         if (phraseTapRanging_) {
@@ -1288,6 +1426,7 @@ void DictionaryWordSelectActivity::planGlossCells(const char* token, const char*
   // Flowed layout is the default and the fallback for every decline below: the whole box is text,
   // exactly as it was before the columns existed.
   gloss_->tokenCp = 0;
+  gloss_->tokenCp2 = 0;
   gloss_->variantCp = 0;
   gloss_->dropField = false;
   gloss_->cellScale = 0;
@@ -1299,8 +1438,10 @@ void DictionaryWordSelectActivity::planGlossCells(const char* token, const char*
   // Scale 1 is the character at its ordinary size in a column of its own, which is worse than no
   // column at all — so a box too short to double it declines outright.
   if (gloss_->maxCellScale < 2) return;
-  const uint32_t cp = singleCjkCodepoint(token);
-  if (cp == 0) return;
+  uint32_t tokenCps[2] = {};
+  const int tokenLen = cellCjkCodepoints(token, tokenCps);
+  if (tokenLen == 0) return;
+  const uint32_t cp = tokenCps[0];
 
   // Measured off the advance table, which the prewarm has already made resident for this token —
   // no glyph load, so this costs nothing on the per-keypress path.
@@ -1311,7 +1452,10 @@ void DictionaryWordSelectActivity::planGlossCells(const char* token, const char*
   // column only when it is a single character that differs from the one on the page; when
   // traditional and simplified coincide, which is most characters, a second cell would just show
   // the same glyph twice. Anything longer stays in the flowed text (DictGloss::FitOptions).
+  // A 2-character word gets no variant cell (four large glyphs would starve the text); its field
+  // only leaves the text when it repeats the word.
   uint32_t fieldCp = 0;
+  bool fieldIsToken = false;
   if (entry != nullptr) {
     const DictGloss::ReadingSpan reading = DictGloss::findReading(entry);
     size_t len = reading.found ? reading.start : 0;
@@ -1320,7 +1464,12 @@ void DictionaryWordSelectActivity::planGlossCells(const char* token, const char*
     if (len > 0 && len < sizeof(field)) {
       memcpy(field, entry, len);
       field[len] = '\0';
-      fieldCp = singleCjkCodepoint(field);
+      if (tokenLen == 1) {
+        fieldCp = singleCjkCodepoint(field);
+        fieldIsToken = fieldCp != 0 && fieldCp == cp;
+      } else {
+        fieldIsToken = strcmp(field, token) == 0;
+      }
     }
   }
   const uint32_t variantCp = fieldCp != cp ? fieldCp : 0;
@@ -1328,7 +1477,6 @@ void DictionaryWordSelectActivity::planGlossCells(const char* token, const char*
   // text as well as staying out of a cell. A field this could not read as a single character — a
   // multi-character or Latin headword — is left in the text, where it is the only place it would
   // appear at all.
-  const bool fieldIsToken = fieldCp != 0 && fieldCp == cp;
 
   // Widest arrangement that still leaves a definition worth reading, preferring to keep both
   // characters over keeping them large — a variant shown small beats a variant not shown.
@@ -1341,6 +1489,7 @@ void DictionaryWordSelectActivity::planGlossCells(const char* token, const char*
       if (textW * kGlossTextWidthDen < innerW * kGlossTextWidthNum) continue;
 
       gloss_->tokenCp = cp;
+      gloss_->tokenCp2 = tokenLen > 1 ? tokenCps[1] : 0;
       gloss_->variantCp = cells > 1 ? variantCp : 0;
       gloss_->dropField = cells > 1 || fieldIsToken;
       gloss_->cellScale = scale;
@@ -2205,6 +2354,8 @@ void DictionaryWordSelectActivity::drawGloss() {
   if (gloss_->cellScale > 0 && gloss_->tokenCp != 0) {
     const int rowsHeight = DictGloss::GlossResult::kMaxRows * gloss_->lineHeight;
     const int glyphTop = textY + (rowsHeight - gloss_->ascender * gloss_->cellScale) / 2;
+    const unsigned long tCells = millis();
+    int ttfCells = 0;
     int cellX = gloss_->x + kGlossFrame + kGlossPad;
 
     const uint32_t cells[2] = {gloss_->tokenCp, gloss_->variantCp};
@@ -2212,11 +2363,34 @@ void DictionaryWordSelectActivity::drawGloss() {
       if (cells[i] == 0) break;
       // Drawn at the cell's left edge rather than centred in it: cellW is the token's own scaled
       // advance and Han advances are uniform, so the two glyphs line up without measuring the
-      // second one.
-      renderer.drawGlyphScaled(gloss_->fontId, cells[i], cellX, glyphTop, gloss_->cellScale, true);
+      // second one. A 2-character word shares the first cell (cellW is the whole word's advance).
+      const uint32_t second = i == 0 ? gloss_->tokenCp2 : 0;
+      // The TTF face rasterized at the cell's size where the glyph is vector; pixel replication
+      // of the cached glyph otherwise.
+      int drawn = renderer.drawTtfGlyphScaled(gloss_->fontId, cells[i], cellX, glyphTop, gloss_->cellScale, true);
+      if (drawn > 0) {
+        ttfCells++;
+        if (second != 0)
+          renderer.drawTtfGlyphScaled(gloss_->fontId, second, cellX + drawn, glyphTop, gloss_->cellScale, true);
+      } else {
+        drawn = renderer.drawGlyphScaled(gloss_->fontId, cells[i], cellX, glyphTop, gloss_->cellScale, true);
+        if (second != 0) {
+          renderer.drawGlyphScaled(gloss_->fontId, second, cellX + (drawn > 0 ? drawn : gloss_->cellW / 2), glyphTop,
+                                   gloss_->cellScale, true);
+        }
+      }
       cellX += gloss_->cellW + kGlossCellGap;
       renderer.drawLine(cellX - kGlossCellGap / 2, y + kGlossFrame, cellX - kGlossCellGap / 2,
                         y + gloss_->height - kGlossFrame - 1, true);
+    }
+    const unsigned long cellMs = millis() - tCells;
+    const auto* fcm = renderer.getFontCacheManager();
+    const bool scanning = fcm != nullptr && fcm->isScanning();
+    if (!scanning && (!gloss_->cellPathLogged || cellMs > 150)) {
+      if (!gloss_->cellPathLogged) sdFontSystem.logFontMemory("gloss-cell");
+      gloss_->cellPathLogged = true;
+      SdDebugLog::log("DGL", "cell %s scale=%d cells=%d two=%d ms=%lu", ttfCells > 0 ? "ttf" : "scaled",
+                      gloss_->cellScale, gloss_->cellCount, gloss_->tokenCp2 != 0 ? 1 : 0, cellMs);
     }
   }
 

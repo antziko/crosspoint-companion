@@ -11,6 +11,7 @@
 
 #define class struct
 #define private public
+#include "Epub/OtherLanguage.h"
 #include "Epub/parsers/ChapterHtmlSlimParser.h"
 #undef private
 #undef class
@@ -260,10 +261,10 @@ TEST_F(ChapterHtmlSlimParserTest, LongOneCellTableKeepsParagraphBreaks) {
   EXPECT_EQ(rows.size(), 12u);
 }
 
-TEST_F(ChapterHtmlSlimParserTest, MultiColumnCellParagraphsStayJoined) {
-  // Two columns: the first cell's paragraphs still collapse into one line beside the second cell.
+TEST_F(ChapterHtmlSlimParserTest, MultiColumnCellKeepsParagraphBreaks) {
+  // Two columns: the first cell's paragraphs stay on lines of their own beside the second cell.
   const auto rows = lineRowsAfterTable(parser, {{"aa", "bb"}, {"cc"}});
-  EXPECT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows.size(), 2u);
 }
 
 std::vector<int16_t> lineRows(const ChapterHtmlSlimParser& parser) {
@@ -620,13 +621,17 @@ struct PageParse {
   std::vector<std::string> boxes;
   std::vector<int> boxHeights;
   std::vector<int> linePts;              // each line's own built-in size, 0 = the section font
+  std::vector<bool> lineOtherLang;       // each line is in the other language (saved for word select)
+  std::vector<int> lineGridCells;        // each line's BlockStyle::gridCell
   std::vector<std::vector<int>> lineYs;  // per page, each line's y
   bool boxFirst = true;
   std::unique_ptr<ChapterHtmlSlimParser> parser;
 
   // `lines` sets the page height in 16 px stub lines, unless `heightPx` gives it in pixels.
+  // otherLangPercent / bookLanguage: setOtherLanguageSize (bookLanguage as a tag, "" = none).
   PageParse(const std::string& body, const int lines, const int fontId = 0, const bool embeddedStyle = true,
-            const uint8_t paragraphSpacing = 0, const int heightPx = 0) {
+            const uint8_t paragraphSpacing = 0, const int heightPx = 0, const uint8_t otherLangPercent = 0,
+            const char* bookLanguage = "") {
     parser = std::make_unique<ChapterHtmlSlimParser>(
         nullptr, path, renderer, fontId, 1.0f, paragraphSpacing, 0, static_cast<uint16_t>(renderer.getScreenWidth()),
         static_cast<uint16_t>(heightPx > 0 ? heightPx : lines * 16), false, false,
@@ -652,6 +657,8 @@ struct PageParse {
             ys.push_back(element->yPos);
             const auto& lineStyle = static_cast<const PageLine&>(*element).getBlock()->getBlockStyle();
             linePts.push_back(lineStyle.fontPt);
+            lineOtherLang.push_back(lineStyle.otherLang);
+            lineGridCells.push_back(lineStyle.gridCell);
             const auto align = lineStyle.alignment;
             tags += align == CssTextAlign::Center ? 'C' : 'L';
           }
@@ -660,6 +667,7 @@ struct PageParse {
           boxes.push_back(std::move(pageBoxes));
         },
         embeddedStyle, "", "", 0, std::vector<std::string>{}, nullptr, &css);
+    parser->setOtherLanguageSize(otherLangPercent, OtherLanguage::code(bookLanguage));
     const std::string html = "<html><body>" + body + "</body></html>";
     parser->beginParse();
     XML_Parser xml = XML_ParserCreate(nullptr);
@@ -977,6 +985,212 @@ TEST(ChapterHtmlSlimParserFontSizes, NestedSizesMultiply) {
               NOTOSANS_14_FONT_ID);
   ASSERT_EQ(p.linePts.size(), 1u);
   EXPECT_EQ(p.linePts[0], 0);
+}
+
+// ---- Other-language size ----
+TEST(OtherLanguage, CodeIsThePrimarySubtag) {
+  EXPECT_EQ(OtherLanguage::code("zh-Hans"), OtherLanguage::code("zh"));
+  EXPECT_EQ(OtherLanguage::code("EN_us"), OtherLanguage::code("en"));
+  EXPECT_NE(OtherLanguage::code("en"), OtherLanguage::code("zh"));
+  EXPECT_NE(OtherLanguage::code("yue"), 0);
+  EXPECT_EQ(OtherLanguage::code(""), 0);
+  EXPECT_EQ(OtherLanguage::code("e"), 0);
+  EXPECT_EQ(OtherLanguage::code("en1"), 0);
+  EXPECT_EQ(OtherLanguage::code(nullptr), 0);
+}
+
+TEST(ChapterHtmlSlimParserFontSizes, OtherLanguageBlocksTakeTheSettingSize) {
+  // 18 pt reader, 80%: 14.4 pt rounds down to the built-in 14.
+  PageParse p("<p>zh</p><p lang=\"en\">en</p><p lang=\"zh-Hans\">zh</p><div xml:lang=\"en\"><p>en</p></div>", 12,
+              NOTOSANS_18_FONT_ID, true, 0, 0, 80, "zh-Hans");
+  ASSERT_EQ(p.linePts.size(), 4u);
+  EXPECT_EQ(p.linePts[0], 0);
+  EXPECT_EQ(p.linePts[1], 14);
+  EXPECT_EQ(p.linePts[2], 0);
+  EXPECT_EQ(p.linePts[3], 14);  // inherited from the container
+  EXPECT_EQ(p.lineOtherLang, (std::vector<bool>{false, true, false, true}));
+}
+
+TEST(ChapterHtmlSlimParserFontSizes, OtherLanguageShrinksOnceAndOverridesItsCss) {
+  // Nested elements in the same other language do not shrink again, and the run's own CSS
+  // font-size gives way to the setting.
+  PageParse p("<div lang=\"en\"><p lang=\"en\">a</p></div><p lang=\"en\" style=\"font-size: 0.67em\">b</p>", 12,
+              NOTOSANS_18_FONT_ID, true, 0, 0, 80, "zh");
+  ASSERT_EQ(p.linePts.size(), 2u);
+  EXPECT_EQ(p.linePts[0], 14);
+  EXPECT_EQ(p.linePts[1], 14);
+}
+
+TEST(ChapterHtmlSlimParserFontSizes, CssInsideAnOtherLanguageRunKeepsTheRunSize) {
+  // A note in small print inside the English run stays at the run's size, and Chinese nested in
+  // the run goes back to the reader size (times its own CSS).
+  PageParse p(
+      "<div lang=\"en\"><p style=\"font-size: 0.5em\">a</p><p lang=\"zh\">b</p>"
+      "<p lang=\"zh\" style=\"font-size: 0.67em\">c</p></div>",
+      12, NOTOSANS_18_FONT_ID, true, 0, 0, 80, "zh");
+  ASSERT_EQ(p.linePts.size(), 3u);
+  EXPECT_EQ(p.linePts[0], 14);
+  EXPECT_EQ(p.linePts[1], 0);
+  EXPECT_EQ(p.linePts[2], 12);  // 0.67 x 18 = 12
+}
+
+TEST(ChapterHtmlSlimParserFontSizes, OtherLanguageWorksWithBookStylesOffAndNeedsTheSetting) {
+  PageParse off("<h1>T</h1><p lang=\"en\">en</p>", 12, NOTOSANS_18_FONT_ID, /*embeddedStyle=*/false, 0, 0, 80, "zh");
+  ASSERT_EQ(off.linePts.size(), 2u);
+  EXPECT_EQ(off.linePts[0], 0);  // no heading size without book styles
+  EXPECT_EQ(off.linePts[1], 14);
+  PageParse unset("<p lang=\"en\">en</p>", 12, NOTOSANS_18_FONT_ID, true, 0, 0, 0, "zh");
+  ASSERT_EQ(unset.linePts.size(), 1u);
+  EXPECT_EQ(unset.linePts[0], 0);
+  EXPECT_FALSE(unset.lineOtherLang[0]);  // word select skips nothing without the setting
+  PageParse noBookLang("<p lang=\"en\">en</p>", 12, NOTOSANS_18_FONT_ID, true, 0, 0, 80, "");
+  ASSERT_EQ(noBookLang.linePts.size(), 1u);
+  EXPECT_EQ(noBookLang.linePts[0], 0);
+}
+
+TEST(ChapterHtmlSlimParserFontSizes, ATranslationSitsRightUnderItsOriginal) {
+  const std::string body =
+      "<p style=\"margin-bottom: 10px\">zh</p><p lang=\"en\" style=\"margin-top: 5px\">en</p>"
+      "<p style=\"margin-bottom: 10px\">zh</p>";
+  PageParse off(body, 20, NOTOSANS_18_FONT_ID, true, /*paragraphSpacing=*/2, 0, 0, "zh");
+  PageParse on(body, 20, NOTOSANS_18_FONT_ID, true, /*paragraphSpacing=*/2, 0, 80, "zh");
+  ASSERT_EQ(off.lineYs.size(), 1u);
+  ASSERT_EQ(on.lineYs.size(), 1u);
+  ASSERT_EQ(on.lineYs[0].size(), 3u);
+  const auto& offY = off.lineYs[0];
+  const auto& onY = on.lineYs[0];
+  // The translation loses the original's bottom margin, the paragraph gap and its own top margin...
+  EXPECT_EQ(offY[1] - offY[0] - (onY[1] - onY[0]), 10 + 5 + paragraphGapPx(16, 2));
+  // ...and the next original keeps its spacing after the translation.
+  EXPECT_GT(onY[2] - onY[1], 16);
+}
+
+TEST(ChapterHtmlSlimParserFontSizes, OtherLanguageInAOneColumnTableCell) {
+  PageParse p("<table><tr><td>zh<div lang=\"en\">en</div>zh</td></tr></table>", 20, NOTOSANS_18_FONT_ID, true, 0, 0, 80,
+              "zh");
+  ASSERT_EQ(p.linePts.size(), 3u);
+  EXPECT_EQ(p.linePts[0], 0);
+  EXPECT_EQ(p.linePts[1], 14);
+  EXPECT_EQ(p.linePts[2], 0);
+}
+
+TEST(ChapterHtmlSlimParserFontSizes, OtherLanguageInATwoColumnRow) {
+  // The English block of the first cell gets its own line at its own size; the row's other cell
+  // keeps the reader size.
+  PageParse p("<table><tr><th>zh<div lang=\"en\">en</div></th><td>zh</td></tr></table>", 20, NOTOSANS_18_FONT_ID, true,
+              0, 0, 80, "zh");
+  ASSERT_EQ(p.linePts.size(), 3u);
+  EXPECT_EQ(p.linePts[0], 0);   // first cell, line 0
+  EXPECT_EQ(p.linePts[1], 14);  // first cell, line 1: the English
+  EXPECT_EQ(p.linePts[2], 0);   // second cell
+  EXPECT_EQ(p.lineOtherLang, (std::vector<bool>{false, true, false}));
+}
+
+TEST(ChapterHtmlSlimParserTables, GridLinesCarryTheirColumnAndRow) {
+  // Lines go column by column within a row (so a word wrapped inside a cell stays contiguous); each
+  // names its column, and the row bit flips from one table row to the next. Text before the table
+  // is not in a grid.
+  PageParse p(
+      "<p>x</p><table><tr><th>a<div lang=\"en\">b</div></th><td>c</td></tr>"
+      "<tr><td>d</td><td>e</td></tr></table>",
+      20, NOTOSANS_18_FONT_ID, true, 0, 0, 80, "zh");
+  ASSERT_EQ(p.lineGridCells.size(), 6u);
+  EXPECT_EQ(p.lineGridCells[0], 0);
+  const int row1 = p.lineGridCells[1] & BlockStyle::GRID_ROW_BIT;
+  EXPECT_EQ(p.lineGridCells[1], row1 | 1);  // a
+  EXPECT_EQ(p.lineGridCells[2], row1 | 1);  // b
+  EXPECT_EQ(p.lineGridCells[3], row1 | 2);  // c
+  const int row2 = row1 ^ BlockStyle::GRID_ROW_BIT;
+  EXPECT_EQ(p.lineGridCells[4], row2 | 1);  // d
+  EXPECT_EQ(p.lineGridCells[5], row2 | 2);  // e
+}
+
+TEST(ChapterHtmlSlimParserFontSizes, TablesKeepOneSizeWithoutTheSetting) {
+  PageParse p("<table><tr><th>zh<div lang=\"en\">en</div></th><td style=\"font-size: 0.5em\">zh</td></tr></table>", 20,
+              NOTOSANS_18_FONT_ID, true, 0, 0, 0, "zh");
+  for (const int pt : p.linePts) EXPECT_EQ(pt, 0);
+}
+
+TEST(ChapterHtmlSlimParserFontSizes, ACellInTheOtherLanguageAndBack) {
+  // lang on the cell itself; a Chinese block inside it flips back.
+  PageParse p("<table><tr><td lang=\"en\">en<p lang=\"zh\">zh</p>en</td></tr></table>", 20, NOTOSANS_18_FONT_ID, true,
+              0, 0, 80, "zh");
+  ASSERT_EQ(p.linePts.size(), 3u);
+  EXPECT_EQ(p.linePts[0], 14);
+  EXPECT_EQ(p.linePts[1], 0);
+  EXPECT_EQ(p.linePts[2], 14);
+}
+
+// ---- Vector reader font sizes ----
+namespace {
+int fakeLoads = 0;
+int fakeLoad(void*, const uint8_t pt) {
+  ++fakeLoads;
+  return pt == 11 ? 0 : 5000 + pt;  // 11 pt "fails to load"
+}
+struct VectorTable {
+  explicit VectorTable(const uint8_t readerPt) {
+    fakeLoads = 0;
+    BookFontSizes::installVector(4242, readerPt, BookFontSizes::Loader{nullptr, &fakeLoad});
+  }
+  ~VectorTable() { BookFontSizes::clear(); }
+};
+}  // namespace
+
+TEST(BookFontSizes, VectorSizesLoadOnDemandAndSnapWhenFull) {
+  VectorTable table(12);
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 1.0f), 0);
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 1.1f), 0);  // small CSS change: reader font
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 0.75f), 9);
+  EXPECT_EQ(BookFontSizes::fontIdForPt(4242, 9), 5009);
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 0.75f), 9);
+  EXPECT_EQ(fakeLoads, 1);  // loaded once
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 1.5f), 18);
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 1.3f), 16);
+  EXPECT_EQ(BookFontSizes::vectorSizeCount(), 3);
+  // Full: the nearest loaded size, or the reader size when that is closer.
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 1.4f), 18);  // 17: 18 and 16 tie, the first loaded wins
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 1.2f), 0);   // 14: the reader's 12 beats 16
+  EXPECT_EQ(BookFontSizes::fontIdForPt(4242, 14), 0);
+  EXPECT_EQ(BookFontSizes::sizeIndexForPt(4242, 18), 2);
+  EXPECT_EQ(BookFontSizes::fontIdForSizeIndex(4242, 2), 5018);
+  EXPECT_EQ(BookFontSizes::fontIdForSizeIndex(4242, 0), 4242);
+  // Another section font (built-in) still gets the built-in sizes.
+  EXPECT_EQ(BookFontSizes::fontIdForPt(NOTOSANS_14_FONT_ID, 16), NOTOSANS_16_FONT_ID);
+}
+
+TEST(BookFontSizes, SizesStayInTheReadersRange) {
+  VectorTable table(18);
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 2.0f), 22);     // 36 pt: the reader's largest
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 0.3f), 8);      // 5 pt: the reader's smallest
+  EXPECT_EQ(BookFontSizes::vectorTargetPt(22, 1.2f), 0);  // already the largest: no size of its own
+}
+
+TEST(BookFontSizes, TheOtherLanguageSizeKeepsTheLastSlot) {
+  VectorTable table(15);
+  BookFontSizes::reserveOtherLanguage(4242, 0.6f);  // 9 pt, loaded up front
+  EXPECT_EQ(BookFontSizes::fontIdForPt(4242, 9), 5009);
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 0.95f, /*fromCss=*/false), 14);  // no dead band for it
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 1.2f), 18);
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 1.4f), 18);  // full: 21 snaps to 18
+}
+
+TEST(BookFontSizes, CssSizesCannotTakeTheReservedSlot) {
+  VectorTable table(20);
+  BookFontSizes::reserveOtherLanguage(4242, 0.55f);  // 11 pt fails to load: reserved, not loaded
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 0.7f), 14);
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 0.5f), 10);
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 0.8f), 14);  // the last slot waits for 11 pt: nearest
+  EXPECT_EQ(BookFontSizes::vectorSizeCount(), 2);
+}
+
+TEST(BookFontSizes, AFailedLoadIsNotRetriedAndFallsBackToTheNearest) {
+  VectorTable table(20);
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 0.55f), 0);  // 11 pt fails, nothing loaded: reader size
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 0.55f), 0);
+  EXPECT_EQ(fakeLoads, 1);  // not tried again for every paragraph
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 0.6f), 12);
+  EXPECT_EQ(BookFontSizes::layoutPt(4242, 0.55f), 12);  // 11 pt still failed: 12 is nearer than 20
 }
 
 TEST(ChapterHtmlSlimParserFontSizes, ANonBuiltInFontKeepsOneSize) {

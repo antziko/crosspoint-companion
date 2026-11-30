@@ -60,6 +60,7 @@
 #include "util/ScreenshotUtil.h"
 #include "util/SysTaskStacks.h"
 #include "util/Timezones.h"
+#include "util/TouchDiag.h"
 
 GfxRenderer renderer(display);
 MappedInputManager mappedInputManager(gpio, renderer);
@@ -1254,6 +1255,7 @@ void loop() {
   gpio.setSharedConfirmPowerShortPressEmitsPower(SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP);
   // Through the mapped manager, not gpio directly: it clears the long-press latch.
   mappedInputManager.update();
+  TouchDiag::frame(mappedInputManager, activityManager.foregroundName());
 
   if (activityManager.requiresExclusiveStorageLoop()) {
     // USB Drive handed the raw SD card to the host: its filesystem is detached, so nothing

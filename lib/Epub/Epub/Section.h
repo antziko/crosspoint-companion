@@ -8,6 +8,7 @@
 
 #include "Epub.h"
 #include "ReaderRenderSpec.h"
+#include "blocks/BookFontSizes.h"
 
 class Page;
 class GfxRenderer;
@@ -57,6 +58,7 @@ class Section {
   };
   std::unique_ptr<BuildContext> build_;
   bool buildComplete_ = false;
+  uint32_t buildStartMs_ = 0;  // temporary BUILD-PROF wall clock
   // Pages laid out by the active build (== build_->lut.size()). Distinct from pageCount,
   // which is the pages *available to read* and also counts a loaded partial file's pages.
   uint16_t builtPageCount_ = 0;
@@ -67,6 +69,9 @@ class Section {
   // Parse watermark from the partial's trailer, for estimating the total page count.
   uint32_t partialBytesConsumed_ = 0;
   uint32_t partialTotalBytes_ = 0;
+  // Reader-font sizes the lines use (BlockStyle::fontPt), 0-padded: read from the header on load,
+  // taken from the parser on commit. The reader loads them before drawing (BookFontSizes::ensure).
+  uint8_t fontPts_[BookFontSizes::MAX_VECTOR_SIZES] = {};
   bool finalizeBuild();
   // Write the LUTs/anchor map (and, for a partial, the watermark trailer), patch the
   // header, stamp the version byte, and swap the tmp .bin over filePath.
@@ -83,6 +88,7 @@ class Section {
  public:
   uint16_t pageCount = 0;
   int currentPage = 0;
+  int getSpineIndex() const { return spineIndex; }
 
   // Constructor and destructor are out-of-line: BuildContext holds a unique_ptr to the
   // forward-declared ChapterHtmlSlimParser, whose full definition is only visible in the .cpp.
@@ -111,6 +117,9 @@ class Section {
   const BuildFailure& lastBuildFailure() const { return buildFailure_; }
 
   bool loadSectionFile(const ReaderRenderSpec& spec);
+  // The reader-font sizes this section's lines are laid out at, 0-padded (BookFontSizes).
+  // During a build, the sizes laid out so far.
+  const uint8_t* fontPts() const;
   bool clearCache() const;
   bool createSectionFile(const ReaderRenderSpec& spec, const std::function<void()>& popupFn = nullptr,
                          BuildFailure* outFailure = nullptr);

@@ -152,6 +152,9 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   if (s.pinnedFonts[0] != '\0') {
     doc["pinnedFonts"] = s.pinnedFonts;
   }
+  for (int i = 0; i < BOOK_FONT_LANG_COUNT; i++) {
+    if (s.bookLangFont[i][0] != '\0') doc[BOOK_FONT_JSON_KEYS[i]] = s.bookLangFont[i];
+  }
 
   // Dictionary marker-by-dwell — device-only (inline rows in the Reader > Dictionary
   // sub-screen), persisted here by explicit fields rather than a SettingInfo key, so the
@@ -338,6 +341,11 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   const char* pf = doc["pinnedFonts"] | "";
   strncpy(s.pinnedFonts, pf, sizeof(s.pinnedFonts) - 1);
   s.pinnedFonts[sizeof(s.pinnedFonts) - 1] = '\0';
+  for (int i = 0; i < BOOK_FONT_LANG_COUNT; i++) {
+    const char* key = doc[BOOK_FONT_JSON_KEYS[i]] | "";
+    strncpy(s.bookLangFont[i], key, sizeof(s.bookLangFont[i]) - 1);
+    s.bookLangFont[i][sizeof(s.bookLangFont[i]) - 1] = '\0';
+  }
   // The former built-in Noto Serif and OpenDyslexic are SD families now.
   if (s.sdFontFamilyName[0] == '\0') {
     const char* legacyFamily = storedFontFamily == LEGACY_NOTOSERIF      ? "NotoSerif"

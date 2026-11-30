@@ -79,6 +79,10 @@ class Epub {
   bool rebuildCssCache();
   bool clearCache() const;
   void setupCacheDir() const;
+  // An EPUB replaced at the same path (another size than the one recorded on its first open)
+  // drops everything derived from the old file -- index, CSS, unzipped chapters, layouts, images,
+  // covers -- and keeps the reading state (progress, bookmarks, highlights, stats, book settings).
+  void dropCacheIfSourceChanged() const;
   const std::string& getCachePath() const;
   const std::string& getPath() const;
   int64_t getLoanExpiresAt() const { return loanExpiresAt; }

@@ -1,7 +1,9 @@
 #include "EpubReaderActivity.h"
 
+#include <Epub/OtherLanguage.h>
 #include <Epub/Page.h>
 #include <Epub/PageTextExtractor.h>
+#include <Epub/blocks/BookFontSizes.h>
 #include <Epub/blocks/TextBlock.h>
 #include <FontCacheManager.h>
 #include <FsHelpers.h>
@@ -14,6 +16,7 @@
 #include <KOReaderDocumentId.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <MissingGlyphLog.h>
 #include <SdDebugLog.h>
 #include <Serialization.h>
 #include <TrustedTime.h>
@@ -83,6 +86,7 @@
 #include "util/ListSwipeScroll.h"
 #include "util/LoanDue.h"
 #include "util/LookupMarks.h"
+#include "util/MissingGlyphReport.h"
 #include "util/PageMarks.h"
 #include "util/PluginEvents.h"
 #include "util/PluginLocations.h"
@@ -90,6 +94,7 @@
 #include "util/ReaderStatusBar.h"
 #include "util/ScreenRefresh.h"
 #include "util/ScreenshotUtil.h"
+#include "util/TouchDiag.h"
 
 //[[
 // The page a stored fraction names.
@@ -176,22 +181,7 @@ int readerStatusBarReserve(const bool automaticPageTurnActive) {
   return textLane ? std::max(0, statusBarHeight - BoardConfig::ACTIVE.statusBarOffsetY) : statusBarHeight;
 }
 
-// Boards that render images as a 1-bit halftone instead of 4-level grayscale.
-//
-// X3: its 4-level grayscale waveform is too weak to carry an image.
-//
-// X4 Pro: grouped here on MEASURED BEHAVIOUR, not on a known hardware limit. A tone
-// ramp photographed on device came back with source grays 0..170 all flat black and
-// only 255 white -- levels 1 and 2 move no charge, so two thirds of the tone range is
-// spent on levels that never reach the panel. Note this board shares the X4's
-// controller, panel and grayscale LUT, so the root cause is more likely an X4 Pro
-// init/waveform defect than a panel property; SettingsActivity drops fadingFix here
-// for a related reason ("plain OTP waveform, no custom grayscale LUT"). Revisit this
-// entry if the grayscale planes are ever made to drive on this board -- 4 working
-// levels would beat the halftone.
-bool oneBitImagePanel(const GfxRenderer& renderer) {
-  return renderer.isX3() || BoardConfig::isX4Pro() || BoardConfig::isEegoA4();
-}
+using ReaderUtils::oneBitImagePanel;
 
 // pagesPerRefresh now comes from SETTINGS.getRefreshFrequency()
 // pages per minute, first item is 1 to prevent division by zero if accessed
@@ -378,7 +368,14 @@ int pageShowingImage(Section& section, const int from, const int pageCount, cons
 
 // A button contact is closed right now. Reads the Xteink ADC ladder and power pin only; on other
 // boards a press stops the build once the loop has debounced it.
-bool buttonContactClosed() { return gpio.rawInputActive(); }
+// A button contact is closed or a finger is on the screen. Touch is only sampled by the main loop,
+// so a build step pumps it here: a swipe made during the step is kept for the next frame.
+bool inputContactClosed() {
+  if (gpio.rawInputActive()) return true;
+  if (!gpio.hasTouch()) return false;
+  gpio.pumpButtons();
+  return gpio.isTouchContactDown();
+}
 
 }  // namespace
 
@@ -389,6 +386,8 @@ void EpubReaderActivity::onEnter() {
     return;
   }
   pluginDocument = PluginLocations::isPluginFile(epub->getPath());
+  // Missing glyphs are reported once per opened book.
+  MissingGlyphLog::reset();
 
   // If the book was moved/renamed outside the firmware, re-key its orphaned cache dir
   // (progress, stats, sections) before setupCacheDir() creates a fresh empty one.
@@ -435,9 +434,11 @@ void EpubReaderActivity::onEnter() {
   ReaderUtils::applyOrientation(renderer, APP_STATE.activeOrientation);
 
   // Load per-book reader settings; seed from current globals on first open.
+  bool freshBookSettings = false;
   {
     CrossPointSettings::ReaderOverride bookOverride;
     if (!ReaderSettingsIO::load(epub->getCachePath(), bookOverride)) {
+      freshBookSettings = true;
       // First open — snapshot the current global render defaults for this book.
       bookOverride.active = true;
       bookOverride.fontFamily = SETTINGS.fontFamily;
@@ -514,6 +515,8 @@ void EpubReaderActivity::onEnter() {
   loadLanguageChoice();
   sniffLanguageIfNeeded();
   refreshBookScript();
+  // The language's default font replaces the seeded one; the language is settled only now.
+  if (freshBookSettings) applyBookLanguageFont();
 
   // Drop the remembered book before the first layout, and put it back only once a page
   // has rendered (commitOpenBook). A book that cannot be indexed would otherwise be
@@ -593,6 +596,8 @@ void EpubReaderActivity::onExit() {
     pluginevents::emit(pluginevents::Event::ReaderExit, vars, 3);
   }
 
+  dropLookahead();
+
   // The lazy-image extractor holds a raw pointer to this activity's epub; drop it
   // before the activity (and the shared_ptr) goes away (#2611).
   ImageBlock::setExtractor(nullptr, nullptr);
@@ -628,6 +633,7 @@ void EpubReaderActivity::onExit() {
   // reloads when the family changed, so a dictionary-only size otherwise stays resident for
   // the rest of the session, holding per-style tables mid-heap. Reloaded on the next lookup.
   sdFontSystem.releaseExtraSizes(renderer);
+  sdFontSystem.releaseBookSizes(renderer);
 
   // Reset orientation back to portrait for the rest of the UI
   renderer.setOrientation(GfxRenderer::Orientation::Portrait);
@@ -674,6 +680,8 @@ void EpubReaderActivity::onExit() {
 }
 
 void EpubReaderActivity::onPause() {
+  // The sub-activity gets the heap the next chapter's build holds; it starts over on return.
+  dropLookahead();
   // Reader suspended while a sub-activity (menu, word-select, chapter select, stats, ...) is
   // foreground. Anchor the instant so onResume can exclude the gap from reading time.
   if (sessionStartMs == 0) return;
@@ -1179,6 +1187,12 @@ void EpubReaderActivity::drawIndexingPopup() {
   pagesUntilFullRefresh = CrossPointSettings::REFRESH_COUNTDOWN_FORCE_FULL;
 }
 
+void EpubReaderActivity::showRelayoutPopup() {
+  if (!renderer.hasFrameBuffer()) return;
+  drawIndexingPopup();
+  relayoutPopupRect_ = indexingPopupRect_;
+}
+
 void EpubReaderActivity::updateIndexingProgress() {
   // Only while the popup is actually on screen this pass and the framebuffer is ours to draw into.
   if (indexingPopupRect_.width <= 0 || !renderer.hasFrameBuffer() || !section) return;
@@ -1256,15 +1270,16 @@ bool EpubReaderActivity::anyButtonPressed() const {
 // lock held, so the render task cannot finalize the build or expand retained glyph buffers between
 // the test and the step.
 void EpubReaderActivity::backgroundBuildTick() {
+  TouchDiag::Scope diagScope("bgBuild");
   RenderLock lock(RenderLock::Mode::Try);
   // Not under an open toolbar or panel: those repaint straight onto the page in the framebuffer.
   if (!lock.ownsLock() || overlay != Overlay::None || !backgroundBuildWanted()) return;
   // A button is down or a page turn is queued: the next loop frames act on it first.
-  if (buttonContactClosed() || anyButtonPressed() || pendingManualTurn != 0 || !buildTickHeapGate()) return;
+  if (inputContactClosed() || anyButtonPressed() || pendingManualTurn != 0 || !buildTickHeapGate()) return;
   // A build step can lend the framebuffer (image probes), which hands it back white while the
   // panel still shows the page; redraw so nothing is later painted over the blank buffer.
   const uint32_t loansBefore = renderer.frameBufferLoanCount();
-  const bool built = section->buildSomeMore(BACKGROUND_BUILD_PAGES_PER_TICK, &buttonContactClosed);
+  const bool built = section->buildSomeMore(BACKGROUND_BUILD_PAGES_PER_TICK, &inputContactClosed);
   if (renderer.frameBufferLoanCount() != loansBefore) {
     pageBufferStale = true;
     requestUpdate();
@@ -1300,12 +1315,100 @@ void EpubReaderActivity::backgroundBuildTick() {
   }
 }
 
+void EpubReaderActivity::lookaheadTick() {
+  RenderLock lock(RenderLock::Mode::Try);
+  if (!lock.ownsLock() || overlay != Overlay::None || !epub || !section || verticalSection || section->isBuilding() ||
+      section->isPartial() || buildViewportWidth == 0) {
+    return;
+  }
+  const int nextSpine = currentSpineIndex + 1;
+  if (nextSpine >= epub->getSpineItemsCount() || nextSpine == lookaheadDoneSpine_) return;
+  if (!lookahead_ && section->currentPage + LOOKAHEAD_START_PAGES < static_cast<int>(section->pageCount)) return;
+  if (inputContactClosed() || anyButtonPressed() || pendingManualTurn != 0 || !buildTickHeapGate()) return;
+  TouchDiag::Scope diagScope("lookahead");
+
+  const ReaderRenderSpec spec = readerSpec(buildViewportWidth, buildViewportHeight);
+  if (lookahead_ && (lookahead_->getSpineIndex() != nextSpine || !(lookaheadSpec_ == spec))) dropLookahead();
+
+  // A build step can lend the framebuffer (image probes), handing it back white under the page.
+  const uint32_t loansBefore = renderer.frameBufferLoanCount();
+  if (!lookahead_) {
+    auto next = makeUniqueNoThrow<Section>(epub, nextSpine, renderer);
+    if (!next) {
+      LOG_ERR("ERS", "OOM: lookahead Section");
+      return;
+    }
+    // Already laid out, or a partial the reader resumes on entry.
+    if (next->loadSectionFile(spec)) {
+      lookaheadDoneSpine_ = nextSpine;
+      return;
+    }
+    // No framebuffer loan here (the page owns it): the spine's 32 KB inflate window comes from the heap.
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < LOOKAHEAD_MIN_MAX_ALLOC) return;
+    if (!next->startBuild(spec)) {
+      LOG_ERR("ERS", "Failed to start lookahead build of chapter %d", nextSpine);
+      lookaheadDoneSpine_ = nextSpine;
+    } else {
+      SdDebugLog::log("SCT", "LOOKAHEAD start spine=%d at page %d/%u", nextSpine, section->currentPage + 1,
+                      (unsigned)section->pageCount);
+      lookahead_ = std::move(next);
+      lookaheadSpec_ = spec;
+    }
+  } else if (!lookahead_->buildSomeMore(BACKGROUND_BUILD_PAGES_PER_TICK, &inputContactClosed) ||
+             lookahead_->isBuildComplete()) {
+    // Done, or failed (a low-heap stop keeps its pages as a partial): either way not retried here.
+    lookaheadDoneSpine_ = nextSpine;
+    lookahead_.reset();
+  }
+  if (renderer.frameBufferLoanCount() != loansBefore) {
+    pageBufferStale = true;
+    requestUpdate();
+  }
+}
+
+void EpubReaderActivity::dropLookahead() {
+  if (!lookahead_) return;
+  lookahead_->abandonBuild();
+  lookahead_.reset();
+}
+
+void EpubReaderActivity::renderIdleWork() {
+  // Glyph prewarm for the likely next page (currentPage + 1), on the render task so a CJK page's
+  // SD glyph loads (often 1-2 s) never stall the input loop. The scan pass draws nothing (FCM
+  // scan mode suppresses pixels), so the displayed framebuffer is untouched; endScanAndPrewarm
+  // loads only glyphs not already cached. One attempt per position, skipped while a build runs
+  // or the heap is at the render floor. Cross-chapter prewarm is out of scope (the next spine's
+  // section isn't loaded).
+  if (!section || section->isBuilding() || !renderer.hasFrameBuffer() || lastRenderCompleteMs == 0 ||
+      ESP.getFreeHeap() <= RENDER_MIN_FREE_HEAP || ESP.getMaxAllocHeap() <= BACKGROUND_BUILD_MIN_MAX_ALLOC ||
+      (idlePrewarmSpine == currentSpineIndex && idlePrewarmPage == section->currentPage)) {
+    return;
+  }
+  idlePrewarmSpine = currentSpineIndex;
+  idlePrewarmPage = section->currentPage;
+  const int nextPage = section->currentPage + 1;
+  if (nextPage >= static_cast<int>(section->pageCount)) return;
+  const auto p = section->loadPage(nextPage);
+  auto* fcm = renderer.getFontCacheManager();
+  if (!p || !fcm) return;
+  const auto t0 = millis();
+  auto scope = fcm->createPrewarmScope();
+  p->render(renderer, SETTINGS.getReaderFontId(), 0, 0);  // scan only, no pixels
+  scope.endScanAndPrewarm();
+  SdDebugLog::log("TDG", "prewarm(render task) page %d in %lums", nextPage, millis() - t0);
+}
+
 void EpubReaderActivity::loop() {
   commitOpenBook();
   if (!epub) {
     // Should never happen
     finish();
     return;
+  }
+
+  if (MissingGlyphLog::hasPending()) {
+    MissingGlyphReport::flush(renderer, epub->getPath().c_str(), currentSpineIndex,
+                              section ? static_cast<int>(section->currentPage) : -1);
   }
 
   // Adopt a control-center rotation latched by onResume(). Here, not there: this runs
@@ -1361,6 +1464,11 @@ void EpubReaderActivity::loop() {
     openTranslationPanel();
     return;
   }
+  if (viewImagePending_ && !RenderLock::peek()) {
+    viewImagePending_ = false;
+    if (!openImageViewer()) requestUpdate();
+    return;
+  }
 
   // An image on the page could not be extracted or decoded, usually because the chapter build
   // holds the heap: give that memory back and draw the page again.
@@ -1399,40 +1507,6 @@ void EpubReaderActivity::loop() {
     return;  // prompt pushed; resume handling next loop iteration
   }
 
-  // Idle glyph prewarm for the likely next page (currentPage + 1). The scan
-  // pass draws nothing (FCM scan mode suppresses pixels), so the displayed
-  // framebuffer is untouched; endScanAndPrewarm loads only glyphs not already
-  // cached. Debounced past rapid page-flipping, one attempt per position, and
-  // deferred while a render/build owns the CPU or the heap is at the render
-  // floor. Cross-chapter prewarm is deliberately out of scope (next spine's
-  // section isn't loaded).
-  constexpr unsigned long IDLE_PREWARM_DEBOUNCE_MS = 400;
-  {
-    // Try-lock, never block: this is optional work on the main loop, and the page table
-    // must not change under the scan. A failed take means the render task owns the
-    // section right now, which is exactly when the prewarm should stand down.
-    RenderLock lock(RenderLock::Mode::Try);
-    if (lock.ownsLock() && section && !section->isBuilding() && renderer.hasFrameBuffer() &&
-        lastRenderCompleteMs != 0 && millis() - lastRenderCompleteMs > IDLE_PREWARM_DEBOUNCE_MS &&
-        ESP.getFreeHeap() > RENDER_MIN_FREE_HEAP && ESP.getMaxAllocHeap() > BACKGROUND_BUILD_MIN_MAX_ALLOC &&
-        (idlePrewarmSpine != currentSpineIndex || idlePrewarmPage != section->currentPage)) {
-      idlePrewarmSpine = currentSpineIndex;
-      idlePrewarmPage = section->currentPage;
-      const int nextPage = section->currentPage + 1;
-      if (nextPage < static_cast<int>(section->pageCount)) {
-        if (const auto p = section->loadPage(nextPage)) {
-          if (auto* fcm = renderer.getFontCacheManager()) {
-            const auto t0 = millis();
-            auto scope = fcm->createPrewarmScope();
-            p->render(renderer, SETTINGS.getReaderFontId(), 0, 0);  // scan only, no pixels
-            scope.endScanAndPrewarm();
-            LOG_DBG("ERS", "Idle prewarm: page %d in %lums", nextPage, millis() - t0);
-          }
-        }
-      }
-    }
-  }
-
   // Lazily resume a partial's extension build once the reader nears its watermark. Far from
   // it the rebuild is all cost (whole-chapter re-layout from page 0) and no benefit this
   // session, so reopening a partial deliberately does NOT start it (see the deferral in
@@ -1445,6 +1519,7 @@ void EpubReaderActivity::loop() {
         !partialRebuildStartFailed && !imageRetryHoldsBuild_ && !buildAwaitsHeap() &&
         section->currentPage + PARTIAL_REBUILD_START_MARGIN >= static_cast<int>(section->pageCount)) {
       const ReaderRenderSpec buildSpec = readerSpec(buildViewportWidth, buildViewportHeight);
+      dropLookahead();  // one build at a time: they share the book's CSS parser
       if (!section->startBuild(buildSpec)) {
         // Not fatal: the partial keeps serving its pages; crossing the watermark falls back to
         // the blocking extension in render(). Don't retry every tick.
@@ -1693,7 +1768,8 @@ void EpubReaderActivity::loop() {
     int holdX = 0;
     int holdY = 0;
     if (mappedInput.wasScreenLongPress(holdX, holdY)) {
-      openPageActionMenu(holdX, holdY);
+      // A hold on a picture views it; anywhere else it names a word.
+      if (!openImageViewer(holdX, holdY)) openPageActionMenu(holdX, holdY);
       return;
     }
   }
@@ -1791,6 +1867,7 @@ void EpubReaderActivity::loop() {
   // Touch page-turn (#2481): left third = previous, right third = next; OR'd with
   // the button/tilt result. The middle third is the reader-menu tap.
   const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput, readsRightToLeft());
+  if (touch.prev || touch.next) TouchDiag::pageTurn(touch.next);
 
   // Manual turns can't outrun the panel, so the guard further down refuses to
   // start a turn while a render is in flight or inside a short post-turn gap.
@@ -1815,8 +1892,12 @@ void EpubReaderActivity::loop() {
   prevTriggered = prevTriggered || touch.prev;
   nextTriggered = nextTriggered || touch.next;
   if (!prevTriggered && !nextTriggered) {
-    // Nothing to act on in this frame: build more of the chapter.
-    backgroundBuildTick();
+    // Nothing to act on in this frame: build more of the chapter, or else of the next one.
+    if (backgroundBuildWanted()) {
+      backgroundBuildTick();
+    } else {
+      lookaheadTick();
+    }
     return;
   }
 
@@ -2056,7 +2137,7 @@ void EpubReaderActivity::openReaderMenu() {
       },
       renderer, mappedInput, epub->getTitle(), currentPage, totalPages, bookProgressPercent,
       APP_STATE.activeOrientation, !currentPageLinks.empty(), Dictionary::exists(epub->getCachePath().c_str()),
-      std::move(activeDictName), std::move(loanLine));
+      std::move(activeDictName), std::move(loanLine), pageHasViewableImage());
 }
 
 bool EpubReaderActivity::runHoldAction() {
@@ -2132,15 +2213,23 @@ bool EpubReaderActivity::runReaderAction(const HomeButtonAction action) {
 }
 
 // The gloss cursor is remembered for this page only: any other page (or the same page number
-// after a re-layout) starts again from its first word outside a title.
+// after a re-layout) starts again from its first word outside a title. A chapter still building
+// in the background grows its page count without re-laying out the pages already written, so
+// growth from a count keyed mid-build is the same layout.
 void EpubReaderActivity::attachGlossCursorMemory(DictionaryWordSelectActivity& wordSelect, const int page,
-                                                 const int pageCount) {
-  if (glossCursorSpine_ != currentSpineIndex || glossCursorPage_ != page || glossCursorPageCount_ != pageCount) {
+                                                 const int pageCount, const bool stillBuilding) {
+  const bool grewWhileBuilding = glossCursorBuilding_ && pageCount >= glossCursorPageCount_;
+  if (glossCursorSpine_ != currentSpineIndex || glossCursorPage_ != page ||
+      (glossCursorPageCount_ != pageCount && !grewWhileBuilding)) {
+    SdDebugLog::log("DWS", "gloss memory reset spine=%d->%d page=%d->%d count=%d->%d building=%d", glossCursorSpine_,
+                    currentSpineIndex, glossCursorPage_, page, glossCursorPageCount_, pageCount,
+                    glossCursorBuilding_ ? 1 : 0);
     glossCursorSpine_ = currentSpineIndex;
     glossCursorPage_ = page;
-    glossCursorPageCount_ = pageCount;
     glossCursorWord_ = -1;
   }
+  glossCursorPageCount_ = pageCount;
+  glossCursorBuilding_ = stillBuilding;
   wordSelect.setGlossCursorMemory(glossCursorWord_, &glossCursorWord_);
 }
 
@@ -2150,7 +2239,10 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
     openVerticalWordSelect(framebufferContainsPage, pointX, pointY, /*highlight=*/false, phrase);
     return;
   }
+  // Temporary diag (WSO): where the hold-to-gloss stall goes before word select starts.
+  const unsigned long wsoStart = millis();
   auto pageForLookup = section ? section->loadPage(section->currentPage) : nullptr;
+  const unsigned long wsoPage = millis();
   if (!pageForLookup) {
     requestUpdate();
     return;
@@ -2198,10 +2290,12 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
                       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     }
   }
+  const unsigned long wsoSuspend = millis();
   std::string nextPageFirstWord;
   // Whole-word CJK selection: segmented in word-select, which steps the scan.
   auto wordScan = newWordScan();
   if (wordScan) wordScan->initFromPage(*pageForLookup);
+  const unsigned long wsoScan = millis();
   if (section && section->currentPage < section->pageCount - 1) {
     auto nextPage = section->loadPage(section->currentPage + 1);
     if (nextPage && wordScan) {
@@ -2220,6 +2314,7 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
       }
     }
   }
+  const unsigned long wsoNext = millis();
   const std::string bookCachePath = epub->getCachePath();
   // TOC chapter title for the current page, stored on any flashcard enrolled
   // from this lookup (same lookup as addBookmark / openHighlightSelect).
@@ -2237,6 +2332,7 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
     chapterTitle += pos;  // enroll() caps the chapter field to FlashcardDeck::CHAPTER_MAX
   }
   // Choose the marker band from this page's dwell BEFORE the dwell is consumed/reset below.
+  const unsigned long wsoToc = millis();
   const WordSelectNavigator::InitialMarker initialMarker = computeWordSelectMarker();
   pauseMarkerDwell();  // freeze the dwell across this word-select round-trip (excludes in-dict time)
   accumulateVisibleSegment();
@@ -2255,7 +2351,7 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
     // round-trip that never happened. The page is still on screen, so nothing to repaint.
     return;
   }
-  attachGlossCursorMemory(*wordSelect, section->currentPage, section->pageCount);
+  attachGlossCursorMemory(*wordSelect, section->currentPage, section->pageCount, !section->isBuildComplete());
   wordSelect->setStartAtPageEdge(glossStartEdge_);
   wordSelect->setPhraseStart(phrase);
   if (phrase && pageActionHasMark_ && pageActionMark_.multiWord) wordSelect->setPhraseMark(pageActionMark_);
@@ -2265,6 +2361,11 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
     wordSelect->setWordScan(std::move(wordScan), wordScanCachePath(), static_cast<uint16_t>(currentSpineIndex),
                             static_cast<uint16_t>(section->currentPage));
   }
+  const unsigned long wsoMake = millis();
+  SdDebugLog::log("WSO", "open page=%lu suspend=%lu scan=%lu next=%lu toc=%lu make=%lu total=%lu free=%u largest=%u",
+                  wsoPage - wsoStart, wsoSuspend - wsoPage, wsoScan - wsoSuspend, wsoNext - wsoScan, wsoToc - wsoNext,
+                  wsoMake - wsoToc, wsoMake - wsoStart, (unsigned)ESP.getFreeHeap(),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   startActivityForResult(std::move(wordSelect), [this](const ActivityResult& result) {
     ignoreBackUntilRelease = true;
     if (const auto* turn = std::get_if<GlossPageTurnResult>(&result.data)) {
@@ -2276,6 +2377,7 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
     reloadLookupMarks();
     requestUpdate();
   });
+  SdDebugLog::log("WSO", "push=%lu", millis() - wsoMake);
 }
 
 PageMarks::PageKey EpubReaderActivity::currentPageMarkKey() {
@@ -2292,6 +2394,91 @@ PageMarks::PageKey EpubReaderActivity::currentPageMarkKey() {
   key.pageNumber = section->currentPage + 1;
   key.markPageCount = totalPages;
   return key;
+}
+
+namespace {
+// Smaller pictures are icons in the text (a controller button, a dingbat): a hold there names the
+// word beside it, and the menu offers no viewer for them.
+constexpr int kMinViewableImagePx = 64;
+}  // namespace
+
+bool EpubReaderActivity::collectPageImages(std::vector<ViewerImage>& out, const int hitX, const int hitY,
+                                           int& hitIndex) {
+  hitIndex = -1;
+  out.clear();
+  // The page's origin, as render() draws it.
+  int marginTop = 0, marginRight = 0, marginBottom = 0, marginLeft = 0;
+  renderer.getOrientedViewableTRBL(&marginTop, &marginRight, &marginBottom, &marginLeft);
+  marginTop += SETTINGS.getReaderScreenMargin();
+  marginLeft += SETTINGS.getReaderScreenMargin();
+  const auto add = [&](const ImageBlock& block, const int x, const int y) {
+    if (block.getWidth() < kMinViewableImagePx && block.getHeight() < kMinViewableImagePx) return;
+    if (out.size() == out.capacity() && !reserveNoThrow(out, out.size() + 4)) return;
+    if (hitX >= 0 && hitX >= x && hitX < x + block.getWidth() && hitY >= y && hitY < y + block.getHeight()) {
+      hitIndex = static_cast<int>(out.size());
+    }
+    out.push_back({block.getImagePath(), block.getSrcPath(), block.getWidth(), block.getHeight()});
+  };
+  // The render task reads the same section while it paints.
+  RenderLock lock(*this);
+  if (verticalSection) {
+    const VerticalPage* vpage = verticalSection->getPage(verticalSection->currentPage);
+    if (!vpage || !vpage->isImagePage()) return false;
+    int iw = vpage->imageWidth;
+    int ih = vpage->imageHeight;
+    ImageBlock::fitWithin(buildViewportWidth, buildViewportHeight, iw, ih);
+    const ImageBlock block(vpage->imagePath, vpage->imageSrcPath, static_cast<int16_t>(iw), static_cast<int16_t>(ih));
+    add(block, marginLeft + (buildViewportWidth - iw) / 2, marginTop + (buildViewportHeight - ih) / 2);
+    return !out.empty();
+  }
+  if (!section || section->pageCount <= 0) return false;
+  const auto page = section->loadPage(section->currentPage);
+  if (!page) return false;
+  for (const auto& element : page->elements) {
+    if (element->getTag() != TAG_PageImage) continue;
+    const auto& image = static_cast<const PageImage&>(*element);
+    add(image.getImageBlock(), marginLeft + image.xPos, marginTop + image.yPos);
+  }
+  return !out.empty();
+}
+
+bool EpubReaderActivity::ensureSectionFontSizes(const Section& sec) {
+  const uint8_t* pts = sec.fontPts();
+  for (int i = 0; i < BookFontSizes::MAX_VECTOR_SIZES && pts[i] != 0; ++i) {
+    if (!BookFontSizes::fontIdForPt(SETTINGS.getReaderFontId(), pts[i]) && !BookFontSizes::ensure(pts[i])) {
+      LOG_ERR("ERS", "Chapter %d needs the reader font at %upt, which did not load", currentSpineIndex, pts[i]);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool EpubReaderActivity::pageHasViewableImage() {
+  std::vector<ViewerImage> images;
+  int hit = -1;
+  return collectPageImages(images, -1, -1, hit);
+}
+
+bool EpubReaderActivity::openImageViewer(const int x, const int y) {
+  std::vector<ViewerImage> images;
+  int hit = -1;
+  if (!collectPageImages(images, x, y, hit)) return false;
+  if (x >= 0 && hit < 0) return false;
+  auto viewer = makeUniqueNoThrow<ImageViewerActivity>(renderer, mappedInput, std::move(images), std::max(hit, 0));
+  if (!viewer) {
+    LOG_ERR("ERS", "OOM: ImageViewerActivity");
+    return false;
+  }
+  pauseMarkerDwell();
+  accumulateVisibleSegment();
+  startActivityForResult(std::move(viewer), [this](const ActivityResult&) {
+    // The viewer drew over the whole panel in its own orientation, gray planes included: redraw the
+    // page with the cleanup waveform.
+    pagesUntilFullRefresh = CrossPointSettings::REFRESH_COUNTDOWN_FORCE_FULL;
+    onFramebufferInvalidated();
+    requestUpdate();
+  });
+  return true;
 }
 
 void EpubReaderActivity::openPageActionMenu(const int x, const int y) {
@@ -2859,6 +3046,11 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
     }
     case EpubReaderMenuActivity::MenuAction::TRANSLATE_PAGE: {
       translatePending_ = true;
+      requestUpdate();
+      break;
+    }
+    case EpubReaderMenuActivity::MenuAction::VIEW_IMAGE: {
+      viewImagePending_ = true;
       requestUpdate();
       break;
     }
@@ -3458,6 +3650,10 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn) {
 void EpubReaderActivity::notePageTurn(const bool forward, const bool succeeded) {
   RenderLock lock(*this);
   readerSession.noteTurn(forward, succeeded);
+  if (succeeded && footnoteDepth > 0 && ++turnsSinceLink_ >= LINK_BACK_MAX_TURNS) {
+    SdDebugLog::log("ERS", "link-back dropped after %d turns (depth=%d)", turnsSinceLink_, footnoteDepth);
+    footnoteDepth = 0;
+  }
 }
 
 void EpubReaderActivity::prepareForSleep() { flushReaderSession(); }
@@ -3535,8 +3731,10 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     return;
   }
 
-  // No indexing popup carried over from a previous pass; the build sites below re-arm it as needed.
-  indexingPopupRect_ = Rect{};
+  // No indexing popup carried over from a previous pass, except the one a setting change already
+  // put on screen (showRelayoutPopup); the build sites below re-arm it as needed.
+  indexingPopupRect_ = relayoutPopupRect_;
+  relayoutPopupRect_ = Rect{};
   lastIndexingPct_ = -1;
   // Drop the previous page's tap targets up front: every return path below leaves the screen
   // showing something other than that page, and a stale rect would route a tap to a link the
@@ -3696,7 +3894,18 @@ void EpubReaderActivity::render(RenderLock&& lock) {
   if (!section) {
     const auto filepath = epub->getSpineItem(currentSpineIndex).href;
     LOG_DBG("ERS", "Loading file: %s, index: %d", filepath.c_str(), currentSpineIndex);
-    section = std::unique_ptr<Section>(new Section(epub, currentSpineIndex, renderer));
+    // The next chapter's background build, when this is that chapter at the same layout: carry on
+    // from the pages it has (a percent jump needs the one-shot full build below instead).
+    const bool adopted = lookahead_ && lookahead_->getSpineIndex() == currentSpineIndex &&
+                         lookaheadSpec_ == readerSpec(viewportWidth, viewportHeight) && !pendingPercentJump;
+    if (adopted) {
+      SdDebugLog::log("SCT", "LOOKAHEAD adopt spine=%d pages=%u", currentSpineIndex, (unsigned)lookahead_->pageCount);
+      section = std::move(lookahead_);
+    } else {
+      dropLookahead();
+      section = std::unique_ptr<Section>(new Section(epub, currentSpineIndex, renderer));
+    }
+    lookaheadDoneSpine_ = -1;
     // Fresh section, fresh chance: a failed lazy extension start in a previous
     // section must not suppress watermark-triggered rebuilds for this one.
     partialRebuildStartFailed = false;
@@ -3708,7 +3917,14 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     // previous session) serves its pages instantly too, but a build must still run to lay
     // out the rest -- it re-parses from the top in the background (HTML already cached,
     // pages are deterministic) and finalizes, so the partial machinery retires itself.
-    const bool cacheLoaded = section->loadSectionFile(readerSpec(viewportWidth, viewportHeight));
+    bool cacheLoaded = !adopted && section->loadSectionFile(readerSpec(viewportWidth, viewportHeight));
+    if (cacheLoaded && !ensureSectionFontSizes(*section)) {
+      // A size its lines need could not be loaded: drawn at the reader size they would overrun the
+      // margin, so lay the chapter out again with the sizes that are available.
+      section->clearCache();
+      section = std::unique_ptr<Section>(new Section(epub, currentSpineIndex, renderer));
+      cacheLoaded = false;
+    }
     if (cacheLoaded) {
       // Matching render params means identical pagination, so the saved page number is valid
       // as-is: consume any pending settings-change reposition. Without this, a chapter total
@@ -3804,14 +4020,16 @@ void EpubReaderActivity::render(RenderLock&& lock) {
             showPopup = !targetAvailable && ((spineBytes > BUILD_POPUP_BYTE_THRESHOLD && willInflate) ||
                                              target > BUILD_POPUP_PAGE_THRESHOLD);
           }
-          if (showPopup) {
+          // A setting change may have put the popup up already: it then shows this build's progress.
+          const bool popupUp = indexingPopupRect_.width > 0;
+          if (showPopup && !popupUp) {
             drawIndexingPopup();
           }
           // Mid-build popup surfacing for slow builds the up-front prediction can't
           // see (image extraction/probing per page, or the chunk loop overrunning
           // the deadline). buildPopupPending gates it to this blocking phase so a
           // background build in loop() can never draw over a displayed page.
-          buildPopupPending = !showPopup;
+          buildPopupPending = !showPopup && !popupUp;
           // Section (re)builds are the heap-hungriest path (arena + parallel arrays for a
           // whole section). Under TTF heap pressure, shed every rebuildable font cache
           // first — dropped glyphs re-fault on demand after the build. Skipped for
@@ -3823,8 +4041,8 @@ void EpubReaderActivity::render(RenderLock&& lock) {
             }
           }
           const unsigned long buildStartMs = millis();
-          bool started;
-          {
+          bool started = section->isBuilding();
+          if (!started) {
             // Lend the framebuffer's 48 KB to startBuild only (the spine HTML
             // inflation peak). The chunk loop below runs without it so the popup can
             // draw mid-build; the background buildSomeMore chunks in loop() never had
@@ -3857,7 +4075,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
               // The up-front prediction guessed fast but the build blew the silent budget.
               showBuildPopup();
             }
-            if (!section->buildSomeMore(BUILD_PAGES_PER_CHUNK)) {
+            // One page at a time until the popup is up, so the deadline is checked per page: a
+            // chunk of CJK pages takes several seconds, which is the whole wait.
+            if (!section->buildSomeMore(buildPopupPending ? 1 : BUILD_PAGES_PER_CHUNK)) {
               LOG_ERR("ERS", "Failed during incremental section build");
               buildPopupPending = false;
               failBuild();
@@ -4018,6 +4238,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
   }
   while (section->isPartial() && section->currentPage >= static_cast<int>(section->pageCount)) {
     // Start a build to extend a partial toward the requested page.
+    if (!section->isBuilding()) dropLookahead();
     if (!section->isBuilding() && !section->startBuild(readerSpec(viewportWidth, viewportHeight))) {
       LOG_ERR("ERS", "Failed to start partial extension build");
       const Section::BuildFailure bf = section->lastBuildFailure();
@@ -4180,7 +4401,6 @@ void EpubReaderActivity::finishPageRender(const uint16_t viewportWidth, const ui
     GUI.drawPopup(renderer, tr(STR_SAVE_PROGRESS_FAILED));
   };
 
-  silentIndexNextChapterIfNeeded(viewportWidth, viewportHeight);
   // estimatedTotalPages (not pageCount): while a giant spine is still building, pageCount is only
   // the build watermark, and saving it as the chapter total would teleport the reader on resume.
   // estimatedTotalPages returns the smoothed real total. maybeSaveProgress dedups internally.
@@ -4246,13 +4466,7 @@ void EpubReaderActivity::finishPageRender(const uint16_t viewportWidth, const ui
     GUI.drawPopup(renderer, inlineReviewMessage_);
   }
 
-  // The page is back in the framebuffer, unless this pass's silent index lent it out after
-  // drawing: then redraw (the next pass finds the section cached and does not lend again).
-  pageBufferStale = silentIndexLentBuffer;
-  if (silentIndexLentBuffer) {
-    silentIndexLentBuffer = false;
-    requestUpdate();
-  }
+  pageBufferStale = false;  // the page is back in the framebuffer
 
   // Toolbar menu: overlay the toolbar / panel on top of the freshly rendered page.
   if (overlay != Overlay::None && usesToolbarMenu()) {
@@ -4268,6 +4482,7 @@ void EpubReaderActivity::finishPageRender(const uint16_t viewportWidth, const ui
     // ghosting gray through the chrome background (see openOverlay).
     renderer.displayBuffer(xteinkClassPanel() ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
   }
+  overlayInputHeldSinceMs_.store(0);
 }
 
 bool EpubReaderActivity::applyDeferredReposition() {
@@ -4340,45 +4555,6 @@ void EpubReaderActivity::rememberCurrentContentOffset() {
   if (section && section->currentPage >= 0 && section->currentPage < section->pageCount) {
     cachedVisibleTextOffset = section->getVisibleTextOffsetForPage(static_cast<uint16_t>(section->currentPage));
   }
-}
-
-void EpubReaderActivity::silentIndexNextChapterIfNeeded(const uint16_t viewportWidth, const uint16_t viewportHeight) {
-  if (!epub || !section || section->pageCount < 2) {
-    return;
-  }
-
-  // Build the next chapter cache while the penultimate page is on screen.
-  if (section->currentPage != section->pageCount - 2) {
-    return;
-  }
-
-  const int nextSpineIndex = currentSpineIndex + 1;
-  if (nextSpineIndex < 0 || nextSpineIndex >= epub->getSpineItemsCount()) {
-    return;
-  }
-
-  // This path has no FrameBufferLoan (the reading page owns the framebuffer), so the
-  // chapter's ZIP inflate window rides the heap. Skip the pre-index when the largest
-  // free block can't fit the 32 KB window -- it would only fail init, retry 3x, and log
-  // an error for a chapter that builds fine on open with the loan available.
-  if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < SILENT_INDEX_MIN_MAX_ALLOC) {
-    LOG_DBG("ERS", "Skipping silent index of chapter %d: heap too fragmented (largest=%u)", nextSpineIndex,
-            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-    return;
-  }
-
-  Section nextSection(epub, nextSpineIndex, renderer);
-  if (nextSection.loadSectionFile(readerSpec(viewportWidth, viewportHeight))) {
-    return;
-  }
-
-  LOG_DBG("ERS", "Silently indexing next chapter: %d", nextSpineIndex);
-  const uint32_t loansBefore = renderer.frameBufferLoanCount();
-  if (!nextSection.createSectionFile(readerSpec(viewportWidth, viewportHeight))) {
-    LOG_ERR("ERS", "Failed silent indexing for chapter: %d", nextSpineIndex);
-  }
-  // An image probe may have lent the framebuffer, which came back white under the page on screen.
-  if (renderer.frameBufferLoanCount() != loansBefore) silentIndexLentBuffer = true;
 }
 
 bool EpubReaderActivity::launchKoSync(bool sleepWhenDone, SyncScope scope) {
@@ -4717,6 +4893,15 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   const ReaderUtils::ReaderRefreshScope readerRefresh;
   const auto t0 = millis();
   lastPageUsedGrayscale = false;  // cleared here; set below if grayscale pass runs
+  // Image residue (set below once a large image is on the glass) needs the HALF cleanup only when
+  // another page replaces it. Re-rendering the same page (closing the toolbar, leaving word
+  // select) diffs against the same image and stays FAST.
+  const uint32_t pageKey =
+      (static_cast<uint32_t>(currentSpineIndex) << 16) | static_cast<uint16_t>(section->currentPage);
+  if (imageResiduePageKey_ != NO_IMAGE_RESIDUE && imageResiduePageKey_ != pageKey) {
+    pagesUntilFullRefresh = CrossPointSettings::REFRESH_COUNTDOWN_FORCE_FULL;
+    imageResiduePageKey_ = NO_IMAGE_RESIDUE;
+  }
 
   // The image pixel-cache RAM slot (#2611) lives for exactly one page render (it
   // feeds the BW double-refresh and every grayscale band pass); release it on
@@ -4929,9 +5114,7 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     // HALF ghost-cleanup path, which drives every pixel to its target
     // regardless of residue. Only large images leave enough residue to warrant
     // this — small icons/emoji skip it (no needless refresh on the next page).
-    if (hasLargeImage) {
-      pagesUntilFullRefresh = CrossPointSettings::REFRESH_COUNTDOWN_FORCE_FULL;
-    }
+    if (hasLargeImage) imageResiduePageKey_ = pageKey;
   } else {
     // Full-refresh pages double as reading-time checkpoints: the 1-2s HALF_REFRESH
     // masks the stats SD writes. loop() (main task) performs the actual commit.
@@ -4952,115 +5135,30 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     // can't fully clear on the next page. Force HALF on the next page to drive every
     // pixel to its target — same fix as the X4 grayscale residue path above. Applies
     // to every panel that renders images as a halftone, not just the X3.
-    if (hasLargeImage && oneBitImagePanel(renderer)) {
-      pagesUntilFullRefresh = CrossPointSettings::REFRESH_COUNTDOWN_FORCE_FULL;
-    }
+    if (hasLargeImage && oneBitImagePanel(renderer)) imageResiduePageKey_ = pageKey;
   }
   const auto tDisplay = millis();
 
-  // Tiled grayscale: render each plane band-by-band into a small scratch and
-  // stream straight to the controller, leaving the BW framebuffer intact so no
-  // full-frame storeBwBuffer is needed; controller RAM is re-synced from the
-  // live framebuffer afterward. The page is re-rendered ceil(H/STRIP_ROWS) times
-  // per plane, but renderCharImpl culls out-of-band glyphs before decode so the
-  // cost stays close to one render. Both text (drawPixel) and images
-  // (DirectPixelWriter) honor the active strip target.
-  if (doGrayscalePass && renderer.supportsStripGrayscale()) {
+  // The 4-level gray planes (ReaderUtils::paintGrayPlanes): a strip panel re-renders the page per
+  // band into a small scratch and keeps the BW framebuffer, so no full-frame storeBwBuffer is
+  // needed; renderCharImpl culls out-of-band glyphs, so each band costs close to one render.
+  // Both text (drawPixel) and images (DirectPixelWriter) honor the active strip target.
+  if (doGrayscalePass) {
     lastPageUsedGrayscale = true;
-    constexpr int STRIP_ROWS = 80;
-    const int gh = renderer.getDisplayHeight();
-    const int gwBytes = renderer.getDisplayWidthBytes();
-
-    auto scratch = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(gwBytes) * STRIP_ROWS);
-    if (!scratch) {
-      LOG_ERR("ERS", "OOM: grayscale strip scratch (%d bytes); skipping AA this page", gwBytes * STRIP_ROWS);
-      // The combined base is still deferred; flush it so the page reaches the panel in B/W.
-      if (combinedGrayscaleBase) renderer.cleanupGrayscaleWithFrameBuffer();
-    } else {
-      // Bands may be streamed in any order: X4 windows each via setRamArea, X3
-      // via PTL.
-      renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
-      for (int y = 0; y < gh; y += STRIP_ROWS) {
-        const int rows = (gh - y < STRIP_ROWS) ? (gh - y) : STRIP_ROWS;
-        renderer.beginStripTarget(scratch.get(), y, rows);
-        renderer.clearScreen(0x00);
-        renderGrayscalePass();
-        renderer.endStripTarget();
-        renderer.writeGrayscalePlaneStrip(true, scratch.get(), y, rows);
-      }
-      const auto tGrayLsb = millis();
-
-      // MSB plane.
-      renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
-      for (int y = 0; y < gh; y += STRIP_ROWS) {
-        const int rows = (gh - y < STRIP_ROWS) ? (gh - y) : STRIP_ROWS;
-        renderer.beginStripTarget(scratch.get(), y, rows);
-        renderer.clearScreen(0x00);
-        renderGrayscalePass();
-        renderer.endStripTarget();
-        renderer.writeGrayscalePlaneStrip(false, scratch.get(), y, rows);
-      }
-      const auto tGrayMsb = millis();
-
-      renderer.setRenderMode(GfxRenderer::BW);
-      renderer.displayGrayBuffer();
-      const auto tGrayDisplay = millis();
-
-      // BW framebuffer is intact; re-sync controller RAM for the next
-      // differential page turn directly from it.
-      renderer.cleanupGrayscaleWithFrameBuffer();
-      const auto tCleanup = millis();
-
-      const auto tEnd = millis();
-      LOG_DBG("ERS",
-              "Page render (tiled): prewarm=%lums bw_render=%lums display=%lums gray_lsb=%lums "
-              "gray_msb=%lums gray_display=%lums cleanup=%lums total=%lums",
-              tPrewarm - t0, tBwRender - tPrewarm, tDisplay - tBwRender, tGrayLsb - tDisplay, tGrayMsb - tGrayLsb,
-              tGrayDisplay - tGrayMsb, tCleanup - tGrayDisplay, tEnd - t0);
-    }
+    const bool painted = ReaderUtils::paintGrayPlanes(
+        renderer, [](void* ctx) { (*static_cast<decltype(renderGrayscalePass)*>(ctx))(); }, &renderGrayscalePass);
+    // The combined base is still deferred when the planes could not be painted: flush it so the
+    // page reaches the panel in B/W.
+    if (!painted && combinedGrayscaleBase) renderer.cleanupGrayscaleWithFrameBuffer();
+    const auto tEnd = millis();
+    LOG_DBG("ERS", "Page render: prewarm=%lums bw_render=%lums display=%lums gray=%lums total=%lums strip=%d ok=%d",
+            tPrewarm - t0, tBwRender - tPrewarm, tDisplay - tBwRender, tEnd - tDisplay, tEnd - t0,
+            static_cast<int>(renderer.supportsStripGrayscale()), static_cast<int>(painted));
   } else {
-    // Fallback path for a controller without strip support. grayscale rendering
-    // TODO: Only do this if font supports it
-    if (doGrayscalePass) {
-      lastPageUsedGrayscale = true;
-      // Save the BW frame before the grayscale passes overwrite it, restore
-      // after. Only needed when grayscale actually renders.
-      renderer.storeBwBuffer();
-      const auto tBwStore = millis();
-
-      renderer.clearScreen(0x00);
-      renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
-      renderGrayscalePass();
-      renderer.copyGrayscaleLsbBuffers();
-      const auto tGrayLsb = millis();
-
-      // Render and copy to MSB buffer
-      renderer.clearScreen(0x00);
-      renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
-      renderGrayscalePass();
-      renderer.copyGrayscaleMsbBuffers();
-      const auto tGrayMsb = millis();
-
-      // display grayscale part
-      renderer.displayGrayBuffer();
-      const auto tGrayDisplay = millis();
-      renderer.setRenderMode(GfxRenderer::BW);
-      renderer.restoreBwBuffer();
-      const auto tBwRestore = millis();
-
-      const auto tEnd = millis();
-      LOG_DBG("ERS",
-              "Page render: prewarm=%lums bw_render=%lums display=%lums bw_store=%lums "
-              "gray_lsb=%lums gray_msb=%lums gray_display=%lums bw_restore=%lums total=%lums",
-              tPrewarm - t0, tBwRender - tPrewarm, tDisplay - tBwRender, tBwStore - tDisplay, tGrayLsb - tBwStore,
-              tGrayMsb - tGrayLsb, tGrayDisplay - tGrayMsb, tBwRestore - tGrayDisplay, tEnd - t0);
-    } else {
-      // No anti-aliasing: BW frame already displayed above, no grayscale to
-      // render, so no save/restore.
-      const auto tEnd = millis();
-      LOG_DBG("ERS", "Page render: prewarm=%lums bw_render=%lums display=%lums total=%lums", tPrewarm - t0,
-              tBwRender - tPrewarm, tDisplay - tBwRender, tEnd - t0);
-    }
+    // No anti-aliasing: BW frame already displayed above, no grayscale to render.
+    const auto tEnd = millis();
+    LOG_DBG("ERS", "Page render: prewarm=%lums bw_render=%lums display=%lums total=%lums", tPrewarm - t0,
+            tBwRender - tPrewarm, tDisplay - tBwRender, tEnd - t0);
   }
 }
 
@@ -5130,20 +5228,33 @@ enum TextRowId : uint8_t {
   kTextRowVertical,
   kTextRowFurigana,
   kTextRowBookLanguage,
+  kTextRowOtherLangSize,
   kTextRowMore,
 };
 // Every book: its type first, then how it is set. More opens a screen, so it stays last.
-constexpr TextRowId kLatinTextRows[] = {kTextRowFont,  kTextRowSize,         kTextRowSpacing, kTextRowAlign,
-                                        kTextRowFocus, kTextRowBookLanguage, kTextRowMore};
+constexpr TextRowId kLatinTextRows[] = {kTextRowFont,  kTextRowSize,         kTextRowSpacing,       kTextRowAlign,
+                                        kTextRowFocus, kTextRowBookLanguage, kTextRowOtherLangSize, kTextRowMore};
 // Japanese/Chinese: the layout choices right after spacing; alignment only for horizontal
 // text, and no Focus Reading (it bolds the head of Latin words).
-constexpr TextRowId kCjkTextRows[] = {kTextRowFont,     kTextRowSize,  kTextRowSpacing,      kTextRowVertical,
-                                      kTextRowFurigana, kTextRowAlign, kTextRowBookLanguage, kTextRowMore};
+constexpr TextRowId kCjkTextRows[] = {kTextRowFont,         kTextRowSize,          kTextRowSpacing,
+                                      kTextRowVertical,     kTextRowFurigana,      kTextRowAlign,
+                                      kTextRowBookLanguage, kTextRowOtherLangSize, kTextRowMore};
 constexpr StrId kAlignIds[] = {StrId::STR_JUSTIFY, StrId::STR_ALIGN_LEFT, StrId::STR_CENTER, StrId::STR_ALIGN_RIGHT,
                                StrId::STR_BOOK_S_STYLE};
 constexpr StrId kBookLanguageIds[] = {StrId::STR_BOOK_LANG_AUTO, StrId::STR_BOOK_LANG_JA, StrId::STR_BOOK_LANG_ZH_HANS,
                                       StrId::STR_BOOK_LANG_ZH_HANT, StrId::STR_BOOK_LANG_YUE};
 static_assert(std::size(kBookLanguageIds) == cjk::LANGUAGE_CHOICE_COUNT, "book language labels");
+// Other-language size labels, parallel to OtherLanguage::PERCENTS.
+constexpr StrId kOtherLangSizeIds[] = {StrId::STR_BOOK_S_STYLE, StrId::STR_PERCENT_50, StrId::STR_PERCENT_60,
+                                       StrId::STR_PERCENT_70,   StrId::STR_PERCENT_80, StrId::STR_PERCENT_90,
+                                       StrId::STR_PERCENT_110,  StrId::STR_PERCENT_120};
+static_assert(std::size(kOtherLangSizeIds) == OtherLanguage::COUNT, "other-language size labels");
+int otherLangSizeIndex(const uint8_t percent) {
+  for (int i = 0; i < OtherLanguage::COUNT; ++i) {
+    if (OtherLanguage::PERCENTS[i] == percent) return i;
+  }
+  return 0;
+}
 static_assert(std::size(kAlignIds) == CrossPointSettings::PARAGRAPH_ALIGNMENT_COUNT, "alignment labels");
 }  // namespace
 
@@ -5209,6 +5320,8 @@ std::string EpubReaderActivity::textRowName(const int row) const {
       return isChineseBook() ? tr(STR_PINYIN_LABEL) : tr(STR_FURIGANA_LABEL);
     case kTextRowBookLanguage:
       return tr(STR_BOOK_LANGUAGE);
+    case kTextRowOtherLangSize:
+      return tr(STR_OTHER_LANG_SIZE);
     case kTextRowMore:
       return tr(STR_MORE_TEXT_SETTINGS);
     default:
@@ -5233,6 +5346,8 @@ std::string EpubReaderActivity::textRowValue(const int row) const {
       return I18N.get(kAlignIds[ov.paragraphAlignment % CrossPointSettings::PARAGRAPH_ALIGNMENT_COUNT]);
     case kTextRowBookLanguage:
       return I18N.get(kBookLanguageIds[cjkPrefs.languageOverride % cjk::LANGUAGE_CHOICE_COUNT]);
+    case kTextRowOtherLangSize:
+      return I18N.get(kOtherLangSizeIds[otherLangSizeIndex(cjkPrefs.otherLangPercent)]);
     default:  // Vertical Text, Furigana and Focus Reading draw a checkbox instead
       return "";
   }
@@ -5243,8 +5358,15 @@ std::string EpubReaderActivity::textRowValue(const int row) const {
 void EpubReaderActivity::applyTextSettingLive() {
   applyReaderTextSettings();
   discardOverlayPage();  // the stored page is laid out with the old settings
+  holdOverlayInputUntilRedrawn();
+  {
+    RenderLock lock;
+    showRelayoutPopup();
+  }
   requestUpdate();
 }
+
+void EpubReaderActivity::holdOverlayInputUntilRedrawn() { overlayInputHeldSinceMs_.store(millis()); }
 
 // Settings-style option pickers for the Text panel's enum rows. Every
 // selection applies immediately to the page under the sheet.
@@ -5335,6 +5457,16 @@ void EpubReaderActivity::showTextRowPopup(const int rowId) {
                           applyCjkPrefsChange(/*languageChanged=*/true);
                         });
       break;
+    case kTextRowOtherLangSize:
+      overlayPopup.show(StrId::STR_OTHER_LANG_SIZE, kOtherLangSizeIds, static_cast<int>(std::size(kOtherLangSizeIds)),
+                        otherLangSizeIndex(cjkPrefs.otherLangPercent), [this](int idx) {
+                          if (idx < 0 || idx >= OtherLanguage::COUNT) return;
+                          const uint8_t percent = OtherLanguage::PERCENTS[idx];
+                          if (percent == cjkPrefs.otherLangPercent) return;
+                          cjkPrefs.otherLangPercent = percent;
+                          applyCjkPrefsChange(/*languageChanged=*/false);
+                        });
+      break;
     default:
       return;
   }
@@ -5349,6 +5481,12 @@ void EpubReaderActivity::discardOverlayPage() {
 
 void EpubReaderActivity::openOverlay(Overlay target) {
   mappedInput.resetHomeButtonInput();
+  // Held for the whole transition: a page render still running would otherwise see the new
+  // overlay in finishPageRender, paint it itself, and leave it in the framebuffer this
+  // function snapshots as the clean page.
+  // Probed first: it takes the render lock itself, which is not recursive.
+  const bool pageHasImage = target == Overlay::More && pageHasViewableImage();
+  RenderLock lock;
   const Overlay previous = overlay;
   overlay = target;
   // makeUniqueNoThrow, not make_unique: with -fno-exceptions a failed new
@@ -5367,7 +5505,6 @@ void EpubReaderActivity::openOverlay(Overlay target) {
       focusedTool = 0;
       break;
     case Overlay::Contents: {
-      RenderLock lock;
       panelIndex = currentTocIndex();
       // Fresh viewport opening on the current chapter, cursor shown or not.
       toolbarUi->nav().reset(panelIndex);
@@ -5380,7 +5517,7 @@ void EpubReaderActivity::openOverlay(Overlay target) {
       break;
     case Overlay::More:
       panelIndex = 0;
-      buildMoreActions();
+      buildMoreActions(pageHasImage);
       toolbarUi->nav().reset();
       break;
     default:
@@ -5400,10 +5537,6 @@ void EpubReaderActivity::openOverlay(Overlay target) {
   // images ever visibly ghost through the chrome, restore a HALF cleanup on
   // the first open (see #2190 for the mechanism).
   if (hasPage() && !pageBufferStale) {
-    // Serialize against the render task: renderBook may be mid-page (status
-    // bar included) in the shared framebuffer, and painting the chrome from
-    // the loop task at the same time interleaves the two frames.
-    RenderLock lock;
     if (previous == Overlay::None) {
       // Snapshot the clean page so stepping back from a panel to the toolbar
       // (and closing, where supported) can restore it without a re-render.
@@ -5427,12 +5560,13 @@ void EpubReaderActivity::openOverlay(Overlay target) {
 // Grayscale panels re-render to restore AA; other boards restore the B/W snapshot.
 void EpubReaderActivity::closeOverlayToPage() {
   mappedInput.resetHomeButtonInput();
+  // The render task may be drawing the overlay (finishPageRender) from toolbarUi.
+  RenderLock lock;
   overlay = Overlay::None;
   overlayPopup.dismiss();  // an option picker cannot outlive its panel
   toolbarUi.reset();       // ~1 KB of interaction table + props, only needed while open
   if (BoardConfig::isEegoA4()) pagesUntilFullRefresh = 1;
   if (!xteinkClassPanel() && overlayPageStored) {
-    RenderLock lock;  // the render task shares the framebuffer
     // No baseline resync: the glass shows the chrome, and erasing it needs
     // the differential to keep diffing against the last pushed frame.
     renderer.restoreBwBuffer(/*resyncPanelBaseline=*/false);
@@ -5533,6 +5667,12 @@ void EpubReaderActivity::renderOverlay() {
 
 void EpubReaderActivity::handleOverlayInput() {
   if (!toolbarUi) return;
+  // A setting change is laying the book out again. The panel on screen is about to be redrawn,
+  // so a tap now would land on whatever row it hits in the old frame (Font, More) instead.
+  if (const unsigned long heldSince = overlayInputHeldSinceMs_.load()) {
+    if (millis() - heldSince < kOverlayInputHoldMaxMs) return;
+    overlayInputHeldSinceMs_.store(0);
+  }
 
   // A modal option picker over the panel owns all input while open.
   if (overlayPopup.isActive()) {
@@ -5911,12 +6051,12 @@ void EpubReaderActivity::applyReaderTextSettings() {
 
 // The More panel carries everything the classic list menu offers except the
 // two entries that have their own tool (chapters -> Contents, text -> Text).
-void EpubReaderActivity::buildMoreActions() {
+void EpubReaderActivity::buildMoreActions(const bool pageHasImage) {
   using MA = EpubReaderMenuActivity::MenuAction;
   // feat's builder returns the vector and gates on hasDictionary (see its
   // LOCAL(feat) note) rather than upstream's out-param + hasBookmarks.
   moreItems = EpubReaderMenuActivity::buildMenuItems(!currentPageLinks.empty(),
-                                                     Dictionary::exists(epub->getCachePath().c_str()));
+                                                     Dictionary::exists(epub->getCachePath().c_str()), pageHasImage);
   // READER_OPTIONS is this fork's equivalent of upstream's TEXT_SETTINGS row:
   // both are what the Text tool already covers.
   moreItems.erase(std::remove_if(moreItems.begin(), moreItems.end(),
@@ -6121,6 +6261,7 @@ void EpubReaderActivity::navigateToHref(const std::string& hrefStr, const bool s
     const int page = pageIndex();
     savedPositions[footnoteDepth] = {currentSpineIndex, page};
     footnoteDepth++;
+    turnsSinceLink_ = 0;
     LOG_DBG("ERS", "Saved position [%d]: spine %d, page %d", footnoteDepth, currentSpineIndex, page);
   }
 
@@ -6286,6 +6427,7 @@ void EpubReaderActivity::loadLinkStack() {
 void EpubReaderActivity::restoreSavedPosition() {
   if (footnoteDepth <= 0) return;
   footnoteDepth--;
+  turnsSinceLink_ = 0;
   const auto& pos = savedPositions[footnoteDepth];
   LOG_DBG("ERS", "Restoring position [%d]: spine %d, page %d", footnoteDepth, pos.spineIndex, pos.pageNumber);
   SdDebugLog::log("ERS", "link-back depth=%d -> spine=%d page=%d", footnoteDepth, pos.spineIndex, pos.pageNumber + 1);

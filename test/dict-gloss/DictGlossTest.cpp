@@ -211,7 +211,16 @@ TEST_F(DictGlossTest, FitMarksTheBracketedReadingBoldInACjkEntry) {
   // "[...]" run — and land on codepoint boundaries, or a piece would end in a partial sequence
   // that renders as '?'.
   ASSERT_LE(r.boldStart[0] + r.boldLen[0], std::strlen(r.rows[0]));
-  EXPECT_EQ(std::string(r.rows[0] + r.boldStart[0], r.boldLen[0]), "[pin1 yin1]");
+  EXPECT_EQ(std::string(r.rows[0] + r.boldStart[0], r.boldLen[0]), "pin1 yin1");
+  // No brackets; a middle dot separates the reading from the meaning.
+  EXPECT_STREQ(r.rows[0], "\xE6\x8B\xBC\xE9\x9F\xB3 pin1 yin1 \xC2\xB7 \xE5\xAE\x9A\xE4\xB9\x89");
+}
+
+TEST_F(DictGlossTest, AReadingWithNothingAfterItGetsNoSeparator) {
+  DictGloss::GlossResult r;
+  fitCopy("\xE6\x8B\xBC\xE9\x9F\xB3 [pin1 yin1] ", 60, r);
+  ASSERT_EQ(r.rowCount, 1);
+  EXPECT_STREQ(r.rows[0], "\xE6\x8B\xBC\xE9\x9F\xB3 pin1 yin1");
 }
 
 // --- fit(), columnar layout ------------------------------------------------------------
@@ -227,9 +236,9 @@ TEST_F(DictGlossTest, ColumnLayoutGivesTheReadingItsOwnRowAndDropsTheVariantFiel
   fitCopy("\xE8\xAE\x8A [bian4 hua4] /change; to transform/", 40, r, columnOpts());
 
   ASSERT_GE(r.rowCount, 2);
-  EXPECT_STREQ(r.rows[0], "[bian4 hua4]");
+  EXPECT_STREQ(r.rows[0], "bian4 hua4");  // its own row: no brackets and no separator
   EXPECT_EQ(r.boldStart[0], 0);
-  EXPECT_EQ(r.boldLen[0], std::strlen("[bian4 hua4]"));
+  EXPECT_EQ(r.boldLen[0], std::strlen("bian4 hua4"));
   // The definition starts on row 1, with no trace of the variant character.
   EXPECT_EQ(joinRows(r).find("\xE8\xAE\x8A"), std::string::npos);
   EXPECT_NE(std::string(r.rows[1]).find("change"), std::string::npos);
@@ -244,7 +253,7 @@ TEST_F(DictGlossTest, ColumnLayoutKeepsTheVariantInTheTextWhenItIsNotDrawnAsACel
   fitCopy("\xE8\xAE\x8A [bian4 hua4] /change/", 40, r, opts);
 
   ASSERT_GE(r.rowCount, 2);
-  EXPECT_STREQ(r.rows[0], "[bian4 hua4]");
+  EXPECT_STREQ(r.rows[0], "bian4 hua4");
   EXPECT_EQ(std::string(r.rows[1]).find("\xE8\xAE\x8A"), 0u);
 }
 

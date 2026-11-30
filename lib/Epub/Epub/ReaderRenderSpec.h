@@ -48,6 +48,10 @@ struct ReaderRenderSpec {
   // Draw <ruby> annotations (furigana / pinyin). Per-book, so the reader sets it on top of the
   // store's spec. Off drops the annotation at parse time, so lines reserve no ruby leading.
   bool furiganaEnabled = true;
+  // Other-language size, per-book (OtherLanguage::PERCENTS; 0 = the book's CSS), and the book's
+  // primary language it is judged against (OtherLanguage::code). Set by the reader.
+  uint8_t otherLangPercent = 0;
+  uint16_t bookLanguage = 0;
   // Vertical text only (VerticalSection's cache keys on them; the horizontal Section ignores them).
   // Column-gap step 0 tight .. 2 wide, mapped from the Line Spacing setting.
   uint8_t lineSpacingLevel = 1;
@@ -56,4 +60,6 @@ struct ReaderRenderSpec {
   uint16_t rightMarginPx = 0;
   // Publisher fonts loaded for the book (matcha's BookFonts); we load none, so always 0.
   uint32_t bookFontsSignature = 0;
+
+  bool operator==(const ReaderRenderSpec&) const = default;
 };

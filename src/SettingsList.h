@@ -185,6 +185,55 @@ inline SettingInfo buildFontFamilySetting(const SdCardFontRegistry* registry) {
   return s;
 }
 
+// Row name per book-font language slot (CrossPointSettings::BOOK_FONT_LANG order).
+inline constexpr StrId BOOK_FONT_ROW_IDS[] = {StrId::STR_BOOK_FONT_EN, StrId::STR_BOOK_FONT_JA,
+                                              StrId::STR_BOOK_FONT_ZH};
+static_assert(std::size(BOOK_FONT_ROW_IDS) == CrossPointSettings::BOOK_FONT_LANG_COUNT);
+
+// The font a new book of one language starts with. Options: the Text Settings font, Noto Sans,
+// then each SD family. Stored as a font key in SETTINGS.bookLangFont (saved by toJson), so there
+// is no valuePtr and the generic persistence loop skips the row.
+inline SettingInfo buildBookFontSetting(const SdCardFontRegistry* registry, const uint8_t slot) {
+  std::vector<std::string> options;
+  std::vector<std::string> keys;  // parallel to options; "" = the Text Settings font
+  const size_t count = 2 + (registry ? registry->getFamilyCount() : 0);
+  options.reserve(count);
+  keys.reserve(count);
+  options.emplace_back(I18N.get(StrId::STR_BOOK_FONT_DEFAULT));
+  keys.emplace_back();
+  options.emplace_back(I18N.get(StrId::STR_NOTO_SANS));
+  keys.emplace_back("@b1");
+  if (registry) {
+    for (const auto& f : registry->getFamilies()) {
+      if (f.name.size() + 2 >= CrossPointSettings::BOOK_FONT_KEY_SIZE) continue;
+      options.push_back(f.name);
+      keys.push_back("@s" + f.name);
+    }
+  }
+
+  SettingInfo s;
+  s.nameId = BOOK_FONT_ROW_IDS[slot];
+  s.type = SettingType::ENUM;
+  s.enumStringValues = std::move(options);
+  s.key = CrossPointSettings::BOOK_FONT_JSON_KEYS[slot];
+  s.category = StrId::STR_CAT_READER;
+
+  s.dyn = std::make_shared<SettingInfo::DynamicAccessors>();
+  s.dyn->valueGetter = [keys, slot]() -> uint8_t {
+    for (size_t i = 0; i < keys.size(); i++) {
+      if (keys[i] == SETTINGS.bookLangFont[slot]) return static_cast<uint8_t>(i);
+    }
+    return 0;  // a removed SD family reads as the default, which is what a book would get
+  };
+  s.dyn->valueSetter = [keys, slot](uint8_t v) {
+    if (v >= keys.size()) return;
+    char* dst = SETTINGS.bookLangFont[slot];
+    strncpy(dst, keys[v].c_str(), CrossPointSettings::BOOK_FONT_KEY_SIZE - 1);
+    dst[CrossPointSettings::BOOK_FONT_KEY_SIZE - 1] = '\0';
+  };
+  return s;
+}
+
 // Row name per dictionary language group (DictLang order: Other, Chinese, Japanese).
 inline constexpr StrId DICT_LANG_ROW_IDS[] = {StrId::STR_DICT_LANG_EN, StrId::STR_DICT_LANG_ZH,
                                               StrId::STR_DICT_LANG_JA};
@@ -290,6 +339,9 @@ inline bool finalizeSetting(SettingInfo& s, const SdCardFontRegistry* registry,
   if (id == StrId::STR_RESTORE_LIGHT_ON_WAKE && !Frontlight.present()) return false;
   if (id == StrId::STR_FONT_FAMILY && registry && registry->getFamilyCount() > 0) {
     s = buildFontFamilySetting(registry);
+  }
+  for (uint8_t slot = 0; slot < CrossPointSettings::BOOK_FONT_LANG_COUNT; slot++) {
+    if (id == BOOK_FONT_ROW_IDS[slot] && registry) s = buildBookFontSetting(registry, slot);
   }
   // Unconditional: even with no SD fonts installed the sizes come from the
   // built-in family rather than a fixed Small/Medium/Large/XL enum.
@@ -440,6 +492,10 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
   // setting's position in the Reader category.
   v.push_back(
       SettingInfo::Enum(StrId::STR_FONT_SIZE, nullptr, {}, "fontSize", StrId::STR_CAT_READER).withTextSettings());
+  // Placeholders (no SD families); replaced per-call with registry-aware versions.
+  for (uint8_t slot = 0; slot < CrossPointSettings::BOOK_FONT_LANG_COUNT; slot++) {
+    v.push_back(buildBookFontSetting(nullptr, slot));
+  }
   // Last option = CrossPointSettings::DICT_FONT_MATCH_READER, the only way to get an SD
   // family in the definition viewer. It follows the reader's FAMILY only — the size below
   // still applies. The option count is load-bearing: fromJson() clamps ENUM values to
@@ -909,8 +965,8 @@ inline std::vector<SettingInfo> getSettingsList(const SdCardFontRegistry* regist
   //
   // Derived, not guessed: 112 push_back sites in forEachSetting. One is the Home-key loop
   // (3 rows), one the 4-row Control Center tile loop, and the two shortPwrBtn branches never
-  // both compile, so at most 116 rows. 120 keeps headroom for the next few rows.
-  constexpr size_t kSettingCount = 120;
+  // both compile, plus the 3-row book-font loop, so at most 119 rows. 124 keeps headroom.
+  constexpr size_t kSettingCount = 124;
   v.reserve(kSettingCount);
   forEachSetting(registry, dictRegistry,
                  SettingSink{&v, [](void* ctx, SettingInfo&& s) {

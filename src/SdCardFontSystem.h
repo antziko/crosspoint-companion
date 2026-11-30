@@ -59,6 +59,19 @@ class SdCardFontSystem {
   /// own heap gate.
   void releaseExtraSizes(GfxRenderer& renderer);
 
+  /// SD-log where PSRAM and internal heap stand, with the cache bytes of every TTF face
+  /// (temporary diagnostic: MEM: fonts <tag>).
+  void logFontMemory(const char* tag) const;
+
+  /// Free the PSRAM block caches behind the streamed TTF sources (under FreeType's lock, so no
+  /// read is in flight). Reads then go to SD as before. Called when PSRAM runs short.
+  void releaseFontBlockCaches();
+
+  /// Drop the book-size copies of the reader TTF (BookFontSizes), so the next layout loads the
+  /// sizes it needs afresh. Call under the render lock when a book setting changes which sizes
+  /// its lines use.
+  void releaseBookSizes(GfxRenderer& renderer);
+
   /// Load an arbitrary SD font family (NOT the current selection) so a settings
   /// preview can render it, returning its font ID (0 on failure). The manager holds
   /// one family resident, so this unloads the current one; call ensureLoaded() to
@@ -115,6 +128,12 @@ class SdCardFontSystem {
   void unloadTtf(GfxRenderer& renderer);
   // Drop the dictionary-size face from ensureFontSize(), if any.
   void releaseTtfDict(GfxRenderer& renderer);
+  // Extra sizes of the reader TTF for a book's own text sizes (BookFontSizes). loadBookSize loads
+  // one and returns its font id (0 when it cannot); resetBookSizes frees them all and points the
+  // size table at the reader face as it is now.
+  int loadBookSize(uint8_t pt);
+  static int loadBookSizeThunk(void* ctx, uint8_t pt);
+  void resetBookSizes(GfxRenderer& renderer);
   // Register the loaded TTF at each built-in UI size as a script fallback, so UI
   // text (book titles, list rows, menus, status bar) in scripts the built-in
   // fonts lack renders in the chosen TTF. Mirrors setupUiFallbacks for .cpfont.
@@ -140,10 +159,22 @@ class SdCardFontSystem {
     // file head (cmap/loca/hmtx) — empty when PSRAM couldn't fund it.
     freeink::font::PsramVector<uint8_t> bytes;
     HalFile file;  // open handle (streamed form)
+    // Streamed form: PSRAM block cache for reads past the prefix (glyf outlines), 4-way set
+    // associative, least recently used out. Every read comes from FreeType under FtFont's
+    // library lock, so the cache needs none of its own. Empty when PSRAM could not fund it.
+    uint8_t* blocks = nullptr;
+    uint32_t* blockTag = nullptr;  // block index + 1; 0 = empty
+    uint32_t* blockUse = nullptr;  // useClock at last hit
+    uint32_t blockSets = 0;
+    uint32_t useClock = 0;
+    uint32_t hits = 0;
+    uint32_t misses = 0;
     bool streamed = false;
     unsigned long size = 0;
     bool present = false;
   };
+  // prefixRead's path past the prefix when the source has a block cache.
+  static unsigned long blockRead(TtfSource& s, unsigned long offset, unsigned char* buffer, unsigned long count);
 
   // Active TTF font (at most one reader-size vector family loaded at a time).
   std::unique_ptr<TtfEpdFont> ttf_;
@@ -160,6 +191,11 @@ class SdCardFontSystem {
   std::unique_ptr<TtfEpdFont> ttfDict_;
   int ttfDictId_ = 0;
   uint8_t ttfDictSize_ = 0;
+  // Book-size faces from loadBookSize() (share ttfSources_); parallel to their renderer font ids.
+  std::vector<std::unique_ptr<TtfEpdFont>> ttfBook_;
+  std::vector<int> ttfBookIds_;
+  // The renderer the size table loads into (set by resetBookSizes).
+  GfxRenderer* bookSizeRenderer_ = nullptr;
 #endif  // CROSSPOINT_VECTOR_FONTS
 };
 

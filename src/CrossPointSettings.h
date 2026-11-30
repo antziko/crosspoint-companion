@@ -663,6 +663,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // (built-in = "@b<index>", SD = "@s<familyName>"). Pinned fonts sort first.
   // 256 bytes covers ~8 typical SD names; appends are bounds-checked.
   char pinnedFonts[256] = "";
+  // The font a book starts with on first open, by its language: a font key as pinnedFonts
+  // spells it ("@b1" Noto Sans, "@s<family>" SD), or empty for the font above.
+  enum BOOK_FONT_LANG : uint8_t { BOOK_FONT_LANG_OTHER, BOOK_FONT_LANG_JA, BOOK_FONT_LANG_ZH, BOOK_FONT_LANG_COUNT };
+  static constexpr size_t BOOK_FONT_KEY_SIZE = SD_FONT_FAMILY_NAME_SIZE + 2;  // "@s" prefix
+  // settings.json key per slot, shared by the Settings rows.
+  static constexpr const char* BOOK_FONT_JSON_KEYS[BOOK_FONT_LANG_COUNT] = {"bookFontEn", "bookFontJa", "bookFontZh"};
+  char bookLangFont[BOOK_FONT_LANG_COUNT][BOOK_FONT_KEY_SIZE] = {};
   // Master switch for all SD-card plugin discovery/execution. New installs keep
   // this disabled; settings migration enables it when pre-existing plugin files
   // are found so a firmware update never silently disables an existing setup.

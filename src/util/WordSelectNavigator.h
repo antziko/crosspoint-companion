@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include "../../lib/Epub/Epub/blocks/BuiltinFontSizes.h"
+#include "../../lib/Epub/Epub/blocks/BookFontSizes.h"
 
 class GfxRenderer;
 class MappedInputManager;
@@ -53,8 +53,8 @@ class WordSelectNavigator {
     // Horizontal padding of the highlight band (see bandPadX, at most kMaxBandPadX). These four
     // share one byte, so a page of words costs no more than before.
     uint8_t padX : 3 = 2;
-    // A line the book sized apart from the reader font (a heading): 1 + its index in
-    // BuiltinFontSizes::POINTS, 0 = the body font. See sizeIndexForPt.
+    // A line the book sized apart from the reader font (a heading, the other language): its
+    // BookFontSizes size index, 0 = the body font. See sizeIndexForPt.
     uint8_t sizeIndex : 3 = 0;
   };
 
@@ -165,21 +165,18 @@ class WordSelectNavigator {
   void setTracking(const int8_t tracking) { tracking_ = tracking; }
   int fontIdFor(const WordInfo& w) const {
     if (w.isIpa) return ipaFontId_;
-    return w.sizeIndex ? BuiltinFontSizes::FONT_IDS[w.sizeIndex - 1] : bodyFontId_;
+    return BookFontSizes::fontIdForSizeIndex(bodyFontId_, w.sizeIndex);
   }
   // The word's line height: its own size's, else the caller's (the body font's).
   int lineHeightFor(const WordInfo& w, const int lineHeight) const {
     return w.sizeIndex && sizedLineHeights_[w.sizeIndex - 1] ? sizedLineHeights_[w.sizeIndex - 1] : lineHeight;
   }
-  static uint8_t sizeIndexForPt(const uint8_t pt) {
-    for (size_t i = 0; i < std::size(BuiltinFontSizes::POINTS); ++i) {
-      if (BuiltinFontSizes::POINTS[i] == pt) return static_cast<uint8_t>(i + 1);
-    }
-    return 0;
+  static uint8_t sizeIndexForPt(const int bodyFontId, const uint8_t pt) {
+    return BookFontSizes::sizeIndexForPt(bodyFontId, pt);
   }
-  // Line heights of the built-in sizes (BuiltinFontSizes::FONT_IDS order), for words laid out
-  // at one of them. Call before load().
-  void setSizedLineHeights(const uint8_t (&heights)[std::size(BuiltinFontSizes::POINTS)]) {
+  // Line heights of the book's sizes, by size index - 1 (BookFontSizes::fontIdForSizeIndex), for
+  // words laid out at one of them. Call before load().
+  void setSizedLineHeights(const uint8_t (&heights)[BookFontSizes::MAX_SIZE_INDEX]) {
     std::copy(std::begin(heights), std::end(heights), sizedLineHeights_);
   }
   int drawYFor(const WordInfo& w) const { return w.screenY + (w.isIpa ? ipaDy_ : 0); }
@@ -201,6 +198,32 @@ class WordSelectNavigator {
   // The multi-select counterpart, forward only: a step past the last word while a range is open
   // reports +1 instead of wrapping, so a highlight can carry on onto the next page.
   void setRangeStopsAtPageEnd(bool enabled) { rangeStopsAtPageEnd_ = enabled; }
+  // Flat index ranges [lo, hi) the cursor never stops on: arrows, jumps and taps pass over them
+  // (a bilingual book's other-language lines in a lookup). Ranges past kMaxSkipRanges stay
+  // reachable. Moves the cursor off a skipped word; call again after replaceWords.
+  struct Range {
+    int16_t lo;
+    int16_t hi;
+  };
+  static constexpr uint8_t kMaxSkipRanges = 24;
+  void setSkipRanges(const Range* ranges, uint8_t count);
+  bool isSkippedAt(int flatIdx) const;
+  // Also skip tokens that are only a number (digits, full-width digits, and the punctuation a
+  // number carries: "8.", "1-3", "50%"). Stepping, tapping and placement all pass over them.
+  void setSkipNumbers(bool on) {
+    skipNumbers_ = on;
+    moveOffSkipped();
+  }
+  // The order Prev/Next walk the words in, as flat ranges (one per line) that together cover
+  // every word; none = flat order. A grid table row lists its lines column by column. A count
+  // over kMaxOrderRanges is ignored.
+  static constexpr uint8_t kMaxOrderRanges = 64;
+  void setReadingOrder(const Range* ranges, uint8_t count);
+  // The word after (or before) flatIdx in reading order, -1 past either end.
+  int readingNeighbor(int flatIdx, bool forward) const;
+  // The first / last word in reading order, -1 when there are none.
+  int firstInReadingOrder() const;
+  int lastInReadingOrder() const;
   int takePageEdge() {
     const int edge = pageEdge_;
     pageEdge_ = 0;
@@ -428,8 +451,23 @@ class WordSelectNavigator {
   // restore, which only repaints boundsForWord's rect.
   int ipaDy_ = 0;
   int8_t tracking_ = 0;
-  uint8_t sizedLineHeights_[std::size(BuiltinFontSizes::POINTS)] = {};
+  uint8_t sizedLineHeights_[BookFontSizes::MAX_SIZE_INDEX] = {};
   bool skipStopwords_ = true;
+  bool skipNumbers_ = false;
+  bool isNumberAt(int flatIdx) const;
+  Range skipRanges_[kMaxSkipRanges] = {};
+  uint8_t skipRangeCount_ = 0;
+  Range order_[kMaxOrderRanges] = {};
+  uint8_t orderCount_ = 0;
+  // Index into order_ of the range holding flatIdx, -1 for none.
+  int orderRangeOf(int flatIdx) const;
+  // flatIdx's position in reading order (flat order without one).
+  int readingPos(int flatIdx) const;
+  // Put the cursor on flatIdx (unchecked).
+  void placeAt(int flatIdx) {
+    currentRow = words[flatIdx].row;
+    currentWordInRow = posInRow(currentRow, flatIdx);
+  }
   bool vertical_ = false;
   int columnWidth_ = 0;
   int currentRow = 0;
@@ -459,6 +497,10 @@ class WordSelectNavigator {
 
   // True when the word's lookup text is a DictStopwords closed-class word.
   bool isStopwordAt(int flatIdx) const;
+  // Every word of the row is skipped (an empty row is not).
+  bool rowSkipped(int row) const;
+  // Put the cursor on the nearest word that is not skipped, forward first.
+  void moveOffSkipped();
 
   // Position within `row` of the first non-stopword at or beside index `pos`. Returns pos
   // unchanged when it is already a content word, or when the row holds nothing but

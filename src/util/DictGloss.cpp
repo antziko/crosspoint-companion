@@ -279,16 +279,20 @@ void fit(char* buf, const DictLayout::WrapMetrics& metrics, const DictLayout::Me
   const ReadingSpan reading = readingOnFirstLine ? findReading(buf) : ReadingSpan{};
   const size_t readingEnd = reading.start + reading.len;
   const bool columnar = reading.found && opts.readingOnOwnRow;
+  // The reading is drawn without its brackets (the bold sets it apart): [first, last) is the text
+  // between them, and a middle dot separates it from the meaning on a shared row.
+  const size_t readingFirst = reading.start + 1;
+  const size_t readingLast = readingEnd - 1;
 
   // Columnar layout: the reading owns row 0, written straight into the row rather than fed through
   // the Wrapper — the Wrapper would break an overlong reading across lines and eat the body's
   // rows, where here it is capped at one row by construction. Everything after it wraps through
   // the same Wrapper as always, into whatever rows are left.
   if (columnar) {
-    const char saved = buf[readingEnd];
-    buf[readingEnd] = '\0';
-    const size_t len = fitSingleRow(out.rows[0], buf + reading.start, metrics.maxWidth, measure, EpdFontFamily::BOLD);
-    buf[readingEnd] = saved;
+    const char saved = buf[readingLast];
+    buf[readingLast] = '\0';
+    const size_t len = fitSingleRow(out.rows[0], buf + readingFirst, metrics.maxWidth, measure, EpdFontFamily::BOLD);
+    buf[readingLast] = saved;
 
     out.boldStart[0] = 0;
     out.boldLen[0] = static_cast<uint8_t>(len);
@@ -310,13 +314,20 @@ void fit(char* buf, const DictLayout::WrapMetrics& metrics, const DictLayout::Me
     }
 
     if (!columnar) {
-      const char saved = buf[readingEnd];
-      buf[readingEnd] = '\0';
+      const char saved = buf[readingLast];
+      buf[readingLast] = '\0';
       StyledSpan bold;
-      bold.text = buf + reading.start;
+      bold.text = buf + readingFirst;
       bold.bold = true;
       wrapper.onSpan(bold);
-      buf[readingEnd] = saved;
+      buf[readingLast] = saved;
+      const char* rest = buf + readingEnd;
+      while (*rest == ' ') rest++;
+      if (*rest != '\0') {
+        StyledSpan dot;
+        dot.text = " \xC2\xB7";  // U+00B7 middle dot
+        wrapper.onSpan(dot);
+      }
     }
 
     StyledSpan body;

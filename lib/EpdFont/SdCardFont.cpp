@@ -1951,7 +1951,13 @@ int SdCardFont::fetchAdvancesForCodepoints(uint32_t* codepoints, uint32_t cpCoun
     for (uint32_t i = 0; i < cpCount; i++) {
       const uint32_t cp = codepoints[i];
       if (advanceTableLookup(si, cp, nullptr)) continue;  // already cached
+      // Left out, so its advance reads 0 as EpdFont::getGlyph draws it.
+      if (syntheticGlyph::isInvisible(cp) && findGlobalGlyphIndex(s, cp) < 0) continue;
       int32_t idx = findGlobalGlyphIndex(s, cp);
+      for (uint32_t alike = syntheticGlyph::lookAlike(cp); idx < 0 && alike != 0;
+           alike = syntheticGlyph::lookAlike(alike)) {
+        idx = findGlobalGlyphIndex(s, alike);
+      }
       if (idx < 0) {
         if (replacementIdx < 0) {
           missedThisStyle++;

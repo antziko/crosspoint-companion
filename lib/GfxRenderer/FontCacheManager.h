@@ -75,7 +75,7 @@ class FontCacheManager {
   // first-recorded id left the other fonts to fault in glyph by glyph during the real draw
   // pass. Fixed-size: a render pass touches a handful of ids, and anything past the cap is
   // simply not batched (it falls back to the per-string prewarm in GfxRenderer).
-  static constexpr uint8_t MAX_SCAN_FONTS = 6;
+  static constexpr uint8_t MAX_SCAN_FONTS = 8;
   struct ScanEntry {
     // Occupancy is tracked separately rather than with a sentinel id: SD font ids come from
     // SdCardFontManager::computeFontId, an FNV hash cast to int, so roughly half of them are

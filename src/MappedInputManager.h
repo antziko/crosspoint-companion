@@ -47,6 +47,10 @@ class MappedInputManager {
   // screen edge for a gesture of its own.
   bool hasHomeKey() const;
   bool wasScreenTapped(int& x, int& y) const;
+  // A level, not an edge: true on EVERY frame a still contact has been held past the select delay,
+  // at the point it landed (the keyboard's hold timer relies on that). Act on it idempotently
+  // (move a highlight only when it changes), and judge "was this already selected?" once per
+  // contact, before this contact's own selection move.
   bool wasScreenTouchDown(int& x, int& y) const;
   // One-shot long-press from the SDK touch classifier, fired WHILE the finger
   // is still down (stationary contact held past the SDK threshold). Consuming
@@ -69,7 +73,8 @@ class MappedInputManager {
   // Combined touch interaction for a band of equal rows with caller-supplied
   // geometry — the shared hit-test for lists the theme helpers above do not
   // cover (custom row heights, option prompts, menus). Down = a held
-  // tap-candidate is on a row (update the selection highlight); Tap = a tap
+  // tap-candidate is on a row, every frame it is held (update the selection highlight
+  // idempotently); Tap = a tap
   // released on one (activate). rowHeight limits the hit to the top rowHeight
   // px of each step (0 = the full step, no gap band).
   enum class RowTouch : uint8_t { None, Down, Tap };
@@ -204,5 +209,7 @@ class MappedInputManager {
   mutable bool powerShortPressFrame = false;
   mutable bool backReleaseHidden = false;
   mutable bool backReleaseFrame = false;
+  // A Home-key Home action turned into Back for this frame (ActivityManager::homeKeyActsAsBack).
+  mutable bool homeBackFrame = false;
   mutable bool holdQueried = false;  // see holdWasQueried(); cleared every update()
 };

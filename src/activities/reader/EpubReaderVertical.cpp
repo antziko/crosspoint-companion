@@ -35,10 +35,9 @@ constexpr uint32_t kVerticalSliceMs = 30;
 // draws on demand instead. The build-phase floor is higher: an OOM there drops layout glyphs.
 constexpr uint32_t kPrewarmMinAllocRead = 12 * 1024;
 constexpr uint32_t kPrewarmMinAllocBuild = 20 * 1024;
-constexpr int kGrayStripRows = 80;
 
-// Same panels the horizontal path treats as 1-bit image panels (EpubReaderActivity.cpp).
-bool oneBitImagePanel(const GfxRenderer& renderer) { return renderer.isX3() || BoardConfig::isX4Pro(); }
+// The 1-bit image panels, shared with the horizontal path and the image viewer.
+using ReaderUtils::oneBitImagePanel;
 
 // matcha's column-gap table has three steps (tight, normal, wide); ours has seven line spacings.
 uint8_t verticalLineSpacingLevel(const uint8_t lineSpacing) {
@@ -266,49 +265,20 @@ void EpubReaderActivity::presentVerticalPage(const VerticalPage& vpage, const bo
 
   lastPageUsedGrayscale = true;
   // Marks are black-and-white only, as on a horizontal page.
-  const auto drawPlanes = [&]() {
-    renderVerticalPageBody(vpage, /*glyphsAlreadyWarm=*/true, grayImagesOnly, /*marks=*/false);
-  };
-  if (renderer.supportsStripGrayscale()) {
-    const int gh = renderer.getDisplayHeight();
-    const int gwBytes = renderer.getDisplayWidthBytes();
-    auto scratch = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(gwBytes) * kGrayStripRows);
-    if (!scratch) {
-      LOG_ERR("ERS", "OOM: grayscale strip scratch (%d bytes); vertical page stays B/W", gwBytes * kGrayStripRows);
-      return;
-    }
-    for (int plane = 0; plane < 2; plane++) {
-      const bool lsb = plane == 0;
-      renderer.setRenderMode(lsb ? GfxRenderer::GRAYSCALE_LSB : GfxRenderer::GRAYSCALE_MSB);
-      for (int y = 0; y < gh; y += kGrayStripRows) {
-        const int rows = std::min(kGrayStripRows, gh - y);
-        renderer.beginStripTarget(scratch.get(), y, rows);
-        renderer.clearScreen(0x00);
-        drawPlanes();
-        renderer.endStripTarget();
-        renderer.writeGrayscalePlaneStrip(lsb, scratch.get(), y, rows);
-      }
-    }
-    renderer.setRenderMode(GfxRenderer::BW);
-    renderer.displayGrayBuffer();
-    renderer.cleanupGrayscaleWithFrameBuffer();
-    return;
+  struct PlaneCtx {
+    EpubReaderActivity* self;
+    const VerticalPage* vpage;
+    bool imagesOnly;
+  } planeCtx{this, &vpage, grayImagesOnly};
+  if (!ReaderUtils::paintGrayPlanes(
+          renderer,
+          [](void* ctx) {
+            const auto* c = static_cast<PlaneCtx*>(ctx);
+            c->self->renderVerticalPageBody(*c->vpage, /*glyphsAlreadyWarm=*/true, c->imagesOnly, /*marks=*/false);
+          },
+          &planeCtx)) {
+    LOG_ERR("ERS", "Vertical page stays B/W: no memory for the gray planes");
   }
-  if (!renderer.storeBwBuffer()) {
-    LOG_ERR("ERS", "Vertical gray pass skipped: B/W page could not be parked");
-    return;
-  }
-  renderer.clearScreen(0x00);
-  renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
-  drawPlanes();
-  renderer.copyGrayscaleLsbBuffers();
-  renderer.clearScreen(0x00);
-  renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
-  drawPlanes();
-  renderer.copyGrayscaleMsbBuffers();
-  renderer.displayGrayBuffer();
-  renderer.setRenderMode(GfxRenderer::BW);
-  renderer.restoreBwBuffer();
 }
 
 void EpubReaderActivity::earlyRenderVerticalPageThunk(void* ctx, const VerticalPage& page, const int pageIndex) {

@@ -4,6 +4,7 @@
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
+#include <LayoutProfile.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <SdDebugLog.h>  // build-time heap trajectory diagnostics (free + largest block)
@@ -177,7 +178,9 @@ namespace {
 // v94: Paragraph gaps tighten to fit a page's last line, and widen on widow/orphan pages.
 // v95: A lone first/last line moves only when the page's gaps can take up the room it leaves.
 // v96: U+2000-U+200A and U+205F separate words like a space instead of drawing as a missing glyph.
-constexpr uint8_t SECTION_FILE_VERSION = 96;
+// v105: Grid table cells keep their block breaks, size columns per language, and stack each
+//       column's lines at their own heights, column by column; ™ composes from T and M.
+constexpr uint8_t SECTION_FILE_VERSION = 105;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects
@@ -198,8 +201,12 @@ constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xFE - (SECTION_FILE_VERSION - 
 constexpr uint32_t HEADER_SIZE = sizeof(uint8_t) + sizeof(int) + sizeof(float) + sizeof(bool) + sizeof(uint8_t) +
                                  sizeof(uint16_t) + sizeof(uint16_t) + sizeof(uint16_t) + sizeof(bool) + sizeof(bool) +
                                  sizeof(uint8_t) + sizeof(bool) + sizeof(int8_t) + sizeof(uint8_t) + sizeof(uint8_t) +
-                                 sizeof(uint8_t) + sizeof(bool) + sizeof(uint32_t) + sizeof(uint32_t) +
+                                 sizeof(uint8_t) + sizeof(bool) + sizeof(uint8_t) + sizeof(uint16_t) +
+                                 BookFontSizes::MAX_VECTOR_SIZES + sizeof(uint32_t) + sizeof(uint32_t) +
                                  sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
+// The reader-font sizes the section's lines use sit right before the page count, patched at commit.
+constexpr uint32_t FONT_PTS_OFFSET =
+    HEADER_SIZE - sizeof(uint32_t) * 5 - sizeof(uint16_t) - BookFontSizes::MAX_VECTOR_SIZES;
 }  // namespace
 
 // Out-of-line so the unique_ptr<ChapterHtmlSlimParser> in BuildContext can be
@@ -221,6 +228,7 @@ uint32_t Section::onPageComplete(std::unique_ptr<Page> page) {
     return 0;
   }
 
+  LayoutProfile::Scope profScope(LayoutProfile::totals.pageWriteUs);
   const uint32_t position = file.position();
   if (!page->serialize(file)) {
     LOG_ERR("SCT", "Failed to serialize page %d", builtPageCount_);
@@ -248,7 +256,8 @@ void Section::writeSectionFileHeader(const ReaderRenderSpec& spec) {
                          sizeof(spec.viewportHeight) + sizeof(pageCount) + sizeof(spec.hyphenationEnabled) +
                          sizeof(spec.embeddedStyle) + sizeof(spec.imageRendering) + sizeof(spec.focusReadingEnabled) +
                          sizeof(spec.characterSpacing) + sizeof(spec.wordSpacingPercent) + sizeof(spec.imageBleed) +
-                         sizeof(spec.paragraphIndent) + sizeof(spec.furiganaEnabled) + sizeof(uint32_t) +
+                         sizeof(spec.paragraphIndent) + sizeof(spec.furiganaEnabled) + sizeof(spec.otherLangPercent) +
+                         sizeof(spec.bookLanguage) + BookFontSizes::MAX_VECTOR_SIZES + sizeof(uint32_t) +
                          sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t),
       "Header size mismatch");
   // Written as the incomplete sentinel; finalizeBuild() patches it to
@@ -269,6 +278,11 @@ void Section::writeSectionFileHeader(const ReaderRenderSpec& spec) {
   serialization::writePod(file, spec.imageBleed);
   serialization::writePod(file, spec.paragraphIndent);
   serialization::writePod(file, spec.furiganaEnabled);
+  serialization::writePod(file, spec.otherLangPercent);
+  serialization::writePod(file, spec.bookLanguage);
+  for (int i = 0; i < BookFontSizes::MAX_VECTOR_SIZES; ++i) {
+    serialization::writePod(file, static_cast<uint8_t>(0));  // font sizes used (patched at commit)
+  }
   serialization::writePod(file, pageCount);  // Placeholder for page count (will be initially 0, patched later)
   serialization::writePod(file, static_cast<uint32_t>(0));  // Placeholder for LUT offset (patched later)
   serialization::writePod(file, static_cast<uint32_t>(0));  // Placeholder for anchor map offset (patched later)
@@ -310,6 +324,8 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     uint8_t fileImageBleed;
     uint8_t fileParagraphIndent;
     bool fileFuriganaEnabled;
+    uint8_t fileOtherLangPercent;
+    uint16_t fileBookLanguage;
     serialization::readPod(file, fileFontId);
     serialization::readPod(file, fileLineCompression);
     serialization::readPod(file, fileParagraphSpacing);
@@ -325,6 +341,9 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     serialization::readPod(file, fileImageBleed);
     serialization::readPod(file, fileParagraphIndent);
     serialization::readPod(file, fileFuriganaEnabled);
+    serialization::readPod(file, fileOtherLangPercent);
+    serialization::readPod(file, fileBookLanguage);
+    for (uint8_t& pt : fontPts_) serialization::readPod(file, pt);
 
     if (spec.fontId != fileFontId || spec.lineCompression != fileLineCompression ||
         spec.paragraphSpacing != fileParagraphSpacing || spec.paragraphAlignment != fileParagraphAlignment ||
@@ -333,7 +352,8 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
         spec.imageRendering != fileImageRendering || spec.focusReadingEnabled != fileFocusReadingEnabled ||
         spec.characterSpacing != fileCharacterSpacing || spec.wordSpacingPercent != fileWordSpacingPercent ||
         spec.imageBleed != fileImageBleed || spec.paragraphIndent != fileParagraphIndent ||
-        spec.furiganaEnabled != fileFuriganaEnabled) {
+        spec.furiganaEnabled != fileFuriganaEnabled || spec.otherLangPercent != fileOtherLangPercent ||
+        spec.bookLanguage != fileBookLanguage) {
       file.close();
       LOG_ERR("SCT", "Deserialization failed: Parameters do not match");
       clearCache();
@@ -373,6 +393,11 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
   file.close();
   LOG_DBG("SCT", "Deserialization succeeded: %d pages%s", pageCount, filePartial ? " (partial)" : "");
   return true;
+}
+
+const uint8_t* Section::fontPts() const {
+  if (build_ && build_->parser) return build_->parser->usedFontPts();
+  return fontPts_;
 }
 
 // Your updated class method (assuming you are using the 'SD' object, which is a wrapper for a specific filesystem)
@@ -440,6 +465,8 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
     return false;
   }
   buildFailure_ = BuildFailure{};  // reset so lastBuildFailure() reflects this attempt
+  LayoutProfile::reset();
+  buildStartMs_ = millis();
   // Reclaim rebuildable font caches before the CSS and layout allocations. Both want large
   // contiguous blocks and the mini glyph/kern arenas sit right where they need them; a CSS
   // parse that loses that race bails and bakes an unstyled chapter into section.bin.
@@ -682,6 +709,11 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   ctx->parser->setParagraphIndent(spec.paragraphIndent);
   ctx->parser->setImageBleed(spec.imageBleed);
   ctx->parser->setFuriganaEnabled(spec.furiganaEnabled);
+  ctx->parser->setOtherLanguageSize(spec.otherLangPercent, spec.bookLanguage);
+  SdDebugLog::log("SCT", "other-lang spine=%d pct=%u bookLang=%u lang='%s' vector=%d readerPt=%u reserved=%u sizes=%d",
+                  spineIndex, spec.otherLangPercent, spec.bookLanguage, epub->getLanguage().c_str(),
+                  BookFontSizes::vectorActive(spec.fontId) ? 1 : 0, BookFontSizes::vectorReaderPt(),
+                  BookFontSizes::reservedPt(), BookFontSizes::vectorSizeCount());
   Hyphenator::setPreferredLanguage(epub->getLanguage());
   build_ = std::move(ctx);
 
@@ -703,8 +735,18 @@ bool Section::buildSomeMore(const int maxPages, bool (*yieldNow)()) {
   // pageCount stays pinned at the partial's watermark until the build passes it, which
   // would otherwise turn one "small" chunk into a blocking rebuild of the whole watermark.
   const int startCount = builtPageCount_;
+  struct ProfileActive {
+    ProfileActive() { LayoutProfile::active = true; }
+    ~ProfileActive() { LayoutProfile::active = false; }
+  } profileActive;
   for (;;) {
-    const auto status = build_->parser->parseStep();
+    ChapterHtmlSlimParser::ParseStatus status;
+    {
+      LayoutProfile::Scope profScope(LayoutProfile::totals.parseUs);
+      // A yielding (background) build reads 256 B at a time so a touch is seen within ~one
+      // paragraph's layout rather than after a whole 1 KB chunk of new CJK glyphs.
+      status = build_->parser->parseStep(yieldNow ? 256 : 0);
+    }
     if (status == ChapterHtmlSlimParser::ParseStatus::Error) {
       // Distinguish a graceful out-of-contiguous-heap stop (word vectors could not grow)
       // from a genuine markup parse error, so the reader shows the low-memory overlay
@@ -901,6 +943,10 @@ int Section::buildProgressPercent() const {
 // On failure the tmp is removed and any pre-existing file at filePath is left intact.
 bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsumed, const uint32_t totalBytes) {
   const bool asPartial = (version == SECTION_FILE_PARTIAL_VERSION);
+  if (build_ && build_->parser) {
+    const uint8_t* used = build_->parser->usedFontPts();
+    std::copy(used, used + BookFontSizes::MAX_VECTOR_SIZES, fontPts_);
+  }
 
   const auto failCommit = [this]() {
     // Explicit close() required before remove (member variable, O_RDWR handle).
@@ -964,7 +1010,11 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
     serialization::writePod(file, totalBytes);
   }
 
-  // Patch header with the built page count and section offsets...
+  // Patch header with the font sizes, the built page count and section offsets...
+  file.seek(FONT_PTS_OFFSET);
+  for (int i = 0; i < BookFontSizes::MAX_VECTOR_SIZES; ++i) {
+    serialization::writePod(file, fontPts_[i]);
+  }
   file.seek(HEADER_SIZE - sizeof(uint32_t) * 5 - sizeof(builtPageCount_));
   serialization::writePod(file, builtPageCount_);
   serialization::writePod(file, lutOffset);
@@ -1031,6 +1081,18 @@ bool Section::finalizeBuild() {
   SdDebugLog::log("SCT", "BUILD-DONE spine=%d pages=%d free=%u largest8=%u linkDrops=%u", spineIndex, (int)pageCount,
                   (unsigned)esp_get_free_heap_size(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
                   (unsigned)ParsedText::takeDroppedLinkLines());
+  // Times in ms. lines includes pageWrite; glyph includes raster; ensure/widths/breaks/lines/img include
+  // the glyph and kern faults they trigger. wall = start to done, ticks and page draws between included.
+  const auto& t = LayoutProfile::totals;
+  SdDebugLog::log("SCT",
+                  "BUILD-PROF spine=%d wall=%lu parse=%u ensure=%u widths=%u breaks=%u lines=%u pageWrite=%u img=%u "
+                  "glyph=%u/%u raster=%u sd=%u/%u kern=%u/%u flush=%u paras=%u words=%u",
+                  spineIndex, static_cast<unsigned long>(millis() - buildStartMs_), (unsigned)(t.parseUs / 1000),
+                  (unsigned)(t.ensureUs / 1000), (unsigned)(t.widthsUs / 1000), (unsigned)(t.breaksUs / 1000),
+                  (unsigned)(t.linesUs / 1000), (unsigned)(t.pageWriteUs / 1000), (unsigned)(t.imageUs / 1000),
+                  (unsigned)t.glyphFaults, (unsigned)(t.glyphUs / 1000), (unsigned)(t.rasterUs / 1000),
+                  (unsigned)t.sdReads, (unsigned)(t.sdReadUs / 1000), (unsigned)t.kernFaults,
+                  (unsigned)(t.kernUs / 1000), (unsigned)t.glyphFlushes, (unsigned)t.paragraphs, (unsigned)t.words);
   return true;
 }
 

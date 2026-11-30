@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 
 #include "DictStopwords.h"
 #include "MappedInputManager.h"
@@ -59,6 +60,7 @@ void WordSelectNavigator::load(std::vector<WordInfo> w, std::vector<Row> r, std:
   // far-left X, and because both row branches store what they aimed at, every move after it
   // would keep landing at the start of the line.
   rowNavGoalX = textBlockCenterX();
+  moveOffSkipped();
 }
 
 void WordSelectNavigator::replaceWords(std::vector<WordInfo> w, std::vector<Row> r, std::string pool,
@@ -139,10 +141,123 @@ void WordSelectNavigator::reset() {
   rowNavGoalX = -1;
   wordRepeatArmed_ = 0;
   lastWordRepeatMs_ = 0;
+  skipRangeCount_ = 0;
+  orderCount_ = 0;
+}
+
+void WordSelectNavigator::setReadingOrder(const Range* ranges, const uint8_t count) {
+  orderCount_ = count <= kMaxOrderRanges ? count : 0;
+  std::copy(ranges, ranges + orderCount_, order_);
+}
+
+int WordSelectNavigator::orderRangeOf(const int flatIdx) const {
+  for (uint8_t i = 0; i < orderCount_; ++i) {
+    if (flatIdx >= order_[i].lo && flatIdx < order_[i].hi) return i;
+  }
+  return -1;
+}
+
+int WordSelectNavigator::readingPos(const int flatIdx) const {
+  const int r = orderRangeOf(flatIdx);
+  if (r < 0) return flatIdx;
+  int pos = 0;
+  for (int i = 0; i < r; ++i) pos += order_[i].hi - order_[i].lo;
+  return pos + flatIdx - order_[r].lo;
+}
+
+int WordSelectNavigator::readingNeighbor(const int flatIdx, const bool forward) const {
+  const int n = static_cast<int>(words.size());
+  const int r = orderRangeOf(flatIdx);
+  if (r < 0) {
+    const int next = flatIdx + (forward ? 1 : -1);
+    return next >= 0 && next < n ? next : -1;
+  }
+  if (forward) {
+    if (flatIdx + 1 < order_[r].hi) return flatIdx + 1;
+    for (int i = r + 1; i < orderCount_; ++i) {
+      if (order_[i].hi > order_[i].lo) return order_[i].lo;
+    }
+    return -1;
+  }
+  if (flatIdx > order_[r].lo) return flatIdx - 1;
+  for (int i = r - 1; i >= 0; --i) {
+    if (order_[i].hi > order_[i].lo) return order_[i].hi - 1;
+  }
+  return -1;
+}
+
+int WordSelectNavigator::firstInReadingOrder() const {
+  for (uint8_t i = 0; i < orderCount_; ++i) {
+    if (order_[i].hi > order_[i].lo) return order_[i].lo;
+  }
+  return words.empty() ? -1 : 0;
+}
+
+int WordSelectNavigator::lastInReadingOrder() const {
+  for (int i = orderCount_ - 1; i >= 0; --i) {
+    if (order_[i].hi > order_[i].lo) return order_[i].hi - 1;
+  }
+  return words.empty() ? -1 : static_cast<int>(words.size()) - 1;
+}
+
+void WordSelectNavigator::setSkipRanges(const Range* ranges, const uint8_t count) {
+  skipRangeCount_ = std::min(count, kMaxSkipRanges);
+  std::copy(ranges, ranges + skipRangeCount_, skipRanges_);
+  moveOffSkipped();
+}
+
+bool WordSelectNavigator::isSkippedAt(const int flatIdx) const {
+  for (uint8_t i = 0; i < skipRangeCount_; ++i) {
+    if (flatIdx >= skipRanges_[i].lo && flatIdx < skipRanges_[i].hi) return true;
+  }
+  return skipNumbers_ && isNumberAt(flatIdx);
+}
+
+bool WordSelectNavigator::isNumberAt(const int flatIdx) const {
+  if (flatIdx < 0 || flatIdx >= static_cast<int>(words.size())) return false;
+  const WordInfo& w = words[flatIdx];
+  const auto* p = reinterpret_cast<const unsigned char*>(textPool.data() + w.textOffset);
+  const auto* end = p + w.textLen;
+  bool digit = false;
+  while (p < end) {
+    const uint32_t cp = utf8NextCodepoint(&p);
+    if ((cp >= '0' && cp <= '9') || (cp >= 0xFF10 && cp <= 0xFF19)) {
+      digit = true;
+    } else if (!(cp < 0x80 && std::strchr(".,:;-/%+()#~*", static_cast<int>(cp)) != nullptr) &&
+               !utf8IsCjkPunctuation(cp) && cp != 0x00B7 && cp != 0x3000) {
+      return false;  // a letter, a CJK character, anything a number does not carry
+    }
+  }
+  return digit;
+}
+
+bool WordSelectNavigator::rowSkipped(const int row) const {
+  if ((skipRangeCount_ == 0 && !skipNumbers_) || rowEmpty(row)) return false;
+  for (int i = 0; i < rowSize(row); ++i) {
+    if (!isSkippedAt(wordAt(row, i))) return false;
+  }
+  return true;
+}
+
+void WordSelectNavigator::moveOffSkipped() {
+  const int idx = getCurrentFlatIndex();
+  if (idx < 0 || !isSkippedAt(idx)) return;
+  const int n = static_cast<int>(words.size());
+  for (int d = 1; d < n; ++d) {
+    for (const int cand : {idx + d, idx - d}) {
+      if (cand < 0 || cand >= n || isSkippedAt(cand)) continue;
+      const int row = words[cand].row;
+      if (row < 0 || row >= static_cast<int>(rows.size())) continue;
+      currentRow = row;
+      currentWordInRow = posInRow(row, cand);
+      return;
+    }
+  }
 }
 
 int WordSelectNavigator::wordIndexAtPoint(const int x, const int y, const int lineHeight, const int slop) const {
   for (int i = 0; i < static_cast<int>(words.size()); i++) {
+    if (isSkippedAt(i)) continue;
     const WordInfo& w = words[i];
     if (vertical_) {
       if (x >= w.screenX - slop && x < w.screenX + columnWidth_ + slop && y >= w.screenY && y < w.screenY + w.width) {
@@ -162,7 +277,7 @@ int WordSelectNavigator::wordIndexAtPoint(const int x, const int y, const int li
 }
 
 bool WordSelectNavigator::selectFlatIndex(const int idx) {
-  if (idx < 0 || idx >= static_cast<int>(words.size())) return false;
+  if (idx < 0 || idx >= static_cast<int>(words.size()) || isSkippedAt(idx)) return false;
   const int row = words[idx].row;
   if (row < 0 || row >= static_cast<int>(rows.size())) return false;
   const int pos = posInRow(row, idx);
@@ -333,6 +448,7 @@ int WordSelectNavigator::findClosestWordFromX(int targetRow, int refCenterX, boo
   int bestContentDist = INT_MAX;
   for (int i = 0; i < rowSize(targetRow); i++) {
     const int flat = wordAt(targetRow, i);
+    if (isSkippedAt(flat)) continue;
     const int dist = std::abs(wordCenterX(flat) - refCenterX);
     if (dist < bestDist) {
       bestDist = dist;
@@ -349,6 +465,31 @@ int WordSelectNavigator::findClosestWordFromX(int targetRow, int refCenterX, boo
 void WordSelectNavigator::advanceHorizontal(const bool forward) {
   const int rowCount = static_cast<int>(rows.size());
   const int prevFlatIdx = getCurrentFlatIndex();
+
+  if (orderCount_ > 0 && prevFlatIdx >= 0) {
+    // Reading order, wrapping at its ends; the same hyphenated-pair smoothing as below.
+    const auto stepFrom = [this, forward](const int from) {
+      const int next = readingNeighbor(from, forward);
+      if (next >= 0) return next;
+      return forward ? firstInReadingOrder() : lastInReadingOrder();
+    };
+    int idx = stepFrom(prevFlatIdx);
+    if (words[idx].continuationOf >= 0) {
+      if (forward) {
+        idx = stepFrom(idx);
+        if (words[idx].continuationOf >= 0) idx = words[idx].continuationOf;
+      } else {
+        pendingSnapIdx = idx;
+        idx = words[idx].continuationOf;
+      }
+    }
+    if (!forward && words[idx].continuationOf < 0 && words[idx].continuationIndex >= 0 &&
+        prevFlatIdx == words[idx].continuationIndex) {
+      idx = stepFrom(idx);
+    }
+    placeAt(idx);
+    return;
+  }
 
   if (forward) {
     if (currentWordInRow < rowSize(currentRow) - 1) {
@@ -548,14 +689,18 @@ bool WordSelectNavigator::handleNavigation(const MappedInputManager& input, cons
                            : (rowEmpty(currentRow) ? 0 : wordCenterX(wordAt(currentRow, currentWordInRow)));
       int target = jumpDir == 0 ? 0 : rowCount - 1;
       const int step = jumpDir == 0 ? 1 : -1;
-      while (target >= 0 && target < rowCount && rowEmpty(target)) target += step;
+      while (target >= 0 && target < rowCount && (rowEmpty(target) || rowSkipped(target))) target += step;
       if (target < 0 || target >= rowCount) return false;
       currentWordInRow = findClosestWordFromX(target, refX, false);
       currentRow = target;
       rowNavGoalX = refX;
     } else {
       if (rowEmpty(currentRow)) return false;
-      currentWordInRow = jumpDir == 2 ? 0 : rowSize(currentRow) - 1;
+      const int step = jumpDir == 2 ? 1 : -1;
+      int pos = jumpDir == 2 ? 0 : rowSize(currentRow) - 1;
+      while (pos >= 0 && pos < rowSize(currentRow) && isSkippedAt(wordAt(currentRow, pos))) pos += step;
+      if (pos < 0 || pos >= rowSize(currentRow)) return false;
+      currentWordInRow = pos;
       rowNavGoalX = -1;
     }
     return true;
@@ -591,7 +736,10 @@ bool WordSelectNavigator::handleNavigation(const MappedInputManager& input, cons
   // Both row branches carry the reference column forward rather than the landed word's
   // own X, so passing through a row that holds a single short word leaves it intact.
   if (rowPrevPressed) {
-    const int targetRow = (rowNavBase > 0) ? rowNavBase - 1 : rowCount - 1;
+    int targetRow = (rowNavBase > 0) ? rowNavBase - 1 : rowCount - 1;
+    for (int guard = rowCount; guard > 1 && rowSkipped(targetRow); guard--) {
+      targetRow = targetRow > 0 ? targetRow - 1 : rowCount - 1;
+    }
     currentWordInRow = findClosestWordFromX(targetRow, rowNavRefX, skipStopwords_ && !inMultiSelectMode);
     currentRow = targetRow;
     rowNavGoalX = rowNavRefX;
@@ -599,7 +747,10 @@ bool WordSelectNavigator::handleNavigation(const MappedInputManager& input, cons
   }
 
   if (rowNextPressed) {
-    const int targetRow = (rowNavBase < rowCount - 1) ? rowNavBase + 1 : 0;
+    int targetRow = (rowNavBase < rowCount - 1) ? rowNavBase + 1 : 0;
+    for (int guard = rowCount; guard > 1 && rowSkipped(targetRow); guard--) {
+      targetRow = targetRow < rowCount - 1 ? targetRow + 1 : 0;
+    }
     currentWordInRow = findClosestWordFromX(targetRow, rowNavRefX, skipStopwords_ && !inMultiSelectMode);
     currentRow = targetRow;
     rowNavGoalX = rowNavRefX;
@@ -639,13 +790,33 @@ bool WordSelectNavigator::handleNavigation(const MappedInputManager& input, cons
       pendingSnapIdx = landedSnapIdx;
     }
   }
+  // Skipped words are passed over in every mode; with nothing else left the step is undone.
+  if ((skipRangeCount_ > 0 || skipNumbers_) && (wordPrevPressed || wordNextPressed)) {
+    const bool forward = wordNextPressed;
+    for (int guard = static_cast<int>(words.size()); guard > 0; guard--) {
+      const int idx = getCurrentFlatIndex();
+      if (idx < 0 || !isSkippedAt(idx)) break;
+      advanceHorizontal(forward);
+    }
+    const int idx = getCurrentFlatIndex();
+    if (idx >= 0 && isSkippedAt(idx)) {
+      currentRow = edgeFromRow;
+      currentWordInRow = edgeFromWordInRow;
+      pendingSnapIdx = edgeFromSnap;
+      rowNavGoalX = edgeFromGoalX;
+      return false;
+    }
+  }
 
   const bool rangeEdge = rangeStopsAtPageEnd_ && inMultiSelectMode;
   if (((stopAtPageEdges_ && !inMultiSelectMode) || rangeEdge) && edgeFromFlat >= 0) {
-    const int now = getCurrentFlatIndex();
+    // A word step compares positions in reading order; a row step moves by geometry, in flat order.
+    const bool wordStep = wordPrevPressed || wordNextPressed;
+    const int now = wordStep ? readingPos(getCurrentFlatIndex()) : getCurrentFlatIndex();
+    const int from = wordStep ? readingPos(edgeFromFlat) : edgeFromFlat;
     const bool forward = rowNextPressed || wordNextPressed;
     const bool backward = rowPrevPressed || wordPrevPressed;
-    if ((forward && now <= edgeFromFlat) || (!rangeEdge && backward && !forward && now >= edgeFromFlat)) {
+    if ((forward && now <= from) || (!rangeEdge && backward && !forward && now >= from)) {
       currentRow = edgeFromRow;
       currentWordInRow = edgeFromWordInRow;
       pendingSnapIdx = edgeFromSnap;

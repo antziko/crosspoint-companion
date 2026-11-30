@@ -103,6 +103,9 @@ class OpdsBookBrowserActivity final : public Activity, private UiAppHost {
   void buildDownloadScreen(UiScreen& screen);
   void buildStatusScreen(UiScreen& screen);
   void activateSelected();
+  // Opens the selected entry if it is a book already on the card; false otherwise.
+  bool openDownloadedBook();
+  bool openAfterExit = false;  // onExit() reboots into the reader rather than back here
 
   void checkAndConnectWifi();
   void launchWifiSelection();

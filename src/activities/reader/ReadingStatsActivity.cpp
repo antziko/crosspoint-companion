@@ -303,8 +303,11 @@ bool ReadingStatsActivity::handleTouch() {
     int row = 0;
     switch (mappedInput.rowTouch(row, content.y, rowH, shown)) {
       case MappedInputManager::RowTouch::Down:
-        booksSelectedIndex = booksScrollOffset + row;
-        requestUpdate();
+        // Down repeats every frame the contact is held: repaint only when the selection moves.
+        if (booksSelectedIndex != booksScrollOffset + row) {
+          booksSelectedIndex = booksScrollOffset + row;
+          requestUpdate();
+        }
         return true;
       case MappedInputManager::RowTouch::Tap:
         booksSelectedIndex = booksScrollOffset + row;

@@ -16,6 +16,10 @@ class ImageBlock final : public Block {
   // assigned in document order by the parser. UINT16_MAX when the name carries none.
   uint16_t chapterImageIndex() const;
   int16_t getWidth() const { return width; }
+  const std::string& getSrcPath() const { return srcPath; }
+  // A short name for a pixel cache kept apart from the page's (".<tag>.px13n"); not serialized.
+  // Must outlive the block (a string literal).
+  void setCacheTag(const char* tag) { cacheTag = tag; }
   int16_t getHeight() const { return height; }
 
   bool imageExists() const;
@@ -74,6 +78,7 @@ class ImageBlock final : public Block {
   // pass, hanging the page for tens of seconds and churning the heap. Persists for
   // the life of this block (the current section view), so we retry at most once.
   bool decodeFailed = false;
+  const char* cacheTag = nullptr;
 
   static void* extractCtx;
   static ExtractFn extractFn;

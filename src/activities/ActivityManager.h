@@ -162,6 +162,11 @@ class ActivityManager {
   bool isInReaderContext() const;
   // The reader itself is the active screen, not a child pushed over it.
   bool isReaderInForeground() const;
+  // TouchDiag (temporary): the foreground screen's name.
+  const char* foregroundName() const;
+  // The Home key should close the top screen (as Back) instead of going Home: something is
+  // open over a book. See Activity::homeKeyLeavesBook().
+  bool homeKeyActsAsBack() const;
   bool foregroundHasFootnoteAction() const;
   bool skipLoopDelay() const;
   ScreenshotInfo getScreenshotInfo() const;

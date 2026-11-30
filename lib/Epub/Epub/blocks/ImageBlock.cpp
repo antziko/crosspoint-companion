@@ -35,7 +35,7 @@ bool ImageBlock::imageExists() const { return Storage.exists(imagePath.c_str());
 
 namespace {
 
-std::string getCachePath(const std::string& imagePath, bool oneBit, bool blueNoise) {
+std::string getCachePath(const std::string& imagePath, bool oneBit, bool blueNoise, const char* tag) {
   // Replace extension with the pixel-cache suffix. Different render paths
   // produce different pixel data for the same image, so each uses a distinct
   // suffix to avoid reading another's cache. The number is bumped whenever the
@@ -47,12 +47,16 @@ std::string getCachePath(const std::string& imagePath, bool oneBit, bool blueNoi
   // Switching the Display > Image Dither setting therefore swaps cache files
   // rather than serving stale pixels. (Orphaned older caches stay on the card;
   // clear .crosspoint/ to reclaim that space.)
+  // A tagged block (the image viewer) draws the same source at another size, so it keeps its own
+  // cache rather than evicting the page's.
   const char* suffix = oneBit ? (blueNoise ? ".px7n" : ".px7b") : (blueNoise ? ".px13n" : ".px13b");
   size_t dotPos = imagePath.rfind('.');
-  if (dotPos != std::string::npos) {
-    return imagePath.substr(0, dotPos) + suffix;
+  std::string path = dotPos != std::string::npos ? imagePath.substr(0, dotPos) : imagePath;
+  if (tag) {
+    path += '.';
+    path += tag;
   }
-  return imagePath + suffix;
+  return path + suffix;
 }
 
 bool readValidCacheHeader(HalFile& cacheFile, const int expectedWidth, const int expectedHeight, uint16_t& cachedWidth,
@@ -328,7 +332,7 @@ bool renderFromCache(GfxRenderer& renderer, const std::string& cachePath, int x,
 }  // namespace
 
 bool ImageBlock::hasValidCache(const GfxRenderer& renderer) const {
-  const auto cachePath = getCachePath(imagePath, renderer.oneBitImages(), renderer.imageDitherBlueNoise());
+  const auto cachePath = getCachePath(imagePath, renderer.oneBitImages(), renderer.imageDitherBlueNoise(), cacheTag);
   HalFile cacheFile;
   if (!Storage.openFileForRead("IMG", cachePath, cacheFile)) {
     return false;
@@ -429,7 +433,7 @@ void ImageBlock::render(GfxRenderer& renderer, const int x, const int y) {
   }
 
   // Try to render from cache first
-  std::string cachePath = getCachePath(imagePath, oneBit, blueNoise);
+  std::string cachePath = getCachePath(imagePath, oneBit, blueNoise, cacheTag);
   if (renderFromCache(renderer, cachePath, x, y, width, height)) {
     renderer.preserveImagePolarity(x, y, width, height);
     return;  // Successfully rendered from cache

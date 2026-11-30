@@ -68,7 +68,8 @@ constexpr uint32_t WIFI_STACK_RESERVE = 36000;
 // conservative empirical floor above the crash point, not a documented ESP-IDF constant.
 constexpr uint32_t MIN_HEAP_FOR_WIFI_INIT = 70000;
 static std::string apiKeyPath() { return sdsystem::findUserFile("gemini.key"); }
-// crosspoint: asked in order; the next one only when the last was out of quota (429) or busy (5xx).
+// crosspoint: asked in order; the next one when the last was out of quota (429), busy (5xx) or
+// silent past GEMINI_TIMEOUT_MS (once: a dead connection fails every model alike).
 // Free-tier quotas and capacity are per model. Prices are USD millicents per million tokens for the
 // footer's estimate (thinking bills as output); 0 = not known. Kept to models that answer in ~3 s.
 // `thinking` is the lowest level each model is known to accept: "minimal" skips thinking, whose
@@ -80,12 +81,14 @@ struct GeminiModel {
   const char* thinking;
 };
 constexpr GeminiModel GEMINI_MODELS[] = {
-    {"gemini-3.1-flash-lite", 25000, 150000, "minimal"},   // $0.25 / $1.50
+    {"gemini-3.1-flash-lite", 25000, 150000, "minimal"},   // $0.25 / $1.50; shuts down May 2027
+    {"gemini-3.5-flash-lite", 30000, 250000, "minimal"},   // $0.30 / $2.50; 3.1's replacement
     {"gemini-3.6-flash", 75000, 375000, "minimal"},        // $0.75 / $3.75 (through 2026)
     {"gemini-3-flash-preview", 50000, 300000, "minimal"},  // $0.50 / $3.00
-    {"gemini-3.5-flash", 150000, 900000, "low"},           // $1.50 / $9.00; "minimal" untested
     {"gemini-3.8-flash", 75000, 375000, "low"},            // $0.75 / $3.75; "low" is its floor
 };
+// A reply takes 1-7 s; one still silent at this point is a stalled request, not a slow one.
+constexpr uint32_t GEMINI_TIMEOUT_MS = 15000;
 constexpr uint8_t GEMINI_MODEL_COUNT = sizeof(GEMINI_MODELS) / sizeof(GEMINI_MODELS[0]);
 constexpr const char* GEMINI_MODEL = GEMINI_MODELS[0].name;
 // A saved network either answers within this or is out of range; the Wi-Fi list takes over then.
@@ -410,8 +413,8 @@ bool EpubReaderTranslationActivity::callGeminiApi(const std::string& apiKey, con
   serializeJson(reqDoc, body);
 
   freeink::SecureHttpClient http;
-  http.setInsecure();  // same as KOReaderSync: the wolfSSL transport has no CA bundle wired up
-  http.setTimeout(30000);
+  http.setInsecure();                  // same as KOReaderSync: the wolfSSL transport has no CA bundle wired up
+  http.setTimeout(GEMINI_TIMEOUT_MS);  // crosspoint
   if (!http.begin(url)) {
     LOG_ERR("XLAT", "Failed to open connection");
     errorMessage = tr(STR_TRANSLATION_FAILED);
@@ -496,7 +499,14 @@ void EpubReaderTranslationActivity::onWifiComplete(bool success) {
   // crosspoint: out of quota or busy -> the next model, which has its own quota and capacity.
   modelIndex = 0;
   bool translated = callGeminiApi(apiKey, GEMINI_MODELS[0].name);
-  while (!translated && (lastHttpCode == 429 || lastHttpCode >= 500) && modelIndex + 1 < GEMINI_MODEL_COUNT) {
+  bool timeoutRetried = false;  // crosspoint
+  while (!translated && modelIndex + 1 < GEMINI_MODEL_COUNT) {
+    if (lastHttpCode < 0) {
+      if (timeoutRetried) break;
+      timeoutRetried = true;
+    } else if (lastHttpCode != 429 && lastHttpCode < 500) {
+      break;
+    }
     LOG_INF("XLAT", "%s answered %d; trying %s", GEMINI_MODELS[modelIndex].name, lastHttpCode,
             GEMINI_MODELS[modelIndex + 1].name);
     ++modelIndex;

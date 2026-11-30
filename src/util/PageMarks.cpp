@@ -83,15 +83,11 @@ struct LookupRun {
   int16_t x1 = 0;
   int16_t y = 0;
   const PageLine* line = nullptr;
-  uint16_t wStart = 0;  // first and last block word of the segment, on `line`
-  uint16_t wLast = 0;
   // The first segment of a run that crossed its one line break (state.wrapped), else unused.
   int16_t headX0 = 0;
   int16_t headX1 = 0;
   int16_t headY = 0;
   const PageLine* headLine = nullptr;
-  uint16_t headWStart = 0;
-  uint16_t headWLast = 0;
 };
 
 // One quote being resolved, plus the marking run currently open for it. Runs are per visual
@@ -700,30 +696,6 @@ void drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int 
         static_cast<int16_t>(line->yPos + marginTop + block->getRubyShift(renderer.getFontAscenderSize(lineFont)));
     const uint16_t blockWordCount = block->wordCount();
 
-    // A looked-up CJK word is also thickened by redrawing its glyphs offset right, down and
-    // diagonally, which widens every stroke by a pixel in both axes. An overdraw rather than the
-    // BOLD face: a font without one silently falls back to regular (SdCardFont::resolveStyle).
-    // SUP/SUB tokens are left alone -- their baseline is shifted inside TextBlock::render and not
-    // reproduced here.
-    const auto emboldenCjk = [&](const PageLine* segLine, const uint16_t wFirst, const uint16_t wLast) {
-      const auto& segBlock = segLine->getBlock();
-      const int segFont = segBlock->blockFontId(fontId);
-      const int16_t segY = static_cast<int16_t>(segLine->yPos + marginTop +
-                                                segBlock->getRubyShift(renderer.getFontAscenderSize(segFont)));
-      if (!inBand(segY, heightOf(segLine))) return;
-      for (uint16_t wi = wFirst; wi <= wLast; wi++) {
-        const char* t = segBlock->wordText(wi);
-        bool cjk = false;
-        if (!PageTokens::isSelectable(t, segBlock->wordTextLen(wi), cjk) || !cjk) continue;
-        const EpdFontFamily::Style style = segBlock->wordStyle(wi);
-        if ((style & (EpdFontFamily::SUP | EpdFontFamily::SUB)) != 0) continue;
-        const int x0 = segLine->xPos + segBlock->wordXpos(wi) + marginLeft;
-        renderer.drawText(segFont, x0 + 1, segY, t, true, style);
-        renderer.drawText(segFont, x0, segY + 1, t, true, style);
-        renderer.drawText(segFont, x0 + 1, segY + 1, t, true, style);
-      }
-    };
-
     for (uint16_t w = 0; w < blockWordCount; w++) {
       const char* text = block->wordText(w);
       const size_t len = block->wordTextLen(w);
@@ -829,13 +801,10 @@ void drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int 
             r.headX1 = r.x1;
             r.headY = r.y;
             r.headLine = r.line;
-            r.headWStart = r.wStart;
-            r.headWLast = r.wLast;
             r.x0 = lx;
             r.x1 = lx;
             r.y = rowY;
             r.line = line;
-            r.wStart = w;
           }
           switch (outcome) {
             case Step::Opened:
@@ -843,25 +812,19 @@ void drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int 
               r.x1 = static_cast<int16_t>(lx + lw);
               r.y = rowY;
               r.line = line;
-              r.wStart = w;
-              r.wLast = w;
               break;
             case Step::Extended:
               r.x1 = std::max(r.x1, static_cast<int16_t>(lx + lw));
-              r.wLast = w;
               break;
             case Step::MatchedRun:
               if (r.state.wrapped) {
                 lookupSpan(r.headX0, r.headX1 - r.headX0, r.headY, heightOf(r.headLine));
-                emboldenCjk(r.headLine, r.headWStart, r.headWLast);
               }
               lookupSpan(r.x0, std::max<int16_t>(r.x1, static_cast<int16_t>(lx + lw)) - r.x0, r.state.y,
                          heightOf(r.line));
-              emboldenCjk(line, r.wStart, w);
               break;
             case Step::MatchedToken:
               lookupSpan(lx, lw, rowY, heightOf(line));
-              if (isCjk) emboldenCjk(line, w, w);
               break;
             case Step::None:
               break;

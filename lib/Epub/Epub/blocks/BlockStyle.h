@@ -52,6 +52,15 @@ struct BlockStyle {
   float fontScale = 1.0f;
   bool fontScaleDefined = false;
   uint8_t fontPt = 0;
+  // The block is in a language other than the book's (its own or an ancestor's lang attribute),
+  // so it takes the other-language size. Defined = this element set it. A cached line keeps
+  // otherLang, set only while the other-language size is on.
+  bool otherLang = false;
+  bool otherLangDefined = false;
+  // A line of a grid table row: its column (1-based, low bits) and GRID_ROW_BIT, which flips from
+  // one table row to the next; 0 = not in a grid. Word select reads a row column by column.
+  static constexpr uint8_t GRID_ROW_BIT = 0x80;
+  uint8_t gridCell = 0;
 
   // Combined insets (margin + padding)
   [[nodiscard]] int16_t leftInset() const { return marginLeft + paddingLeft; }
@@ -111,6 +120,10 @@ struct BlockStyle {
       if (!child.fontScaleDefined) {
         result.fontScale = fontScale;
         result.fontScaleDefined = fontScaleDefined;
+      }
+      if (!child.otherLangDefined) {
+        result.otherLang = otherLang;
+        result.otherLangDefined = otherLangDefined;
       }
     } else {
       result.marginTop = std::max(child.marginTop, marginTop);

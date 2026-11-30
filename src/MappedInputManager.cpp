@@ -184,6 +184,13 @@ void MappedInputManager::update(const bool deferHomeButtonAction) const {
     homeAction = deferredHomeAction;
     deferredHomeAction = HomeButtonAction::Ignore;
   }
+  // Inside a book, Home steps back out of whatever is open over the page; only the page itself
+  // leaves for Home. Delivered as the Back gesture, which every screen already handles.
+  homeBackFrame = false;
+  if (homeAction == HomeButtonAction::Home && !deferHomeButtonAction && activityManager.homeKeyActsAsBack()) {
+    homeAction = HomeButtonAction::Ignore;
+    homeBackFrame = true;
+  }
   // The first press of a button that moves a selection reveals the list cursor, which
   // Activity::onEnter hid on the way in (see ListCursor). One place, rather than a flag
   // every list screen would have to remember to set: every screen polls through here.
@@ -359,6 +366,7 @@ MappedInputManager::SwipeDir MappedInputManager::wasSwipe(int* startX, int* star
 }
 
 bool MappedInputManager::wasBackGesture() const {
+  if (homeBackFrame) return true;
   // Tap on the header back button (rect recorded by BaseTheme::drawHeader; empty on screens
   // without one). Folded into Button::Back alongside the swipe, so every activity's existing
   // Back handling picks it up with no per-screen routing.
@@ -512,7 +520,7 @@ bool MappedInputManager::wasAnyReleased() const { return gpio.wasAnyReleased(); 
 unsigned long MappedInputManager::getHeldTime() const {
   holdQueried = true;
   // A mapped action has its own meaning, independent of the contact duration.
-  if (homeAction != HomeButtonAction::Ignore) return 0;
+  if (homeAction != HomeButtonAction::Ignore || homeBackFrame) return 0;
   if (!gpio.wasAnyPressed() && !gpio.wasAnyReleased() && touchHeldOverrideValid &&
       millis() - touchHeldOverrideAt <= TOUCH_HELD_OVERRIDE_WINDOW_MS) {
     return touchHeldOverrideMs;

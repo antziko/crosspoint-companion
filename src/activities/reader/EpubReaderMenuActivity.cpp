@@ -18,9 +18,9 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(GfxRenderer& renderer, MappedInpu
                                                const std::string& title, const int currentPage, const int totalPages,
                                                const int bookProgressPercent, const uint8_t currentOrientation,
                                                const bool hasFootnotes, const bool hasDictionary,
-                                               std::string activeDictName, std::string loanLine)
+                                               std::string activeDictName, std::string loanLine, const bool hasImage)
     : UiListActivity("EpubReaderMenu", renderer, mappedInput),
-      menuItems(buildListRows(hasFootnotes, hasDictionary)),
+      menuItems(buildListRows(hasFootnotes, hasDictionary, hasImage)),
       title(title),
       pendingOrientation(currentOrientation),
       currentPage(currentPage),
@@ -59,13 +59,14 @@ static_assert(RARE_COUNT == static_cast<int>(sizeof(RARE_LABELS) / sizeof(RARE_L
 }  // namespace
 
 std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildMenuItems(bool hasFootnotes,
-                                                                                     bool hasDictionary) {
+                                                                                     bool hasDictionary,
+                                                                                     bool hasImage) {
   std::vector<MenuItem> items;
-  // 12 always-present rows + FOOTNOTES + the 4 dictionary rows + FRONTLIGHT on
-  // boards that have one = 18 worst case. A fully populated menu that reallocates
+  // 12 always-present rows + FOOTNOTES + VIEW_IMAGE + the 4 dictionary rows + FRONTLIGHT on
+  // boards that have one = 19 worst case. A fully populated menu that reallocates
   // aborts here rather than returning null, so this must never be short. Keep in
   // step with MAX_MENU_ITEMS.
-  items.reserve(18);
+  items.reserve(19);
   // Frequent rows at both ends (Up/Down wrap), rare ones in the middle.
   items.push_back({MenuAction::READER_OPTIONS, StrId::STR_READER_OPTIONS});
   items.push_back({MenuAction::SELECT_CHAPTER, StrId::STR_SELECT_CHAPTER});
@@ -73,6 +74,9 @@ std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildMenuI
   items.push_back({MenuAction::GO_TO_PERCENT, StrId::STR_GO_TO_PERCENT});
   if (hasFootnotes) {
     items.push_back({MenuAction::FOOTNOTES, StrId::STR_FOOTNOTES});
+  }
+  if (hasImage) {
+    items.push_back({MenuAction::VIEW_IMAGE, StrId::STR_VIEW_IMAGE});
   }
   for (const auto& rare : RARE_ITEMS) items.push_back(rare);
   // Frontlight boards get an in-menu toggle; the swipe panel owns brightness
@@ -93,8 +97,8 @@ std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildMenuI
 }
 
 std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildListRows(bool hasFootnotes,
-                                                                                    bool hasDictionary) {
-  std::vector<MenuItem> rows = buildMenuItems(hasFootnotes, hasDictionary);
+                                                                                    bool hasDictionary, bool hasImage) {
+  std::vector<MenuItem> rows = buildMenuItems(hasFootnotes, hasDictionary, hasImage);
   // The rare rows sit together; one "More" row takes their place.
   const auto isRare = [](const MenuItem& item) {
     for (const auto& rare : RARE_ITEMS) {

@@ -48,4 +48,10 @@ class EpdFont {
   /// as many following codepoints from text as possible. Returns the
   /// (possibly substituted) codepoint; advances text past consumed chars.
   uint32_t applyLigatures(uint32_t cp, const char*& text) const;
+
+ private:
+  // The font's own glyph for `cp` (loading it on demand), with no fallback.
+  const EpdGlyph* findGlyph(uint32_t cp) const;
+  // Adds `cp` to MissingGlyphLog, classified on the task that owns the font right now.
+  void recordMissing(uint32_t cp) const;
 };
