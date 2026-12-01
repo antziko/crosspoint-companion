@@ -139,7 +139,12 @@ namespace {
 // v161: no format change. A column squeezed to pull a character in no longer takes the half em a
 // line-head opening bracket has already given up; the next characters printed over the bracket.
 // v162: U+2000-U+200A and U+205F separate words like a space.
-constexpr uint8_t VSECTION_FILE_VERSION = 162;
+// v163: with furigana on, ruby sits verticalRubyGapPx right of its base and the column gap reserves it.
+// v164: verticalRubyGapPx narrowed to an eighth of the em.
+// v165: verticalRubyGapPx narrowed to a tenth of the em.
+// v166: verticalRubyGapPx is a sixteenth of the em, held inside the column gap; the gap grows
+// only where it is narrower than the ruby plus that gap.
+constexpr uint8_t VSECTION_FILE_VERSION = 166;
 // Top bit of an anchor's stored offset: no text lies between the anchor and the next image. An
 // image page adds no visible characters, so it shares its start offset with the text page after
 // it; this is what tells the two apart.
@@ -2230,15 +2235,18 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
   static constexpr int kGapQuarterEmsPlain[] = {1, 2, 3};     // Tight 1/4, Normal 1/2, Wide 3/4 em
   const int gapQuarterEms =
       furiganaEnabled ? kGapQuarterEmsWithRuby[clampedLineSpacing] : kGapQuarterEmsPlain[clampedLineSpacing];
-  b.layout.setColumnGapPx(std::max(2, emPx * gapQuarterEms / 4));
+  const int spacingGapPx = std::max(2, emPx * gapQuarterEms / 4);
+  const int rubyBandPx = (emPx + 1) / 2 + verticalRubyGapPx(emPx);
+  b.layout.setColumnGapPx(furiganaEnabled ? std::max(spacingGapPx, rubyBandPx) : spacingGapPx);
   b.layout.setCharacterSpacingPx(spec.characterSpacing);
   b.layout.setRubyShown(furiganaEnabled);
-  // The first column's ruby sits in the right margin (JLREQ Fig 2.37) and is half an em wide.
+  // The first column's ruby sits in the right margin (JLREQ Fig 2.37): its gap plus half an em.
   // Where the margin is narrower than that -- a large font at a small screen margin -- the ruby
   // would be drawn back over its own base characters, so the text area gives up the shortfall
   // and no more: at a margin that already holds the ruby, the column stays flush right.
   if (furiganaEnabled) {
-    b.layout.setRightPaddingPx(std::max(0, (emPx + 1) / 2 - static_cast<int>(spec.rightMarginPx)));
+    b.layout.setRightPaddingPx(
+        std::max(0, verticalRubyGapPx(emPx) + (emPx + 1) / 2 - static_cast<int>(spec.rightMarginPx)));
   }
 
   b.sink.earlyRenderFn = earlyRenderFn_;

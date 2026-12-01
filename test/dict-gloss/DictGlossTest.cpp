@@ -50,11 +50,10 @@ void fitCopy(const std::string& text, int maxChars, DictGloss::GlossResult& out,
   DictGloss::fit(buf.data(), metricsForChars(maxChars), measurer(), out, opts);
 }
 
-// The columnar layout the enlarged-character box asks for: reading on its own row, variant field
-// drawn as a cell rather than flowed.
+// The enlarged-character box: reading drawn above the character, variant field drawn as a cell.
 DictGloss::FitOptions columnOpts() {
   DictGloss::FitOptions opts;
-  opts.readingOnOwnRow = true;
+  opts.omitReading = true;
   opts.dropLeadingField = true;
   return opts;
 }
@@ -212,8 +211,22 @@ TEST_F(DictGlossTest, FitMarksTheBracketedReadingBoldInACjkEntry) {
   // that renders as '?'.
   ASSERT_LE(r.boldStart[0] + r.boldLen[0], std::strlen(r.rows[0]));
   EXPECT_EQ(std::string(r.rows[0] + r.boldStart[0], r.boldLen[0]), "pin1 yin1");
-  // No brackets; a middle dot separates the reading from the meaning.
-  EXPECT_STREQ(r.rows[0], "\xE6\x8B\xBC\xE9\x9F\xB3 pin1 yin1 \xC2\xB7 \xE5\xAE\x9A\xE4\xB9\x89");
+  // No brackets and no separator: the bold alone sets the reading apart.
+  EXPECT_STREQ(r.rows[0], "\xE6\x8B\xBC\xE9\x9F\xB3 pin1 yin1 \xE5\xAE\x9A\xE4\xB9\x89");
+}
+
+TEST_F(DictGlossTest, TheFirstSenseLosesItsBulletAndLaterSensesKeepTheirs) {
+  // "率 [lv4] • ratio • rate": inline reading, then the senses.
+  DictGloss::GlossResult r;
+  fitCopy("\xE7\x8E\x87 [lv4]\n\xE2\x80\xA2 ratio\n\n\xE2\x80\xA2 rate", 60, r);
+  ASSERT_EQ(r.rowCount, 1);
+  EXPECT_STREQ(r.rows[0], "\xE7\x8E\x87 lv4 ratio \xE2\x80\xA2 rate");
+
+  // Reading drawn above the cell: the definition opens row 0 with no bullet and no indent.
+  DictGloss::GlossResult above;
+  fitCopy("\xE7\x8E\x87 [lv4]\n\xE2\x80\xA2 ratio\n\n\xE2\x80\xA2 rate", 60, above, columnOpts());
+  ASSERT_EQ(above.rowCount, 1);
+  EXPECT_STREQ(above.rows[0], "ratio \xE2\x80\xA2 rate");
 }
 
 TEST_F(DictGlossTest, AReadingWithNothingAfterItGetsNoSeparator) {
@@ -226,52 +239,41 @@ TEST_F(DictGlossTest, AReadingWithNothingAfterItGetsNoSeparator) {
 // --- fit(), columnar layout ------------------------------------------------------------
 //
 // The enlarged-character box draws the selected character (and the entry's script variant) as
-// columns, leaving the rows for reading + definition. Each case below is a distinct way that
-// split can go wrong on the device, not a restatement of the flowed cases above.
+// columns and the reading above them, leaving the rows for the definition alone.
 
-TEST_F(DictGlossTest, ColumnLayoutGivesTheReadingItsOwnRowAndDropsTheVariantField) {
-  // "變 [bian4 hua4] /change/" — the variant is drawn as a cell, so it must not also appear in the
-  // text; and the reading owns row 0 so the eye finds it in the same place on every cursor move.
+TEST_F(DictGlossTest, ColumnLayoutLeavesTheReadingAndTheVariantOutOfTheRows) {
+  // "變 [bian4 hua4] /change/": both are drawn in the cells, so neither may appear in the text.
   DictGloss::GlossResult r;
   fitCopy("\xE8\xAE\x8A [bian4 hua4] /change; to transform/", 40, r, columnOpts());
 
-  ASSERT_GE(r.rowCount, 2);
-  EXPECT_STREQ(r.rows[0], "bian4 hua4");  // its own row: no brackets and no separator
-  EXPECT_EQ(r.boldStart[0], 0);
-  EXPECT_EQ(r.boldLen[0], std::strlen("bian4 hua4"));
-  // The definition starts on row 1, with no trace of the variant character.
+  ASSERT_GE(r.rowCount, 1);
+  EXPECT_EQ(joinRows(r).find("bian4"), std::string::npos);
   EXPECT_EQ(joinRows(r).find("\xE8\xAE\x8A"), std::string::npos);
-  EXPECT_NE(std::string(r.rows[1]).find("change"), std::string::npos);
+  // The definition starts row 0, flush left, with nothing bold.
+  EXPECT_EQ(std::string(r.rows[0]).find("/change"), 0u);
+  EXPECT_EQ(r.boldLen[0], 0);
 }
 
 TEST_F(DictGlossTest, ColumnLayoutKeepsTheVariantInTheTextWhenItIsNotDrawnAsACell) {
   // Too narrow for a second cell: the variant has nowhere else to appear, so it flows ahead of
-  // the definition rather than being lost. Row 0 stays pure reading either way.
+  // the definition rather than being lost.
   DictGloss::FitOptions opts;
-  opts.readingOnOwnRow = true;
+  opts.omitReading = true;
   DictGloss::GlossResult r;
   fitCopy("\xE8\xAE\x8A [bian4 hua4] /change/", 40, r, opts);
 
-  ASSERT_GE(r.rowCount, 2);
-  EXPECT_STREQ(r.rows[0], "bian4 hua4");
-  EXPECT_EQ(std::string(r.rows[1]).find("\xE8\xAE\x8A"), 0u);
+  ASSERT_GE(r.rowCount, 1);
+  EXPECT_EQ(std::string(r.rows[0]).find("\xE8\xAE\x8A"), 0u);
+  EXPECT_EQ(joinRows(r).find("bian4"), std::string::npos);
 }
 
-TEST_F(DictGlossTest, ColumnLayoutEllipsisesAReadingWiderThanTheColumn) {
-  // A long reading must not wrap into the definition's rows — the cells narrow the column, which
-  // is exactly when this bites. One row, cut, and saying so.
+TEST_F(DictGlossTest, AReadingOnlyEntryStillCountsAsFoundWhenTheReadingIsDrawnAbove) {
+  // Nothing is left for the rows, but the box must draw the cell and reading, not "not found".
   DictGloss::GlossResult r;
-  fitCopy("\xE8\xAE\x8A [zhong1 hua2 ren2 min2 gong4 he2 guo2] /China/", 12, r, columnOpts());
+  fitCopy("\xE8\xAE\x8A [bian4] ", 40, r, columnOpts());
 
-  ASSERT_GE(r.rowCount, 2);
-  const std::string reading = r.rows[0];
-  EXPECT_LE(measureByCodepoint(nullptr, reading.c_str(), EpdFontFamily::REGULAR, false), metricsForChars(12).maxWidth);
-  ASSERT_GE(reading.size(), 3u);
-  EXPECT_EQ(reading.substr(reading.size() - 3), "...");
-  // Bold covers the whole row, and stays inside it after the ellipsis shortened it.
-  EXPECT_EQ(r.boldStart[0] + r.boldLen[0], reading.size());
-  // The definition still got its rows.
-  EXPECT_NE(std::string(r.rows[1]).find("China"), std::string::npos);
+  EXPECT_EQ(r.rowCount, 0);
+  EXPECT_TRUE(r.found);
 }
 
 TEST_F(DictGlossTest, ColumnOptionsAreIgnoredWithoutAReading) {
@@ -409,3 +411,64 @@ TEST(DictGlossStripMarkup, LeavesPlainTextAlone) {
 }
 
 TEST(DictGlossStripMarkup, DropsATagCutOffAtTheEnd) { EXPECT_EQ(stripped("meaning<br cla"), "meaning"); }
+
+namespace {
+
+std::string compact(std::string s) {
+  std::vector<char> buf(s.begin(), s.end());
+  buf.push_back('\0');
+  const size_t n = DictGloss::compactEntry(buf.data(), s.size());
+  EXPECT_EQ(buf[n], '\0');
+  return std::string(buf.data(), n);
+}
+
+}  // namespace
+
+TEST(DictGlossCompact, DropsExamplesAndFooterAndShortensTags) {
+  // jmdict-ja-en, アルファ: the example sentence alone used to fill all three rows.
+  const std::string out = compact(
+      "\xE3\x80\x90\xE3\x82\xA2\xE3\x83\xAB\xE3\x83\x95\xE3\x82\xA1\xE3\x80\x91\n\n[noun] \n\xE2\x80\xA2 alpha\n"
+      " \xE3\x83\x88\xE3\x83\x83\xE3\x83\x97\xE3\x80\x82\nIn dog ethology the leader is called 'alpha'.\n\n"
+      "JMdict | Tatoeba");
+  EXPECT_EQ(out,
+            "\xE3\x80\x90\xE3\x82\xA2\xE3\x83\xAB\xE3\x83\x95\xE3\x82\xA1\xE3\x80\x91\n\nn.\n\xE2\x80\xA2 alpha\n\n");
+}
+
+TEST(DictGlossCompact, NotesTagWordsAntonymAndCrossRef) {
+  const std::string out = compact(
+      "\xE3\x80\x90\xE3\x81\x82\xE3\x80\x91\n[noun] [suru] [transitive] [honorific] \n\xE2\x80\xA2 ah\n"
+      " \xE2\x86\x92 Note: used to get attention\n"
+      "Antonym \xE9\xBB\x92\xE5\xAD\x97 surplus\n= \xCE\xB1\xE5\x88\x86\n\xE2\x80\xA2 hey\n"
+      "JMdict | Tatoeba [1][2]");
+  EXPECT_EQ(out,
+            "\xE3\x80\x90\xE3\x81\x82\xE3\x80\x91\nn. +\xE3\x81\x99\xE3\x82\x8B vt. honorific\n\xE2\x80\xA2 ah\n"
+            "\xE2\x80\xBB used to get attention\n\xE2\x80\xA2 hey\n");
+}
+
+TEST(DictGlossCompact, GrowingTagLineNeverClobbersTheNextLine) {
+  // "[suru]" -> "+する" is one byte longer; with nothing dropped before it there is no room.
+  const std::string out = compact("head\n[suru]\n\xE2\x80\xA2 to do");
+  EXPECT_EQ(out, "head\n[suru]\n\xE2\x80\xA2 to do");
+}
+
+TEST(DictGlossCompact, FirstLineReadingIsUntouched) {
+  // CC-CEDICT: the bracketed pinyin on the first line is the reading findReading bolds.
+  const std::string in = "\xE5\x82\xB3\xE7\xB5\xB1 [chuan2 tong3]\n/tradition/";
+  EXPECT_EQ(compact(in), in);
+}
+
+TEST(DictGlossCompact, EntryOpeningOnItsTagLineIsCompactedToo) {
+  // jmdict-ja-en あ: no 【reading】 header, the tags are the first line.
+  EXPECT_EQ(compact("[interjection] [colloquial] \n\xE2\x80\xA2 ah\n\nJMdict | Tatoeba"),
+            "interj. colloq.\n\xE2\x80\xA2 ah\n\n");
+  EXPECT_EQ(compact("= \xE8\xB5\xA4\xE5\xAD\x97\n[noun] \n\xE2\x80\xA2 deficit"), "n.\n\xE2\x80\xA2 deficit");
+}
+
+TEST(DictGlossCompact, CedictPinyinKeepsItsBrackets) {
+  // st-zh-cedict / mdbg open on the reading; it must stay bracketed for findReading.
+  const std::string zh = "[y\xC4\x81o1 l\xC3\xADng2]\n\xE2\x80\xA2 emergency number\n[lu:3]\n\xE2\x80\xA2 green";
+  EXPECT_EQ(compact(zh), zh);
+  EXPECT_EQ(compact("[Q]\n\xE2\x80\xA2 cute"), "[Q]\n\xE2\x80\xA2 cute");
+  // A JMdict tag with a leading digit is still a tag.
+  EXPECT_EQ(compact("[5-dan] [transitive]\n\xE2\x80\xA2 to write"), "5-dan vt.\n\xE2\x80\xA2 to write");
+}

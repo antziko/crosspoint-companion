@@ -325,7 +325,7 @@ void TextBlock::render(const GfxRenderer& renderer, const int sectionFontId, con
       if (scanning) {
         renderer.drawText(fontId, 0, 0, rubyTexts[i].c_str(), true, EpdFontFamily::SUP);
       } else {
-        const int rubyY = wordY - ascender;
+        const int rubyY = wordY - ascender - rubyGap(ascender);
         const RubyDrawInfo& ruby = rubies[i];
         if (ruby.spread == 0) {
           renderer.drawText(fontId, ruby.x, rubyY, rubyTexts[i].c_str(), true, EpdFontFamily::SUP, ruby.baseDir,

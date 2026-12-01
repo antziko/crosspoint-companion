@@ -1177,6 +1177,14 @@ void DictionaryWordSelectActivity::loop() {
         SdDebugLog::log("DWS", "tap at (%d,%d) onBox=%d downSeen=%d downSelected=%d", tx, ty, onBox ? 1 : 0,
                         touchDownSeen_ ? 1 : 0, touchDownWasSelected_ ? 1 : 0);
       }
+      // With a range open the box is no stand-in for the selection: the tap ends the range on the
+      // character the box covers, and nothing is looked up until a tap inside the range.
+      if (onBox && glossRanging && manualRangeActive()) {
+        touchDownSeen_ = false;
+        const int under = navigator.wordIndexAtPoint(tx, ty, lineHeight);
+        if (under >= 0 && navigator.selectFlatIndex(under)) requestUpdate();
+        return;
+      }
       const int hit = onBox ? navigator.getCurrentFlatIndex() : navigator.wordIndexAtPoint(tx, ty, lineHeight);
       // A quick tap can arrive with no touch-down edge, in which case the cursor never moved.
       const bool wasSelected = onBox || (touchDownSeen_ ? touchDownWasSelected_ : (hit >= 0 && isSelectedHit(hit)));
@@ -1403,6 +1411,7 @@ void DictionaryWordSelectActivity::resolveGlossFont() {
   gloss_->fontId = fontId;
   gloss_->tracking = tracking;
   gloss_->lineHeight = lineHeight;
+  gloss_->hanInkHeight = 0;  // re-measured for the new font by planGlossCells
   gloss_->height = DictGloss::GlossResult::kMaxRows * gloss_->lineHeight + 2 * (kGlossPad + kGlossFrame);
   // Height budget for an enlarged cell: the rows it spans, over the font's own ascender, which is
   // what a Han glyph fills. Width is settled per token in planGlossCells.
@@ -1434,6 +1443,9 @@ void DictionaryWordSelectActivity::planGlossCells(const char* token, const char*
   gloss_->cellW = 0;
   gloss_->textX = gloss_->x + kGlossFrame + kGlossPad;
   gloss_->wrapWidth = innerW;
+  gloss_->readingInCell = false;
+  gloss_->cellReading[0] = '\0';
+  gloss_->tokenCellW = 0;
 
   // Scale 1 is the character at its ordinary size in a column of its own, which is worse than no
   // column at all — so a box too short to double it declines outright.
@@ -1478,28 +1490,73 @@ void DictionaryWordSelectActivity::planGlossCells(const char* token, const char*
   // multi-character or Latin headword — is left in the text, where it is the only place it would
   // appear at all.
 
+  const int readingW = prepareCellReading(entry);
+  const int rowsHeight = DictGloss::GlossResult::kMaxRows * gloss_->lineHeight;
+
   // Widest arrangement that still leaves a definition worth reading, preferring to keep both
-  // characters over keeping them large — a variant shown small beats a variant not shown.
+  // characters over keeping them large — a variant shown small beats a variant not shown. At each
+  // size the reading goes above the character when it can, widening the token cell to the
+  // reading's width if it needs to; the character's size never changes for it.
   for (int cells = variantCp != 0 ? 2 : 1; cells >= 1; cells--) {
     for (int scale = gloss_->maxCellScale; scale >= 2; scale--) {
       const int cellW = advance * scale;
-      const int used = cells * (cellW + kGlossCellGap);
-      const int textW = innerW - used;
-      if (textW < kGlossMinTextWidth) continue;
-      if (textW * kGlossTextWidthDen < innerW * kGlossTextWidthNum) continue;
+      // Headroom above the ink once the glyph is bottom-aligned on the rows: room for the
+      // reading's ascent plus a descender allowance, so a j/g/y cannot touch the character.
+      const bool readingFitsAbove =
+          readingW > 0 && rowsHeight - gloss_->hanInkHeight * scale >= gloss_->ascender + gloss_->ascender / 4;
+      for (int withReading = readingFitsAbove ? 1 : 0; withReading >= 0; withReading--) {
+        const int tokenCellW = withReading ? std::max(cellW, readingW) : cellW;
+        const int used = tokenCellW + kGlossCellGap + (cells - 1) * (cellW + kGlossCellGap);
+        const int textW = innerW - used;
+        if (textW < kGlossMinTextWidth) continue;
+        if (textW * kGlossTextWidthDen < innerW * kGlossTextWidthNum) continue;
 
-      gloss_->tokenCp = cp;
-      gloss_->tokenCp2 = tokenLen > 1 ? tokenCps[1] : 0;
-      gloss_->variantCp = cells > 1 ? variantCp : 0;
-      gloss_->dropField = cells > 1 || fieldIsToken;
-      gloss_->cellScale = scale;
-      gloss_->cellCount = cells;
-      gloss_->cellW = cellW;
-      gloss_->textX = gloss_->x + kGlossFrame + kGlossPad + used;
-      gloss_->wrapWidth = textW;
-      return;
+        gloss_->tokenCp = cp;
+        gloss_->tokenCp2 = tokenLen > 1 ? tokenCps[1] : 0;
+        gloss_->variantCp = cells > 1 ? variantCp : 0;
+        gloss_->dropField = cells > 1 || fieldIsToken;
+        gloss_->cellScale = scale;
+        gloss_->cellCount = cells;
+        gloss_->cellW = cellW;
+        gloss_->tokenCellW = tokenCellW;
+        gloss_->readingInCell = withReading != 0;
+        gloss_->textX = gloss_->x + kGlossFrame + kGlossPad + used;
+        gloss_->wrapWidth = textW;
+        return;
+      }
     }
   }
+}
+
+int DictionaryWordSelectActivity::prepareCellReading(const char* entry) {
+  if (entry == nullptr) return 0;
+  const DictGloss::ReadingSpan reading = DictGloss::findReading(entry);
+  if (!reading.found || reading.len < 3) return 0;
+  const size_t len = reading.len - 2;  // between the brackets
+  if (len >= sizeof(gloss_->cellReading)) return 0;
+
+  if (gloss_->hanInkHeight == 0) {
+    constexpr uint8_t kRegularOnly = styleToBitMask(EpdFontFamily::REGULAR);
+    renderer.ensureSdCardFontReady(gloss_->fontId, "\xe6\xbc\xa2", kRegularOnly);  // 漢
+    int left = 0;
+    int width = 0;
+    int top = 0;
+    int height = 0;
+    if (!renderer.getGlyphMetrics(gloss_->fontId, 0x6F22, EpdFontFamily::REGULAR, &left, &width, &top, &height) ||
+        height <= 0) {
+      return 0;
+    }
+    gloss_->hanInkTop = top;
+    gloss_->hanInkHeight = height;
+  }
+
+  memcpy(gloss_->cellReading, entry + reading.start + 1, len);
+  gloss_->cellReading[len] = '\0';
+  const int width =
+      renderer.getTextAdvanceX(gloss_->fontId, gloss_->cellReading, EpdFontFamily::BOLD, gloss_->tracking);
+  if (width > 0) return width;
+  gloss_->cellReading[0] = '\0';
+  return 0;
 }
 
 void DictionaryWordSelectActivity::initGloss() {
@@ -2133,12 +2190,11 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
 
       const DictLayout::Measurer measure{this, &DictionaryWordSelectActivity::measureGlossWidth};
       const DictLayout::WrapMetrics wrapMetrics{gloss_->wrapWidth, 0, 0, gloss_->tracking};
-      // Columns only when there are cells: with the character enlarged beside it, the reading gets
-      // a row of its own so the eye finds it in the same place on every move, and the variant is
-      // dropped from the text exactly when it is being drawn as a cell instead.
+      // The reading leaves the rows when it is drawn above the cell, and flows inline otherwise. The
+      // variant is dropped from the text exactly when it is being drawn as a cell instead.
       DictGloss::FitOptions opts;
-      opts.readingOnOwnRow = gloss_->cellScale > 0;
       opts.dropLeadingField = gloss_->dropField;
+      opts.omitReading = gloss_->readingInCell;
       HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossFit);
       DictGloss::fit(gloss_->raw, wrapMetrics, measure, gloss_->result, opts);
     }
@@ -2350,36 +2406,50 @@ void DictionaryWordSelectActivity::drawGloss() {
 
   // Enlarged character column(s), each closed by a rule so the eye reads them as cells rather
   // than as oversized text that happens to precede the definition. Centred on the rows they span:
-  // the scale was chosen to fit that height, so it always leaves a little slack.
+  // the scale was chosen to fit that height, so it always leaves a little slack. With the reading
+  // above, the ink sits on the rows' bottom instead and the reading takes the headroom.
   if (gloss_->cellScale > 0 && gloss_->tokenCp != 0) {
     const int rowsHeight = DictGloss::GlossResult::kMaxRows * gloss_->lineHeight;
-    const int glyphTop = textY + (rowsHeight - gloss_->ascender * gloss_->cellScale) / 2;
+    const int scale = gloss_->cellScale;
+    const int glyphTop =
+        gloss_->readingInCell
+            ? textY + rowsHeight - (gloss_->ascender - gloss_->hanInkTop + gloss_->hanInkHeight) * scale
+            : textY + (rowsHeight - gloss_->ascender * scale) / 2;
     const unsigned long tCells = millis();
     int ttfCells = 0;
     int cellX = gloss_->x + kGlossFrame + kGlossPad;
+    if (gloss_->readingInCell) {
+      const int w =
+          renderer.getTextAdvanceX(gloss_->fontId, gloss_->cellReading, EpdFontFamily::BOLD, gloss_->tracking);
+      renderer.drawText(gloss_->fontId, cellX + std::max(0, (gloss_->tokenCellW - w) / 2), textY, gloss_->cellReading,
+                        true, EpdFontFamily::BOLD, BidiUtils::BidiBaseDir::AUTO, gloss_->tracking);
+    }
 
     const uint32_t cells[2] = {gloss_->tokenCp, gloss_->variantCp};
     for (int i = 0; i < gloss_->cellCount; i++) {
       if (cells[i] == 0) break;
-      // Drawn at the cell's left edge rather than centred in it: cellW is the token's own scaled
-      // advance and Han advances are uniform, so the two glyphs line up without measuring the
-      // second one. A 2-character word shares the first cell (cellW is the whole word's advance).
+      // cellW is the token's own scaled advance and Han advances are uniform, so the glyphs line
+      // up without measuring the second one. A 2-character word shares the first cell (cellW is
+      // the whole word's advance). The token cell can be wider than its glyph, to hold a long
+      // reading; the glyph is centred under it.
+      const int boxW = i == 0 ? gloss_->tokenCellW : gloss_->cellW;
+      const int gx = cellX + (boxW - gloss_->cellW) / 2;
       const uint32_t second = i == 0 ? gloss_->tokenCp2 : 0;
       // The TTF face rasterized at the cell's size where the glyph is vector; pixel replication
       // of the cached glyph otherwise.
-      int drawn = renderer.drawTtfGlyphScaled(gloss_->fontId, cells[i], cellX, glyphTop, gloss_->cellScale, true);
+      int drawn = renderer.drawTtfGlyphScaled(gloss_->fontId, cells[i], gx, glyphTop, gloss_->cellScale, true);
       if (drawn > 0) {
         ttfCells++;
         if (second != 0)
-          renderer.drawTtfGlyphScaled(gloss_->fontId, second, cellX + drawn, glyphTop, gloss_->cellScale, true);
+          renderer.drawTtfGlyphScaled(gloss_->fontId, second, gx + drawn, glyphTop, gloss_->cellScale, true);
       } else {
-        drawn = renderer.drawGlyphScaled(gloss_->fontId, cells[i], cellX, glyphTop, gloss_->cellScale, true);
+        drawn = renderer.drawGlyphScaled(gloss_->fontId, cells[i], gx, glyphTop, gloss_->cellScale, true);
         if (second != 0) {
-          renderer.drawGlyphScaled(gloss_->fontId, second, cellX + (drawn > 0 ? drawn : gloss_->cellW / 2), glyphTop,
+          renderer.drawGlyphScaled(gloss_->fontId, second, gx + (drawn > 0 ? drawn : gloss_->cellW / 2), glyphTop,
                                    gloss_->cellScale, true);
         }
       }
-      cellX += gloss_->cellW + kGlossCellGap;
+      cellX += boxW + kGlossCellGap;
       renderer.drawLine(cellX - kGlossCellGap / 2, y + kGlossFrame, cellX - kGlossCellGap / 2,
                         y + gloss_->height - kGlossFrame - 1, true);
     }
@@ -2389,8 +2459,9 @@ void DictionaryWordSelectActivity::drawGloss() {
     if (!scanning && (!gloss_->cellPathLogged || cellMs > 150)) {
       if (!gloss_->cellPathLogged) sdFontSystem.logFontMemory("gloss-cell");
       gloss_->cellPathLogged = true;
-      SdDebugLog::log("DGL", "cell %s scale=%d cells=%d two=%d ms=%lu", ttfCells > 0 ? "ttf" : "scaled",
-                      gloss_->cellScale, gloss_->cellCount, gloss_->tokenCp2 != 0 ? 1 : 0, cellMs);
+      SdDebugLog::log("DGL", "cell %s scale=%d cells=%d two=%d rc=%d ms=%lu", ttfCells > 0 ? "ttf" : "scaled",
+                      gloss_->cellScale, gloss_->cellCount, gloss_->tokenCp2 != 0 ? 1 : 0,
+                      gloss_->readingInCell ? 1 : 0, cellMs);
     }
   }
 

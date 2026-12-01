@@ -1202,6 +1202,28 @@ void DictionaryDefinitionActivity::wrapPlain() {
   std::string currentLineText;
   int currentLineWidth = 0;
 
+  // Blank source lines are dropped, except before a line that is only one U+3010..U+3011 run after
+  // a blank one: a further reading of a multi-reading entry, which gets one empty line above it.
+  // Both brackets are 3-byte UTF-8, tracked as the line's first and last three bytes.
+  static constexpr uint32_t kOpenBracket = 0xE38090;   // U+3010
+  static constexpr uint32_t kCloseBracket = 0xE38091;  // U+3011
+  struct SourceLine {
+    bool wrapped = false;
+    uint8_t bytes = 0;  // saturates; only "empty" and "at least three" matter
+    uint32_t head = 0;
+    uint32_t tail = 0;
+    uint8_t opens = 0;
+    uint8_t closes = 0;
+    bool started = false;
+    bool leadSpace = false;
+  } srcLine;
+  bool prevSrcBlank = false;
+  // A Tatoeba example (one leading space, then Japanese) is followed by its English translation;
+  // an empty line after the translation separates one pair from the next.
+  // Same rule as DictGloss isExampleLine (DictGloss.cpp); keep the two in step.
+  static constexpr uint32_t kArrow = 0xE28692;  // U+2192, "→ Note:" lines are not examples
+  bool prevSrcExample = false;
+
   DictLayout::LineSink sink{this, &DictionaryDefinitionActivity::collectLineSink};
   auto flushLine = [&]() {
     if (currentLineText.empty()) return;
@@ -1249,6 +1271,7 @@ void DictionaryDefinitionActivity::wrapPlain() {
         currentLineWidth = testWidth;
       } else {
         flushLine();
+        srcLine.wrapped = true;
         currentLineText = currentWord;
         currentLineWidth = wordWidth;
       }
@@ -1278,6 +1301,9 @@ void DictionaryDefinitionActivity::wrapPlain() {
     }
     dictFile.seekSet(range.offset);
     uint32_t remaining = range.size;
+    srcLine = SourceLine{};
+    prevSrcBlank = false;
+    prevSrcExample = false;
 
     while (remaining > 0) {
       uint32_t toRead = remaining < sizeof(chunk) ? remaining : static_cast<uint32_t>(sizeof(chunk));
@@ -1289,11 +1315,33 @@ void DictionaryDefinitionActivity::wrapPlain() {
         char c = chunk[ci];
         if (c == '\n') {
           tryAppendWord();
+          if (prevSrcBlank && !srcLine.wrapped && srcLine.head == kOpenBracket && srcLine.tail == kCloseBracket &&
+              srcLine.opens == 1 && srcLine.closes == 1) {
+            sink(DictLayout::LayoutLine{});
+          }
           flushLine();
+          const uint32_t lead = srcLine.head >> 16;
+          const bool full = srcLine.bytes >= 3;
+          if (prevSrcExample && full && !srcLine.leadSpace && lead < 0x80 && lead != '[') {
+            sink(DictLayout::LayoutLine{});
+          }
+          prevSrcExample = full && srcLine.leadSpace && lead >= 0x80 && srcLine.head != kArrow;
+          prevSrcBlank = srcLine.bytes == 0;
+          srcLine = SourceLine{};
         } else if (c == ' ') {
+          if (!srcLine.started) srcLine.leadSpace = true;
+          srcLine.started = true;
           tryAppendWord();
         } else {
+          srcLine.started = true;
           currentWord += c;
+          srcLine.tail = ((srcLine.tail << 8) | static_cast<uint8_t>(c)) & 0xFFFFFF;
+          if (srcLine.bytes < 3) {
+            srcLine.bytes++;
+            if (srcLine.bytes == 3) srcLine.head = srcLine.tail;
+          }
+          if (srcLine.tail == kOpenBracket && srcLine.opens < UINT8_MAX) srcLine.opens++;
+          if (srcLine.tail == kCloseBracket && srcLine.closes < UINT8_MAX) srcLine.closes++;
         }
       }
     }

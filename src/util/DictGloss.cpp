@@ -24,6 +24,116 @@ constexpr size_t kMaxReadingOffset = 96;
 constexpr char kEllipsis[] = "...";
 constexpr size_t kEllipsisLen = 3;
 
+constexpr char kBullet[] = "\xE2\x80\xA2";  // U+2022, how 'm' entries open each sense
+constexpr size_t kBulletLen = 3;
+
+// JMdict part-of-speech tags the gloss shortens. A tag not listed keeps its full word and only
+// loses the brackets.
+struct TagShort {
+  const char* tag;
+  const char* shortForm;
+};
+constexpr TagShort kTagShorts[] = {
+    {"noun", "n."},
+    {"adjective", "adj."},
+    {"adverb", "adv."},
+    {"transitive", "vt."},
+    {"intransitive", "vi."},
+    {"pronoun", "pron."},
+    {"interjection", "interj."},
+    {"conjunction", "conj."},
+    {"colloquial", "colloq."},
+    {"archaic", "arch."},
+    {"historical", "hist."},
+    {"exp", "expr."},
+    {"computing", "comp."},
+    {"chemistry", "chem."},
+    {"physics", "phys."},
+    {"derogatory", "derog."},
+    {"suru", "+\xE3\x81\x99\xE3\x82\x8B"},  // +する
+    {"no-adj", "+\xE3\x81\xAE"},            // +の
+    {"na-adj", "+\xE3\x81\xAA"},            // +な
+    {"to-adverb", "+\xE3\x81\xA8"},         // +と
+    {"taru", "+\xE3\x81\x9F\xE3\x82\x8B"},  // +たる
+};
+
+constexpr char kNotePrefix[] = " \xE2\x86\x92 Note: ";  // " → Note: "
+constexpr char kNoteMark[] = "\xE2\x80\xBB ";           // "※ "
+constexpr char kArrowLead[] = "\xE2\x86\x92";           // U+2192
+
+bool startsWith(const char* s, const size_t n, const char* prefix) {
+  const size_t p = strlen(prefix);
+  return n >= p && memcmp(s, prefix, p) == 0;
+}
+
+// A Tatoeba example: one space, then Japanese text (not a "→ Note" line).
+// Same rule as the example gap in DictionaryDefinitionActivity::wrapPlain; keep the two in step.
+bool isExampleLine(const char* s, const size_t n) {
+  return n >= 2 && s[0] == ' ' && static_cast<unsigned char>(s[1]) >= 0x80 && !startsWith(s + 1, n - 1, kArrowLead);
+}
+
+// Lines that open something new rather than continuing an example's translation.
+bool opensStructure(const char* s, const size_t n) {
+  return n == 0 || s[0] == ' ' || s[0] == '[' || startsWith(s, n, kBullet) || startsWith(s, n, "\xE3\x80\x90");
+}
+
+// A JMdict tag ("noun", "5-dan", "go (game)") rather than a CC-CEDICT pinyin reading ("ling2",
+// "lu:3", "yāo1", "Q"): ASCII, no capitals, and no tone digit after a letter or ':'.
+bool isTagToken(const char* s, const size_t n) {
+  bool lower = false;
+  for (size_t i = 0; i < n; i++) {
+    const auto c = static_cast<unsigned char>(s[i]);
+    if (c >= 0x80 || (c >= 'A' && c <= 'Z')) return false;
+    if (c >= '0' && c <= '9' && i > 0 && ((s[i - 1] >= 'a' && s[i - 1] <= 'z') || s[i - 1] == ':')) return false;
+    if (c >= 'a' && c <= 'z') lower = true;
+  }
+  return lower;
+}
+
+// "[noun] [suru] 〔わ only〕" -> "n. +する 〔わ only〕". Returns the length written to out, or 0 when
+// it does not fit.
+size_t rewriteTagLine(const char* s, const size_t n, char* out, const size_t cap) {
+  size_t o = 0;
+  auto put = [&](const char* p, const size_t k) {
+    if (o + k > cap) return false;
+    memcpy(out + o, p, k);
+    o += k;
+    return true;
+  };
+  size_t i = 0;
+  while (i < n) {
+    if (s[i] == ' ') {
+      if (o > 0 && out[o - 1] != ' ' && !put(" ", 1)) return 0;
+      i++;
+      continue;
+    }
+    if (s[i] == '[') {
+      size_t j = i + 1;
+      while (j < n && s[j] != ']' && s[j] != '[') j++;
+      if (j < n && s[j] == ']' && isTagToken(s + i + 1, j - i - 1)) {
+        const char* tag = s + i + 1;
+        const size_t tagLen = j - i - 1;
+        const char* repl = tag;
+        size_t replLen = tagLen;
+        for (const TagShort& t : kTagShorts) {
+          if (strlen(t.tag) == tagLen && memcmp(t.tag, tag, tagLen) == 0) {
+            repl = t.shortForm;
+            replLen = strlen(t.shortForm);
+            break;
+          }
+        }
+        if (!put(repl, replLen)) return 0;
+        i = j + 1;
+        continue;
+      }
+    }
+    if (!put(s + i, 1)) return 0;
+    i++;
+  }
+  while (o > 0 && out[o - 1] == ' ') o--;
+  return o;
+}
+
 // Drop a trailing incomplete UTF-8 sequence from [s, s+len). Only bytes that were actually
 // filled are inspected, so this is safe on a buffer whose tail is uninitialised.
 size_t trimTrailingPartialUtf8(const char* s, size_t len) {
@@ -64,33 +174,6 @@ void appendEllipsis(char* row) {
     len = fitToCodepoint(row, len - 1);
   }
   memcpy(row + len, kEllipsis, kEllipsisLen + 1);
-}
-
-// Copy `src` into `dst` as ONE row of at most maxWidth pixels, ellipsising it if it does not fit.
-// Returns the byte length written.
-//
-// The ellipsis is applied here rather than by setting GlossResult::truncated, so that the tail
-// pass at the end of fit() — which appends to the LAST row — cannot append a second one to a row
-// that already carries it. That collision is reachable: an entry can consist of a reading and
-// nothing else, leaving the reading as both the first and the last row.
-size_t fitSingleRow(char* dst, const char* src, const int maxWidth, const DictLayout::Measurer& measure,
-                    const EpdFontFamily::Style style) {
-  size_t len = strlen(src);
-  if (len > GlossResult::kRowBytes - 1) len = fitToCodepoint(src, GlossResult::kRowBytes - 1);
-  memcpy(dst, src, len);
-  dst[len] = '\0';
-  if (len == 0 || measure(dst, style, false) <= maxWidth) return len;
-
-  // Shorten a codepoint at a time until the row plus its ellipsis fits. Measuring each step
-  // rather than estimating: this runs once per cursor move on a string of a few dozen bytes,
-  // against an advance table that is already resident.
-  while (len > 0) {
-    len = fitToCodepoint(dst, len - 1);
-    memcpy(dst + len, kEllipsis, kEllipsisLen + 1);
-    if (measure(dst, style, false) <= maxWidth) return len + kEllipsisLen;
-    dst[len] = '\0';
-  }
-  return 0;
 }
 
 // Sink for DictLayout::Wrapper: copy the first kMaxRows lines into the result and count the
@@ -181,7 +264,72 @@ size_t readEntryAt(HalFile& dictFile, const uint32_t offset, const uint32_t size
   size_t len = static_cast<size_t>(n);
   if (len < size) len = trimTrailingPartialUtf8(buf, len);
   buf[len] = '\0';
-  return stripMarkup(buf, len);
+  return compactEntry(buf, stripMarkup(buf, len));
+}
+
+size_t compactEntry(char* buf, const size_t len) {
+  if (buf == nullptr) return 0;
+  // A header first line is kept: a CC-CEDICT reading lives there and findReading looks for it.
+  // A JMdict entry may instead open straight on its tag line or a "= " cross-reference.
+  size_t r = 0;
+  const char* close = len > 0 && buf[0] == '[' ? static_cast<const char*>(memchr(buf, ']', len)) : nullptr;
+  const bool tagFirst = close != nullptr && isTagToken(buf + 1, static_cast<size_t>(close - buf - 1));
+  if (len > 0 && !tagFirst && !startsWith(buf, len, "= ")) {
+    while (r < len && buf[r] != '\n') r++;
+    if (r < len) r++;
+  }
+  size_t w = r;
+  bool afterExample = false;
+  while (r < len) {
+    size_t e = r;
+    while (e < len && buf[e] != '\n') e++;
+    const size_t next = e < len ? e + 1 : e;
+    const char* line = buf + r;
+    const size_t n = e - r;
+
+    // The English line following an example is its translation.
+    const bool translation = afterExample && !opensStructure(line, n);
+    afterExample = false;
+    if (translation) {
+      r = next;
+      continue;
+    }
+    if (isExampleLine(line, n)) {
+      afterExample = true;
+      r = next;
+      continue;
+    }
+    if (startsWith(line, n, "JMdict") || startsWith(line, n, "Antonym ") || startsWith(line, n, "= ")) {
+      r = next;
+      continue;
+    }
+
+    if (startsWith(line, n, kNotePrefix)) {
+      const size_t skip = strlen(kNotePrefix);
+      const size_t markLen = strlen(kNoteMark);
+      memcpy(buf + w, kNoteMark, markLen);  // shorter than the prefix it replaces
+      memmove(buf + w + markLen, line + skip, n - skip);
+      w += markLen + n - skip;
+    } else if (n > 0 && line[0] == '[') {
+      char scratch[128];
+      const size_t k = rewriteTagLine(line, n, scratch, sizeof(scratch));
+      // "[suru]" alone grows by a byte; writing past the line's end would clobber unread text.
+      if (k > 0 && w + k <= e) {
+        memcpy(buf + w, scratch, k);
+        w += k;
+      } else {
+        memmove(buf + w, line, n);
+        w += n;
+      }
+    } else {
+      memmove(buf + w, line, n);
+      w += n;
+    }
+    if (e < len) buf[w++] = '\n';
+    r = next;
+  }
+  buf[w] = '\0';
+  return w;
 }
 
 size_t stripMarkup(char* buf, const size_t len) {
@@ -278,32 +426,15 @@ void fit(char* buf, const DictLayout::WrapMetrics& metrics, const DictLayout::Me
   // again, never a copy of the entry.
   const ReadingSpan reading = readingOnFirstLine ? findReading(buf) : ReadingSpan{};
   const size_t readingEnd = reading.start + reading.len;
-  const bool columnar = reading.found && opts.readingOnOwnRow;
   // The reading is drawn without its brackets (the bold sets it apart): [first, last) is the text
-  // between them, and a middle dot separates it from the meaning on a shared row.
+  // between them.
   const size_t readingFirst = reading.start + 1;
   const size_t readingLast = readingEnd - 1;
 
-  // Columnar layout: the reading owns row 0, written straight into the row rather than fed through
-  // the Wrapper — the Wrapper would break an overlong reading across lines and eat the body's
-  // rows, where here it is capped at one row by construction. Everything after it wraps through
-  // the same Wrapper as always, into whatever rows are left.
-  if (columnar) {
-    const char saved = buf[readingLast];
-    buf[readingLast] = '\0';
-    const size_t len = fitSingleRow(out.rows[0], buf + readingFirst, metrics.maxWidth, measure, EpdFontFamily::BOLD);
-    buf[readingLast] = saved;
-
-    out.boldStart[0] = 0;
-    out.boldLen[0] = static_cast<uint8_t>(len);
-    out.rowCount = 1;
-  }
-
   if (reading.found) {
     // The leading field — the script variant — is dropped when the caller is drawing it as its own
-    // column. Kept otherwise, including in the columnar layout when the box was too narrow for a
-    // second cell: there it flows ahead of the definition rather than being lost, and row 0 stays
-    // pure reading either way.
+    // column, and kept ahead of the definition otherwise.
+    bool emitted = false;
     if (reading.start > 0 && !opts.dropLeadingField) {
       const char saved = buf[reading.start];
       buf[reading.start] = '\0';
@@ -311,9 +442,10 @@ void fit(char* buf, const DictLayout::WrapMetrics& metrics, const DictLayout::Me
       head.text = buf;
       wrapper.onSpan(head);
       buf[reading.start] = saved;
+      emitted = true;
     }
 
-    if (!columnar) {
+    if (!opts.omitReading) {
       const char saved = buf[readingLast];
       buf[readingLast] = '\0';
       StyledSpan bold;
@@ -321,17 +453,25 @@ void fit(char* buf, const DictLayout::WrapMetrics& metrics, const DictLayout::Me
       bold.bold = true;
       wrapper.onSpan(bold);
       buf[readingLast] = saved;
-      const char* rest = buf + readingEnd;
-      while (*rest == ' ') rest++;
-      if (*rest != '\0') {
-        StyledSpan dot;
-        dot.text = " \xC2\xB7";  // U+00B7 middle dot
-        wrapper.onSpan(dot);
-      }
+      emitted = true;
     }
 
+    // The first sense's bullet marks nothing in a box this small: the reading or the box edge
+    // already sets it apart. Later bullets stay, as they separate senses.
+    const char* bodyText = buf + readingEnd;
+    while (*bodyText == ' ') bodyText++;
+    if (strncmp(bodyText, kBullet, kBulletLen) == 0) {
+      bodyText += kBulletLen;
+      while (*bodyText == ' ') bodyText++;
+    }
+    // The separating space, when something precedes the body; none at the start of row 0.
+    if (emitted && *bodyText != '\0') {
+      StyledSpan space;
+      space.text = " ";
+      wrapper.onSpan(space);
+    }
     StyledSpan body;
-    body.text = buf + readingEnd;
+    body.text = bodyText;
     wrapper.onSpan(body);
   } else {
     StyledSpan span;
@@ -357,7 +497,8 @@ void fit(char* buf, const DictLayout::WrapMetrics& metrics, const DictLayout::Me
       out.boldLen[last] = static_cast<uint8_t>(len - out.boldStart[last]);
     }
   }
-  out.found = out.rowCount > 0;
+  // A reading the caller draws in the cell is content even when no definition text follows it.
+  out.found = out.rowCount > 0 || (reading.found && opts.omitReading);
 }
 
 }  // namespace DictGloss

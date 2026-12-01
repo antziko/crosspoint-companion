@@ -180,7 +180,9 @@ namespace {
 // v96: U+2000-U+200A and U+205F separate words like a space instead of drawing as a missing glyph.
 // v105: Grid table cells keep their block breaks, size columns per language, and stack each
 //       column's lines at their own heights, column by column; ™ composes from T and M.
-constexpr uint8_t SECTION_FILE_VERSION = 105;
+// v106: Ruby sits a gap above its base (rubyGap), and ruby lines reserve that gap.
+// v107: rubyGap widened from an eighth to a sixth of the ascender.
+constexpr uint8_t SECTION_FILE_VERSION = 107;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects

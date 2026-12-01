@@ -111,7 +111,9 @@ class TextBlock final : public Block {
   };
   void wordPlacements(const GfxRenderer& renderer, int fontId, int x, int y, bool suppressRuby,
                       std::vector<WordPlacement>& out) const;
-  int getRubyShift(int ascender) const { return hasRuby() ? (ascender / 2) : 0; }
+  // Ruby is half size; the extra sixth is the gap between the ruby and its base.
+  static int rubyGap(int ascender) { return ascender / 6; }
+  int getRubyShift(int ascender) const { return hasRuby() ? (ascender / 2 + rubyGap(ascender)) : 0; }
   const std::vector<std::string>& getRubyTexts() const { return rubyTexts; }
   std::vector<LinkSpan> takeLinkSpans() { return std::move(linkSpans); }
 

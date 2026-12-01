@@ -330,7 +330,8 @@ void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId
     // At the text edge that puts it in the margin, per JLREQ Fig 2.37 -- clamped to the panel by
     // its measured ink reach, since a margin here is only a few px.
     const int rubyReach = rubyInkRight > 0 ? rubyInkRight : std::max(1, cellG / 2);
-    const int rubyX = std::min(g.x + offsetX + cellG, renderer.getScreenWidth() - rubyReach);
+    const int rubyX =
+        std::min(g.x + offsetX + cellG + atBase(verticalRubyGapPx(rubyEmPx)), renderer.getScreenWidth() - rubyReach);
 
     // The base the annotation is set against: from the group's first cell to its last.
     const int baseTop = g.y + offsetY;

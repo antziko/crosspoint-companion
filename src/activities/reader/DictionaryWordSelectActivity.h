@@ -475,6 +475,14 @@ class DictionaryWordSelectActivity final : public Activity {
     int cellW = 0;                // one cell; both are drawn the same width so the glyphs line up
     int textX = 0;                // left edge of the text column
     int wrapWidth = 0;            // usable width inside it
+    // The entry's reading, drawn above the token cell instead of in the rows when it fits there.
+    char cellReading[48] = "";
+    bool readingInCell = false;
+    int tokenCellW = 0;  // token cell width: cellW, or wider to hold the reading above it
+    // Ink of the reference Han glyph at scale 1, measured once per font so every character of a
+    // session sits at the same height. hanInkHeight == 0 = not measured yet.
+    int hanInkTop = 0;  // ink top above the baseline
+    int hanInkHeight = 0;
   };
   std::unique_ptr<GlossState> gloss_;
 
@@ -583,6 +591,9 @@ class DictionaryWordSelectActivity final : public Activity {
   // `entry` is the raw bytes readEntry filled, or nullptr on a miss — the variant is read from
   // there, and on a miss the buffer still holds the PREVIOUS word's entry.
   void planGlossCells(const char* token, const char* entry);
+  // Copies the entry's reading into cellReading and returns its bold width, or 0 when there is
+  // none. planGlossCells then decides whether it goes above the token cell (readingInCell).
+  int prepareCellReading(const char* entry);
 
   // Peek the word at currIdx and place its box relative to the selected row. Returns true when
   // the caller must take the full-repaint path — only when the strip the box is leaving holds

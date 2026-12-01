@@ -115,7 +115,7 @@ ReadingSpan findReading(const char* s);
 size_t readEntry(Dictionary::LookupCtx& ctx, HalFile& dictFile, const char* token, char* buf, size_t bufSize);
 
 // readEntry's read half, for a caller that already holds the entry's .dict location. The text
-// comes back through stripMarkup.
+// comes back through stripMarkup and compactEntry.
 size_t readEntryAt(HalFile& dictFile, uint32_t offset, uint32_t size, char* buf, size_t bufSize);
 
 // Removes the markup some "plain text" dictionaries carry (st-xhzd: `1`word`2`reading<br>...), in
@@ -124,19 +124,26 @@ size_t readEntryAt(HalFile& dictFile, uint32_t offset, uint32_t size, char* buf,
 // end is dropped. A bare '<' ("a < b") stays. Returns the new length; buf stays NUL-terminated.
 size_t stripMarkup(char* buf, size_t len);
 
+// Trims a JMdict-style 'm' entry for the gloss box, in place, keeping a header first line:
+// drops "JMdict | Tatoeba" footers, example sentence pairs, Antonym and "= " cross-reference lines;
+// " → Note: " becomes "※ "; a tag line "[noun] [suru]" becomes "n. +する". Returns the new
+// length; buf stays NUL-terminated. Applied by readEntryAt, so the reading search, font prewarm
+// and fit() all see the compacted text.
+size_t compactEntry(char* buf, size_t len);
+
 // How the entry's fields are distributed across the rows. Both flags exist for the enlarged-
-// character layout, where the box is columns rather than a paragraph: the headword field is drawn
-// as its own column, and the reading gets a row to itself so the eye finds it in the same place on
-// every cursor move. A default-constructed FitOptions reproduces the flowed layout exactly, which
-// is what a Latin token or a too-narrow box still gets.
+// character layout, where the headword field is drawn as its own column and the reading can be
+// drawn above the character. A default-constructed FitOptions reproduces the flowed layout
+// exactly, which is what a Latin token or a too-narrow box still gets.
 //
 // Both are ignored when findReading() finds nothing: with no reading there is no field boundary to
 // split on, so the whole entry flows as before.
 struct FitOptions {
   // Drop everything before the reading — the script variant, which the caller draws as a column.
   bool dropLeadingField = false;
-  // Reading alone on row 0, ellipsised if it overflows; the definition body starts on row 1.
-  bool readingOnOwnRow = false;
+  // Leave the reading out of the rows: the caller draws it above the enlarged character. The
+  // definition body starts on row 0, and `found` holds even when the reading was all there was.
+  bool omitReading = false;
 };
 
 // Wrap NUL-terminated buf into at most kMaxRows rows of metrics.maxWidth pixels.

@@ -38,6 +38,10 @@ bool measureGlyphInk(const GfxRenderer& renderer, int fontId, uint32_t cp, uint8
 // only cache a measured one, or a probe against a not-yet-resident SD font freezes its fallback in.
 int verticalCellPx(const GfxRenderer& renderer, int fontId, bool* measured = nullptr);
 
+// Gap between a vertical base column and its ruby, from the body em. The column gap must hold
+// the ruby plus this gap; it grows only where the line-spacing gap is narrower than that.
+constexpr int verticalRubyGapPx(int emPx) { return emPx / 16; }
+
 // The gap a grid-adjacent pair of full-width characters leaves between their ink boxes, measured
 // as the reference glyph's unused cell height. Used wherever something off-grid (a rotated Latin
 // run, a bracket, an ellipsis) must clear the character after it: matching this keeps that
