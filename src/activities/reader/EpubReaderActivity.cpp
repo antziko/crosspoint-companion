@@ -2358,6 +2358,7 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
   wordSelect->setPageMarkKey(currentPageMarkKey());
   wordSelect->setMarksReloader(this, &EpubReaderActivity::reloadLookupMarksThunk);
   if (wordScan) {
+    wordSelect->setBookPath(epub->getPath());
     wordSelect->setWordScan(std::move(wordScan), wordScanCachePath(), static_cast<uint16_t>(currentSpineIndex),
                             static_cast<uint16_t>(section->currentPage));
   }
@@ -2807,6 +2808,7 @@ void EpubReaderActivity::launchHighlightWordSelect(const int pointX, const int p
       (!pendingQuote_.active ||
        (pendingQuote_.pagesAdded + 1 < MAX_HIGHLIGHT_EXTRA_PAGES && pendingQuote_.preview.size() < QUOTE_PREVIEW_MAX)));
   if (wordScan) {
+    highlightSelect->setBookPath(epub->getPath());
     highlightSelect->setWordScan(std::move(wordScan), wordScanCachePath(), spine, static_cast<uint16_t>(currentPage));
   }
   startActivityForResult(std::move(highlightSelect), [this, spine, progress, pageCount, currentPage, chapterTitle,

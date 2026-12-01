@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -39,16 +40,45 @@ bool lookup(const std::string& bookCachePath, const std::string& base, std::stri
 bool longestPrefix(const std::string& bookCachePath, const std::string& text, std::string& outBase,
                    std::string& outReadings);
 
-// In-memory key of a base of at least two characters: its hash (hashText) and length in
-// characters. The word-lookup scan tests page text against these without reading the file.
-struct SpanKey {
-  uint32_t hash;
-  uint8_t chars;
-};
-uint32_t hashText(const char* data, size_t len);
+// FNV-1a. Inline so host tests of the key matchers need no Arduino stubs.
+inline uint32_t hashText(const char* data, const size_t len) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < len; i++) {
+    h ^= static_cast<unsigned char>(data[i]);
+    h *= 16777619u;
+  }
+  return h;
+}
 size_t charCount(std::string_view utf8);
 
-// Keys of every base of at least two characters, sorted by hash. Returns the file's record count
+// In-memory key of a base of at least two characters: its length in characters in the top 5 bits,
+// the low 27 bits of its hash (hashText) below. The word-lookup scan tests page text against these
+// without reading the file. One word, so a list of keys has no padding.
+using SpanKey = uint32_t;
+constexpr int kMaxSpanKeyChars = 31;
+constexpr SpanKey spanKey(const uint32_t hash, const int chars) {
+  return (static_cast<uint32_t>(chars) << 27) | (hash & 0x07FFFFFFu);
+}
+
+// Characters of the longest key (sorted) of at most maxChars that `text` starts with, or 0.
+// Keys are hashes, so a hit is a near-certain match, not a proven one.
+inline int longestKeyAt(const std::vector<SpanKey>& keys, const std::string_view text, int maxChars) {
+  if (keys.empty()) return 0;
+  maxChars = std::min(maxChars, kMaxSpanKeyChars);
+  int best = 0;
+  int chars = 0;
+  for (size_t pos = 0; pos < text.size() && chars < maxChars;) {
+    pos++;
+    while (pos < text.size() && (static_cast<unsigned char>(text[pos]) & 0xC0) == 0x80) pos++;
+    chars++;
+    if (chars >= 2 && std::binary_search(keys.begin(), keys.end(), spanKey(hashText(text.data(), pos), chars))) {
+      best = chars;
+    }
+  }
+  return best;
+}
+
+// Keys of every base of at least two characters, sorted. Returns the file's record count
 // (0 when there is no glossary, or when the heap cannot hold the keys).
 uint16_t loadSpanKeys(const std::string& bookCachePath, std::vector<SpanKey>& out);
 

@@ -1706,6 +1706,35 @@ static void testCjkMergeLookupStopsAtWordEnd() {
   CHECK(w.size() == 3 && w[1].lookupLen == std::strlen("基础"), "lookup length matches");
 }
 
+// Kinsoku glues ・ to the letter before it, so a listed katakana name spans a two-cell token.
+static void testCjkMergeKatakanaNameAcrossNakaguro() {
+  std::printf("testCjkMergeKatakanaNameAcrossNakaguro\n");
+  const char* chars[] = {"ハ", "リ", "ー・", "ポ", "ッ", "タ", "ー", "は"};
+  const auto page = [&] {
+    CjkPage p = mkCjkPage(chars, 8, 10);
+    p.glyphs = {{0, 1}, {1, 1}, {2, 2}, {4, 1}, {5, 1}, {6, 1}, {7, 1}, {8, 1}};
+    return p;
+  };
+  std::vector<WordSelectNavigator::WordInfo> w;
+  std::vector<WordSelectNavigator::Row> r;
+  std::string pool;
+  std::vector<CjkWordMerge::Span> spans;
+  CjkPage whole = page();
+  std::vector<CjkWordMerge::ScanWord> scan = {{0, 8}};
+  CHECK(CjkWordMerge::merge(whole.words, whole.rows, whole.pool, whole.glyphs, 9, scan, false, w, r, pool, spans),
+        "merge ok");
+  CHECK(w.size() == 2 && std::strcmp(pool.data() + w[0].lookupOffset, "ハリー・ポッター") == 0, "whole name");
+
+  // Only ハリー listed: the glued ・ rides along on screen but stays out of the lookup.
+  CjkPage first = page();
+  scan = {{0, 3}};
+  CHECK(CjkWordMerge::merge(first.words, first.rows, first.pool, first.glyphs, 9, scan, false, w, r, pool, spans),
+        "merge ok");
+  CHECK(!w.empty() && std::strcmp(pool.data() + w[0].lookupOffset, "ハリー") == 0 &&
+            w[0].lookupLen == std::strlen("ハリー"),
+        "first part alone");
+}
+
 static void testCjkMergeAfterOpeningQuote() {
   std::printf("testCjkMergeAfterOpeningQuote\n");
   const char* chars[] = {"础\xE2\x80\x9D", "\xE2\x80\x9C出", "版", "人"};
@@ -2095,6 +2124,7 @@ int main() {
   testBeginMultiSelectAtRejectsOutOfRange();
   testCjkMergeJoinsWord();
   testCjkMergeLookupStopsAtWordEnd();
+  testCjkMergeKatakanaNameAcrossNakaguro();
   testCjkMergeAfterOpeningQuote();
   testCjkMergeAcrossRowsIsPair();
   testCjkMergeSkipsMisalignedWord();

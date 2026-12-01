@@ -685,6 +685,44 @@ void DictionaryLookupController::runAltFormLookup() {
   foundLocation = std::move(merged);
 }
 
+void DictionaryLookupController::lookupNakaguroParts(Dictionary::LookupCtx& ctx, const DictLookupCallbacks& cbs) {
+  static constexpr char kNakaguro[] = "\xE3\x83\xBB";  // ・
+  if (lookupWord.find(kNakaguro) == std::string::npos) return;
+  DictLocation merged;
+  std::string firstFound;
+  size_t partsFound = 0;
+  size_t from = 0;
+  bool room = true;
+  while (room && from <= lookupWord.size() && !lookupCancelRequested) {
+    const size_t sep = lookupWord.find(kNakaguro, from);
+    const size_t end = sep == std::string::npos ? lookupWord.size() : sep;
+    const std::string part = lookupWord.substr(from, end - from);
+    from = sep == std::string::npos ? lookupWord.size() + 1 : sep + sizeof(kNakaguro) - 1;
+    size_t chars = 0;
+    for (const char ch : part) chars += (static_cast<unsigned char>(ch) & 0xC0) != 0x80;
+    if (chars < 2) continue;
+    const DictLocation loc = Dictionary::locateIn(ctx, part, cbs, /*collectAll=*/true);
+    if (!loc.found) continue;
+    if (partsFound++ == 0) {
+      merged.folderPath = loc.folderPath;
+      firstFound = part;
+    }
+    for (uint8_t i = 0; i < loc.entryCount() && room; i++) {
+      const DictLocation::Range range = loc.entry(i);
+      room = merged.addEntry(range.offset, range.size, part.c_str());
+    }
+  }
+  if (!merged.found) return;
+  SdDebugLog::log("DICT", "parts: '%s' -> %u found", lookupWord.c_str(), static_cast<unsigned>(partsFound));
+  // One part found reads like a stem hit under that part's title; several stay under the whole
+  // word, each entry naming its part.
+  if (partsFound == 1) {
+    memset(merged.labels, 0, sizeof(merged.labels));
+    stemWord_ = firstFound;
+  }
+  foundLocation = std::move(merged);
+}
+
 void DictionaryLookupController::runLookup() {
   if (altFormSearch_) {
     runAltFormLookup();
@@ -761,6 +799,14 @@ void DictionaryLookupController::runLookup() {
     foundLocation.folderPath = ctx.base;
   }
   if (!foundLocation.found) foundLocation = sweepGroup(ctx, activeBase, foundLocation, cbs);
+  // Parts of a ・ name only after the group missed it whole: a book-notes dictionary there holds
+  // マダム・ポンフリー, which its part マダム ("madam") must not pre-empt. The sweep left ctx on
+  // another dictionary, so the active one is reopened.
+  if (!foundLocation.found && !lookupCancelRequested && foundLocation.status != LookupStatus::NoDictionary &&
+      foundLocation.status != LookupStatus::ReadError && lookupWord.find("\xE3\x83\xBB") != std::string::npos &&
+      Dictionary::openLookupCtxAt(ctx, activeBase.c_str())) {
+    lookupNakaguroParts(ctx, probeCbs);
+  }
   if (!foundLocation.found && !lookupCancelRequested)
     foundLocation = sweepOtherLang(ctx, activeBase, foundLocation, cbs);
   // Whether the miss can offer the alt-form prompt, decided here so the UI task reads no SD.

@@ -623,6 +623,7 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
   wordSelect->setPhraseStart(phrase);
   if (phrase && pageActionHasMark_ && pageActionMark_.multiWord) wordSelect->setPhraseMark(pageActionMark_);
   if (wordScan) {
+    wordSelect->setBookPath(epub->getPath());
     wordSelect->setWordScan(std::move(wordScan), wordScanCachePath(), static_cast<uint16_t>(currentSpineIndex),
                             static_cast<uint16_t>(currentPage), std::move(scanCells));
   }

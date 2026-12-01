@@ -19,6 +19,7 @@
 #include "Epub/Kinsoku.h"
 #include "Epub/Page.h"
 #include "VerticalClipCells.h"
+#include "util/BookKatakanaWords.h"
 #include "util/CjkScript.h"
 
 namespace {
@@ -797,7 +798,43 @@ uint32_t WordSelectionScan::glyphContentHash() const {
 // Dictionary size plus glossary record count. The glossary only grows as chapters are parsed, so
 // its count changes whenever a name is harvested and a scan made before that is redone.
 uint32_t WordSelectionScan::segmentationFingerprint() const {
-  return dictFingerprint() ^ (static_cast<uint32_t>(glossaryCount_) * 2654435761u);
+  return dictFingerprint() ^ (static_cast<uint32_t>(glossaryCount_) * 2654435761u) ^ kataFingerprint_;
+}
+
+void WordSelectionScan::setBookKatakana(const std::string& bookPath) {
+  kataFingerprint_ = BookKatakanaWords::load(bookPath, kataKeys_);
+}
+
+int WordSelectionScan::katakanaListSpanAt(const size_t start, const uint32_t paraIdx) const {
+  if (kataKeys_.empty() || start >= allGlyphs.size()) return 0;
+  // Whole words only: a listed word inside a longer run (リー of ダーズリー) is not one. A word
+  // after ・ starts a new part.
+  if (start > 0 && allGlyphs[start - 1].paragraphIndex == paraIdx) {
+    const uint32_t prev = allGlyphs[start - 1].codepoint;
+    if (prev != 0x30FB && isKatakana(prev)) return 0;
+  }
+  char buf[BookKatakanaWords::kMaxChars * 3];
+  size_t len = 0;
+  int chars = 0;
+  for (size_t j = start; j < allGlyphs.size() && chars < BookKatakanaWords::kMaxChars; j++) {
+    const uint32_t cp = allGlyphs[j].codepoint;
+    if (allGlyphs[j].paragraphIndex != paraIdx || cp < 0x30A1 || cp > 0x30FE) break;
+    buf[len++] = static_cast<char>(0xE0 | (cp >> 12));
+    buf[len++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    buf[len++] = static_cast<char>(0x80 | (cp & 0x3F));
+    chars++;
+  }
+  const std::string_view run(buf, len);
+  // The match must end the run or end at ・, never mid-word (ハリー of ハリーポッター is fine only
+  // when ハリーポッター is not listed; a longer listed word wins anyway).
+  for (int span = RubyGlossary::longestKeyAt(kataKeys_, run, chars); span >= 2;) {
+    const size_t next = start + static_cast<size_t>(span);
+    const bool atEnd = next >= allGlyphs.size() || allGlyphs[next].paragraphIndex != paraIdx ||
+                       allGlyphs[next].codepoint == 0x30FB || !isKatakana(allGlyphs[next].codepoint);
+    if (atEnd) return span;
+    span = RubyGlossary::longestKeyAt(kataKeys_, run, span - 1);
+  }
+  return 0;
 }
 
 void WordSelectionScan::setBookGlossary(const std::string& bookCachePath) {
@@ -805,22 +842,7 @@ void WordSelectionScan::setBookGlossary(const std::string& bookCachePath) {
 }
 
 int WordSelectionScan::glossarySpanAt(const std::string_view text, const int maxChars) const {
-  if (glossaryKeys_.empty()) return 0;
-  int best = 0;
-  int chars = 0;
-  for (size_t pos = 0; pos < text.size() && chars < maxChars;) {
-    pos++;
-    while (pos < text.size() && (static_cast<unsigned char>(text[pos]) & 0xC0) == 0x80) pos++;
-    chars++;
-    if (chars < 2) continue;
-    const uint32_t h = RubyGlossary::hashText(text.data(), pos);
-    auto it = std::lower_bound(glossaryKeys_.begin(), glossaryKeys_.end(), h,
-                               [](const RubyGlossary::SpanKey& k, uint32_t v) { return k.hash < v; });
-    for (; it != glossaryKeys_.end() && it->hash == h; ++it) {
-      if (it->chars == chars) best = chars;
-    }
-  }
-  return best;
+  return RubyGlossary::longestKeyAt(glossaryKeys_, text, maxChars);
 }
 
 bool WordSelectionScan::tryLoadCache(const std::string& path, const uint16_t spineIndex, const uint16_t pageIndex) {
@@ -1287,6 +1309,12 @@ void WordSelectionScan::scanOnePosition() {
       if (nameRun >= 2 && static_cast<int>(nameRun) > matchChars) {
         hasMatch = true;
         matchChars = static_cast<int>(nameRun);
+      }
+      // A word the book's katakana list holds (ダーズリー, ハリー・ポッター), whole.
+      const int listed = digitGlyphs == 0 ? katakanaListSpanAt(scanStart, paraIdx) : 0;
+      if (listed > matchChars) {
+        hasMatch = true;
+        matchChars = listed;
       }
     }
 

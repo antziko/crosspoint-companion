@@ -108,6 +108,10 @@ class WordSelectionScan {
   // Characters of the longest glossary base of at most maxChars that `text` starts with, or 0. RAM only; a hash hit is
   // confirmed against the file by RubyGlossary::longestPrefix when the word is looked up.
   int glossarySpanAt(std::string_view text, int maxChars = 255) const;
+  // Loads the book's katakana word list (BookKatakanaWords) so a listed name or loanword
+  // (ダーズリー, ハリー・ポッター) is selected whole. Call before tryLoadCache, like the glossary.
+  void setBookKatakana(const std::string& bookPath);
+  size_t katakanaWordCount() const { return kataKeys_.size(); }
   static constexpr int kLookupContextChars = WordLookup::MAX_CONJUGATION_CHARS - 1;
 
   // Run scan/filter work for up to maxMillis (pass UINT32_MAX to run to completion).
@@ -301,8 +305,12 @@ class WordSelectionScan {
   // heuristics of scanOnePosition() never fire and a crossing ambiguity (结婚的/和尚/未) is best
   // settled by comparing whole-run splits.
   bool chineseMode_ = false;
-  std::vector<RubyGlossary::SpanKey> glossaryKeys_;  // sorted by hash
+  std::vector<RubyGlossary::SpanKey> glossaryKeys_;  // sorted
   uint16_t glossaryCount_ = 0;
+  std::vector<RubyGlossary::SpanKey> kataKeys_;  // sorted
+  uint32_t kataFingerprint_ = 0;
+  // Characters of the longest listed katakana word starting at allGlyphs[start], or 0.
+  int katakanaListSpanAt(size_t start, uint32_t paraIdx) const;
   uint32_t segmentationFingerprint() const;
   // Longest hanzi run the segmenter weighs at once. Chinese clauses rarely run longer between
   // punctuation marks, and the run can always continue with the next call.

@@ -164,6 +164,40 @@ The global dictionary is automatically restored whenever the book is closed. Cha
 
 ---
 
+## Katakana Word List (Japanese Books)
+
+Japanese books are full of katakana names and loanwords the dictionary does not know (ダーズリー, ハリー・ポッター). Without help, word select cuts them into dictionary-sized pieces. A per-book list makes them select as one word:
+
+```bash
+python3 scripts/katakana_words.py "/path/to/book.epub"          # writes book.katakana next to it
+python3 scripts/katakana_words.py /path/to/folder --min 3       # every EPUB in a folder
+```
+
+Copy `<book>.katakana` onto the SD card in the same folder as the EPUB, with the same name. The script keeps every katakana word (2-16 characters) the book uses at least `--min` times (default 3), each `・`-joined name as a whole and each of its parts. The file is plain text, one word per line, `#` starts a comment, so you can add or delete words by hand.
+
+- A listed word is selected whole wherever it starts a katakana run, and the longest listed word wins (ハリー・ポッター over ハリー).
+- A `・` name no dictionary holds whole is looked up by its parts, shown together and labelled (ハリー, ポッター).
+- Editing the list redoes the cached page segmentation automatically. Without a list nothing changes.
+
+### Book notes
+
+Made-up names, spells and sound effects (ダンブルドア, レヴィオーサ, ドサッ) are in no dictionary. Give such a word a note in the list, then build the shared **Book notes** dictionary from all your lists:
+
+```text
+ダンブルドア = Dumbledore, headmaster of Hogwarts  # 164 no-dict
+```
+
+```bash
+# tag words none of these dictionaries has with "no-dict" (notes you wrote are kept)
+python3 scripts/katakana_words.py BOOK.epub --check-dict /path/to/jmdict-ja-en /path/to/jmnedict-ja-names
+# build booknotes-ja-en from the notes of every list in the folder
+python3 scripts/katakana_words.py /path/to/books --notes-dict /path/to/.dictionaries
+```
+
+Copy `booknotes-ja-en/` into `/.dictionaries/` on the SD card and turn on **Try Other Dictionaries**. When the main dictionary misses a word, the reader then searches the other Japanese dictionaries (JMnedict, Book notes) on its own, in the definition screen and the gloss box alike. Each note ends with the book it came from. One Book notes dictionary serves every book: re-run `--notes-dict` after adding notes or books.
+
+---
+
 ## Lookup History
 
 Each book maintains its own lookup history, accessible from the reader menu.

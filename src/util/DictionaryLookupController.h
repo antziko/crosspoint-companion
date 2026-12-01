@@ -223,6 +223,9 @@ class DictionaryLookupController {
   void runLookup();
   // The .syn search the alt-form prompt asks for (lookup task).
   void runAltFormLookup();
+  // A ・-joined word (ハリー・ポッター) the active dictionary lacks: look up its parts and show
+  // those found together, each labelled. Lookup task.
+  void lookupNakaguroParts(Dictionary::LookupCtx& ctx, const DictLookupCallbacks& cbs);
   // Creates and starts the lookup task; false (with the memory error shown) on OOM.
   bool startTask();
   // Fills foundSlots_ for the word just found (lookup task).

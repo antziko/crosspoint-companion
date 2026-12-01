@@ -264,15 +264,6 @@ bool longestPrefix(const std::string& bookCachePath, const std::string& text, st
   return true;
 }
 
-uint32_t hashText(const char* data, const size_t len) {
-  uint32_t h = 2166136261u;
-  for (size_t i = 0; i < len; i++) {
-    h ^= static_cast<unsigned char>(data[i]);
-    h *= 16777619u;
-  }
-  return h;
-}
-
 uint16_t loadSpanKeys(const std::string& bookCachePath, std::vector<SpanKey>& out) {
   out.clear();
   if (bookCachePath.empty()) return 0;
@@ -289,13 +280,15 @@ uint16_t loadSpanKeys(const std::string& bookCachePath, std::vector<SpanKey>& ou
   out.reserve(count);
   const bool ok = forEachRecord(f, count, [&](std::string_view base, std::string_view) {
     const size_t chars = charCount(base);
-    if (chars >= 2) out.push_back({hashText(base.data(), base.size()), static_cast<uint8_t>(chars)});
+    if (chars >= 2 && chars <= static_cast<size_t>(kMaxSpanKeyChars)) {
+      out.push_back(spanKey(hashText(base.data(), base.size()), static_cast<int>(chars)));
+    }
   });
   if (!ok) {
     out.clear();
     return 0;
   }
-  std::sort(out.begin(), out.end(), [](const SpanKey& a, const SpanKey& b) { return a.hash < b.hash; });
+  std::sort(out.begin(), out.end());
   return count;
 }
 

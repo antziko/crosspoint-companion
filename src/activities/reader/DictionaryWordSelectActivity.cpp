@@ -2133,6 +2133,17 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
         HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossFallback);
         n = readGlossFallback(token);
       }
+      // A ・ name no dictionary holds whole (ハリー・ポッター): its first part with an entry, as the
+      // full lookup falls back to its parts -- after the group, where book notes may hold the name.
+      static constexpr char kNakaguro[] = "\xE3\x83\xBB";
+      for (size_t from = 0; n == 0 && token.find(kNakaguro) != std::string::npos && from < token.size();) {
+        const size_t sep = token.find(kNakaguro, from);
+        const size_t end = sep == std::string::npos ? token.size() : sep;
+        const std::string part = token.substr(from, end - from);
+        from = sep == std::string::npos ? token.size() : sep + sizeof(kNakaguro) - 1;
+        if (part.size() < 6) continue;  // a katakana part is 3 bytes a character: two at least
+        n = DictGloss::readEntry(glossCtx(), glossDictFile(), part.c_str(), gloss_->raw, sizeof(gloss_->raw));
+      }
     }
     const unsigned long tProbe = millis();
     unsigned long tWarm = tProbe;

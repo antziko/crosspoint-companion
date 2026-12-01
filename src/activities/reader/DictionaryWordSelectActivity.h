@@ -85,6 +85,8 @@ class DictionaryWordSelectActivity final : public Activity {
   // into the words it finds -- the cursor's neighbourhood before the first frame, the rest in the
   // background while the screen is up. `tokenGlyphs` maps a vertical page's tokens to scan cells
   // (a horizontal page is mapped here, by extractWords). `cachePath` is the scan's wlscan.bin.
+  // The book file, for its katakana word list (BookKatakanaWords) beside it.
+  void setBookPath(const std::string& path) { bookPath_ = path; }
   void setWordScan(std::unique_ptr<WordSelectionScan> scan, std::string cachePath, const uint16_t spine,
                    const uint16_t pageIndex, std::vector<CjkWordMerge::TokenGlyphs> tokenGlyphs = {}) {
     scan_ = std::move(scan);
@@ -284,6 +286,7 @@ class DictionaryWordSelectActivity final : public Activity {
   // --- Whole-word CJK selection (see setWordScan) ----------------------------------------
   std::unique_ptr<WordSelectionScan> scan_;
   std::string scanCachePath_;
+  std::string bookPath_;
   uint16_t scanSpine_ = 0;
   uint16_t scanPage_ = 0;
   // Per character token: the scan cells it covers. Filled before the first merge.

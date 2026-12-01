@@ -280,7 +280,14 @@ void DictionaryWordSelectActivity::startWordScan() {
     return;
   }
   // Names the book annotates select as one word (matcha 80ccb27e); part of the cache fingerprint.
+  const unsigned long tNames = millis();
   scan_->setBookGlossary(cachePath);
+  const unsigned long tKata = millis();
+  scan_->setBookKatakana(bookPath_);
+  // Both lists are re-read on every open; this says whether that is worth caching.
+  // words=0 with a .katakana beside the book: a KATA line just before says why.
+  SdDebugLog::log("DWS", "lists names=%lums kata=%lums words=%u", tKata - tNames, millis() - tKata,
+                  static_cast<unsigned>(scan_->katakanaWordCount()));
   const unsigned long t0 = millis();
   const bool cached = !scanCachePath_.empty() && scan_->tryLoadCache(scanCachePath_, scanSpine_, scanPage_);
   scanCacheSaved_ = cached;
