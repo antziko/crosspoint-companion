@@ -512,11 +512,13 @@ class GfxRenderer {
   /// collapse the same way BW mode already collapses them in renderCharImpl. Scaling up an
   /// anti-aliased edge would smear it into a 3x3 block of solid ink; thresholding is what keeps
   /// the enlarged strokes crisp.
-  // drawGlyphScaled's twin for a TTF face: the glyph rasterized at `scale` times its font's size
-  // (no glyph cache, no extra face) instead of pixel-replicated, placed exactly as drawGlyphScaled
-  // places it. Returns the advance, or 0 when cp does not resolve to a TTF face or cannot raster
-  // -- the caller then falls back to drawGlyphScaled.
-  int drawTtfGlyphScaled(int fontId, uint32_t cp, int x, int yTop, int scale, bool black = true) const;
+  // drawGlyphScaled's twin for a TTF face: the glyph rasterized at num/den times its font's size
+  // (no glyph cache, no extra face) instead of pixel-replicated, placed as drawGlyphScaled places
+  // it (baseline at yTop + ascender * num / den). Returns the advance, or 0 when cp does not
+  // resolve to a TTF face or cannot raster -- the caller then falls back to drawGlyphScaled.
+  int drawTtfGlyphScaled(int fontId, uint32_t cp, int x, int yTop, int num, bool black = true, int den = 1) const;
+  // cp resolves to a TTF face, so drawTtfGlyphScaled can draw it at a fractional scale.
+  bool isTtfGlyph(int fontId, uint32_t cp) const;
   int drawGlyphScaled(int fontId, uint32_t cp, int x, int yTop, int scale, bool black = true,
                       EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
   int getSpaceWidth(int fontId, EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;

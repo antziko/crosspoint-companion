@@ -6,11 +6,13 @@ Subcommands:
   prep   — Pre-process a dictionary (decompress, generate offset files)
   lookup — Look up a word in a prepared dictionary
   merge  — Merge multiple StarDict dictionaries into one
+  pinyin — Prefix JMdict kanji headwords with their Mandarin pinyin
 
 Run 'python3 scripts/dictionary_tools.py <subcommand> --help' for details.
 """
 
 import argparse
+import re
 import gzip
 import shutil
 import struct
@@ -542,6 +544,435 @@ def merge(sources: list[Path], output: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# pinyin subcommand
+# ---------------------------------------------------------------------------
+
+_TONE_MARKS = {
+    "a": "āáǎà", "e": "ēéěè", "i": "īíǐì", "o": "ōóǒò", "u": "ūúǔù", "ü": "ǖǘǚǜ",
+}
+
+
+def _is_kanji(ch: str) -> bool:
+    cp = ord(ch)
+    return (0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0xF900 <= cp <= 0xFAFF
+            or 0x20000 <= cp <= 0x3FFFF or cp == 0x3005)  # 々 repeats the kanji before it
+
+
+def _numbered_to_marked(syllable: str) -> str:
+    """'lu:4' / 'lv4' / 'qi4' -> 'lǜ' / 'qì'. Tone 5 or no digit -> unmarked."""
+    s = syllable.lower().replace("u:", "ü").replace("v", "ü")
+    if not s or not s[-1].isdigit():
+        return s
+    tone, s = int(s[-1]), s[:-1]
+    if not 1 <= tone <= 4:
+        return s
+    # Standard placement: a/e take the mark, then the o of "ou", else the last vowel.
+    for target in ("a", "e"):
+        if target in s:
+            i = s.index(target)
+            break
+    else:
+        if "ou" in s:
+            i = s.index("o")
+        else:
+            i = max((s.rfind(v) for v in "iouü"), default=-1)
+            if i < 0:
+                return s
+    return s[:i] + _TONE_MARKS[s[i]][tone - 1] + s[i + 1:]
+
+
+def _load_unihan(unihan_dir: Path) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Return (char -> most customary Mandarin reading, char -> variant chars)."""
+    import bz2
+
+    def lines(name: str):
+        path = unihan_dir / name
+        if not path.exists():
+            path = unihan_dir / (name + ".bz2")
+        opener = bz2.open if path.suffix == ".bz2" else open
+        with opener(path, "rt", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("U+"):
+                    yield line.rstrip("\n").split("\t")
+
+    # kMandarin is most customary first, but that can be a neutral-tone particle reading
+    # (地 "de dì") or only that (的 "de", 了 "le"): a kanji in a Japanese word wants a toned one.
+    # Fallbacks: the most frequent toned kHanyuPinlu reading (的 dì 157 > dí 84), then the first
+    # toned kHanyuPinyin / kXHC1983 / kTGHZ2013 reading.
+    customary: dict[str, list[str]] = {}
+    alternates: dict[str, list[str]] = {}
+    for cp, field, value in lines("Unihan_Readings.txt"):
+        ch = chr(int(cp[2:], 16))
+        if field == "kMandarin":
+            customary[ch] = value.split()
+        elif field == "kHanyuPinlu":
+            ranked = sorted(value.split(), key=lambda v: -int(v[v.index("(") + 1:-1]))
+            alternates.setdefault(ch, [])[:0] = [v[:v.index("(")] for v in ranked]
+        elif field in ("kHanyuPinyin", "kXHC1983", "kTGHZ2013"):
+            for tok in value.split():
+                alternates.setdefault(ch, []).extend(tok.split(":", 1)[-1].split(","))
+    mandarin: dict[str, str] = {}
+    for ch, values in customary.items():
+        toned = [v for v in values + alternates.get(ch, []) if not v.isascii()]
+        mandarin[ch] = toned[0] if toned else values[0]
+    variants: dict[str, list[str]] = {}
+    for cp, field, value in lines("Unihan_Variants.txt"):
+        if field in ("kTraditionalVariant", "kSimplifiedVariant", "kZVariant", "kSemanticVariant",
+                     "kSpecializedSemanticVariant"):
+            for tok in value.split():
+                variants.setdefault(chr(int(cp[2:], 16)), []).append(chr(int(tok.split("<")[0][2:], 16)))
+    return mandarin, variants
+
+
+def _load_joyo(unihan_dir: Path) -> set[str]:
+    """The Jōyō kanji (Unihan kJoyoKanji), for preferring the everyday spelling of a word."""
+    import bz2
+
+    path = unihan_dir / "Unihan_OtherMappings.txt"
+    if not path.exists():
+        path = unihan_dir / "Unihan_OtherMappings.txt.bz2"
+    opener = bz2.open if path.suffix == ".bz2" else open
+    out: set[str] = set()
+    with opener(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1] == "kJoyoKanji":
+                out.add(chr(int(parts[0][2:], 16)))
+    return out
+
+
+def _load_cedict_chars(cedict: Path) -> dict[str, str]:
+    """Single-character CC-CEDICT headwords -> first reading (tone-marked)."""
+    stem = _find_stem(cedict)
+    dict_data = (cedict / f"{stem}.dict").read_bytes()
+    out: dict[str, str] = {}
+    for word, offset, size in _parse_all_idx((cedict / f"{stem}.idx").read_bytes()):
+        if len(word) != 1 or word in out:
+            continue
+        text = dict_data[offset:offset + size].decode("utf-8", "replace")
+        if text.startswith("[") and "]" in text:
+            reading = text[1:text.index("]")].split()[0] if text[1:text.index("]")].split() else ""
+            # st-zh-cedict writes "miǎn3": drop the redundant digit when a mark is already there.
+            if any(c in reading for marks in _TONE_MARKS.values() for c in marks):
+                reading = reading.rstrip("12345")
+            else:
+                reading = _numbered_to_marked(reading)
+            if reading:
+                out[word] = reading
+    return out
+
+
+# The は-row is the one kana row with three forms (は/ば/ぱ): ゛ and ゜ are hard to tell apart at
+# gloss size, so these get a romaji hint. Two-form rows (か/が, さ/ざ, た/だ) read fine and would
+# only crowd the box.
+_HANDAKUTEN_ROMAJI = {}
+for _row, _romaji in (
+    ("ばびぶべぼ", ("ba", "bi", "bu", "be", "bo")),
+    ("ぱぴぷぺぽ", ("pa", "pi", "pu", "pe", "po")),
+):
+    for _kana, _r in zip(_row, _romaji):
+        _HANDAKUTEN_ROMAJI[_kana] = _r
+        _HANDAKUTEN_ROMAJI[chr(ord(_kana) + 0x60)] = _r  # katakana is hiragana + 0x60
+
+
+def _handakuten_hint(body: bytes) -> bytes:
+    """' (bi, pu)' for the は-row ゛/゜ syllables in the entry's leading 【furigana】, in order, once each."""
+    text = body[:256].decode("utf-8", "ignore")
+    start = text.find("【")
+    end = text.find("】", start + 1)
+    if start < 0 or end < 0 or "\n" in text[:start] or "\n" in text[start:end]:
+        return b""
+    small_y = {"ゃ": "a", "ゅ": "u", "ょ": "o", "ャ": "a", "ュ": "u", "ョ": "o"}
+    kana = text[start + 1:end]
+    seen: list[str] = []
+    for i, ch in enumerate(kana):
+        r = _HANDAKUTEN_ROMAJI.get(ch)
+        if r is None:
+            continue
+        if r[-1] == "i" and i + 1 < len(kana) and kana[i + 1] in small_y:
+            # ぴょ -> pyo, びゃ -> bya
+            r = r[:-1] + "y" + small_y[kana[i + 1]]
+        if r not in seen:
+            seen.append(r)
+    return (" (" + ", ".join(seen) + ")").encode() if seen else b""
+
+
+def _insert_after_furigana(body: bytes, hint: bytes) -> bytes:
+    close = body.find("】".encode())
+    return body[:close + 3] + hint + body[close + 3:]
+
+
+_JMDICT_FOOTER = re.compile(r"JMdict(?: \| Tatoeba)?(?: ?\[\d+\])*(?:\n\n|(?=【)|$)")
+_EXPLANATION = re.compile(r"(\] )?Explanation")
+
+
+def _split_subentries(text: str) -> list[str]:
+    """A merged JMdict entry as its sub-entries, each keeping its own footer."""
+    parts: list[str] = []
+    pos = 0
+    for m in _JMDICT_FOOTER.finditer(text):
+        parts.append(text[pos:m.end()])
+        pos = m.end()
+    if pos < len(text):
+        parts.append(text[pos:])
+    return [p for p in parts if p.strip()]
+
+
+def _sub_body(sub: str) -> str:
+    """Sub-entry text without its 【reading】 header and footer, for matching kana to kanji forms."""
+    if sub.startswith("【"):
+        sub = sub[sub.index("】") + 1:]
+    return _JMDICT_FOOTER.sub("", sub).strip()
+
+
+_EXAMPLE_LINE = re.compile(r"^ (?!→)[^\n]*[\u3040-\u30ff\u4e00-\u9fff]", re.M)
+
+
+def _example_count(sub: str) -> int:
+    """Tatoeba example sentences in a sub-entry: indented Japanese lines, not '→ Note' lines."""
+    return len(_EXAMPLE_LINE.findall(sub))
+
+
+_AFFIX_TAGS = {"suffix", "prefix", "counter"}
+_TITLE_KANJI = {"氏", "様", "殿", "君", "嬢"}
+_POS_TAGS = {"noun", "pronoun", "adverb", "adjective", "adjectival", "na-adj", "no-adj", "1-dan", "5-dan",
+             "suru", "kuru", "interjection", "conjunction", "particle", "exp", "numeric"}
+
+
+def _is_affix_only(sub: str) -> bool:
+    """The sub-entry's first tag line is only suffix/prefix/counter (方 さま "Mr", 頭 とう "counter"):
+    a reading of the kanji inside a compound, not of the word on its own."""
+    for line in sub.split("\n"):
+        line = line.strip()
+        if not line or line.startswith("【") or line.startswith("= "):
+            continue
+        tags = set(re.findall(r"\[([^\]]+)\]", line))
+        # An affix tag and no part of speech; register tags ([honorific], [colloquial]) don't count.
+        return line.startswith("[") and bool(tags & _AFFIX_TAGS) and not (tags & _POS_TAGS)
+    return False
+
+
+def _fix_explanation(text: str) -> str:
+    # The conversion glued JMdict's sense explanation onto its text: "Explanationadds force".
+    return _EXPLANATION.sub(lambda m: (m.group(1) or "").rstrip() + "\n※ " if m.group(1) else "※ ", text)
+
+
+def _reorder_kana_entry(word: str, text: str, kanji_of: dict[tuple[str, str], str]) -> str:
+    """Kana headword: kana-written words first (particles, [kana]-tagged), kanji words labelled,
+    each group most-exemplified first.
+
+    な is 菜, 七, 名, the particle な ...; written in kana on a page it is almost always the
+    particle, and the gloss shows the first sub-entry. A kanji word gets a 【kanji】 label so
+    the reader can see which word it is; the firmware also reads that label as "this kana
+    word is not normally written this way" and tries the conjugated reading (はいた -> 履く).
+    """
+    subs = _split_subentries(text)
+    ranked = []
+    for i, sub in enumerate(subs):
+        kanji = kanji_of.get((word, _sub_body(sub)))
+        # "= 七" opens a cross-reference to a kanji word: not a kana word either.
+        kana_usage = "[kana]" in sub or (kanji is None and not sub.startswith("= "))
+        if kanji is not None and not kana_usage and not sub.startswith("【"):
+            sub = f"【{kanji}】\n" + sub
+        # Within each group, more Tatoeba examples first: this JMdict carries no frequency data,
+        # and example count tracks it well (いる: 居る 3 > 要る 1; よむ: 読む 3 > 詠む 1).
+        ranked.append((0 if kana_usage else 1, -_example_count(sub), i, sub))
+    ranked.sort()
+    out = ""
+    for _, _, _, sub in ranked:
+        if out and not out.endswith("\n\n"):
+            out += "\n\n"
+        out += sub
+    return out
+
+
+def pinyin_annotate(src: Path, cedict: Path, unihan_dir: Path, output: Path) -> None:
+    """Prefix each kanji headword's entry with the Mandarin reading of its kanji."""
+    mandarin, variants = _load_unihan(unihan_dir)
+    cedict_chars = _load_cedict_chars(cedict)
+
+    import unicodedata
+
+    def lookup_char(ch: str) -> str | None:
+        ch = unicodedata.normalize("NFC", ch)  # JMdict uses CJK compatibility forms (U+F9xx/FAxx)
+        if ch in mandarin:
+            return mandarin[ch]
+        for v in variants.get(ch, []):
+            if v in mandarin:
+                return mandarin[v]
+        return cedict_chars.get(ch)
+
+    def char_pinyin(ch: str) -> str | None:
+        """Tone mark plus tone number, as st-zh-cedict writes it: "qì4", neutral "de5"."""
+        py = lookup_char(ch)
+        if py is None:
+            return None
+        tone = next((i + 1 for marks in _TONE_MARKS.values() for i, c in enumerate(marks) if c in py), 5)
+        return py + str(tone)
+
+    stem = _find_stem(src)
+    dict_data = (src / f"{stem}.dict").read_bytes()
+    entries = _parse_all_idx((src / f"{stem}.idx").read_bytes())
+    ifo = _parse_ifo(src / f"{stem}.ifo")
+
+    # (kana reading, sense text) -> kanji headword, from every kanji entry's 【reading】 sub-entries.
+    # Several spellings share one sense (言う / 云う): the one with the most Jōyō kanji wins.
+    joyo = _load_joyo(unihan_dir)
+
+    def spelling_rank(w: str) -> tuple[int, int]:
+        return (-sum(1 for c in w if c in joyo), len(w))
+
+    kanji_of: dict[tuple[str, str], str] = {}
+    for word, offset, size in entries:
+        if not any(_is_kanji(c) for c in word):
+            continue
+        for sub in _split_subentries(dict_data[offset:offset + size].decode("utf-8", "replace")):
+            if sub.startswith("【") and "】" in sub:
+                key = (sub[1:sub.index("】")], _sub_body(sub))
+                if key not in kanji_of or spelling_rank(word) < spelling_rank(kanji_of[key]):
+                    kanji_of[key] = word
+
+    out_dict = bytearray()
+    reordered = 0
+    idx_parts: list[bytes] = []
+    annotated = missing_words = hinted = 0
+    missing_chars: dict[str, int] = {}
+    for word, offset, size in entries:
+        body = dict_data[offset:offset + size]
+        text = _fix_explanation(body.decode("utf-8", "replace"))
+        if any(_is_kanji(c) for c in word):
+            # Readings most-exemplified first (頭: あたま before とう, 中: なか before じゅう): the
+            # first sub-entry supplies the furigana, the hint and the gloss box's meaning.
+            subs = _split_subentries(text)
+            if len(subs) > 1:
+                # Title kanji follow a name on the page (ダーズリー氏): there the suffix IS the word.
+                demote = word not in _TITLE_KANJI
+                ordered = [sub for *_, sub in sorted(
+                    (demote and _is_affix_only(x), -_example_count(x), i, x) for i, x in enumerate(subs))]
+                if ordered != subs:
+                    out = ""
+                    for sub in ordered:
+                        if out and not out.endswith("\n\n"):
+                            out += "\n\n"
+                        out += sub
+                    text = out
+        else:
+            new_text = _reorder_kana_entry(word, text, kanji_of)
+            if new_text != text:
+                reordered += 1
+            text = new_text
+        body = text.encode("utf-8")
+        syllables: list[str] = []
+        ok = False
+        for ch in word:
+            if not _is_kanji(ch):
+                continue
+            py = syllables[-1] if ch == "々" and syllables else char_pinyin(ch)
+            if py is None:
+                missing_chars[ch] = missing_chars.get(ch, 0) + 1
+                ok = False
+                break
+            syllables.append(py)
+            ok = True
+        if ok:
+            reading = " ".join(syllables)
+            # Same line as JMdict's 【furigana】 so the firmware reads both from line 1. A variant
+            # spelling opens "= 気持\n【きもち】": its 【reading】 moves up beside the pinyin.
+            xref = re.match(r"(= [^\n]*)\n(【[^】\n]*】)", text)
+            if xref:
+                body = (f"[{reading}] {xref.group(2)}\n{xref.group(1)}" + text[xref.end():]).encode()
+            else:
+                sep = b" " if body.startswith("【".encode()) else b"\n"
+                body = b"[" + reading.encode() + b"]" + sep + body
+            annotated += 1
+        elif any(_is_kanji(c) for c in word):
+            missing_words += 1
+        hint = _handakuten_hint(body) if any(_is_kanji(c) for c in word) else b""
+        if hint:
+            body = _insert_after_furigana(body, hint)
+            hinted += 1
+        idx_parts.append(word.encode() + b"\x00" + struct.pack(">II", len(out_dict), len(body)))
+        out_dict += body
+
+    output.mkdir(parents=True, exist_ok=True)
+    idx_bytes = b"".join(idx_parts)
+    (output / f"{stem}.dict").write_bytes(out_dict)
+    (output / f"{stem}.idx").write_bytes(idx_bytes)
+    ifo["idxfilesize"] = str(len(idx_bytes))
+    ifo.pop("version", None)
+    _write_ifo(output / f"{stem}.ifo", ifo)
+    idx_oft = _build_oft(idx_bytes, skip_bytes_after_null=8)
+    (output / f"{stem}.idx.oft").write_bytes(idx_oft)
+    (output / f"{stem}.idx.oft.cspt").write_bytes(_build_cspt(idx_bytes, idx_oft, skip_per_entry=8))
+
+    print(f"Annotated {annotated} of {len(entries)} headwords -> {output}")
+    print(f"  Kanji words without pinyin: {missing_words}; は-row romaji hints: {hinted}")
+    print(f"  Kana headwords reordered/labelled: {reordered}")
+    if missing_chars:
+        top = sorted(missing_chars.items(), key=lambda kv: -kv[1])[:30]
+        print("  Unknown kanji: " + " ".join(f"{c}({n})" for c, n in top))
+
+
+_PINYIN_SYLLABLE = re.compile(r"^[A-Za-zÀ-ɏüÜ]+$")
+
+
+def _syllable_tone(syllable: str) -> int:
+    """Tone of a tone-marked syllable (capitals too), 5 for none."""
+    import unicodedata
+    low = unicodedata.normalize("NFC", syllable.lower())
+    return next((i + 1 for marks in _TONE_MARKS.values() for i, c in enumerate(marks) if c in low), 5)
+
+
+def _numbered_reading(reading: str) -> str | None:
+    """"Sān guó zhì" -> "Sān1 guó2 zhì4"; None unless every word is a pinyin syllable without a digit."""
+    words = reading.split()
+    # Separators (·  ,) and numerals (11 Qū) pass through; everything else must be a syllable.
+    passthrough = {"·", ",", "-", "–"}
+    if not any(_PINYIN_SYLLABLE.match(w) for w in words):
+        return None
+    if not all(_PINYIN_SYLLABLE.match(w) or w in passthrough or w.isdigit() for w in words):
+        return None
+    return " ".join(w + str(_syllable_tone(w)) if _PINYIN_SYLLABLE.match(w) else w for w in words)
+
+
+def tone_numbers(src: Path, output: Path) -> None:
+    """Rewrite each entry's first-line pinyin as st-zh-cedict writes it: "[sān1 guó2]".
+
+    CC-CEDICT names opens entries with 【Sān guó zhì】; xhzd with [kǒu]. Without the tone digit and
+    the ASCII brackets the firmware takes neither for a reading (DictGloss::findReading/isTagToken).
+    """
+    stem = _find_stem(src)
+    dict_data = (src / f"{stem}.dict").read_bytes()
+    entries = _parse_all_idx((src / f"{stem}.idx").read_bytes())
+    ifo = _parse_ifo(src / f"{stem}.ifo")
+    out_dict = bytearray()
+    idx_parts: list[bytes] = []
+    changed = 0
+    for word, offset, size in entries:
+        text = dict_data[offset:offset + size].decode("utf-8", "replace")
+        m = re.match(r"(【|\[)([^\]】\n]*)(】|\])", text)
+        if m and (m.group(1) == "【") == (m.group(3) == "】"):
+            numbered = _numbered_reading(m.group(2))
+            if numbered is not None:
+                text = f"[{numbered}]" + text[m.end():]
+                changed += 1
+        body = text.encode("utf-8")
+        idx_parts.append(word.encode() + b"\x00" + struct.pack(">II", len(out_dict), len(body)))
+        out_dict += body
+    output.mkdir(parents=True, exist_ok=True)
+    idx_bytes = b"".join(idx_parts)
+    (output / f"{stem}.dict").write_bytes(out_dict)
+    (output / f"{stem}.idx").write_bytes(idx_bytes)
+    ifo["idxfilesize"] = str(len(idx_bytes))
+    ifo.pop("version", None)
+    _write_ifo(output / f"{stem}.ifo", ifo)
+    idx_oft = _build_oft(idx_bytes, skip_bytes_after_null=8)
+    (output / f"{stem}.idx.oft").write_bytes(idx_oft)
+    (output / f"{stem}.idx.oft.cspt").write_bytes(_build_cspt(idx_bytes, idx_oft, skip_per_entry=8))
+    print(f"Numbered the reading of {changed} of {len(entries)} entries -> {output}")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -569,6 +1000,16 @@ def main() -> None:
         help="Path to the output dictionary folder",
     )
 
+    p_py = sub.add_parser("pinyin", help="Prefix kanji headwords with their Mandarin pinyin (JMdict)")
+    p_py.add_argument("folder", help="Source dictionary folder (e.g. jmdict-ja-en)")
+    p_py.add_argument("--cedict", required=True, help="CC-CEDICT folder, fallback for kanji Unihan lacks")
+    p_py.add_argument("--unihan", default="/usr/share/unicode", help="Folder holding Unihan_*.txt[.bz2]")
+    p_py.add_argument("--output", required=True, help="Output folder (keep the source folder name on the SD)")
+
+    p_tn = sub.add_parser("tonenumbers", help="Rewrite first-line pinyin as [sān1 guó2] (CEDICT names, xhzd)")
+    p_tn.add_argument("folder", help="Source dictionary folder (e.g. st-zh-cedict-names)")
+    p_tn.add_argument("--output", required=True, help="Output folder (keep the source folder name on the SD)")
+
     args = parser.parse_args()
 
     if args.command == "prep":
@@ -577,6 +1018,10 @@ def main() -> None:
         lookup(Path(args.folder), args.word)
     elif args.command == "merge":
         merge([Path(s) for s in args.sources], Path(args.output))
+    elif args.command == "pinyin":
+        pinyin_annotate(Path(args.folder), Path(args.cedict), Path(args.unihan), Path(args.output))
+    elif args.command == "tonenumbers":
+        tone_numbers(Path(args.folder), Path(args.output))
 
 
 if __name__ == "__main__":

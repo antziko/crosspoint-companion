@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Deinflector.h>
+
 #include <cstddef>
 #include <cstdint>
 
@@ -48,6 +50,8 @@ struct GlossResult {
   uint8_t boldStart[kMaxRows] = {};
   uint8_t boldLen[kMaxRows] = {};
   int rowCount = 0;
+  // Rows fit() may fill, at most kMaxRows; set by fit() from FitOptions::maxRows.
+  int rowLimit = kMaxRows;
   // The entry had more rows, or a wider row, than fitted. The last row carries an ellipsis.
   bool truncated = false;
   // A row was produced. False for a miss, so the caller can say so rather than drawing blank.
@@ -92,6 +96,34 @@ struct ReadingSpan {
 // The first-line limit only bites on the RAW entry: fit() collapses newlines to spaces before it
 // wraps, so it makes the check twice (see the note there).
 ReadingSpan findReading(const char* s);
+
+// A JMdict furigana run 【...】 right after the reading (spaces between allowed), brackets
+// included, on the same line. Bolded with the reading so the two read as one header. Same
+// "no bold, never the wrong bold" rules: a newline or a missing closer within kMaxReadingBytes
+// rejects it.
+ReadingSpan findFurigana(const char* s, const ReadingSpan& reading);
+
+// True when an all-kana `token` matched an entry that opens on a 【kanji】 label — the dictionary
+// script's mark for a kanji word read in kana (はいた -> 【排他】), put after every kana-written
+// word (particles, [kana]-tagged). Written in kana on a page such a token is more likely a
+// conjugated form (履いた), so callers try its dictionary forms before settling for the label.
+bool kanaTokenHitKanjiWord(const char* token, const char* entry);
+
+// A token that is one small kana (っ ッ ゃ ャ ぁ ァ ...) or the long-vowel mark ー on its own: a
+// segmentation leftover (ブル|ッ), never a word. Each such miss cost 116-139 ms of index scans
+// and fallback hops on device, so the gloss box does not look it up.
+bool isLoneSmallKana(const char* token);
+
+// True when a token containing kanji hit an entry whose first sense is only an interjection:
+// 来た is JMdict's "all right!", but in running text it is almost always 来る's past. Kana
+// interjections (はい, ええ) are left alone -- they really are interjections.
+bool kanjiWordHitIsInterjection(const char* token, const char* entry, size_t len);
+
+// Whether a JMdict entry carries the conjugation tag a Deinflector candidate of `cond` needs:
+// V1 "1-dan", V5 "5-dan", ADJ_I "adjective", VS "suru", VK "kuru" (raw or gloss-compacted text).
+// Other conditions name no class and always fit. Guards the kanji-label path above, where a
+// guessed form is otherwise accepted on any hit (はく -> はい "yes", はいた -> 入る).
+bool entryFitsCondition(const char* entry, size_t len, WordCondition cond);
 
 // Probe `token` and read up to bufSize-1 bytes of its entry into buf, NUL-terminated.
 // Returns the byte count; 0 when the word is absent or the read failed. No stemming, no alt
@@ -144,6 +176,8 @@ struct FitOptions {
   // Leave the reading out of the rows: the caller draws it above the enlarged character. The
   // definition body starts on row 0, and `found` holds even when the reading was all there was.
   bool omitReading = false;
+  // Rows to fill, 1..kMaxRows: the headword band leaves the definition two.
+  int maxRows = GlossResult::kMaxRows;
 };
 
 // Wrap NUL-terminated buf into at most kMaxRows rows of metrics.maxWidth pixels.
@@ -157,5 +191,30 @@ struct FitOptions {
 // a CJK run — one token with no spaces in it — wraps at all instead of running off the row.
 void fit(char* buf, const DictLayout::WrapMetrics& metrics, const DictLayout::Measurer& measure, GlossResult& out,
          FitOptions opts = {});
+
+// The reading drawn above enlarged characters, in place: each syllable lowercased (CEDICT writes
+// proper nouns "Zhōng1") and given its tone digit when the dictionary wrote marks only (xhzd "kǒu"
+// -> "kǒu3", no mark -> 5). Separators (·  ,) and numerals pass through. False, and buf unchanged,
+// when the result would not fit cap bytes.
+bool normalizeCellPinyin(char* buf, size_t cap);
+
+// Headword band: a word split into the characters drawn across the top of the gloss box, each
+// kanji paired with its syllable of the entry's reading. Pure (no font, no SD), so both book
+// languages are host-tested; the caller measures widths and drops columns that do not fit.
+struct BandPlan {
+  static constexpr int kMaxChars = 8;
+  uint32_t cps[kMaxChars] = {};
+  // The character's syllable as a byte range of `reading`; sylLen 0 = none (kana, or not paired).
+  uint8_t sylStart[kMaxChars] = {};
+  uint8_t sylLen[kMaxChars] = {};
+  int count = 0;        // characters kept, at most kMaxChars
+  int kanjiTotal = 0;   // characters that take a syllable, across the WHOLE word
+  int syllables = 0;    // space-separated syllables in `reading`
+  bool more = false;    // the word had more than kMaxChars characters
+  bool paired = false;  // syllables == kanjiTotal, so each kanji has its own
+};
+// `reading` is the text between the brackets (NUL-terminated, may be empty or null). In a Japanese
+// book kana take no syllable. Returns false for an empty token.
+bool planBand(const char* token, bool japanese, const char* reading, BandPlan& out);
 
 }  // namespace DictGloss

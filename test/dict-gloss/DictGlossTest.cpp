@@ -161,6 +161,25 @@ TEST_F(DictGlossTest, FitStopsAtThreeRowsAndSaysItTruncated) {
   EXPECT_EQ(last.substr(last.size() - 3), "...");
 }
 
+TEST_F(DictGlossTest, FitHonoursARowCapBelowThree) {
+  // The headword band leaves the definition two rows: the cut, and its ellipsis, move up a row.
+  DictGloss::GlossResult r;
+  DictGloss::FitOptions opts;
+  opts.maxRows = 2;
+  fitCopy("alpha bravo charlie delta echo foxtrot golf hotel india juliet", 10, r, opts);
+
+  EXPECT_EQ(r.rowCount, 2);
+  EXPECT_TRUE(r.truncated);
+  EXPECT_EQ(r.rows[2][0], '\0');
+  const std::string last = r.rows[1];
+  ASSERT_GE(last.size(), 3u);
+  EXPECT_EQ(last.substr(last.size() - 3), "...");
+
+  // A later fit without the cap gets all three rows back.
+  fitCopy("alpha bravo charlie delta echo foxtrot golf hotel india juliet", 10, r);
+  EXPECT_EQ(r.rowCount, DictGloss::GlossResult::kMaxRows);
+}
+
 TEST_F(DictGlossTest, FitBreaksSpacelessCjkRunPerCodepoint) {
   // 12 Han characters, no spaces anywhere: one token as far as any word-wrapper is concerned.
   // Without per-codepoint breaking this is a single row running off the box.
@@ -471,4 +490,279 @@ TEST(DictGlossCompact, CedictPinyinKeepsItsBrackets) {
   EXPECT_EQ(compact("[Q]\n\xE2\x80\xA2 cute"), "[Q]\n\xE2\x80\xA2 cute");
   // A JMdict tag with a leading digit is still a tag.
   EXPECT_EQ(compact("[5-dan] [transitive]\n\xE2\x80\xA2 to write"), "5-dan vt.\n\xE2\x80\xA2 to write");
+}
+
+// jmdict-ja-en after `dictionary_tools.py pinyin`: Mandarin reading, then the furigana, one line.
+TEST(DictGlossCompact, PinyinAnnotatedJmdictKeepsItsHeaderLine) {
+  EXPECT_EQ(compact("[q\xC3\xAC ch\xC3\xAD] \xE3\x80\x90\xE3\x81\x8D\xE3\x82\x82\xE3\x81\xA1\xE3\x80\x91\n\n[noun] "
+                    "\n\xE2\x80\xA2 feeling\n\xE2\x80\xA2 mood\n\nJMdict | Tatoeba"),
+            "[q\xC3\xAC ch\xC3\xAD] \xE3\x80\x90\xE3\x81\x8D\xE3\x82\x82\xE3\x81\xA1\xE3\x80\x91\n\nn.\n\xE2\x80\xA2 "
+            "feeling\n\xE2\x80\xA2 mood\n\n");
+  // Neutral tone "de5": the digit keeps the run from reading as an ASCII tag.
+  EXPECT_EQ(compact("[\xC2\xB7"
+                    "de] \xE3\x80\x90\xE3\x81\xA6\xE3\x81\x8D\xE3\x80\x91\n[suffix] \n\xE2\x80\xA2 -ical"),
+            "[\xC2\xB7"
+            "de] \xE3\x80\x90\xE3\x81\xA6\xE3\x81\x8D\xE3\x80\x91\nsuffix\n\xE2\x80\xA2 -ical");
+}
+
+TEST(DictGlossFurigana, FollowsTheReadingOnTheSameLineOnly) {
+  const char* entry =
+      "[q\xC3\xAC ch\xC3\xAD] \xE3\x80\x90\xE3\x81\x8D\xE3\x82\x82\xE3\x81\xA1\xE3\x80\x91\n\xE2\x80\xA2 feeling";
+  const DictGloss::ReadingSpan reading = DictGloss::findReading(entry);
+  ASSERT_TRUE(reading.found);
+  const DictGloss::ReadingSpan furigana = DictGloss::findFurigana(entry, reading);
+  ASSERT_TRUE(furigana.found);
+  EXPECT_EQ(std::string(entry + furigana.start, furigana.len),
+            "\xE3\x80\x90\xE3\x81\x8D\xE3\x82\x82\xE3\x81\xA1\xE3\x80\x91");
+
+  const char* cedict = "[chuan2 tong3]\n\xE3\x80\x90x\xE3\x80\x91";
+  EXPECT_FALSE(DictGloss::findFurigana(cedict, DictGloss::findReading(cedict)).found) << "next line";
+  const char* open = "[q\xC3\xAC] \xE3\x80\x90\xE3\x81\x8D\n\xE3\x80\x91";
+  EXPECT_FALSE(DictGloss::findFurigana(open, DictGloss::findReading(open)).found) << "unclosed";
+  const char* empty = "[q\xC3\xAC] \xE3\x80\x90\xE3\x80\x91";
+  EXPECT_FALSE(DictGloss::findFurigana(empty, DictGloss::findReading(empty)).found) << "empty";
+}
+
+TEST_F(DictGlossTest, FuriganaIsBoldWithTheReadingAsOneRun) {
+  DictGloss::GlossResult r;
+  fitCopy(
+      "[q\xC3\xAC ch\xC3\xAD] \xE3\x80\x90\xE3\x81\x8D\xE3\x82\x82\xE3\x81\xA1\xE3\x80\x91\nn.\n\xE2\x80\xA2 feeling",
+      80, r);
+  ASSERT_GE(r.rowCount, 1);
+  ASSERT_LE(r.boldStart[0] + r.boldLen[0], std::strlen(r.rows[0]));
+  EXPECT_EQ(std::string(r.rows[0] + r.boldStart[0], r.boldLen[0]),
+            "q\xC3\xAC ch\xC3\xAD \xE3\x80\x90\xE3\x81\x8D\xE3\x82\x82\xE3\x81\xA1\xE3\x80\x91");
+}
+
+TEST_F(DictGlossTest, FuriganaStaysBoldWhenTheReadingIsDrawnAboveTheCell) {
+  DictGloss::GlossResult r;
+  fitCopy(
+      "[q\xC3\xAC ch\xC3\xAD] \xE3\x80\x90\xE3\x81\x8D\xE3\x82\x82\xE3\x81\xA1\xE3\x80\x91\nn.\n\xE2\x80\xA2 feeling",
+      80, r, columnOpts());
+  ASSERT_GE(r.rowCount, 1);
+  EXPECT_EQ(r.boldStart[0], 0);
+  EXPECT_EQ(std::string(r.rows[0], r.boldLen[0]), "\xE3\x80\x90\xE3\x81\x8D\xE3\x82\x82\xE3\x81\xA1\xE3\x80\x91");
+  EXPECT_EQ(joinRows(r).find("q\xC3\xAC"), std::string::npos);
+}
+
+TEST_F(DictGlossTest, PSyllableHintFollowsTheFuriganaUnbolded) {
+  // "[qiān1 bǐ3] 【えんぴつ】 (pi)": the romaji tells ぴ from び; only 【えんぴつ】 is bold.
+  DictGloss::GlossResult r;
+  fitCopy(
+      "[qi\xC4\x81"
+      "n1 b\xC7\x90"
+      "3] \xE3\x80\x90\xE3\x81\x88\xE3\x82\x93\xE3\x81\xB4\xE3\x81\xA4\xE3\x80\x91 (pi)\nn.",
+      80, r, columnOpts());
+  ASSERT_GE(r.rowCount, 1);
+  EXPECT_EQ(std::string(r.rows[0], r.boldLen[0]),
+            "\xE3\x80\x90\xE3\x81\x88\xE3\x82\x93\xE3\x81\xB4\xE3\x81\xA4\xE3\x80\x91");
+  EXPECT_STREQ(r.rows[0], "\xE3\x80\x90\xE3\x81\x88\xE3\x82\x93\xE3\x81\xB4\xE3\x81\xA4\xE3\x80\x91 (pi) n.");
+}
+
+TEST(DictGlossKanaHit, OnlyAKanaTokenOnAKanjiLabelTriesItsForms) {
+  // はいた on 【排他】: a kanji word read in kana, so 履いた -> 履く is tried.
+  EXPECT_TRUE(DictGloss::kanaTokenHitKanjiWord("\xE3\x81\xAF\xE3\x81\x84\xE3\x81\x9F",
+                                               "\xE3\x80\x90\xE6\x8E\x92\xE4\xBB\x96\xE3\x80\x91\n[noun]"));
+  // な on its particle entry: a kana word, keep it.
+  EXPECT_FALSE(DictGloss::kanaTokenHitKanjiWord("\xE3\x81\xAA", "[particle]\n\xE2\x80\xA2 don't"));
+  // A kanji token's own furigana header is not a label.
+  EXPECT_FALSE(
+      DictGloss::kanaTokenHitKanjiWord("\xE6\x8E\x92\xE4\xBB\x96", "\xE3\x80\x90\xE6\x8E\x92\xE4\xBB\x96\xE3\x80\x91"));
+  // 【しち】 is a kana reading, not a kanji label.
+  EXPECT_FALSE(DictGloss::kanaTokenHitKanjiWord("\xE3\x81\xAA", "\xE3\x80\x90\xE3\x81\x97\xE3\x81\xA1\xE3\x80\x91"));
+  EXPECT_FALSE(DictGloss::kanaTokenHitKanjiWord("", "\xE3\x80\x90\xE6\x8E\x92\xE3\x80\x91"));
+}
+
+TEST(DictGlossKanaHit, AGuessedFormMustBeTheClassItWasGuessedAs) {
+  // はく -> はい (adjective guess) hits はい "yes": an interjection, not an adjective.
+  EXPECT_FALSE(DictGloss::entryFitsCondition("[interjection]\n\xE2\x80\xA2 yes", 20, WordCondition::ADJ_I));
+  // はいた -> はいる (ichidan guess): 入る is godan.
+  const char* hairu = "[5-dan] [intransitive]\n\xE2\x80\xA2 to enter";
+  EXPECT_FALSE(DictGloss::entryFitsCondition(hairu, std::strlen(hairu), WordCondition::V1));
+  EXPECT_TRUE(DictGloss::entryFitsCondition(hairu, std::strlen(hairu), WordCondition::V5));
+  // Gloss-compacted tags still count.
+  EXPECT_TRUE(DictGloss::entryFitsCondition("adj. \xE2\x80\xA2 beautiful", 18, WordCondition::ADJ_I));
+  EXPECT_TRUE(DictGloss::entryFitsCondition("n. +\xE3\x81\x99\xE3\x82\x8B \xE2\x80\xA2 study", 20, WordCondition::VS));
+  // A classless candidate always fits.
+  EXPECT_TRUE(DictGloss::entryFitsCondition("", 0, WordCondition::DICT));
+}
+
+TEST(DictGlossCompact, AccentedDialectTagIsATagNotAReading) {
+  // "[Ōsaka]" has no tone digit: a tag, unbracketed like the others, so fit() never bolds it.
+  EXPECT_EQ(compact("[aux-verb] [5-dan] [\xC5\x8Csaka] \n\xE2\x80\xA2 to finish"),
+            "aux-verb 5-dan \xC5\x8Csaka\n\xE2\x80\xA2 to finish");
+  // Tone-marked pinyin keeps its brackets, with or without a digit (st-xhzd writes "[kǒu]").
+  const std::string py =
+      "[q\xC3\xAC"
+      "4 ch\xC3\xAD"
+      "2] \xE3\x80\x90\xE3\x81\x8D\xE3\x80\x91\n\xE2\x80\xA2 feeling";
+  EXPECT_EQ(compact(py), py);
+  const std::string xhzd = "[k\xC7\x92u]\n\xE2\x80\xA2 mouth";
+  EXPECT_EQ(compact(xhzd), xhzd);
+  EXPECT_EQ(compact("[Ky\xC5\x8Dto] \n\xE2\x80\xA2 Kyoto dialect"), "Ky\xC5\x8Dto\n\xE2\x80\xA2 Kyoto dialect");
+}
+
+TEST(DictGlossKanaHit, KanjiTokenOnABareInterjectionTriesItsForms) {
+  // 来た: JMdict's "all right!", but on a page it is 来る's past.
+  const char* kita =
+      "[l\xC3\xA1i2] \xE3\x80\x90\xE3\x81\x8D\xE3\x81\x9F\xE3\x80\x91\n\n[interjection] \n\xE2\x80\xA2 all right";
+  EXPECT_TRUE(DictGloss::kanjiWordHitIsInterjection("\xE6\x9D\xA5\xE3\x81\x9F", kita, std::strlen(kita)));
+  const char* compacted =
+      "[l\xC3\xA1i2] \xE3\x80\x90\xE3\x81\x8D\xE3\x81\x9F\xE3\x80\x91\ninterj.\n\xE2\x80\xA2 all right";
+  EXPECT_TRUE(DictGloss::kanjiWordHitIsInterjection("\xE6\x9D\xA5\xE3\x81\x9F", compacted, std::strlen(compacted)));
+  // はい is a real interjection: kana tokens are left alone.
+  const char* hai = "[interjection] \n\xE2\x80\xA2 yes";
+  EXPECT_FALSE(DictGloss::kanjiWordHitIsInterjection("\xE3\x81\xAF\xE3\x81\x84", hai, std::strlen(hai)));
+  // A verb entry is not weak.
+  const char* kuru =
+      "[l\xC3\xA1i2] \xE3\x80\x90\xE3\x81\x8F\xE3\x82\x8B\xE3\x80\x91\n\n[kuru] [intransitive] \n\xE2\x80\xA2 to come";
+  EXPECT_FALSE(DictGloss::kanjiWordHitIsInterjection("\xE6\x9D\xA5\xE3\x82\x8B", kuru, std::strlen(kuru)));
+  // 来た -> 来る is guessed as an ichidan form; 来る is tagged kuru.
+  EXPECT_TRUE(DictGloss::entryFitsCondition(kuru, std::strlen(kuru), WordCondition::V1));
+}
+
+TEST(DictGlossKanaHit, LoneSmallKanaIsNotLookedUp) {
+  EXPECT_TRUE(DictGloss::isLoneSmallKana("\xE3\x83\x83"));               // ッ
+  EXPECT_TRUE(DictGloss::isLoneSmallKana("\xE3\x81\xA3"));               // っ
+  EXPECT_TRUE(DictGloss::isLoneSmallKana("\xE3\x83\xBC"));               // ー
+  EXPECT_TRUE(DictGloss::isLoneSmallKana("\xE3\x82\x83"));               // ゃ
+  EXPECT_FALSE(DictGloss::isLoneSmallKana("\xE3\x83\x97"));              // プ
+  EXPECT_FALSE(DictGloss::isLoneSmallKana("\xE3\x81\xAA"));              // な
+  EXPECT_FALSE(DictGloss::isLoneSmallKana("\xE3\x83\x83\xE3\x83\x89"));  // ッド: two characters
+}
+
+// --- planBand(): the headword band, both book languages ------------------------------------
+
+namespace {
+std::string syllableOf(const DictGloss::BandPlan& p, const char* reading, int i) {
+  return std::string(reading + p.sylStart[i], p.sylLen[i]);
+}
+}  // namespace
+
+TEST(DictGlossBand, ChineseWordPairsEverySyllable) {
+  // Chinese passes japanese=false: the kanji count must still walk the whole token (a decode
+  // skipped by a short-circuit once spun the render task forever on 三国志).
+  const char* reading = "shāng1 yè4 qū1";
+  DictGloss::BandPlan p;
+  ASSERT_TRUE(DictGloss::planBand("商业区", false, reading, p));
+  EXPECT_EQ(p.count, 3);
+  EXPECT_EQ(p.kanjiTotal, 3);
+  EXPECT_EQ(p.syllables, 3);
+  EXPECT_TRUE(p.paired);
+  EXPECT_FALSE(p.more);
+  EXPECT_EQ(syllableOf(p, reading, 0), "shāng1");
+  EXPECT_EQ(syllableOf(p, reading, 1), "yè4");
+  EXPECT_EQ(syllableOf(p, reading, 2), "qū1");
+}
+
+TEST(DictGlossBand, ChineseWordWithNoReadingStillPlans) {
+  DictGloss::BandPlan p;
+  ASSERT_TRUE(DictGloss::planBand("三国志", false, "", p));
+  EXPECT_EQ(p.count, 3);
+  EXPECT_EQ(p.kanjiTotal, 3);
+  EXPECT_FALSE(p.paired);
+  ASSERT_TRUE(DictGloss::planBand("三国志", false, nullptr, p));
+  EXPECT_EQ(p.count, 3);
+}
+
+TEST(DictGlossBand, ChineseIdiomOfFour) {
+  const char* reading = "yī1 shí2 èr4 niǎo3";
+  DictGloss::BandPlan p;
+  ASSERT_TRUE(DictGloss::planBand("一石二鸟", false, reading, p));
+  EXPECT_EQ(p.count, 4);
+  EXPECT_TRUE(p.paired);
+  EXPECT_EQ(syllableOf(p, reading, 3), "niǎo3");
+}
+
+TEST(DictGlossBand, JapaneseKanaTakeNoSyllable) {
+  // 取り扱い: 取 and 扱 take the two syllables, the kana columns none.
+  const char* reading = "qǔ3 xī1";
+  DictGloss::BandPlan p;
+  ASSERT_TRUE(DictGloss::planBand("取り扱い", true, reading, p));
+  EXPECT_EQ(p.count, 4);
+  EXPECT_EQ(p.kanjiTotal, 2);
+  EXPECT_TRUE(p.paired);
+  EXPECT_EQ(syllableOf(p, reading, 0), "qǔ3");
+  EXPECT_EQ(p.sylLen[1], 0);
+  EXPECT_EQ(syllableOf(p, reading, 2), "xī1");
+  EXPECT_EQ(p.sylLen[3], 0);
+}
+
+TEST(DictGlossBand, JapaneseThreeKanji) {
+  const char* reading = "tú2 shū1 guǎn3";
+  DictGloss::BandPlan p;
+  ASSERT_TRUE(DictGloss::planBand("図書館", true, reading, p));
+  EXPECT_EQ(p.kanjiTotal, 3);
+  EXPECT_TRUE(p.paired);
+  EXPECT_EQ(syllableOf(p, reading, 2), "guǎn3");
+}
+
+TEST(DictGlossBand, MismatchedSyllablesAreNotPaired) {
+  DictGloss::BandPlan p;
+  ASSERT_TRUE(DictGloss::planBand("商业区", false, "shāng1 yè4", p));
+  EXPECT_FALSE(p.paired);
+  for (int i = 0; i < p.count; i++) EXPECT_EQ(p.sylLen[i], 0) << i;
+}
+
+TEST(DictGlossBand, LongWordKeepsEightAndCountsAll) {
+  DictGloss::BandPlan p;
+  ASSERT_TRUE(DictGloss::planBand("一二三四五六七八九十", false, "", p));
+  EXPECT_EQ(p.count, DictGloss::BandPlan::kMaxChars);
+  EXPECT_EQ(p.kanjiTotal, 10);
+  EXPECT_TRUE(p.more);
+}
+
+TEST(DictGlossBand, EmptyTokenIsRejected) {
+  DictGloss::BandPlan p;
+  EXPECT_FALSE(DictGloss::planBand("", false, "a1", p));
+  EXPECT_FALSE(DictGloss::planBand(nullptr, true, "a1", p));
+}
+
+// --- normalizeCellPinyin(): the reading drawn above enlarged characters ---------------------
+
+namespace {
+std::string normalized(const char* in, size_t cap = 96) {
+  std::vector<char> buf(std::max(cap, strlen(in) + 1));
+  strcpy(buf.data(), in);
+  DictGloss::normalizeCellPinyin(buf.data(), cap);
+  return buf.data();
+}
+}  // namespace
+
+TEST(DictGlossCellPinyin, NumberedPinyinIsUnchanged) {
+  EXPECT_EQ(normalized("shāng1 yè4 qū1"), "shāng1 yè4 qū1");
+  EXPECT_EQ(normalized("de5"), "de5");
+}
+
+TEST(DictGlossCellPinyin, CapitalsAreLowered) {
+  EXPECT_EQ(normalized("Zhōng1"), "zhōng1");
+  EXPECT_EQ(normalized("Sān1 guó2 zhì4"), "sān1 guó2 zhì4");
+  EXPECT_EQ(normalized("Ān1"), "ān1");  // Ā (U+0100) -> ā
+  EXPECT_EQ(normalized("Ǒu3"), "ǒu3");  // Ǒ (U+01D1) -> ǒ
+  EXPECT_EQ(normalized("Éi2"), "éi2");  // É (U+00C9) -> é
+}
+
+TEST(DictGlossCellPinyin, MarksOnlyGetTheirToneDigit) {
+  // CC-CEDICT names (before the host rewrite) and xhzd write marks without digits.
+  EXPECT_EQ(normalized("Sān guó zhì"), "sān1 guó2 zhì4");
+  EXPECT_EQ(normalized("kǒu"), "kǒu3");
+  EXPECT_EQ(normalized("lǜ"), "lǜ4");
+  EXPECT_EQ(normalized("ma"), "ma5");  // no mark: neutral
+}
+
+TEST(DictGlossCellPinyin, SeparatorsAndNumeralsPassThrough) {
+  EXPECT_EQ(normalized("Qiáo zhì · Huá"), "qiáo2 zhì4 · huá2");
+  EXPECT_EQ(normalized("11 Qū"), "11 qū1");
+  EXPECT_EQ(normalized("hǎi , gè"), "hǎi3 , gè4");
+}
+
+TEST(DictGlossCellPinyin, TooLongLeavesTheBufferAlone) {
+  // "kǒu" is 4 bytes; with its digit and terminator it needs 6.
+  EXPECT_EQ(normalized("kǒu", 5), "kǒu");
+  EXPECT_EQ(normalized("kǒu", 6), "kǒu3");
+}
+
+TEST(DictGlossCellPinyin, MalformedUtf8Terminates) {
+  EXPECT_FALSE(normalized("\xe4\xb8 a").empty());
+  EXPECT_FALSE(normalized("\x80\x80").empty());
 }

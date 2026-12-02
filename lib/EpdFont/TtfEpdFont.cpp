@@ -4,6 +4,7 @@
 
 #if CROSSPOINT_VECTOR_FONTS
 
+#include <Arduino.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <SdDebugLog.h>
@@ -325,6 +326,21 @@ void TtfEpdFont::releaseResidentCaches() {
   }
 }
 
+void TtfEpdFont::noteDroppedGlyph(const uint32_t cp, const char* why) {
+  // A dropped glyph draws as a gap: count them, and log the first few of each boot with the
+  // memory that was left, so "kanji missing" can be told apart from a font that lacks them.
+  const uint32_t dropped = ++droppedGlyphs_;
+  lastDropMs_ = millis();
+  if (lastDropMs_ == 0) lastDropMs_ = 1;
+  if (dropped <= 20 || (dropped % 100) == 0) {
+    SdDebugLog::log("TTF", "glyph dropped U+%04X why=%s pt=%u n=%u internal=%u psram=%u psramLargest=%u",
+                    static_cast<unsigned>(cp), why, static_cast<unsigned>(pointSize_), static_cast<unsigned>(dropped),
+                    static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                    static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                    static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
+  }
+}
+
 const EpdGlyph* TtfEpdFont::faultGlyph(Face& f, const uint32_t cp) {
   if (!f.inited) initFace(f);
   if (!f.ready) {
@@ -376,6 +392,11 @@ const EpdGlyph* TtfEpdFont::faultGlyph(Face& f, const uint32_t cp) {
       haveMetrics = f.ft.metricsGlyph26_6(gid, size26_6, gm);
     }
   }
+  // FreeType could not rasterize a glyph the font has: out of memory, not a missing character.
+  // A glyph too large for the bounds stays failed; only a load/render/buffer failure is transient.
+  using Failure = freeink::font::FtFont::GlyphFailure;
+  bool dropped = !isComposed && g == nullptr && gid != 0 && f.ft.lastGlyphFailure() != Failure::Bounds &&
+                 f.ft.lastGlyphFailure() != Failure::MissingGlyph;
   uint32_t px = (g && g->pixels) ? static_cast<uint32_t>(g->width) * g->height : 0;
   size_t bytes = px ? (f.twoBit ? (px + 3) / 4 : (px + 7) / 8) : 0;
   if (bytes > f.cap) {
@@ -399,20 +420,28 @@ const EpdGlyph* TtfEpdFont::faultGlyph(Face& f, const uint32_t cp) {
            reserveChecked(f.cps, f.cps.size() + 1, kTableStep, f.maxGlyphs) &&
            reserveChecked(f.slot, f.slot.size() + 1, kTableStep, f.maxGlyphs);
   };
+  // A dropped glyph is retried on every draw (it is not cached); while memory stays short, the
+  // retry must not flush the other caches each time, or one page re-rasterizes itself over and
+  // over. So no eviction within a second of the last drop.
   const auto evictOthers = [&]() {
+    if (lastDropMs_ != 0 && millis() - lastDropMs_ < 1000) return;
     evictionLocked_ = true;
     reclaimHeap(16 * 1024);
     evictionLocked_ = false;
   };
   if (!growTables()) {
     evictOthers();
-    if (!growTables()) return nullptr;
+    if (!growTables()) {
+      noteDroppedGlyph(cp, "table");
+      return nullptr;
+    }
   }
   if (px && !reserveChecked(f.bmp, f.used + bytes, 4096, f.cap)) {
     evictOthers();
     if (!reserveChecked(f.bmp, f.used + bytes, 4096, f.cap)) {
       bytes = 0;
       px = 0;
+      dropped = true;
     }
   }
 
@@ -456,6 +485,12 @@ const EpdGlyph* TtfEpdFont::faultGlyph(Face& f, const uint32_t cp) {
     eg.dataLength = 0;
   }
 
+  if (dropped) {
+    noteDroppedGlyph(cp, g == nullptr ? "raster" : "arena");
+    eg.dataLength = 0;
+    f.transient = eg;
+    return &f.transient;
+  }
   f.glyphs.push_back(eg);
   const uint16_t newIdx = static_cast<uint16_t>(f.glyphs.size() - 1);
   const auto it = std::lower_bound(f.cps.begin(), f.cps.end(), cp);
@@ -633,13 +668,13 @@ bool TtfEpdFont::composeSign(Face& f, const uint32_t cp, const uint32_t size26_6
   return true;
 }
 
-const freeink::font::GlyphBitmap* TtfEpdFont::rasterizeScaled(const uint32_t cp, const int scale) {
+const freeink::font::GlyphBitmap* TtfEpdFont::rasterizeScaled(const uint32_t cp, const int num, const int den) {
   Face& f = faces_[0];
   if (!f.inited) initFace(f);
-  if (!f.ready || scale < 1 || scale > 8) return nullptr;
+  if (!f.ready || num < 1 || den < 1 || num > 8 * den) return nullptr;
   const freeink::font::FtFont::GlyphId gid = f.ft.glyphId(cp);
   if (gid == 0) return nullptr;
-  return f.ft.rasterizeGlyph26_6(gid, size26_6_ * static_cast<uint32_t>(scale));
+  return f.ft.rasterizeGlyph26_6(gid, static_cast<uint32_t>(static_cast<uint64_t>(size26_6_) * num / den));
 }
 
 size_t TtfEpdFont::cacheBytes() const {

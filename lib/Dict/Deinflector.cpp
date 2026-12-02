@@ -127,24 +127,30 @@ static constexpr Rule kRules[] = {
     // S-column: す→した/して
     {"\xe3\x81\x97\xe3\x81\x9f", "\xe3\x81\x99", WordCondition::DICT, WordCondition::V5},  // した→す
     {"\xe3\x81\x97\xe3\x81\xa6", "\xe3\x81\x99", WordCondition::DICT, WordCondition::V5},  // して→す
-    // T-column: つ→った/って
-    {"\xe3\x81\xa3\xe3\x81\x9f", "\xe3\x81\xa4", WordCondition::DICT, WordCondition::V5},  // った→つ
-    {"\xe3\x81\xa3\xe3\x81\xa6", "\xe3\x81\xa4", WordCondition::DICT, WordCondition::V5},  // って→つ
-    // N-column: ぬ→んだ/んで
-    {"\xe3\x82\x93\xe3\x81\xa0", "\xe3\x81\xac", WordCondition::DICT, WordCondition::V5},  // んだ→ぬ
-    {"\xe3\x82\x93\xe3\x81\xa7", "\xe3\x81\xac", WordCondition::DICT, WordCondition::V5},  // んで→ぬ
-    // B-column: ぶ→んだ/んで
-    {"\xe3\x82\x93\xe3\x81\xa0", "\xe3\x81\xb6", WordCondition::DICT, WordCondition::V5},  // んだ→ぶ
-    {"\xe3\x82\x93\xe3\x81\xa7", "\xe3\x81\xb6", WordCondition::DICT, WordCondition::V5},  // んで→ぶ
-    // M-column: む→んだ/んで
-    {"\xe3\x82\x93\xe3\x81\xa0", "\xe3\x82\x80", WordCondition::DICT, WordCondition::V5},  // んだ→む
-    {"\xe3\x82\x93\xe3\x81\xa7", "\xe3\x82\x80", WordCondition::DICT, WordCondition::V5},  // んで→む
+    // Negative past ahead of the godan った guesses: なかった is almost always ない's past, and its
+    // verb (気がつかなかった -> 気がつかない -> 気がつく) is then two steps away instead of seven.
+    {"\xe3\x81\xaa\xe3\x81\x8b\xe3\x81\xa3\xe3\x81\x9f", "\xe3\x81\xaa\xe3\x81\x84", WordCondition::DICT,
+     WordCondition::ADJ_I},  // なかった→ない
+    // Ambiguous endings, most common class first: each miss is an SD probe. った/って: る, う, つ;
+    // んだ/んで: む, ぶ, ぬ (死ぬ is the only common ぬ verb).
     // R-column: る→った/って (godan る, not ichidan)
     {"\xe3\x81\xa3\xe3\x81\x9f", "\xe3\x82\x8b", WordCondition::DICT, WordCondition::V5},  // った→る
     {"\xe3\x81\xa3\xe3\x81\xa6", "\xe3\x82\x8b", WordCondition::DICT, WordCondition::V5},  // って→る
     // U-column: う→った/って
     {"\xe3\x81\xa3\xe3\x81\x9f", "\xe3\x81\x86", WordCondition::DICT, WordCondition::V5},  // った→う
     {"\xe3\x81\xa3\xe3\x81\xa6", "\xe3\x81\x86", WordCondition::DICT, WordCondition::V5},  // って→う
+    // T-column: つ→った/って
+    {"\xe3\x81\xa3\xe3\x81\x9f", "\xe3\x81\xa4", WordCondition::DICT, WordCondition::V5},  // った→つ
+    {"\xe3\x81\xa3\xe3\x81\xa6", "\xe3\x81\xa4", WordCondition::DICT, WordCondition::V5},  // って→つ
+    // M-column: む→んだ/んで
+    {"\xe3\x82\x93\xe3\x81\xa0", "\xe3\x82\x80", WordCondition::DICT, WordCondition::V5},  // んだ→む
+    {"\xe3\x82\x93\xe3\x81\xa7", "\xe3\x82\x80", WordCondition::DICT, WordCondition::V5},  // んで→む
+    // B-column: ぶ→んだ/んで
+    {"\xe3\x82\x93\xe3\x81\xa0", "\xe3\x81\xb6", WordCondition::DICT, WordCondition::V5},  // んだ→ぶ
+    {"\xe3\x82\x93\xe3\x81\xa7", "\xe3\x81\xb6", WordCondition::DICT, WordCondition::V5},  // んで→ぶ
+    // N-column: ぬ→んだ/んで
+    {"\xe3\x82\x93\xe3\x81\xa0", "\xe3\x81\xac", WordCondition::DICT, WordCondition::V5},  // んだ→ぬ
+    {"\xe3\x82\x93\xe3\x81\xa7", "\xe3\x81\xac", WordCondition::DICT, WordCondition::V5},  // んで→ぬ
 
     // Godan negative: replace あ-row ending + ない
     {"\xe3\x81\x8b\xe3\x81\xaa\xe3\x81\x84", "\xe3\x81\x8f", WordCondition::DICT, WordCondition::V5},  // かない→く
@@ -627,12 +633,27 @@ std::vector<DeinflectionCandidate> Deinflector::deinflect(const std::string& sur
 
       const size_t fromLen = std::strlen(rule.from);
       if (!endsWith(text, rule.from, fromLen)) continue;
+      // なかった is ない's past: a shorter ending rule on it only guesses noise (気がつかなかる),
+      // pushing the real verb past the caller's probe budget.
+      static constexpr char kNakatta[] = "\xe3\x81\xaa\xe3\x81\x8b\xe3\x81\xa3\xe3\x81\x9f";
+      static constexpr size_t kNakattaLen = sizeof(kNakatta) - 1;
+      if (fromLen < kNakattaLen && endsWith(text, kNakatta, kNakattaLen) &&
+          std::memcmp(kNakatta + kNakattaLen - fromLen, rule.from, fromLen) == 0) {
+        continue;
+      }
 
       if (text.size() < fromLen) continue;
       // A bare stem needs a word before its て/で/く: できた is できる, not で + きた (でる).
       if (rule.condOut == WordCondition::STEM && text.size() <= fromLen) continue;
 
       std::string newText = text.substr(0, text.size() - fromLen) + rule.to;
+
+      // An ichidan verb never has っ or ん before its る: 思った is not 思っる (待ってる is fine).
+      if (rule.condOut == WordCondition::V1 && newText.size() >= 6 &&
+          std::memcmp(newText.data() + newText.size() - 3, "\xe3\x82\x8b", 3) == 0) {
+        const char* before = newText.data() + newText.size() - 6;
+        if (std::memcmp(before, "\xe3\x81\xa3", 3) == 0 || std::memcmp(before, "\xe3\x82\x93", 3) == 0) continue;
+      }
 
       // Avoid duplicates. The class counts: the same text from two rules (付ける as a godan
       // passive and as an ichidan verb) is checked against each class's entries.

@@ -10,6 +10,7 @@
 #include <GfxRenderer.h>
 #include <HalClock.h>
 #include <HalFrontlight.h>
+#include <HalMemory.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <InflateReader.h>
@@ -17,9 +18,11 @@
 #include <Logging.h>
 #include <Memory.h>
 #include <MissingGlyphLog.h>
+#include <ResidentFiles.h>
 #include <SdDebugLog.h>
 #include <Serialization.h>
 #include <TrustedTime.h>
+#include <TtfEpdFont.h>
 #include <Utf8.h>
 #include <ZipFile.h>
 #include <esp_heap_caps.h>
@@ -379,6 +382,45 @@ bool inputContactClosed() {
 
 }  // namespace
 
+namespace {
+// Glyphs the vector fonts drew blank for want of memory; 0 on builds without them.
+uint32_t fontGlyphDrops() {
+#if CROSSPOINT_VECTOR_FONTS
+  return TtfEpdFont::droppedGlyphCount();
+#else
+  return 0;
+#endif
+}
+}  // namespace
+
+bool EpubReaderActivity::deferPageToWordSelect() {
+  if (!deferNextPageDisplay_) return false;
+  deferNextPageDisplay_ = false;
+  // The refresh cadence advances exactly as displayWithRefreshCycle would; a cleanup that is due
+  // is handed to word-select's first frame, which pushes this page.
+  const bool disabled = pagesUntilFullRefresh == CrossPointSettings::REFRESH_COUNTDOWN_DISABLED;
+  const bool maintenanceDue = !disabled && pagesUntilFullRefresh <= 1;
+  if (maintenanceDue) {
+    SdDebugLog::log("RFRSH", "maint (gloss turn) countdown=%d", pagesUntilFullRefresh);
+    renderer.promoteNextRefresh(HalDisplay::HALF_REFRESH, "gloss-turn");
+    statsCheckpointPending = true;
+    pagesUntilFullRefresh = SETTINGS.getEffectiveRefreshFrequency();
+  } else if (!disabled) {
+    pagesUntilFullRefresh--;
+  }
+  pageDisplayDeferred_ = true;
+  return true;
+}
+
+size_t EpubReaderActivity::shedResidentDictionaries(const size_t wantFree, const char* why) {
+  const size_t before = HalMemory::getPsramHeap().freeBytes;
+  if (HalMemory::getPsramHeap().totalBytes == 0 || before >= wantFree) return 0;
+  const size_t freed = ResidentFiles::shed(wantFree);
+  SdDebugLog::log("MEM", "resident dictionaries shed (%s) %u KB psram %u->%u drops=%u", why, (unsigned)(freed / 1024),
+                  (unsigned)before, (unsigned)HalMemory::getPsramHeap().freeBytes, (unsigned)fontGlyphDrops());
+  return freed;
+}
+
 void EpubReaderActivity::onEnter() {
   Activity::onEnter();
 
@@ -386,6 +428,9 @@ void EpubReaderActivity::onEnter() {
     return;
   }
   pluginDocument = PluginLocations::isPluginFile(epub->getPath());
+  // The last book's dictionary indexes stay resident in PSRAM; this book's fonts load next and
+  // draw blank characters when their glyph arenas cannot grow, so the indexes give way first.
+  shedResidentDictionaries(kPsramFreeAtOpen, "open");
   // Missing glyphs are reported once per opened book.
   MissingGlyphLog::reset();
 
@@ -581,6 +626,7 @@ void EpubReaderActivity::onEnter() {
 void EpubReaderActivity::onExit() {
   Activity::onExit();
   applyBookDictLang(Dictionary::kNoBookLang);  // screens outside the book see every dictionary
+  dropLookupPrescan();
 
   // Flush BEFORE the ReaderExit event: the session's final progress must be
   // durable before a subscriber can act on the exit notification.
@@ -1426,14 +1472,28 @@ void EpubReaderActivity::loop() {
     const bool forward = glossPageTurn_ > 0;
     glossPageTurn_ = 0;
     if (forward && maybeStartInlineReview()) return;
+    const unsigned long turnStart = millis();
     pageTurn(forward);
+    deferNextPageDisplay_ = true;
+    pageDisplayDeferred_ = false;
     requestUpdateAndWait();
-    SdDebugLog::log("ERS", "gloss page turn dir=%d spine=%d page=%d", forward ? 1 : -1, currentSpineIndex,
-                    section ? section->currentPage : (verticalSection ? verticalSection->currentPage : -1));
+    deferNextPageDisplay_ = false;  // a frame that was not a text page left it set
+    const bool deferred = pageDisplayDeferred_;
+    pageDisplayDeferred_ = false;
+    SdDebugLog::log("ERS", "gloss page turn dir=%d spine=%d page=%d deferred=%d ms=%lu", forward ? 1 : -1,
+                    currentSpineIndex,
+                    section ? section->currentPage : (verticalSection ? verticalSection->currentPage : -1),
+                    deferred ? 1 : 0, millis() - turnStart);
+    wordSelectStarted_ = false;
     if (hasPage()) {
       glossStartEdge_ = forward ? 1 : -1;
       openWordSelect(/*framebufferContainsPage=*/true);
       glossStartEdge_ = 0;
+    }
+    // Word-select did not open over the deferred page: the reader pushes it itself.
+    if (deferred && !wordSelectStarted_) {
+      SdDebugLog::log("ERS", "gloss page turn: deferred page shown by the reader");
+      requestUpdate();
     }
     return;
   }
@@ -1895,8 +1955,20 @@ void EpubReaderActivity::loop() {
     // Nothing to act on in this frame: build more of the chapter, or else of the next one.
     if (backgroundBuildWanted()) {
       backgroundBuildTick();
-    } else {
+    } else if (!stepLookupPrescan()) {
       lookaheadTick();
+    }
+    // Glyphs went blank for want of memory: give the fonts the dictionary indexes' PSRAM and
+    // redraw. Only on drops -- shedding on low PSRAM alone would reload the indexes on every
+    // word-select open (a CJK book runs with little PSRAM free). No lookup runs while the reader
+    // is in front, so no index can be in use.
+    if (millis() - lastPsramCheckMs_ >= kPsramCheckEveryMs) {
+      lastPsramCheckMs_ = millis();
+      const uint32_t drops = fontGlyphDrops();
+      if (drops != glyphDropsSeen_) {
+        glyphDropsSeen_ = drops;
+        if (shedResidentDictionaries(kPsramFreeAfterShed, "glyph drops") > 0) requestUpdate();
+      }
     }
     return;
   }
@@ -2291,16 +2363,28 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
     }
   }
   const unsigned long wsoSuspend = millis();
+  dropLookupPrescan();  // word-select scans (or loads the cache) itself: give it the heap
   std::string nextPageFirstWord;
+  std::string nextPageTail;               // start of the next page: a CJK word split by the page end resolves whole
+  std::string prevPageEnd;                // end of the previous page: the page's first word may be a word's second half
+  std::unique_ptr<Page> prescanNextPage;  // handed to word-select for its next-page prescan
+  std::string nextNextTail;
+  if (section && section->currentPage > 0 && isCjkBook()) {
+    if (auto prevPage = section->loadPage(section->currentPage - 1)) {
+      prevPageEnd = wordScanPageEnd(*prevPage);
+    } else {
+      SdDebugLog::log("ERS", "page-start: previous page %d did not load", section->currentPage - 1);
+    }
+  }
   // Whole-word CJK selection: segmented in word-select, which steps the scan.
   auto wordScan = newWordScan();
   if (wordScan) wordScan->initFromPage(*pageForLookup);
   const unsigned long wsoScan = millis();
   if (section && section->currentPage < section->pageCount - 1) {
     auto nextPage = section->loadPage(section->currentPage + 1);
-    if (nextPage && wordScan) {
-      const std::string tail = wordScanLookupTail(*nextPage);
-      if (!tail.empty()) wordScan->appendLookupContext(tail, 0);
+    if (nextPage) {
+      nextPageTail = wordScanLookupTail(*nextPage);
+      if (wordScan && !nextPageTail.empty()) wordScan->appendLookupContext(nextPageTail, 0);
     }
     if (nextPage && !nextPage->elements.empty()) {
       const auto it = std::find_if(nextPage->elements.begin(), nextPage->elements.end(),
@@ -2312,6 +2396,16 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
           nextPageFirstWord.assign(block->wordText(0), block->wordTextLen(0));
         }
       }
+    }
+    // PSRAM boards: word-select scans the next page in the background once this one is merged,
+    // so a gloss page turn opens on a cached page. The scan needs the page after it for its tail,
+    // exactly as opening word-select there would build it.
+    if (nextPage && wordScan && HalMemory::getPsramHeap().totalBytes > 0) {
+      const int after = section->currentPage + 2;
+      if (after < static_cast<int>(section->pageCount)) {
+        if (auto afterPage = section->loadPage(after)) nextNextTail = wordScanLookupTail(*afterPage);
+      }
+      prescanNextPage = std::move(nextPage);
     }
   }
   const unsigned long wsoNext = millis();
@@ -2357,6 +2451,14 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
   if (phrase && pageActionHasMark_ && pageActionMark_.multiWord) wordSelect->setPhraseMark(pageActionMark_);
   wordSelect->setPageMarkKey(currentPageMarkKey());
   wordSelect->setMarksReloader(this, &EpubReaderActivity::reloadLookupMarksThunk);
+  wordSelect->setNextPageTail(std::move(nextPageTail));
+  wordSelect->setPrevPageEnd(std::move(prevPageEnd));
+  SdDebugLog::log("ERS", "next-page prescan handover page=%d given=%d scan=%d psram=%d", section->currentPage + 1,
+                  prescanNextPage ? 1 : 0, wordScan ? 1 : 0, HalMemory::getPsramHeap().totalBytes > 0 ? 1 : 0);
+  if (prescanNextPage) {
+    wordSelect->setNextPagePrescan(std::move(prescanNextPage), std::move(nextNextTail),
+                                   static_cast<uint16_t>(section->currentPage + 1));
+  }
   if (wordScan) {
     wordSelect->setBookPath(epub->getPath());
     wordSelect->setWordScan(std::move(wordScan), wordScanCachePath(), static_cast<uint16_t>(currentSpineIndex),
@@ -2367,6 +2469,7 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
                   wsoPage - wsoStart, wsoSuspend - wsoPage, wsoScan - wsoSuspend, wsoNext - wsoScan, wsoToc - wsoNext,
                   wsoMake - wsoToc, wsoMake - wsoStart, (unsigned)ESP.getFreeHeap(),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  wordSelectStarted_ = true;
   startActivityForResult(std::move(wordSelect), [this](const ActivityResult& result) {
     ignoreBackUntilRelease = true;
     if (const auto* turn = std::get_if<GlossPageTurnResult>(&result.data)) {
@@ -5072,6 +5175,15 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     return;
   }
   const auto tBwRender = millis();
+
+  // A gloss page turn on a text page: word-select pushes this frame with its box (no gray pass:
+  // that screen is black and white; the reader repaints in full when it closes).
+  if (!page->hasImages()) {
+    cleanRefreshForNightQuotes(pageKey);
+    if (deferPageToWordSelect()) return;
+  } else {
+    deferNextPageDisplay_ = false;
+  }
 
   if (imagePageWithAA) {
     // Double FAST_REFRESH with selective image blanking (pablohc's technique):

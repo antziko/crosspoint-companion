@@ -87,6 +87,24 @@ class DictionaryWordSelectActivity final : public Activity {
   // (a horizontal page is mapped here, by extractWords). `cachePath` is the scan's wlscan.bin.
   // The book file, for its katakana word list (BookKatakanaWords) beside it.
   void setBookPath(const std::string& path) { bookPath_ = path; }
+  // The next page's opening text (a few characters): the page's last CJK word may continue there.
+  void setNextPageTail(std::string tail) { nextPageTail_ = std::move(tail); }
+  // The previous page's last few characters: the page's first word may finish a word begun there.
+  void setPrevPageEnd(std::string end) { prevPageEnd_ = std::move(end); }
+  // The next page and the start of the one after it, scanned into wlscan.bin once this page's own
+  // scan is done, so a gloss page turn opens on a merged page (PSRAM boards; the reader decides).
+  void setNextPagePrescan(std::unique_ptr<Page> next, std::string nextTail, const uint16_t pageIndex) {
+    nextPage_ = std::move(next);
+    nextNextTail_ = std::move(nextTail);
+    nextPageIndex_ = pageIndex;
+  }
+  // Vertical pages share one slot in the section, so the reader builds the next page's scan itself
+  // (glyphs copied, tail appended) and hands it over ready to step.
+  void setNextPageScan(std::unique_ptr<WordSelectionScan> scan, const uint16_t pageIndex) {
+    nextScan_ = std::move(scan);
+    nextScanPrepared_ = nextScan_ != nullptr;
+    nextPageIndex_ = pageIndex;
+  }
   void setWordScan(std::unique_ptr<WordSelectionScan> scan, std::string cachePath, const uint16_t spine,
                    const uint16_t pageIndex, std::vector<CjkWordMerge::TokenGlyphs> tokenGlyphs = {}) {
     scan_ = std::move(scan);
@@ -150,6 +168,35 @@ class DictionaryWordSelectActivity final : public Activity {
   int marginTop;
   std::string cachePath;
   std::string nextPageFirstWord;
+  std::string nextPageTail_;
+  // The page's last word resolved with the next page's text (立ち止 -> 立ち止まる): the gloss box
+  // finds it, and Confirm on that word then looks up the same form. pageEndIdx_ is its flat index.
+  std::string pageEndForm_;
+  int pageEndIdx_ = -1;
+  size_t resolvePageEndWord(int currIdx, const std::string& token, std::string& form);
+  std::string prevPageEnd_;
+  std::unique_ptr<Page> nextPage_;
+  std::string nextNextTail_;
+  uint16_t nextPageIndex_ = 0;
+  std::unique_ptr<WordSelectionScan> nextScan_;
+  unsigned long nextScanStartMs_ = 0;
+  char nextScanState_ = 0;         // last logged gate (see stepNextPagePrescan)
+  bool nextScanPrepared_ = false;  // nextScan_ built by the reader, not yet given glossary/cache
+  void logNextScanState(char state);
+  void stepNextPagePrescan();
+  void dropNextPagePrescan();
+  // The page's first word resolved with the previous page's end (た after 怒鳴っ -> 怒鳴る).
+  size_t resolvePageStartWord(int currIdx, const std::string& token, std::string& form);
+  bool edgeJoinFirst(bool atStart, const std::string& token) const;
+  // The book katakana list's word that a katakana run crossing the page edge spells (ダー|ズリー ->
+  // ダーズリー), at least minChars long and ending the run; empty when none. The list is loaded on
+  // first use (<= 4 KB) and kept for the session.
+  std::string listedKatakanaJoin(const std::string& run, int minChars);
+  // Entry for a listed word: the book dictionary, then the group (book notes may hold the name).
+  size_t readListedWord(const std::string& word);
+  std::vector<uint32_t> edgeKataKeys_;  // RubyGlossary::SpanKey
+  bool edgeKataLoaded_ = false;
+  void lookupSelectedWord();
   // TOC chapter title for the looked-up page, stored on enrolled flashcards.
   std::string chapterTitle_;
 
@@ -459,33 +506,60 @@ class DictionaryWordSelectActivity final : public Activity {
     // fixed: the size can come and go mid-session (see that function).
     int fontId = 0;
     int lineHeight = 0;
-    int8_t tracking = 0;  // getDefinitionCharacterSpacing, resolved with fontId
-    int height = 0;
-    int ascender = 0;      // the enlarged cell's own height unit
-    int maxCellScale = 0;  // largest replication factor the box's height allows
-    bool fits = false;     // false = the box would not leave enough page visible; draw nothing
+    int8_t tracking = 0;         // getDefinitionCharacterSpacing, resolved with fontId
+    int height = 0;              // the current layout's: baseHeight, or bandHeight for a headword band
+    int baseHeight = 0;          // rows, or taller in a CJK book so a side cell reaches cellInkMax
+    int rowsHeight = 0;          // the definition rows alone (kMaxRows lines)
+    int cellHeight = 0;          // baseHeight a cell of cellInkMax with its reading above needs
+    int bandHeight = 0;          // band + kBandRows rows; 0 = the font's Han ink is not measured yet
+    int drawnHeight = 0;         // height of the box the framebuffer holds at drawnY
+    bool bandPlaceable = false;  // a bandHeight box fits beside this selection
+    int ascender = 0;            // the enlarged cell's own height unit
+    bool fits = false;           // false = the box would not leave enough page visible; draw nothing
 
     // Enlarged-character columns, re-decided on every peek because they depend on the token as
-    // well as the font. cellScale == 0 is the flowed layout — the whole box is text, exactly as
+    // well as the font. cellInk == 0 is the flowed layout — the whole box is text, exactly as
     // it was before the columns existed, and every gate below falls back to it.
     uint32_t tokenCp = 0;    // selected character (first of a 2-character CJK word)
     uint32_t tokenCp2 = 0;   // second character of a 2-character word, drawn in the same cell
     uint32_t variantCp = 0;  // the entry's script variant, when it differs and there is room
     bool dropField = false;  // the entry's headword field is a cell, or repeats the token: not text
-    int cellScale = 0;
+    int cellInk = 0;         // the enlarged character's ink height in px (中's ink box)
     int cellCount = 0;
     bool cellPathLogged = false;  // which cell path was taken, logged once per session
     int cellW = 0;                // one cell; both are drawn the same width so the glyphs line up
     int textX = 0;                // left edge of the text column
     int wrapWidth = 0;            // usable width inside it
     // The entry's reading, drawn above the token cell instead of in the rows when it fits there.
-    char cellReading[48] = "";
+    char cellReading[96] = "";
     bool readingInCell = false;
+    // The reading above the cell covers only the characters the cell shows (図書 of 図書館, 商业 of
+    // 商业区); the full reading then stays in the text as well.
+    bool readingPartial = false;
     int tokenCellW = 0;  // token cell width: cellW, or wider to hold the reading above it
     // Ink of the reference Han glyph at scale 1, measured once per font so every character of a
     // session sits at the same height. hanInkHeight == 0 = not measured yet.
     int hanInkTop = 0;  // ink top above the baseline
     int hanInkHeight = 0;
+    // The reference glyph comes from a TTF face, so enlarged characters are rasterized at any size;
+    // otherwise only whole multiples of hanInkHeight (pixel replication).
+    bool ttfInk = false;
+    int cellInkMax = 0;  // the largest enlarged size, the same in every book with a TTF face
+
+    // Headword band: a word of 3+ characters (kanji, for a Japanese book) drawn whole across the
+    // top of the box at up to cellInkMax (the strip's height), each character with its own pinyin
+    // syllable above it, and the definition in kBandRows full-width rows below. bandCount == 0 = no band.
+    static constexpr int kMaxBandChars = 8;
+    int bandInk = 0;  // the band's ink height in px
+    static constexpr int kBandRows = 2;
+    uint32_t bandCps[kMaxBandChars] = {};
+    int16_t bandColW[kMaxBandChars] = {};
+    uint8_t sylStart[kMaxBandChars] = {};  // the character's syllable in cellReading; sylLen 0 = none
+    uint8_t sylLen[kMaxBandChars] = {};
+    int bandCount = 0;
+    bool bandMore = false;          // the word ran past the box: an ellipsis follows the last column
+    bool bandWholeReading = false;  // syllables did not pair up: cellReading drawn whole above
+    bool bandPathLogged = false;
   };
   std::unique_ptr<GlossState> gloss_;
 
@@ -588,15 +662,22 @@ class DictionaryWordSelectActivity final : public Activity {
   void resolveGlossFont();
 
   // Decide the enlarged-character columns for the token just peeked: how many cells, at what
-  // replication factor, and what is left for the text column. Sets gloss_->cellScale to 0 —
+  // size, and what is left for the text column. Sets gloss_->cellInk to 0 —
   // the flowed layout — for anything that is not a single CJK codepoint, or when the cells
   // would leave too little width for a definition worth reading.
   // `entry` is the raw bytes readEntry filled, or nullptr on a miss — the variant is read from
   // there, and on a miss the buffer still holds the PREVIOUS word's entry.
   void planGlossCells(const char* token, const char* entry);
-  // Copies the entry's reading into cellReading and returns its bold width, or 0 when there is
+  // Copies the entry's reading into cellReading and returns its drawn width, or 0 when there is
   // none. planGlossCells then decides whether it goes above the token cell (readingInCell).
-  int prepareCellReading(const char* entry);
+  int prepareCellReading(const char* entry, int maxSyllables = 0);
+  // Measure the reference Han glyph's ink for the current font (once) and derive bandHeight and
+  // cellHeight.
+  bool measureHanInk();
+  // Lay the token out as a headword band (see GlossState). False leaves the side-cell planner to it.
+  bool planGlossBand(const char* token, const char* entry, bool japanese);
+  // Set gloss_->y / gloss_->place for a box of height h beside the selection at currIdx.
+  void placeGlossBox(int currIdx, int selectionLineHeight, int h);
 
   // Peek the word at currIdx and place its box relative to the selected row. Returns true when
   // the caller must take the full-repaint path — only when the strip the box is leaving holds

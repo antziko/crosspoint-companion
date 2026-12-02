@@ -52,10 +52,11 @@ converter (it already strips the `｛furigana｝` matcha appends to reading line
 - **Vertical CSS font-size**: needs a scaled glyph path in `GfxRenderer` (matcha's
   `drawTextScaled` / `layoutTextScaled` / `FaceScale`). With one, drop the
   `verticalBlockStyleOf` font-size omission and the pass-through `scale` parameters.
-- **Background lookup prescan** (matcha `b7b7b7b0`, `stepLookupPrescan`): PSRAM boards only (X4
-  Pro). Scans the shown page into `wlscan.bin` after 1.5 s so word-select opens without a scan.
-  Porting needs the prescan to build its scan exactly as `DictionaryWordSelectScan` does (same
-  page, tail and glossary), or the cache key will not match.
+- **Background lookup prescan**: PORTED 2026-12-01 for HORIZONTAL pages only
+  (`EpubReaderActivity::stepLookupPrescan` in `EpubReaderCjk.cpp`, run from the reader loop's idle
+  branch ahead of the chapter lookahead). Builds its scan exactly as word-select does: page, next-page
+  tail (`wordScanLookupTail`), glossary AND katakana list (ours folds the list into the fingerprint).
+  Vertical pages still scan on open.
 - **Tategaki / Zhipai settings** (matcha `useVerticalText`): global per-script vertical
   defaults. We keep the per-book Auto/On/Off in `cjk.bin`.
 - **Embedded Style off** does not reach vertical text (neither in matcha): book CSS and chapter
@@ -93,12 +94,12 @@ converter (it already strips the `｛furigana｝` matcha appends to reading line
 |------|------|
 | `lib/Serialization/Serialization.h` | `readPod` zeroes with `memset`, not `T{}`, so arrays of PODs (reading-time history) still compile |
 | `src/activities/reader/WordSelectionScan.cpp` | `measurePage` reads our `characterSpacing` for matcha's `letterSpacing` |
-| `src/activities/reader/WordSelectionScan.{h,cpp}` | Heap stall/retry in `pushSelectable` (X3); guarded index growth in `tryLoadCache`; `SdDebugLog` lines |
+| `src/activities/reader/WordSelectionScan.{h,cpp}` | Heap stall/retry in `pushSelectable` (X3); guarded index growth in `tryLoadCache`; `SdDebugLog` lines; `dropWhy` + capped `DWS: scan drop` trace in `scanOnePosition` (which rule discarded a multi-character match); `passesDisplayFilter(..., usuallyKana)` keeps short `[kana]` words (いる こと それ) the noise-kana rule hides; `kCompanionSegSalt` in `segmentationFingerprint` so caches from before rescan |
 | `lib/Dict/DictIndex.{h,cpp}` | `setLowMemory` / `cachesStarved` (X3 gloss box) |
 | `lib/Epub/Epub/VerticalLayout.cpp` | Glyph text dropped, not aborted, when its pool cannot grow |
 | `lib/Epub/Epub/VerticalSection.{h,cpp}` | `lostTextNeedsRebuild()` / `lastBuildLostText_`, used by `rebuildVerticalAfterLostText` |
 | `lib/Epub/Epub/blocks/VerticalTextBlock.{h,cpp}` | `rubyBottomY`: a long reading at a column foot ends above the status bar |
-| `lib/Memory/ResidentFiles.cpp` | `#include <SdFat.h>` so the x4pro build finds SdFat |
+| `lib/Memory/ResidentFiles.{h,cpp}` | `#include <SdFat.h>` so the x4pro build finds SdFat; `shed(wantFree)` evicts LRU entries when fonts run short of PSRAM (reader loop only) |
 | `lib/hal/SdSystemDir.cpp` | `/.crosspoint` as the folder (translation sync) |
 
 ## Shims on our side (matcha's names, our implementation)

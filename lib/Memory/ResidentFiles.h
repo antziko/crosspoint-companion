@@ -50,6 +50,12 @@ class ResidentFiles {
   // the card). Marks the entry used.
   static const uint8_t* data(Ref ref);
 
+  // companion: frees least recently used entries, protected or not, until PSRAM has
+  // `wantFreeBytes` free or nothing is left; returns the bytes freed. Fonts draw blank kanji when
+  // their glyph arenas cannot grow, and a full budget of another book's dictionary indexes is
+  // what starves them. Call only where no lookup can be reading an entry (the reader's own loop).
+  static size_t shed(size_t wantFreeBytes);
+
  private:
   static inline bool loadsAllowed_ = true;
 };

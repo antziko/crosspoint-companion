@@ -250,6 +250,7 @@ uint16_t WordSelectionScan::keepRuby(const std::string& ruby) {
 }
 
 void WordSelectionScan::reset() {
+  traceDrops_ = 0;  // companion: segmentation trace cap
   allGlyphs.clear();
   rubies_.clear();
   selectableGlyphs.clear();
@@ -798,7 +799,11 @@ uint32_t WordSelectionScan::glyphContentHash() const {
 // Dictionary size plus glossary record count. The glossary only grows as chapters are parsed, so
 // its count changes whenever a name is harvested and a scan made before that is redone.
 uint32_t WordSelectionScan::segmentationFingerprint() const {
-  return dictFingerprint() ^ (static_cast<uint32_t>(glossaryCount_) * 2654435761u) ^ kataFingerprint_;
+  // companion: our own segmentation changes (usually-kana short words, see passesDisplayFilter)
+  // salt the fingerprint, so a cache from before them is rescanned without bumping matcha's magic.
+  constexpr uint32_t kCompanionSegSalt = 0x4B414E31;  // "KAN1"
+  return dictFingerprint() ^ (static_cast<uint32_t>(glossaryCount_) * 2654435761u) ^ kataFingerprint_ ^
+         kCompanionSegSalt;
 }
 
 void WordSelectionScan::setBookKatakana(const std::string& bookPath) {
@@ -1127,7 +1132,12 @@ void WordSelectionScan::scanOnePosition() {
   bool hasMatch = !text.empty() && WordLookup::lookup(text, 0, result, needDef);
   // っ-start positions accept exact entries only (see the small-kana skip above): a deinflected
   // hit there is a conjugation fragment (って→う), not the quotative って.
-  if (sokuonTeStart && hasMatch && result.deinflected) hasMatch = false;
+  // companion: dropWhy names the rule that discarded a match, for the DWS segmentation trace.
+  const char* dropWhy = nullptr;
+  if (sokuonTeStart && hasMatch && result.deinflected) {
+    hasMatch = false;
+    dropWhy = "sokuon";  // companion:
+  }
   // After digits the counter is one unit with the number even where the dictionary stops short of
   // it or lacks it: 3日目, 5万円, 5km. Japanese only: Chinese reads 3名 by its own dictionary.
   if (digitGlyphs > 0 && std::strcmp(DictIndex::languageFolder(), "jp") == 0) {
@@ -1195,7 +1205,10 @@ void WordSelectionScan::scanOnePosition() {
           }
         }
         const bool usuallyKana = result.entry.definition.find("[kana]") != std::string::npos;
-        if (hwHasKanji && !usuallyKana) hasMatch = false;
+        if (hwHasKanji && !usuallyKana) {
+          hasMatch = false;
+          dropWhy = "kanji-headword";  // companion:
+        }
 
         // Reading-record collision the headword check above cannot see: the kana READING of a
         // kanji word is its own index record whose headword IS the kana (しながら -> 品柄
@@ -1221,6 +1234,7 @@ void WordSelectionScan::scanOnePosition() {
             (result.entry.posFlags & DictIndexRecord::POS_READING) != 0 && !usuallyKana && !kanaPhrase &&
             result.entry.priority < kMinKanaExactPriority) {
           hasMatch = false;
+          dropWhy = "reading-record";  // companion:
         }
         // A reading record that opens with the copula な or the nominaliser の straight after
         // other text is grammar on the page, not the word: なのか in 誰なのか matched 七日 even
@@ -1230,6 +1244,7 @@ void WordSelectionScan::scanOnePosition() {
         if (hasMatch && !result.deinflected && (lead == 0x306A || lead == 0x306E) && afterText && !usuallyKana &&
             (result.entry.posFlags & DictIndexRecord::POS_READING) != 0) {
           hasMatch = false;
+          dropWhy = "na-no-lead";  // companion:
         }
       }
     }
@@ -1239,7 +1254,10 @@ void WordSelectionScan::scanOnePosition() {
     if (hasMatch && result.entry.sourceDict == DictIndex::DICT_NAMES && scanStart > 0 &&
         allGlyphs[scanStart - 1].paragraphIndex == paraIdx) {
       const uint32_t prev = allGlyphs[scanStart - 1].codepoint;
-      if (allGlyphs[scanStart].codepoint == 0x306A && prev >= 0x3041 && prev <= 0x309F) hasMatch = false;
+      if (allGlyphs[scanStart].codepoint == 0x306A && prev >= 0x3041 && prev <= 0x309F) {
+        hasMatch = false;
+        dropWhy = "na-name";  // companion:
+      }
     }
 
     // A match that STARTS with a case/topic particle usually mis-segments: the particle should
@@ -1289,7 +1307,8 @@ void WordSelectionScan::scanOnePosition() {
         const bool compoundParticle =
             allGlyphs[scanStart].codepoint == 0x306F && (prevCp == 0x306B || prevCp == 0x3067 || prevCp == 0x3068);
         if (nmc >= matchChars || (compoundParticle && result.deinflected && nmc >= 2 && nmc + 1 >= matchChars)) {
-          hasMatch = false;  // let the next char start the longer word
+          hasMatch = false;           // let the next char start the longer word
+          dropWhy = "particle-lead";  // companion:
         }
       }
     }
@@ -1318,6 +1337,13 @@ void WordSelectionScan::scanOnePosition() {
       }
     }
 
+    // companion: segmentation trace -- a multi-character match a rule threw away, capped per scan.
+    if (!hasMatch && dropWhy != nullptr && matchChars >= 2 && traceDrops_ < kMaxTraceDrops) {
+      traceDrops_++;
+      SdDebugLog::log("DWS", "scan drop pos=%u text='%.*s' hw='%s' chars=%d why=%s pri=%u", static_cast<unsigned>(i),
+                      static_cast<int>(std::min<size_t>(text.size(), 18)), text.c_str(), result.entry.headword.c_str(),
+                      matchChars, dropWhy, result.entry.priority);
+    }
     if (hasMatch && (matchChars > 1 || digitGlyphs > 0)) {
       // Extend skip for honorifics after names
       const size_t afterMatch = scanStart + matchChars;
@@ -1352,7 +1378,10 @@ void WordSelectionScan::scanOnePosition() {
   // filter runs here (not as a later pass) so partial results shown during a progressive scan
   // never lose entries afterwards. Note the skipUntil bookkeeping above stays in effect for
   // filtered-out matches too, exactly like the previous scan-then-filter split behaved.
-  if (hasMatch && passesDisplayFilter(i, matchChars, text, result.matchLength) && i >= recordFrom) {
+  // companion: a word the dictionary marks usually-kana ([kana]: いる こと それ うち) is a word to a
+  // learner, not grammar noise; particle pairs (には では って ので) carry no [kana] and stay hidden.
+  const bool usuallyKanaWord = hasMatch && result.entry.definition.find("[kana]") != std::string::npos;
+  if (hasMatch && passesDisplayFilter(i, matchChars, text, result.matchLength, usuallyKanaWord) && i >= recordFrom) {
     // The selectable entry starts at i (the digit run, when there is one), so its span is the
     // digits plus the dictionary match. Recorded now because the caller drawing a highlight over
     // the page must not have to repeat the lookup just to learn how many cells to cover.
@@ -1627,7 +1656,7 @@ bool WordSelectionScan::isNoiseMatch(const std::string_view text, const size_t m
 // Examine a matched position the way performLookup() would display it; false = display noise
 // (bare particles, conjugation fragments) that should not become a selectable entry.
 bool WordSelectionScan::passesDisplayFilter(const size_t allIdx, const int matchChars, const std::string& lookupText,
-                                            const size_t matchBytes) const {
+                                            const size_t matchBytes, const bool usuallyKana) const {
   const uint32_t paraIdx = allGlyphs[allIdx].paragraphIndex;
 
   // Multi-char conjugation suffixes that are never standalone words.
@@ -1649,7 +1678,7 @@ bool WordSelectionScan::passesDisplayFilter(const size_t allIdx, const int match
     // them -- mimetics like ふんふん/きらきら and words like とても/ところ. Filtering those by the
     // per-char list dropped them from the page (reported: ふんふん skipped). A genuine 3+ char
     // dictionary match is kept.
-    bool allNoise = matchChars <= 2;
+    bool allNoise = matchChars <= 2 && !usuallyKana;  // companion: usuallyKana, see the call site
     for (size_t ci = allIdx; allNoise && ci < allIdx + static_cast<size_t>(matchChars) && ci < allGlyphs.size(); ci++) {
       if (!isDisplayNoise(allGlyphs[ci].codepoint)) {
         allNoise = false;

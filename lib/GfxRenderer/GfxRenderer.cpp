@@ -803,10 +803,10 @@ int GfxRenderer::drawGlyphScaled(const int fontId, const uint32_t cp, const int 
   return advance;
 }
 
-int GfxRenderer::drawTtfGlyphScaled(const int fontId, const uint32_t cp, const int x, const int yTop, const int scale,
-                                    const bool black) const {
+int GfxRenderer::drawTtfGlyphScaled(const int fontId, const uint32_t cp, const int x, const int yTop, const int num,
+                                    const bool black, const int den) const {
 #if CROSSPOINT_VECTOR_FONTS
-  if (cp == 0 || scale < 1) return 0;
+  if (cp == 0 || num < 1 || den < 1) return 0;
   char utf8[5] = {};
   utf8EncodeCodepoint(cp, utf8);
   const int resolvedFontId = resolveTextFontId(fontId, utf8, EpdFontFamily::REGULAR);
@@ -815,9 +815,9 @@ int GfxRenderer::drawTtfGlyphScaled(const int fontId, const uint32_t cp, const i
   // A scan pass draws nothing; there is nothing to prewarm either, the glyph is never cached.
   if (fontCacheManager_ && fontCacheManager_->isScanning()) return 0;
 
-  const freeink::font::GlyphBitmap* g = it->second->rasterizeScaled(cp, scale);
+  const freeink::font::GlyphBitmap* g = it->second->rasterizeScaled(cp, num, den);
   if (g == nullptr) return 0;
-  const int baseline = yTop + getFontAscenderSize(resolvedFontId) * scale;
+  const int baseline = yTop + getFontAscenderSize(resolvedFontId) * num / den;
   // 8-bit coverage to 1 bit from 25%, the level the BW pass inks for a TTF face (TtfEpdFont::faultGlyph).
   const int left = x + g->xoff;
   const int top = baseline + g->yoff;
@@ -833,9 +833,24 @@ int GfxRenderer::drawTtfGlyphScaled(const int fontId, const uint32_t cp, const i
   (void)cp;
   (void)x;
   (void)yTop;
-  (void)scale;
+  (void)num;
   (void)black;
+  (void)den;
   return 0;
+#endif
+}
+
+bool GfxRenderer::isTtfGlyph(const int fontId, const uint32_t cp) const {
+#if CROSSPOINT_VECTOR_FONTS
+  if (cp == 0) return false;
+  char utf8[5] = {};
+  utf8EncodeCodepoint(cp, utf8);
+  const auto it = ttfFonts_.find(resolveTextFontId(fontId, utf8, EpdFontFamily::REGULAR));
+  return it != ttfFonts_.end() && it->second != nullptr;
+#else
+  (void)fontId;
+  (void)cp;
+  return false;
 #endif
 }
 

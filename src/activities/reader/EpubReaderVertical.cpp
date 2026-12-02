@@ -7,6 +7,7 @@
 #include <Epub/blocks/VerticalTextBlock.h>
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
+#include <HalMemory.h>
 #include <I18n.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -51,6 +52,29 @@ void readerTextOrigin(const GfxRenderer& renderer, int& top, int& left) {
   renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
   top += SETTINGS.getReaderScreenMargin();
   left += SETTINGS.getReaderScreenMargin();
+}
+
+// A vertical page's text as the reader sees it, furigana left out: PageTextExtractor inlines each
+// ruby reading after its base (壊こわされ), which is right for the prewarm and wrong for a word
+// looked up across the page edge. Paragraphs end in '\n'.
+std::string verticalPageTextNoRuby(const VerticalPage& page) {
+  std::string text;
+  text.reserve(page.glyphs.size() * 3);
+  uint32_t prevParagraph = UINT32_MAX;
+  for (const auto& g : page.glyphs) {
+    if (g.paragraphIndex != prevParagraph) {
+      if (prevParagraph != UINT32_MAX) text.push_back('\n');
+      prevParagraph = g.paragraphIndex;
+    }
+    if (g.renderKind == VerticalGlyph::RotatedRun || g.renderKind == VerticalGlyph::UprightRun) {
+      text += page.glyphTextStr(g);  // the run's own text (tate-chu-yoko), not a reading
+      continue;
+    }
+    if (g.codepoint == 0 || VerticalParsedText::isImageMarker(g.codepoint)) continue;
+    char buf[4];
+    text.append(buf, static_cast<size_t>(utf8EncodeCodepoint(g.codepoint, buf)));
+  }
+  return text;
 }
 }  // namespace
 
@@ -255,6 +279,8 @@ void EpubReaderActivity::presentVerticalPage(const VerticalPage& vpage, const bo
     // Top bit: a vertical page is never the same frame as the horizontal page of that number.
     cleanRefreshForNightQuotes(0x80000000u | (static_cast<uint32_t>(currentSpineIndex) << 16) |
                                static_cast<uint16_t>(verticalSection ? verticalSection->currentPage : 0));
+    // A gloss page turn on a text page: word-select pushes this frame with its box.
+    if (!hasImages && deferPageToWordSelect()) return;
     if (pagesUntilFullRefresh <= 1) statsCheckpointPending = true;
     ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh, /*async=*/false,
                                          /*grayscaleFollows=*/doGray && renderer.supportsStripGrayscale());
@@ -544,6 +570,8 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
   std::vector<WordSelectNavigator::Row> rows;
   std::string textPool;
   std::string nextPageFirstWord;
+  std::string prevPageEnd;
+  std::unique_ptr<WordSelectionScan> nextPageScan;
   int cellPx = 0;
   int currentPage = 0;
   int pageCount = 0;
@@ -579,13 +607,47 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
     // one paragraph's worth. Fetched last, since it replaces the page in the slot.
     if (currentPage + 1 < pageCount) {
       if (const VerticalPage* next = verticalSection->getPage(currentPage + 1)) {
-        const std::string text = PageTextExtractor::fromVerticalPage(*next);
+        const std::string text = verticalPageTextNoRuby(*next);
         const size_t end = text.find('\n');
         nextPageFirstWord = text.substr(0, std::min<size_t>(end == std::string::npos ? text.size() : end, 32));
         nextPageFirstWord.resize(utf8SafeTruncateBuffer(nextPageFirstWord.c_str(), nextPageFirstWord.size()));
         if (wordScan && !next->glyphs.empty() && !nextPageFirstWord.empty()) {
           wordScan->appendLookupContext(nextPageFirstWord, next->glyphs.front().paragraphIndex);
         }
+        // PSRAM boards: the next page's own scan, built now while its glyphs are in the slot and
+        // stepped by word-select once this page is merged -- a gloss page turn then opens cached.
+        // Built exactly as opening word-select there would: its glyphs, then the page after's start.
+        if (wordScan && !highlight && HalMemory::getPsramHeap().totalBytes > 0) {
+          nextPageScan = makeUniqueNoThrow<WordSelectionScan>();
+          if (nextPageScan) nextPageScan->initFromVerticalPage(*next, cellPx);
+        }
+      }
+    }
+    if (nextPageScan && currentPage + 2 < pageCount) {
+      if (const VerticalPage* after = verticalSection->getPage(currentPage + 2)) {
+        const std::string text = verticalPageTextNoRuby(*after);
+        const size_t end = text.find('\n');
+        std::string tail = text.substr(0, std::min<size_t>(end == std::string::npos ? text.size() : end, 32));
+        tail.resize(utf8SafeTruncateBuffer(tail.c_str(), tail.size()));
+        if (!after->glyphs.empty() && !tail.empty()) {
+          nextPageScan->appendLookupContext(tail, after->glyphs.front().paragraphIndex);
+        }
+      }
+    }
+    // The previous page's last characters: this page's first word may finish a word begun there.
+    if (!highlight && currentPage > 0) {
+      if (const VerticalPage* prev = verticalSection->getPage(currentPage - 1)) {
+        std::string text = verticalPageTextNoRuby(*prev);
+        while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.pop_back();
+        size_t start = text.size();
+        for (int n = 0; n < 8 && start > 0; n++) {
+          do {
+            start--;
+          } while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80);
+        }
+        prevPageEnd = text.substr(start);
+        const size_t nl = prevPageEnd.rfind('\n');
+        if (nl != std::string::npos) prevPageEnd.erase(0, nl + 1);  // the last line only
       }
     }
   }
@@ -615,6 +677,12 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
     LOG_ERR("EPUB", "OOM: DictionaryWordSelectActivity (vertical)");
     return;
   }
+  wordSelect->setNextPageTail(nextPageFirstWord);
+  wordSelect->setPrevPageEnd(std::move(prevPageEnd));
+  SdDebugLog::log("ERS", "next-page prescan handover (vertical) page=%d given=%d scan=%d", currentPage + 1,
+                  nextPageScan ? 1 : 0, wordScan ? 1 : 0);
+  if (nextPageScan && wordScan)
+    wordSelect->setNextPageScan(std::move(nextPageScan), static_cast<uint16_t>(currentPage + 1));
   wordSelect->setVerticalPage(std::move(words), std::move(rows), std::move(textPool), cellPx,
                               {this, &EpubReaderActivity::paintVerticalPageThunk});
   wordSelect->setMarksReloader(this, &EpubReaderActivity::reloadLookupMarksThunk);
@@ -628,6 +696,7 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
                             static_cast<uint16_t>(currentPage), std::move(scanCells));
   }
   const uint16_t spine = static_cast<uint16_t>(currentSpineIndex);
+  wordSelectStarted_ = true;
   startActivityForResult(std::move(wordSelect), [this, spine, currentPage, pageCount, quoteChapter, cellPx, marginLeft,
                                                  marginTop](const ActivityResult& result) {
     ignoreBackUntilRelease = true;

@@ -45,6 +45,7 @@
 #include <FontPsram.h>
 #include <FtFont.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -55,6 +56,8 @@
 
 class TtfEpdFont {
  public:
+  // Glyphs drawn blank since boot because memory ran out (see noteDroppedGlyph); never reset.
+  static uint32_t droppedGlyphCount() { return droppedGlyphs_.load(); }
   // Style roles for source slots.
   enum Style : uint8_t { Regular = 0, Bold = 1, Italic = 2, BoldItalic = 3 };
 
@@ -92,9 +95,10 @@ class TtfEpdFont {
   bool build(const char* utf8);
   bool addCoverage(const char* utf8);
 
-  // One codepoint of the regular face rasterized at `scale` times this font's size, bypassing the
-  // glyph cache (8-bit coverage, valid until this font's next glyph load). For a one-off large glyph.
-  const freeink::font::GlyphBitmap* rasterizeScaled(uint32_t cp, int scale);
+  // One codepoint of the regular face rasterized at num/den times this font's size (at most 8x),
+  // bypassing the glyph cache (8-bit coverage, valid until this font's next glyph load). For a
+  // one-off large glyph.
+  const freeink::font::GlyphBitmap* rasterizeScaled(uint32_t cp, int num, int den = 1);
 
   // Bytes held by the glyph/kern caches of every face (capacity, not use), and how many faces
   // have FreeType live. FreeType's own face state is not counted.
@@ -128,6 +132,10 @@ class TtfEpdFont {
     bool inited = false;       // init attempted (lazy)
     bool ready = false;        // FreeType face live
     uint8_t initFailures = 0;  // consecutive failed initFace attempts
+    // A glyph whose raster or arena space failed under memory pressure: handed out for this one
+    // use (advance only, draws nothing) and NOT cached, so the next draw tries again instead of
+    // leaving the character blank until the cache flushes.
+    EpdGlyph transient{};
     // GSUB 'liga' resolution (fi fl ff ffi ffl), resolved once at initFace():
     // ligGid[i] is the raw glyph ID for U+FB00+i (0 = none), and ligPairs is
     // the EpdFont pair table (sorted by key) that routes applyLigatures() to
@@ -149,6 +157,9 @@ class TtfEpdFont {
     EpdFont font{&data};
   };
 
+  void noteDroppedGlyph(uint32_t cp, const char* why);
+  static inline std::atomic<uint32_t> droppedGlyphs_{0};
+  unsigned long lastDropMs_ = 0;  // 0 = none yet
   static const EpdGlyph* missThunk(void* ctx, uint32_t codepoint);
   static const uint8_t* bitmapThunk(void* ctx, const EpdGlyph* glyph);
   static bool coverageThunk(void* ctx, uint32_t codepoint);

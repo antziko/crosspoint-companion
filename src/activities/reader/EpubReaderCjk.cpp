@@ -7,10 +7,12 @@
 #include <Epub/Page.h>
 #include <Epub/blocks/ImageBlock.h>
 #include <FontCacheManager.h>
+#include <HalMemory.h>
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <Print.h>
+#include <ResidentFiles.h>
 #include <SdDebugLog.h>
 #include <Utf8.h>
 #include <esp_heap_caps.h>
@@ -24,6 +26,7 @@
 #include "ReaderSettingsIO.h"
 #include "SdCardFontSystem.h"
 #include "WordSelectionScan.h"
+#include "activities/RenderLock.h"
 #include "util/DictionaryRegistry.h"
 
 namespace {
@@ -208,7 +211,96 @@ std::unique_ptr<WordSelectionScan> EpubReaderActivity::newWordScan() const {
   return scan;
 }
 
+std::string EpubReaderActivity::wordScanPageEnd(const Page& prev) {
+  // The last text line's words, then the line before if it is short: enough for a word's start.
+  constexpr int kWantChars = 8;
+  const TextBlock* lines[2] = {nullptr, nullptr};
+  for (const auto& el : prev.elements) {
+    if (el->getTag() != TAG_PageLine) continue;
+    const auto& line = static_cast<const PageLine&>(*el);
+    if (!line.getBlock()) continue;
+    lines[0] = lines[1];
+    lines[1] = line.getBlock().get();
+  }
+  std::string text;
+  for (const TextBlock* block : lines) {
+    if (!block) continue;
+    for (uint16_t wi = 0; wi < block->wordCount(); wi++) text.append(block->wordText(wi), block->wordTextLen(wi));
+  }
+  // Keep the last kWantChars codepoints.
+  size_t start = text.size();
+  for (int n = 0; n < kWantChars && start > 0; n++) {
+    do {
+      start--;
+    } while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80);
+  }
+  return text.substr(start);
+}
+
 std::string EpubReaderActivity::wordScanCachePath() const { return epub->getCachePath() + "/wlscan.bin"; }
+
+void EpubReaderActivity::PrescanDeleter::operator()(WordSelectionScan* scan) const { delete scan; }
+
+void EpubReaderActivity::dropLookupPrescan() {
+  if (!prescan_) return;
+  prescan_.reset();
+  DictIndex::releaseCaches();
+}
+
+// Ported from matcha's stepLookupPrescan (horizontal pages only here). The scan is built exactly
+// as word-select builds its own -- same page, next-page tail, glossary and katakana list -- or
+// the cache it saves would not match the fingerprint word-select checks on open.
+bool EpubReaderActivity::stepLookupPrescan() {
+  const ResidentFiles::NoLoads noLoads;           // a slice must not stall on a whole-file read
+  constexpr unsigned long kPrescanRestMs = 1500;  // after the page is up: past a run of turns
+  constexpr uint32_t kPrescanSliceMs = 25;
+  constexpr uint32_t kPrescanMinAlloc = 40 * 1024;
+  const int page = section ? static_cast<int>(section->currentPage) : -1;
+  if (prescan_ && (prescanSpine_ != currentSpineIndex || prescanPage_ != page)) dropLookupPrescan();
+  // Only where it is cheap to hold: the scan and the dictionary caches need internal heap the
+  // X3/X4 cannot spare in the background, and a lookup there still scans on open.
+  if (page < 0 || !epub || verticalSection || HalMemory::getPsramHeap().totalBytes == 0 || !isCjkBook() ||
+      !DictIndex::isAvailable() || section->isBuilding() || overlay != Overlay::None || lastRenderCompleteMs == 0 ||
+      millis() - lastRenderCompleteMs < kPrescanRestMs) {
+    return false;
+  }
+  const std::string cachePath = wordScanCachePath();
+  if (!prescan_) {
+    if (prescanSpine_ == currentSpineIndex && prescanPage_ == page) return false;  // done (or tried) here
+    if (ESP.getMaxAllocHeap() < kPrescanMinAlloc) return false;
+    RenderLock lock{RenderLock::Mode::Try};
+    if (!lock.ownsLock()) return false;
+    auto scan = makeUniqueNoThrow<WordSelectionScan>();
+    if (!scan) return false;
+    const auto hpage = section->loadPage(page);
+    if (!hpage) return false;
+    scan->initFromPage(*hpage);
+    if (page < static_cast<int>(section->pageCount) - 1) {
+      if (const auto next = section->loadPage(page + 1)) {
+        const std::string tail = wordScanLookupTail(*next);
+        if (!tail.empty()) scan->appendLookupContext(tail, 0);
+      }
+    }
+    prescanSpine_ = currentSpineIndex;
+    prescanPage_ = page;
+    scan->setBookGlossary(epub->getCachePath());
+    scan->setBookKatakana(epub->getPath());
+    if (scan->tryLoadCache(cachePath, static_cast<uint16_t>(currentSpineIndex), static_cast<uint16_t>(page))) {
+      return false;
+    }
+    prescan_.reset(scan.release());
+    prescanStartMs_ = millis();
+    return true;
+  }
+  if (!prescan_->step(kPrescanSliceMs)) return true;
+  // A truncated scan is refused by saveCache() itself; word-select then scans on open as before.
+  prescan_->saveCache(cachePath, static_cast<uint16_t>(currentSpineIndex), static_cast<uint16_t>(page),
+                      WordSelectionScan::kNoRestoredCursor);
+  SdDebugLog::log("ERS", "prescan spine=%d page=%d done in %lu ms found=%u", currentSpineIndex, page,
+                  millis() - prescanStartMs_, static_cast<unsigned>(prescan_->selectableGlyphs.size()));
+  dropLookupPrescan();
+  return true;
+}
 
 std::string EpubReaderActivity::wordScanLookupTail(const Page& next) {
   auto isAsciiWord = [](const unsigned char c) {

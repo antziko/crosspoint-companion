@@ -4,6 +4,7 @@
 #include <DictIndex.h>
 #include <GfxRenderer.h>
 #include <HalDisplay.h>
+#include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
 #include <SdDebugLog.h>
@@ -12,6 +13,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <algorithm>
 #include <cstring>
 
 #include "../activities/Activity.h"
@@ -22,6 +24,7 @@
 #include "Memory.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/DictGloss.h"
 #include "util/DictTabs.h"
 #include "util/Dictionary.h"
 #include "util/DictionaryRegistry.h"
@@ -607,23 +610,83 @@ bool endsInHiragana(const std::string& word) {
 // checked against the word classes it records; without one, the Deinflector's first few
 // candidates, each costing a StarDict probe. Runs on the lookup task, which word-select's page
 // scan never overlaps (it steps only while no lookup is active), so DictIndex is not shared.
-void dictionaryForms(const std::string& word, std::vector<std::string>& out) {
+void dictionaryForms(const std::string& word, std::vector<std::string>& out, std::vector<WordCondition>& classes,
+                     std::vector<uint8_t>& mustFit) {
   if (DictIndex::isAvailable()) {
     WordLookupResult r;
     if (WordLookup::lookup(word, 0, r, /*needDefinition=*/false) && r.matchLength == word.size() &&
         r.entry.headword != word) {
       out.push_back(r.entry.headword);
+      classes.push_back(WordCondition::DICT);  // checked against DictIndex's own word classes
+      mustFit.push_back(0);
     }
     // The definition screen opens next and wants this heap.
     DictIndex::releaseCaches();
     return;
   }
   constexpr size_t kMaxProbes = 6;
+  out.reserve(kMaxProbes + 1);
+  classes.reserve(kMaxProbes + 1);
+  mustFit.reserve(kMaxProbes + 1);
+  static constexpr char kSuru[] = "\xE3\x81\x99\xE3\x82\x8B";  // する
   for (auto& c : Deinflector::deinflect(word)) {
     if (c.text == word) continue;
+    const bool suruForm =
+        c.condition == WordCondition::VS && c.text.size() > 6 && c.text.compare(c.text.size() - 6, 6, kSuru) == 0;
+    std::string noun = suruForm ? c.text.substr(0, c.text.size() - 6) : std::string();
     out.push_back(std::move(c.text));
+    classes.push_back(c.condition);
+    mustFit.push_back(0);
+    // A する noun (キスして -> キスする -> キス): JMdict lists the noun, tagged +する.
+    if (suruForm && out.size() < kMaxProbes) {
+      out.push_back(std::move(noun));
+      classes.push_back(WordCondition::VS);
+      mustFit.push_back(1);
+    }
     if (out.size() >= kMaxProbes) break;
   }
+}
+
+// Whether the entry at `loc` carries the conjugation tag for `cond` (DictGloss::entryFitsCondition),
+// scanned in small overlapping chunks so no buffer larger than the stack budget is needed.
+bool formFitsEntry(const DictLocation& loc, const WordCondition cond) {
+  if (DictGloss::entryFitsCondition("", 0, cond)) return true;  // no class to check
+  char path[160];
+  snprintf(path, sizeof(path), "%s.dict", loc.folderPath.c_str());
+  HalFile dict;
+  if (!Storage.openFileForRead("DICT", path, dict) || !dict.seekSet(loc.offset)) return false;
+  constexpr uint32_t kScanLimit = 4096;
+  constexpr size_t kOverlap = 16;  // longer than any tag, so one cut across a chunk edge still matches
+  char buf[240];
+  size_t kept = 0;
+  uint32_t left = std::min(loc.size, kScanLimit);
+  while (left > 0) {
+    const int want = static_cast<int>(std::min<uint32_t>(left, sizeof(buf) - kept));
+    const int got = dict.read(reinterpret_cast<uint8_t*>(buf + kept), want);
+    if (got <= 0) return false;
+    left -= static_cast<uint32_t>(got);
+    const size_t len = kept + static_cast<size_t>(got);
+    if (DictGloss::entryFitsCondition(buf, len, cond)) return true;
+    kept = std::min(kOverlap, len);
+    memmove(buf, buf + len - kept, kept);
+  }
+  return false;
+}
+
+// The exact hit at `loc` is a weak one for `word`: a kana word on a 【kanji】 label (はいた -> 排他) or
+// a kanji word on a bare interjection (来た). See DictGloss. One small read, only for words that
+// end in hiragana and hit.
+bool exactHitIsWeak(const DictLocation& loc, const std::string& word) {
+  char path[160];
+  snprintf(path, sizeof(path), "%s.dict", loc.folderPath.c_str());
+  HalFile dict;
+  if (!Storage.openFileForRead("DICT", path, dict) || !dict.seekSet(loc.offset)) return false;
+  char head[128] = {};  // the header and first tag line: enough for both checks
+  const int want = static_cast<int>(std::min<uint32_t>(loc.size, sizeof(head) - 1));
+  const int got = dict.read(reinterpret_cast<uint8_t*>(head), want);
+  if (got <= 0) return false;
+  return DictGloss::kanaTokenHitKanjiWord(word.c_str(), head) ||
+         DictGloss::kanjiWordHitIsInterjection(word.c_str(), head, static_cast<size_t>(got));
 }
 
 }  // namespace
@@ -770,16 +833,40 @@ void DictionaryLookupController::runLookup() {
     // the UI task.
     // A conjugated Japanese word: its dictionary form (使った -> 使う), found the way matcha's
     // lookup finds it, then probed here like a stem.
-    if (!foundLocation.found && !lookupCancelRequested && endsInHiragana(lookupWord)) {
+    // Also when the exact hit is weak (はいた -> 排他, 来た -> "all right!"): its form wins if found.
+    const bool kanjiWordHit = foundLocation.found && !lookupCancelRequested && endsInHiragana(lookupWord) &&
+                              exactHitIsWeak(foundLocation, lookupWord);
+    if ((!foundLocation.found || kanjiWordHit) && !lookupCancelRequested && endsInHiragana(lookupWord)) {
       std::vector<std::string> forms;
-      dictionaryForms(lookupWord, forms);
-      for (const auto& form : forms) {
+      std::vector<WordCondition> classes;
+      std::vector<uint8_t> mustFit;
+      dictionaryForms(lookupWord, forms, classes, mustFit);
+      // A kana guess on a 【kanji】-labelled entry (とした -> とす -> 賭す) is held back while a
+      // kana-written one (とする) may still turn up. Only its index is kept -- the lookup task's
+      // stack is tight -- and it is located again in the rare case it is used.
+      int held = -1;
+      for (size_t i = 0; i < forms.size(); i++) {
+        const std::string& form = forms[i];
         if (lookupCancelRequested) break;
         DictLocation loc = Dictionary::locateIn(ctx, form, probeCbs, /*collectAll=*/true);
         if (!loc.found) continue;
+        // On the label path a guess must be the class it was guessed as (はいる is godan).
+        if ((kanjiWordHit || mustFit[i]) && !formFitsEntry(loc, classes[i])) continue;
+        if (exactHitIsWeak(loc, form)) {
+          if (held < 0) held = static_cast<int>(i);
+          continue;
+        }
         stemWord_ = form;
         foundLocation = std::move(loc);
+        held = -1;
         break;
+      }
+      if (held >= 0 && (!foundLocation.found || kanjiWordHit) && !lookupCancelRequested) {
+        DictLocation loc = Dictionary::locateIn(ctx, forms[held], probeCbs, /*collectAll=*/true);
+        if (loc.found) {
+          stemWord_ = forms[held];
+          foundLocation = std::move(loc);
+        }
       }
     }
     if (!foundLocation.found && !lookupCancelRequested) {

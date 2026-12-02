@@ -4,9 +4,9 @@
 
 #include <Arduino.h>
 #include <HalMemory.h>
-#include <SdFat.h>  // companion: puts SdFat on this library's include path for the x4pro build
 #include <HalStorage.h>
 #include <Logging.h>
+#include <SdFat.h>  // companion: puts SdFat on this library's include path for the x4pro build
 
 #include <algorithm>
 #include <string>
@@ -131,7 +131,26 @@ const uint8_t* ResidentFiles::data(const Ref ref) {
   return s.data.get();
 }
 
+// companion: see the header.
+size_t ResidentFiles::shed(const size_t wantFreeBytes) {
+  size_t freed = 0;
+  while (HalMemory::getPsramHeap().freeBytes < wantFreeBytes) {
+    int oldest = -1;
+    for (int i = 0; i < MAX_SLOTS; ++i) {
+      if (g_slots[i].data && (oldest < 0 || g_slots[i].lastUse < g_slots[oldest].lastUse)) oldest = i;
+    }
+    if (oldest < 0) break;
+    freed += g_slots[oldest].bytes;
+    LOG_INF("RES", "%s shed from PSRAM (%u B)", g_slots[oldest].key.c_str(),
+            static_cast<unsigned>(g_slots[oldest].bytes));
+    evict(g_slots[oldest]);
+  }
+  return freed;
+}
+
 #else
+
+size_t ResidentFiles::shed(size_t) { return 0; }
 
 ResidentFiles::Ref ResidentFiles::acquire(const char*, uint32_t, HalFile&, size_t, size_t) { return Ref{}; }
 

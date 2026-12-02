@@ -270,6 +270,20 @@ class EpubReaderActivity final : public Activity {
   int glossCursorWord_ = -1;
   // The gloss box ran off the page (+1 forward, -1 back): loop() turns it and reopens word select.
   int8_t glossPageTurn_ = 0;
+  // A gloss page turn draws the new page without pushing it: word-select's first frame pushes it
+  // together with the box, one refresh instead of two (deferPageToWordSelect).
+  bool deferNextPageDisplay_ = false;
+  bool pageDisplayDeferred_ = false;  // the page in the framebuffer has not reached the panel
+  bool wordSelectStarted_ = false;    // the last open*WordSelect call started the activity
+  bool deferPageToWordSelect();
+  // PSRAM headroom for the fonts: resident dictionary indexes (ResidentFiles) are shed below it.
+  static constexpr size_t kPsramFreeAtOpen = 3 * 1024 * 1024;
+  static constexpr size_t kPsramFreeAfterShed = 2 * 1024 * 1024;
+  static constexpr unsigned long kPsramCheckEveryMs = 2000;
+  unsigned long lastPsramCheckMs_ = 0;
+  uint32_t glyphDropsSeen_ = 0;
+  // Returns the bytes freed.
+  size_t shedResidentDictionaries(size_t wantFree, const char* why);
   // Where the reopened gloss box starts (see DictionaryWordSelectActivity::setStartAtPageEdge).
   int8_t glossStartEdge_ = 0;
   // A highlight carried past a page break, held while the user picks its end on a later page.
@@ -945,9 +959,24 @@ class EpubReaderActivity final : public Activity {
   // A word-select page scan (matcha-reader's WordSelectionScan) for whole-word selection, or null:
   // not a CJK book, no converted dictionary in /dictionaries/<language>, or too little heap.
   std::unique_ptr<WordSelectionScan> newWordScan() const;
+  // Background whole-word scan of the shown page (matcha's stepLookupPrescan), so word-select
+  // opens on a cached, already-merged page. PSRAM boards only. True when it did work this tick.
+  bool stepLookupPrescan();
+  void dropLookupPrescan();
+  // Deleter defined beside the scan code: this header only forward-declares WordSelectionScan.
+  struct PrescanDeleter {
+    void operator()(WordSelectionScan* scan) const;
+  };
+  std::unique_ptr<WordSelectionScan, PrescanDeleter> prescan_;
+  int prescanSpine_ = -1;
+  int prescanPage_ = -1;
+  unsigned long prescanStartMs_ = 0;
   std::string wordScanCachePath() const;
   // The next page's first characters, flattened as WordSelectionScan::initFromPage flattens a page.
   static std::string wordScanLookupTail(const Page& next);
+  // The last few characters of a page, flattened like the tail: a CJK word the page end cut
+  // continues on the next page, whose first word resolves whole with them.
+  static std::string wordScanPageEnd(const Page& prev);
   // Word lookup on a vertical page: tokens from its cells, the page redrawn by paintVerticalPage.
   // `highlight`: pick a range to save as a quote instead of a word to look up.
   void openVerticalWordSelect(bool framebufferContainsPage, int pointX, int pointY, bool highlight = false,
@@ -991,8 +1020,9 @@ class EpubReaderActivity final : public Activity {
   // sleep. The main loop queries this under the render lock, so the section cannot
   // change underneath it.
   bool skipLoopDelay() override {
+    // A lookup prescan runs in slices too; idle pacing would stretch a sub-second scan to minutes.
     return (overlay == Overlay::None && !buildHeapPaused && backgroundBuildWanted()) ||
-           (verticalSection && verticalSection->isBuilding());
+           (verticalSection && verticalSection->isBuilding()) || prescan_ != nullptr;
   }
   bool isReaderActivity() const override { return true; }
   bool homeKeyLeavesBook() const override { return overlay == Overlay::None && !pageActionPopup.isActive(); }

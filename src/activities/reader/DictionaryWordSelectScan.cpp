@@ -229,6 +229,7 @@ bool DictionaryWordSelectActivity::remergeWords(int cursorChar) {
     }
     autoLo_ = autoHi_ = -1;
     suppressLo_ = suppressHi_ = -1;
+    pageEndIdx_ = -1;  // a flat index of the replaced list; the gloss box resolves it again
   }
   mergedScanWords_ = found;
   lastMergeMs_ = millis();
@@ -497,4 +498,93 @@ void DictionaryWordSelectActivity::stepWordScan() {
   if (gloss_ && gloss_->drawnY != kGlossNotDrawn && note != glossNoteDrawn_.load() && !userBusy && !quiet) {
     requestUpdate();
   }
+}
+
+void DictionaryWordSelectActivity::dropNextPagePrescan() {
+  if (nextScan_) {
+    nextScan_.reset();
+    DictIndex::releaseCaches();
+  }
+  nextScanPrepared_ = false;
+  nextPage_.reset();
+  nextNextTail_ = {};
+}
+
+// The next page's scan, once this page's own is finished and merged: a gloss page turn then opens
+// on a cached page instead of ~1.5 s of single characters. Built exactly as the reader builds the
+// scan when word-select opens there (page, next tail, glossary, katakana list), or the cache it
+// saves would not match. Paced like the own scan; never while a lookup runs, since the lookup task
+// reads the same dictionary index.
+// One line per change: o own scan still running, c lookup active, b user busy, q quiet after a
+// step, l render lock held, h heap below the floor, r running.
+void DictionaryWordSelectActivity::logNextScanState(const char state) {
+  if (state == nextScanState_) return;
+  nextScanState_ = state;
+  SdDebugLog::log("DWS", "next-page prescan page=%u state=%c free=%u largest=%u", static_cast<unsigned>(nextPageIndex_),
+                  state, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+}
+
+void DictionaryWordSelectActivity::stepNextPagePrescan() {
+  if ((!nextPage_ && !nextScan_) || scanCachePath_.empty()) return;
+  if (scan_ || scanCompacted_ || scanWaitsForFrame_) {
+    logNextScanState('o');
+    return;
+  }
+  if (controller.isActive() || lookupStarting_) {
+    logNextScanState('c');
+    return;
+  }
+  using B = MappedInputManager::Button;
+  int tx = 0;
+  int ty = 0;
+  const bool userBusy = navigator.isMultiSelecting() || stepFramePending_.load() || mappedInput.isPressed(B::Back) ||
+                        mappedInput.isPressed(B::Confirm) || mappedInput.isPressed(B::Left) ||
+                        mappedInput.isPressed(B::Right) || mappedInput.isPressed(B::Up) ||
+                        mappedInput.isPressed(B::Down) || mappedInput.isScreenTouchHeld(tx, ty);
+  const bool quiet = lastStepMs_ != 0 && millis() - lastStepMs_ < kScanQuietAfterStepMs;
+  if (userBusy || quiet || RenderLock::peek()) {
+    logNextScanState(userBusy ? 'b' : quiet ? 'q' : 'l');
+    return;
+  }
+  if (!nextScan_ || nextScanPrepared_) {
+    constexpr uint32_t kMinAlloc = 40 * 1024;
+    if (ESP.getMaxAllocHeap() < kMinAlloc) {
+      logNextScanState('h');
+      return;
+    }
+    if (!nextScan_) {
+      nextScan_ = makeUniqueNoThrow<WordSelectionScan>();
+      if (!nextScan_) {
+        dropNextPagePrescan();
+        return;
+      }
+      nextScan_->initFromPage(*nextPage_);
+      if (!nextNextTail_.empty()) nextScan_->appendLookupContext(nextNextTail_, 0);
+    }
+    nextScanPrepared_ = false;
+    nextScan_->setBookGlossary(cachePath);
+    nextScan_->setBookKatakana(bookPath_);
+    if (nextScan_->tryLoadCache(scanCachePath_, scanSpine_, nextPageIndex_)) {
+      SdDebugLog::log("DWS", "next-page prescan page=%u already cached", static_cast<unsigned>(nextPageIndex_));
+      dropNextPagePrescan();
+      return;
+    }
+    nextScanStartMs_ = millis();
+    return;
+  }
+  logNextScanState('r');
+  nextScan_->step(kBackgroundSliceMs);
+  if (nextScan_->heapStalled()) {
+    SdDebugLog::log("DWS", "next-page prescan page=%u stalled free=%u largest=%u",
+                    static_cast<unsigned>(nextPageIndex_), ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    dropNextPagePrescan();
+    return;
+  }
+  if (!nextScan_->isDone()) return;
+  // A truncated scan is refused by saveCache() itself; that page then scans on open as before.
+  nextScan_->saveCache(scanCachePath_, scanSpine_, nextPageIndex_, WordSelectionScan::kNoRestoredCursor);
+  SdDebugLog::log("DWS", "next-page prescan page=%u done in %lu ms found=%u free=%u",
+                  static_cast<unsigned>(nextPageIndex_), millis() - nextScanStartMs_,
+                  static_cast<unsigned>(nextScan_->selectableGlyphs.size()), ESP.getFreeHeap());
+  dropNextPagePrescan();
 }

@@ -284,6 +284,9 @@ class WordSelectionScan {
   // just cannot skip work it has already done.
   void allocScannedBits();
   size_t skipUntil = 0;  // characters inside an already-matched word are skipped
+  // companion: "DWS: scan drop" lines logged this scan (segmentation trace, capped).
+  static constexpr uint16_t kMaxTraceDrops = 40;
+  uint16_t traceDrops_ = 0;
   // Set true when initFrom*() or step() had to abandon work because the heap couldn't grow a
   // vector (dropped glyphs / partial scan). A truncated scan finds too few (often zero)
   // selectable words; persisting that result to the on-SD cache would poison every later open
@@ -327,5 +330,7 @@ class WordSelectionScan {
   uint8_t runBestLen_[kRunMax + 1] = {};
   // The display filter (bare particles, conjugation fragments), applied to a matched position
   // before it is added to selectableGlyphs.
-  bool passesDisplayFilter(size_t allIdx, int matchChars, const std::string& lookupText, size_t matchBytes) const;
+  // companion: usuallyKana keeps a short usually-kana word (いる こと それ) the noise-kana rule would hide.
+  bool passesDisplayFilter(size_t allIdx, int matchChars, const std::string& lookupText, size_t matchBytes,
+                           bool usuallyKana = false) const;
 };
