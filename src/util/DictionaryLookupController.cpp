@@ -79,6 +79,7 @@ void DictionaryLookupController::startLookup(const std::string& word, bool recor
   // fails, the promoted entry stays on screen and setNotFound() puts its promotion back.
   suspendedPromotion_ = Dictionary::takeFallbackPromotion();
   fallbackDictPath_.clear();
+  chooseBaseOverride(word);
   fallbackHops_ = 0;
   stemWord_.clear();
   altFormSearch_ = false;
@@ -120,6 +121,32 @@ void DictionaryLookupController::startLookup(const std::string& word, bool recor
     // in the transition needs a full waveform. Opening the definition from the reader is still
     // driven clean under night mode, by ActivityManager::armEntryScrub on the same paint.
   }
+}
+
+// A bilingual CJK book routes each word to its own language's dictionary. An English word goes to
+// the book's other-language dictionary unless the user has switched to an English one on the
+// definition page. A Chinese/Japanese word ignores a switch to an English dictionary: that choice
+// was made for an English word and must not answer the book's own text. UI task, before the task.
+void DictionaryLookupController::chooseBaseOverride(const std::string& word) {
+  baseOverride_.clear();
+  overrideIsOther_ = false;
+  const uint8_t lang = Dictionary::bookLang();
+  if (lang != static_cast<uint8_t>(DictLang::Chinese) && lang != static_cast<uint8_t>(DictLang::Japanese)) return;
+  const char* session = Dictionary::sessionDictPath();
+  const bool sessionOther = session[0] != '\0' && DictionaryRegistry::langForBasePath(session) == DictLang::Other;
+  if (Dictionary::isOtherLangWord(word.c_str())) {
+    const char* other = Dictionary::otherDictFor(word.c_str());
+    if (other && !sessionOther) {
+      baseOverride_ = other;
+      overrideIsOther_ = true;
+    }
+  } else if (sessionOther) {
+    baseOverride_ = Dictionary::readDictPathFor(cachePath.c_str(), lang, Dictionary::bookLangDefault());
+  }
+  SdDebugLog::log("DICT", "route '%s' latin=%d other=%s session=%s%s -> %s", word.c_str(),
+                  Dictionary::isOtherLangWord(word.c_str()) ? 1 : 0, Dictionary::bookOtherDict(), session,
+                  Dictionary::sessionPathIsFallbackPromotion() ? "(promoted)" : "",
+                  baseOverride_.empty() ? "(active)" : baseOverride_.c_str());
 }
 
 bool DictionaryLookupController::startTask() {
@@ -748,19 +775,35 @@ void DictionaryLookupController::runAltFormLookup() {
   foundLocation = std::move(merged);
 }
 
+const char* DictionaryLookupController::nameSeparator(const std::string& word) {
+  static constexpr const char* kSeparators[] = {
+      "\xE3\x83\xBB",  // ・
+      "\xC2\xB7",      // ·
+      "\xEF\xBC\x8D",  // －
+      "\xE2\x80\xA2",  // •
+      "\xE2\x80\xA7",  // ‧
+  };
+  for (const char* sep : kSeparators) {
+    if (word.find(sep) != std::string::npos) return sep;
+  }
+  return nullptr;
+}
+
 void DictionaryLookupController::lookupNakaguroParts(Dictionary::LookupCtx& ctx, const DictLookupCallbacks& cbs) {
-  static constexpr char kNakaguro[] = "\xE3\x83\xBB";  // ・
-  if (lookupWord.find(kNakaguro) == std::string::npos) return;
+  // ・ joins katakana name parts; ·, － and - join hanzi ones (阿不思·邓布利多, 敏西－波平顿).
+  const char* sep = nameSeparator(lookupWord);
+  if (sep == nullptr) return;
+  const size_t sepLen = std::strlen(sep);
   DictLocation merged;
   std::string firstFound;
   size_t partsFound = 0;
   size_t from = 0;
   bool room = true;
   while (room && from <= lookupWord.size() && !lookupCancelRequested) {
-    const size_t sep = lookupWord.find(kNakaguro, from);
-    const size_t end = sep == std::string::npos ? lookupWord.size() : sep;
+    const size_t at = lookupWord.find(sep, from);
+    const size_t end = at == std::string::npos ? lookupWord.size() : at;
     const std::string part = lookupWord.substr(from, end - from);
-    from = sep == std::string::npos ? lookupWord.size() + 1 : sep + sizeof(kNakaguro) - 1;
+    from = at == std::string::npos ? lookupWord.size() + 1 : at + sepLen;
     size_t chars = 0;
     for (const char ch : part) chars += (static_cast<unsigned char>(ch) & 0xC0) != 0x80;
     if (chars < 2) continue;
@@ -802,7 +845,9 @@ void DictionaryLookupController::runLookup() {
   // Resolved once and handed to sweepGroup for its registry lookup: activeDictPath() reads
   // dictionary.bin off SD whenever no session override is set, so re-deriving it on the miss
   // path would cost a second open.
-  const std::string activeBase = Dictionary::activeDictPathFor(cachePath.c_str(), bookLangSnap_, bookDefaultSnap_);
+  const std::string activeBase =
+      !baseOverride_.empty() ? baseOverride_
+                             : Dictionary::activeDictPathFor(cachePath.c_str(), bookLangSnap_, bookDefaultSnap_);
 
   // Stem probes get cancellation but not progress: onProgress would drive the bar back to 70
   // on every extra probe, so a word with six variants would appear to restart six times.
@@ -890,12 +935,15 @@ void DictionaryLookupController::runLookup() {
   // マダム・ポンフリー, which its part マダム ("madam") must not pre-empt. The sweep left ctx on
   // another dictionary, so the active one is reopened.
   if (!foundLocation.found && !lookupCancelRequested && foundLocation.status != LookupStatus::NoDictionary &&
-      foundLocation.status != LookupStatus::ReadError && lookupWord.find("\xE3\x83\xBB") != std::string::npos &&
+      foundLocation.status != LookupStatus::ReadError && nameSeparator(lookupWord) != nullptr &&
       Dictionary::openLookupCtxAt(ctx, activeBase.c_str())) {
     lookupNakaguroParts(ctx, probeCbs);
   }
   if (!foundLocation.found && !lookupCancelRequested)
     foundLocation = sweepOtherLang(ctx, activeBase, foundLocation, cbs);
+  // An override answered: promote it for this entry, as a fallback is, so the definition page
+  // names the dictionary it shows and a flashcard records it.
+  if (foundLocation.found && !baseOverride_.empty() && fallbackDictPath_.empty()) fallbackDictPath_ = activeBase;
   // Whether the miss can offer the alt-form prompt, decided here so the UI task reads no SD.
   if (!foundLocation.found && !lookupCancelRequested && foundLocation.status != LookupStatus::NoDictionary &&
       foundLocation.status != LookupStatus::ReadError && Dictionary::hasAltFormsAt(activeBase.c_str())) {

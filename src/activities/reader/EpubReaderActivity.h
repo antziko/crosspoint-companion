@@ -222,6 +222,15 @@ class EpubReaderActivity final : public Activity {
   // the card may be filed under something else entirely (a "Did you mean?" suggestion).
   LookupMarks::Mark pageActionMark_{};
   bool pageActionHasMark_ = false;
+  // handleMarkDoubleTap: the held-back first tap, and the frame its replay lands on.
+  bool markTapPending_ = false;
+  bool markTapReplayFrame_ = false;
+  int markTapX_ = 0;
+  int markTapY_ = 0;
+  unsigned long markTapMs_ = 0;
+  uint32_t markTapWordHash_ = 0;
+  // openWordSelect: look the pointed-at word up at once (DictionaryWordSelectActivity::setLookupOnEnter).
+  bool openWordSelectLookup_ = false;
   char pageActionWord_[40] = {};
   // A build step lent the framebuffer: it came back white while the panel still shows the
   // page. Until renderBook() redraws, nothing may be painted straight onto it. Set by the
@@ -286,6 +295,12 @@ class EpubReaderActivity final : public Activity {
   size_t shedResidentDictionaries(size_t wantFree, const char* why);
   // Where the reopened gloss box starts (see DictionaryWordSelectActivity::setStartAtPageEdge).
   int8_t glossStartEdge_ = 0;
+  // Characters at that edge the joined gloss already showed (GlossPageTurnResult::skipChars).
+  uint8_t glossPageSkip_ = 0;
+  // Consecutive gloss turns past pages with nothing to gloss; capped by kMaxGlossHops.
+  uint8_t glossHops_ = 0;
+  static constexpr uint8_t kMaxGlossHops = 5;
+  void acceptGlossPageTurn(const GlossPageTurnResult& turn);
   // A highlight carried past a page break, held while the user picks its end on a later page.
   // Strings are empty (no heap) while no highlight is open; cleared on save or cancel.
   struct PendingQuote {
@@ -665,7 +680,7 @@ class EpubReaderActivity final : public Activity {
   // Text panel rows: the fixed ones plus Book Language, and Vertical Text / Furigana on a CJK book.
   int textPanelRowCount() const;
   // The Text panel's rows for this book, as TextRowIds (.cpp), in display order.
-  static constexpr int kTextPanelMaxRows = 9;
+  static constexpr int kTextPanelMaxRows = 10;
   int textPanelRows(uint8_t (&out)[kTextPanelMaxRows]) const;
   // What Text panel row `row` edits, or -1.
   int textRowId(int row) const;
@@ -746,6 +761,12 @@ class EpubReaderActivity final : public Activity {
   // is not resolved to a word for the first two -- the activity each choice opens does that,
   // against the page it re-renders itself -- so this cannot fail and always opens.
   void openPageActionMenu(int x, int y);
+  // A double tap on a dotted (looked-up) word opens its definition. The first tap on such a word
+  // is held back for kMarkDoubleTapMs and replayed if no second tap follows. True when the tap
+  // this frame was taken.
+  bool handleMarkDoubleTap();
+  // The lookup mark under (x, y) on the current page, copied into `out`; false when none.
+  bool lookupMarkAt(int x, int y, LookupMarks::Mark& out);
   // The current page's images, in page order. With a point (screen coordinates), hitIndex is the
   // image under it that is big enough to view, else -1.
   bool collectPageImages(std::vector<ViewerImage>& out, int hitX, int hitY, int& hitIndex);

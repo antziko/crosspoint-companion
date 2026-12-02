@@ -66,6 +66,14 @@ void EpubReaderActivity::refreshBookScript() {
                             : bookScript_ == CjkScript::None   ? DictLang::Other
                                                                : DictLang::Chinese;
   applyBookDictLang(static_cast<uint8_t>(dictLang));
+  // A bilingual book's dictionary for its other language (Latin-script words).
+  Dictionary::setBookOtherDict(dictLang != DictLang::Other && epub
+                                   ? Dictionary::readBookOtherDictPath(epub->getCachePath().c_str()).c_str()
+                                   : "");
+  SdDebugLog::log("DICT", "book lang=%u default=%s book=%s other=%s", static_cast<unsigned>(dictLang),
+                  Dictionary::bookLangDefault(),
+                  epub ? Dictionary::readDictPath(epub->getCachePath().c_str()).c_str() : "",
+                  Dictionary::bookOtherDict());
 }
 
 void EpubReaderActivity::applyBookLanguageFont() {

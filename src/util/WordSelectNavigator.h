@@ -208,6 +208,9 @@ class WordSelectNavigator {
   static constexpr uint8_t kMaxSkipRanges = 24;
   void setSkipRanges(const Range* ranges, uint8_t count);
   bool isSkippedAt(int flatIdx) const;
+  // Taps still reach words in the skip ranges (steps pass over them): a bilingual book's
+  // other-language lines with the gloss box on, whose words open their own dictionary.
+  void setSkipRangesTappable(bool on) { skipRangesTappable_ = on; }
   // Also skip tokens that are only a number (digits, full-width digits, and the punctuation a
   // number carries: "8.", "1-3", "50%"). Stepping, tapping and placement all pass over them.
   void setSkipNumbers(bool on) {
@@ -260,7 +263,10 @@ class WordSelectNavigator {
   // swapAxes trades the two button pairs' roles: the side pair walks word by word
   // and the front pair moves between rows. Passed in rather than read from settings
   // so this file stays free of CrossPointSettings (see test/dict-word-select-nav).
-  bool handleNavigation(const MappedInputManager& input, const GfxRenderer& renderer, bool swapAxes = false);
+  // wordStep: +1/-1 steps one word along the reading order as if the word-next/prev button was
+  // released (a touch swipe), 0 for none.
+  bool handleNavigation(const MappedInputManager& input, const GfxRenderer& renderer, bool swapAxes = false,
+                        int wordStep = 0);
 
   // Flat index of the word whose box contains (x, y) in screen coordinates, grown by
   // `slop` on every side for finger error; -1 when the point hits no word. Word boxes
@@ -272,7 +278,8 @@ class WordSelectNavigator {
   // directly instead of stepping to it: the goal column is cleared exactly as a
   // left/right step clears it, so the next row move aims from the word the finger
   // picked rather than from wherever the cursor came from.
-  bool selectFlatIndex(int idx);
+  // allowSkipped: a tap may land on a skip-range word (setSkipRangesTappable).
+  bool selectFlatIndex(int idx, bool allowSkipped = false);
 
   // Currently highlighted word. nullptr if the word list is empty.
   const WordInfo* getSelected() const;
@@ -454,6 +461,8 @@ class WordSelectNavigator {
   uint8_t sizedLineHeights_[BookFontSizes::MAX_SIZE_INDEX] = {};
   bool skipStopwords_ = true;
   bool skipNumbers_ = false;
+  bool skipRangesTappable_ = false;
+  bool isTapSkippedAt(int flatIdx) const;
   bool isNumberAt(int flatIdx) const;
   Range skipRanges_[kMaxSkipRanges] = {};
   uint8_t skipRangeCount_ = 0;

@@ -497,6 +497,8 @@ class ChapterHtmlSlimParser {
   void setImageBleed(const uint8_t px) { imageBleed = px; }
   // False drops every <rt> annotation, so no word carries ruby and no line reserves its leading.
   void setFuriganaEnabled(const bool enabled) { furiganaEnabled = enabled; }
+  // A horizontal Japanese book with furigana on gives every line the ruby band (see BlockStyle).
+  void reserveRubyBand(TextBlock& line) const;
   // Paragraph indent level, see PARAGRAPH_INDENT_BOOK.
   void setParagraphIndent(const uint8_t level) { paragraphIndent = level; }
   // Blocks whose lang names another language than `bookLanguageCode` (OtherLanguage::code) are

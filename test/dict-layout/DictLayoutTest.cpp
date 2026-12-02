@@ -313,6 +313,40 @@ static void testBrokenIpaTokenKeepsClass() {
   }
 }
 
+static void testCjkRunFillsLine() {
+  std::printf("testCjkRunFillsLine\n");
+  const DictLayout::Measurer meas{nullptr, &fakeMeasure};
+  // Each hanzi is 3 bytes = 3px. "ab" + space + three hanzi = 12 fills the line; the run
+  // continues on the next one instead of moving down whole.
+  std::vector<StyledSpan> spans{mkSpan("ab \xE4\xB8\x80\xE4\xBA\x8C\xE4\xB8\x89\xE5\x9B\x9B\xE4\xBA\x94")};
+  std::vector<DictLayout::LayoutLine> out;
+  DictLayout::wrapSpans(spans, DictLayout::WrapMetrics{12, 0, 0}, meas, out);
+  CHECK(out.size() == 2, "CJK run splits across two lines");
+  if (out.size() == 2) {
+    CHECK(lineText(out[0]) == "ab \xE4\xB8\x80\xE4\xBA\x8C\xE4\xB8\x89", "first line filled by the run");
+    CHECK(lineText(out[1]) == "\xE5\x9B\x9B\xE4\xBA\x94", "rest of the run on line two");
+  }
+  // A Latin word still moves down whole.
+  std::vector<StyledSpan> latin{mkSpan("ab cdefghijkl")};
+  out.clear();
+  DictLayout::wrapSpans(latin, DictLayout::WrapMetrics{12, 0, 0}, meas, out);
+  CHECK(out.size() == 2 && lineText(out[0]) == "ab", "Latin word not split mid-line");
+}
+
+static void testClosingMarkNeverOpensLine() {
+  std::printf("testClosingMarkNeverOpensLine\n");
+  const DictLayout::Measurer meas{nullptr, &fakeMeasure};
+  // "ab 一二三。": 。 would open line two, so 三 moves down with it.
+  std::vector<StyledSpan> spans{mkSpan("ab \xE4\xB8\x80\xE4\xBA\x8C\xE4\xB8\x89\xE3\x80\x82")};
+  std::vector<DictLayout::LayoutLine> out;
+  DictLayout::wrapSpans(spans, DictLayout::WrapMetrics{12, 0, 0}, meas, out);
+  CHECK(out.size() == 2, "two lines");
+  if (out.size() == 2) {
+    CHECK(lineText(out[0]) == "ab \xE4\xB8\x80\xE4\xBA\x8C", "line one ends before the carried char");
+    CHECK(lineText(out[1]) == "\xE4\xB8\x89\xE3\x80\x82", "closing mark follows its character");
+  }
+}
+
 int main() {
   std::printf("=== DictLayout host litmus ===\n");
   testSpanFitsOneLine();
@@ -328,6 +362,8 @@ int main() {
   testBodyThatCoversIpaKeepsIt();
   testIpaWordKeepsCharsItLacksInBody();
   testBrokenIpaTokenKeepsClass();
+  testCjkRunFillsLine();
+  testClosingMarkNeverOpensLine();
 
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

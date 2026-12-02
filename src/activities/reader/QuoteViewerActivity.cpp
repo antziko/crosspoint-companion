@@ -94,7 +94,7 @@ void QuoteViewerActivity::loop() {
 
   int tapX = 0;
   int tapY = 0;
-  const int tappedButton = mappedInput.wasScreenTapped(tapX, tapY) ? actionBar_.hitAt(tapX, tapY) : -1;
+  const int tappedButton = mappedInput.wasScreenTapped(tapX, tapY) ? actionBar_.hitAt(renderer, tapX, tapY) : -1;
   if (tappedButton == 0 || tappedButton == 2) {
     const int count = static_cast<int>(quoteIndices_.size());
     currentPos_ = (currentPos_ + (tappedButton == 0 ? -1 : 1) + count) % count;
@@ -202,7 +202,7 @@ void QuoteViewerActivity::render(RenderLock&&) {
   const char* rightHint = hasMoreDown ? tr(STR_DIR_DOWN) : "";
   if (actionBar_.active()) {
     const char* barLabels[] = {tr(STR_PREVIOUS), tr(STR_OPEN), tr(STR_NEXT)};
-    actionBar_.draw(renderer, UI_10_FONT_ID, barLabels, /*primaryIndex=*/1);
+    actionBar_.draw(renderer, UI_10_FONT_ID, barLabels);
   }
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_OPEN), leftHint, rightHint);
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);

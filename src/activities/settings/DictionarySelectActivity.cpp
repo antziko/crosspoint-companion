@@ -189,13 +189,14 @@ void DictionarySelectActivity::loop() {
     const bool tapped = mappedInput.wasScreenTapped(tapX, tapY);
     if (showingRaw) {
       // Raw view: Back returns to parsed metadata view.
-      if (mappedInput.wasReleased(MappedInputManager::Button::Back) || (tapped && rawBar_.hitAt(tapX, tapY) == 0)) {
+      if (mappedInput.wasReleased(MappedInputManager::Button::Back) ||
+          (tapped && rawBar_.hitAt(renderer, tapX, tapY) == 0)) {
         showingRaw = false;
         requestUpdate();
       }
     } else {
       // Parsed metadata view: Back exits to picker; Confirm switches to raw view.
-      const int hit = tapped ? infoBar_.hitAt(tapX, tapY) : -1;
+      const int hit = tapped ? infoBar_.hitAt(renderer, tapX, tapY) : -1;
       if (mappedInput.wasReleased(MappedInputManager::Button::Back) || hit == 0) {
         showingInfo = false;
         requestUpdate();
@@ -392,7 +393,7 @@ void DictionarySelectActivity::render(RenderLock&&) {
 
       if (rawBar_.active()) {
         const char* barLabels[] = {tr(STR_BACK)};
-        rawBar_.draw(renderer, UI_10_FONT_ID, barLabels, /*primaryIndex=*/0);
+        rawBar_.draw(renderer, UI_10_FONT_ID, barLabels);
       }
       const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
       GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
@@ -459,7 +460,7 @@ void DictionarySelectActivity::render(RenderLock&&) {
 
       if (infoBar_.active()) {
         const char* barLabels[] = {tr(STR_BACK), tr(STR_DICT_VIEW_RAW)};
-        infoBar_.draw(renderer, UI_10_FONT_ID, barLabels, /*primaryIndex=*/1);
+        infoBar_.draw(renderer, UI_10_FONT_ID, barLabels);
       }
       const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_DICT_VIEW_RAW), "", "");
       GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);

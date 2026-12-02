@@ -62,7 +62,7 @@ void HighlightActionActivity::render(RenderLock&& lock) {
                                             I18N.get(StrId::STR_ADD_HIGHLIGHT));
   if (actionBar_.active()) {
     const char* barLabels[] = {I18N.get(StrId::STR_DELETE), I18N.get(StrId::STR_ADD_HIGHLIGHT)};
-    actionBar_.draw(renderer, fontId, barLabels, /*primaryIndex=*/1);
+    actionBar_.draw(renderer, fontId, barLabels);
   }
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
@@ -91,7 +91,7 @@ void HighlightActionActivity::loop() {
   int tapX = 0;
   int tapY = 0;
   if (mappedInput.wasScreenTapped(tapX, tapY)) {
-    const int hit = actionBar_.hitAt(tapX, tapY);
+    const int hit = actionBar_.hitAt(renderer, tapX, tapY);
     if (hit == 0) {
       finishWith(ACTION_DELETE);
       return;

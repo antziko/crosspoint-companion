@@ -1981,6 +1981,30 @@ static void testSkipRangesPassOverLines() {
   CHECK(nav.selectFlatIndex(4), "clearing the ranges makes the word reachable again");
 }
 
+// Gloss box with an Other Language Dictionary: steps still pass over the line, taps reach it.
+static void testSkipRangesTappable() {
+  std::printf("testSkipRangesTappable\n");
+  WordSelectNavigator nav = makeShortRowFixture();
+  GfxRenderer renderer;
+  MappedInputManager input;
+  const WordSelectNavigator::Range skip[] = {{4, 5}};
+  nav.setSkipRanges(skip, 1);
+  nav.setSkipRangesTappable(true);
+  CHECK(nav.selectFlatIndex(3), "a kept word is selectable");
+  step(nav, input, renderer, MappedInputManager::Button::Right);
+  CHECK(nav.getCurrentFlatIndex() == 5, "a step still passes over the skipped word");
+  CHECK(nav.wordIndexAtPoint(15, 25, 18) == 4, "a tap hits the skipped word");
+  CHECK(!nav.selectFlatIndex(4), "a plain select still refuses it");
+  CHECK(nav.selectFlatIndex(4, true), "a tap select lands on it");
+  nav.setSkipNumbers(true);
+  CHECK(nav.getCurrentFlatIndex() == 4, "turning on number skipping keeps a tapped word");
+  nav.setSkipNumbers(false);
+  step(nav, input, renderer, MappedInputManager::Button::Right);
+  CHECK(nav.getCurrentFlatIndex() == 5, "the next step leaves it");
+  nav.setSkipRangesTappable(false);
+  CHECK(nav.wordIndexAtPoint(15, 25, 18) == -1, "not tappable: the tap hits nothing again");
+}
+
 // A two-column table row stored row-major: a b (col 1 line 1), c (col 2 line 1), d (col 1
 // line 2), e (col 2 line 2). Reading order: a b d | c e.
 static WordSelectNavigator makeGridFixture() {
@@ -2133,6 +2157,7 @@ int main() {
   testCjkMergeOverMergedList();
   testCjkRemergeKeepsSplitPairLookup();
   testSkipRangesPassOverLines();
+  testSkipRangesTappable();
   testReadingOrderWalksAColumnFirst();
   testReadingOrderPageEdges();
   testReadingOrderWithSkippedLine();

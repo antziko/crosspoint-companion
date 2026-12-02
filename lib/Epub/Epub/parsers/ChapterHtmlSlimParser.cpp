@@ -1234,6 +1234,7 @@ void ChapterHtmlSlimParser::finishTableRow() {
   // out of room continues at the top of the next page, as does every other unfinished column.
   std::array<size_t, MAX_GRID_TABLE_COLUMNS> nextLine{};
   const auto heightOf = [this, lineHeight](TextBlock& line) {
+    reserveRubyBand(line);
     const int lineFont = line.blockFontId(fontId);
     const int height =
         renderer.getLineHeight(lineFont, lineCompression) + line.getRubyShift(renderer.getFontAscenderSize(lineFont));
@@ -3205,7 +3206,13 @@ void ChapterHtmlSlimParser::signalOutOfMemory(const char* where) {
   }
 }
 
+void ChapterHtmlSlimParser::reserveRubyBand(TextBlock& line) const {
+  static const uint16_t kJapanese = OtherLanguage::code("ja");
+  if (furiganaEnabled && bookLanguage == kJapanese) line.setReserveRuby(true);
+}
+
 void ChapterHtmlSlimParser::addLineToPage(std::shared_ptr<TextBlock> line, const uint32_t visibleOffset) {
+  reserveRubyBand(*line);
   const int lineFont = line->blockFontId(fontId);
   const int lineHeight =
       renderer.getLineHeight(lineFont, lineCompression) + line->getRubyShift(renderer.getFontAscenderSize(lineFont));

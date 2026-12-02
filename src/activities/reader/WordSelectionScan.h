@@ -204,7 +204,8 @@ class WordSelectionScan {
       return span > kMaxLookupChars ? span : kMaxLookupChars;
     }
     if (span == 0 || cutAtPageEdge) return kMaxLookupChars;
-    return span < kMaxLookupChars ? span : kMaxLookupChars;
+    // A book-listed name may run past the window (贝拉特里克斯·莱斯特兰奇): its whole span.
+    return span;
   }
 
   // Shared helpers, also used by EpubReaderWordLookupActivity's runtime lookups.
@@ -328,6 +329,12 @@ class WordSelectionScan {
   uint8_t runFound_[kRunMax] = {};
   int16_t runBest_[kRunMax + 1] = {};
   uint8_t runBestLen_[kRunMax + 1] = {};
+  // Characters of the longest book-listed name starting at each cell when it is longer than the
+  // lookup window (贝拉特里克斯·莱斯特兰奇); shorter ones ride in runFound_. 0 = none.
+  uint8_t runListLen_[kRunMax] = {};
+  // A cell of a Chinese run: a hanzi, or a name joiner (· －) between hanzi when the book lists
+  // names, so a listed full name (阿不思·邓布利多) can be chosen whole.
+  bool isChineseRunCell(size_t idx, uint32_t paraIdx) const;
   // The display filter (bare particles, conjugation fragments), applied to a matched position
   // before it is added to selectableGlyphs.
   // companion: usuallyKana keeps a short usually-kana word (いる こと それ) the noise-kana rule would hide.

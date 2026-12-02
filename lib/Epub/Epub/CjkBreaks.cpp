@@ -84,6 +84,9 @@ bool boundaryAllowsBreak(const uint32_t leftCp, const uint32_t rightCp) {
     return !isNoBreakBeforeCjkPunctuation(rightCp);
   }
   if (!utf8IsCjkBreakable(leftCp) && !utf8IsCjkBreakable(rightCp)) return false;
+  // A name's middle dot (阿不思·邓布利多) binds both neighbours: it never starts or ends a line, and
+  // word select sees the name as one run of cells.
+  if (leftCp == 0x00B7 || leftCp == 0x2027 || rightCp == 0x00B7 || rightCp == 0x2027) return false;
   if (isNoBreakAfterCjkPunctuation(leftCp) || isNoBreakBeforeCjkPunctuation(rightCp)) return false;
   if (utf8IsCombiningMark(rightCp)) return false;
   return true;

@@ -64,7 +64,7 @@ void ChoicePromptActivity::render(RenderLock&& lock) {
   const auto labels = mappedInput.mapLabels(cancelLabel, primaryLabel.c_str(), skip, primaryLabel.c_str());
   if (actionBar_.active()) {
     const char* barLabels[] = {cancelLabel, skip, primaryLabel.c_str()};
-    actionBar_.draw(renderer, fontId, barLabels, /*primaryIndex=*/2);
+    actionBar_.draw(renderer, fontId, barLabels);
   }
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
@@ -91,7 +91,7 @@ void ChoicePromptActivity::loop() {
   int tapX = 0;
   int tapY = 0;
   if (mappedInput.wasScreenTapped(tapX, tapY)) {
-    switch (actionBar_.hitAt(tapX, tapY)) {
+    switch (actionBar_.hitAt(renderer, tapX, tapY)) {
       case 0:
         cancel();
         return;

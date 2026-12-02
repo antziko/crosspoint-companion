@@ -181,6 +181,7 @@ class DictionaryDefinitionActivity final : public Activity {
   int tabY_ = 0;
   int tabH_ = 0;
   bool tabsDrawn_ = false;
+  int activeTab_ = -1;  // the tab drawn filled, for the tap feedback
   void refreshTabs();
   // Switch to tab `i` (a dictionary switch). False when it is already shown or a lookup runs.
   bool selectTab(int i);

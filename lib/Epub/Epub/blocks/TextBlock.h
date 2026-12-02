@@ -113,7 +113,10 @@ class TextBlock final : public Block {
                       std::vector<WordPlacement>& out) const;
   // Ruby is half size; the extra sixth is the gap between the ruby and its base.
   static int rubyGap(int ascender) { return ascender / 6; }
-  int getRubyShift(int ascender) const { return hasRuby() ? (ascender / 2 + rubyGap(ascender)) : 0; }
+  int getRubyShift(int ascender) const {
+    return blockStyle.reserveRuby || hasRuby() ? (ascender / 2 + rubyGap(ascender)) : 0;
+  }
+  void setReserveRuby(const bool reserve) { blockStyle.reserveRuby = reserve; }
   const std::vector<std::string>& getRubyTexts() const { return rubyTexts; }
   std::vector<LinkSpan> takeLinkSpans() { return std::move(linkSpans); }
 

@@ -934,7 +934,7 @@ void WifiSelectionActivity::loop() {
     // 0 = Back, 1 = Retry. -1 when the tap missed the bar or the bar is inert.
     int tapX = 0;
     int tapY = 0;
-    const int tappedButton = mappedInput.wasScreenTapped(tapX, tapY) ? failedBar_.hitAt(tapX, tapY) : -1;
+    const int tappedButton = mappedInput.wasScreenTapped(tapX, tapY) ? failedBar_.hitAt(renderer, tapX, tapY) : -1;
 
     // Retry re-attempts the SAME credential. attemptConnection() bypasses the
     // hasAttemptedAutoSsid() guard by design: that guard exists to stop the automatic
@@ -1367,7 +1367,7 @@ void WifiSelectionActivity::renderConnectionFailed(const Rect* screen, const The
   // the same two actions as real on-screen buttons.
   if (failedBar_.active()) {
     const char* barLabels[] = {tr(STR_BACK), tr(STR_RETRY)};
-    failedBar_.draw(renderer, UI_10_FONT_ID, barLabels, /*primaryIndex=*/1);
+    failedBar_.draw(renderer, UI_10_FONT_ID, barLabels);
   }
 }
 

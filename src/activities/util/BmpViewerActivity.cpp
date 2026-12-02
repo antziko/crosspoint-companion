@@ -344,7 +344,7 @@ void BmpViewerActivity::loop() {
   int tx = 0;
   int ty = 0;
   if (actionBar_.active() && mappedInput.wasScreenTapped(tx, ty)) {
-    const int hit = actionBar_.hitAt(tx, ty);
+    const int hit = actionBar_.hitIndex(tx, ty);
     if (hit < 0) return;
     switch (barActions_[hit]) {
       case BarAction::Previous:

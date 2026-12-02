@@ -47,6 +47,13 @@ class MappedInputManager {
   // screen edge for a gesture of its own.
   bool hasHomeKey() const;
   bool wasScreenTapped(int& x, int& y) const;
+  // Hands a tap the caller held back (logical coordinates) to the next frame's
+  // wasScreenTapped, so it acts as if it had just landed.
+  void replayTap(const int x, const int y) const {
+    replayX_ = x;
+    replayY_ = y;
+    replayPending_ = true;
+  }
   // A level, not an edge: true on EVERY frame a still contact has been held past the select delay,
   // at the point it landed (the keyboard's hold timer relies on that). Act on it idempotently
   // (move a highlight only when it changes), and judge "was this already selected?" once per
@@ -197,6 +204,11 @@ class MappedInputManager {
   void rememberTouchHeldTime() const;
 
   mutable HomeButtonInput homeButtonInput;
+  // replayTap: pending until the next update(), then active for that one frame.
+  mutable bool replayPending_ = false;
+  mutable bool replayActive_ = false;
+  mutable int replayX_ = 0;
+  mutable int replayY_ = 0;
   mutable HomeButtonAction homeAction = HomeButtonAction::Ignore;
   mutable HomeButtonAction deferredHomeAction = HomeButtonAction::Ignore;
   mutable bool touchHeldOverrideValid = false;

@@ -57,6 +57,9 @@ struct BlockStyle {
   // otherLang, set only while the other-language size is on.
   bool otherLang = false;
   bool otherLangDefined = false;
+  // The line keeps the ruby band above it though it has no ruby (a horizontal Japanese book with
+  // furigana on), so every line of the book is the same height. Saved in otherLang's byte.
+  bool reserveRuby = false;
   // A line of a grid table row: its column (1-based, low bits) and GRID_ROW_BIT, which flips from
   // one table row to the next; 0 = not in a grid. Word select reads a row column by column.
   static constexpr uint8_t GRID_ROW_BIT = 0x80;

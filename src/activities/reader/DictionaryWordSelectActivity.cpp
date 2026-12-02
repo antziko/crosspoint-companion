@@ -49,6 +49,9 @@ namespace {
 // the box costs page rows, so every pixel of chrome is a pixel of definition not shown.
 constexpr int kGlossFrame = 1;
 constexpr int kGlossPad = 4;
+// Above the first text row; the row's own leading adds 1-2 px of air over the ink. The box
+// height counts kGlossPad here, so the spare pixel falls to the bottom.
+constexpr int kGlossPadTop = 3;
 // Below this the box cannot hold a useful row, so the feature declines instead.
 constexpr int kGlossMinWidth = 80;
 // Vertical clearance the box keeps from the highlight: 7 px covers HighlightSnapshot's outward
@@ -130,6 +133,8 @@ int cellCjkCodepoints(const char* text, uint32_t out[2], const bool kanjiOnly, i
   while (*cursor != '\0') {
     const uint32_t cp = utf8NextCodepoint(&cursor);
     if (kanjiOnly && isKanaCodepoint(cp)) continue;
+    // A name's joiner (弗农·德思礼, 敏西－波平顿) is neither enlarged nor counted.
+    if (n > 0 && BookKatakanaWords::nameJoinerOf(cp) != 0) continue;
     constexpr uint32_t kIterationMark = 0x3005;  // 々 (人々): a kanji, though it sits in the punctuation block
     if (!(kanjiOnly && cp == kIterationMark) && (!utf8IsCjkBreakable(cp) || utf8IsCjkPunctuation(cp))) return 0;
     total++;
@@ -282,6 +287,8 @@ void DictionaryWordSelectActivity::onEnter() {
   // A quote is saved verbatim, so highlight selection has to reach "the" and "of" like any
   // other word; a lookup never wants them, so there the cursor walks past them.
   navigator.setSkipStopwords(mode_ == Mode::Dictionary);
+  navigator.setSkipRangesTappable(mode_ == Mode::Dictionary && SETTINGS.getReaderInlineGloss() &&
+                                  Dictionary::bookOtherDict()[0] != '\0');
   navigator.load(std::move(words), std::move(rows), std::move(textPool), consumeInitialConfirm, initialMarker_);
   applyNavRanges();
   // Opened by pointing at a word (the reader's page long-press): start on that word rather
@@ -300,7 +307,7 @@ void DictionaryWordSelectActivity::onEnter() {
         navigator.beginMultiSelectAt(hit);
         phraseTapRanging_ = true;
       } else {
-        navigator.selectFlatIndex(hit);
+        navigator.selectFlatIndex(hit, /*allowSkipped=*/true);
         autoLookupPending_ = true;
       }
     }
@@ -333,12 +340,19 @@ void DictionaryWordSelectActivity::onEnter() {
   }
   glossTracksCursor_ = gloss_ && glossCursorOut_;
   if (gloss_ && startEdge_ != 0 && !pointedAtWord) {
+    HangTrace::mark(HangTrace::Loop, HangTrace::DwsEnterEdge);
     // A page turned forward starts on its first word, a title or section heading included.
     int start = startEdge_ > 0 ? navigator.firstInReadingOrder() : navigator.lastInReadingOrder();
     while (startEdge_ > 0 && start >= 0 && navigator.isSkippedAt(start)) start = navigator.readingNeighbor(start, true);
     while (startEdge_ < 0 && start >= 0 && navigator.isSkippedAt(start))
       start = navigator.readingNeighbor(start, false);
-    if (start >= 0) navigator.selectFlatIndex(start);
+    start = skipCarriedWords(start, startEdge_ > 0);
+    if (start >= 0) {
+      navigator.selectFlatIndex(start);
+    } else {
+      // Nothing here the box stops on (a page of the other language): the reader turns on.
+      passEmptyPage_ = true;
+    }
   } else if (glossTracksCursor_ && !pointedAtWord) {
     // The memory is a character index, so it outlives a different merge of the same page.
     const int resume = glossResumeIdx_ >= 0 ? flatOfChar(glossResumeIdx_) : -1;
@@ -356,6 +370,12 @@ void DictionaryWordSelectActivity::onEnter() {
                     navigator.getCurrentFlatIndex());
   }
   maybeAutoSelectCardWord();
+  // Pointed at a word of the book's other language: it has no gloss box, so its page opens at
+  // once (from the first loop, once this screen is up) rather than on a second tap. Likewise when
+  // the reader asked for the lookup outright.
+  pendingEnterLookup_ =
+      gloss_ && pointedAtWord && mode_ == Mode::Dictionary &&
+      (lookupOnEnter_ || (!navigator.isMultiSelecting() && isOtherLangWordAt(navigator.getCurrentFlatIndex())));
   // words= is the page's selectable-token count, which is what extract/merge/load all scale
   // with — without it a slow entry cannot be told from a dense page.
   SdDebugLog::log("DWS",
@@ -364,6 +384,7 @@ void DictionaryWordSelectActivity::onEnter() {
                   tExtractStart - tEnter0, tExtract - tExtractStart, extractCountMs_, extractAdvanceMs_,
                   tMerge - tExtract, tLoad - tMerge, millis() - tLoad, millis() - tEnter0, wordCount,
                   static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getMinFreeHeap()));
+  if (passEmptyPage_) return;  // loop() hands the turn back before any paint
   requestUpdate();
 }
 
@@ -477,11 +498,16 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
   skipChars_[0] = {};
   skipCharCount_ = 0;
   orderCharCount_ = 0;
+  rubyRowCount_ = 0;
   uint8_t gridCells[WordSelectNavigator::kMaxOrderRanges] = {};
   bool orderOverflow = false;
   bool anyGrid = false;
-  // In a lookup the cursor passes over the lines a bilingual book sets in its other language.
-  const bool skipOtherLang = mode_ == Mode::Dictionary;
+  // In a lookup the cursor passes over the lines a bilingual book sets in its other language,
+  // unless the book names a dictionary for that language (Text panel, Other Language Dictionary)
+  // and the gloss box is off.
+  const bool lookupMode = mode_ == Mode::Dictionary;
+  // The gloss walk passes over them either way; with that dictionary set a tap still reaches them.
+  const bool skipOtherLang = lookupMode && (Dictionary::bookOtherDict()[0] == '\0' || SETTINGS.getReaderInlineGloss());
 
   // Count first, then make exactly one allocation each. The flat word array has to land in
   // ONE contiguous block, and CJK layout tokenises per *character* (ParsedText.cpp:399-423),
@@ -582,6 +608,10 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
     // TextBlock::getRubyShift). Move the tap targets in lockstep so the selection
     // boxes stay aligned with the rendered word positions.
     const int rubyShift = block->getRubyShift(renderer.getFontAscenderSize(lineFont));
+    if (rubyShift > 0 && rubyRowCount_ < kMaxRubyRows) {
+      rubyRows_[rubyRowCount_++] = {static_cast<int16_t>(line->yPos + marginTop + rubyShift),
+                                    static_cast<uint8_t>(std::min(rubyShift, 255))};
+    }
 
     for (uint16_t wIdx = 0; wIdx < blockWordCount; wIdx++) {
       int16_t screenX = line->xPos + block->wordXpos(wIdx) + marginLeft;
@@ -739,7 +769,7 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
 
   // A grid table row's lines are stored line by line across its columns; a lookup reads each
   // column to its end first. Highlights keep the stored order their anchors count in.
-  if (!skipOtherLang || !anyGrid || orderOverflow) {
+  if (!lookupMode || !anyGrid || orderOverflow) {
     orderCharCount_ = 0;
   } else {
     for (uint8_t i = 0; i < orderCharCount_;) {
@@ -924,10 +954,37 @@ size_t DictionaryWordSelectActivity::readListedWord(const std::string& word) {
   return n;
 }
 
+bool DictionaryWordSelectActivity::isOtherLangWordAt(const int idx) const {
+  if (Dictionary::bookOtherDict()[0] == '\0') return false;
+  const auto* w = navigator.getWordAt(idx);
+  return w && Dictionary::otherDictFor(Dictionary::cleanWord(navigator.getLookup(*w)).c_str()) != nullptr;
+}
+
+int DictionaryWordSelectActivity::skipCarriedWords(const int edgeIdx, const bool forward) const {
+  if (edgeIdx < 0 || startSkip_ == 0) return edgeIdx;
+  // Whole words only: a word the joined gloss covered in part is landed on, never passed.
+  int covered = 0;
+  int idx = edgeIdx;
+  while (idx >= 0) {
+    const auto* w = navigator.getWordAt(idx);
+    if (!w) break;
+    const int chars = utf8CodepointCount(navigator.getLookup(*w));
+    if (chars == 0 || covered + chars > startSkip_) break;
+    covered += chars;
+    int next = navigator.readingNeighbor(idx, forward);
+    while (next >= 0 && navigator.isSkippedAt(next)) next = navigator.readingNeighbor(next, forward);
+    if (next < 0) return edgeIdx;  // the whole page was the carried word: stay on the edge
+    idx = next;
+    if (covered == startSkip_) return idx;
+  }
+  return idx;
+}
+
 size_t DictionaryWordSelectActivity::resolvePageStartWord(const int currIdx, const std::string& token,
                                                           std::string& form) {
   // The page's first word in READING order: on a vertical page or one with an out-of-order line
   // that is not necessarily flat index 0.
+  edgeCarry_ = 0;
   if (!gloss_ || token.empty() || currIdx != navigator.firstInReadingOrder()) return 0;
   // Trace: what the join had to work with (the previous page's end arrives from the reader).
   SdDebugLog::log("DWS", "page-start join prev='%s' token='%s'", prevPageEnd_.c_str(), token.c_str());
@@ -954,6 +1011,7 @@ size_t DictionaryWordSelectActivity::resolvePageStartWord(const int currIdx, con
   const auto isKata = [](const uint32_t cp) { return (cp >= 0x30A1 && cp <= 0x30FA) || cp == 0x30FC; };
   const auto isHira = [](const uint32_t cp) { return cp >= 0x3041 && cp <= 0x3096; };
   size_t starts[4];
+  int startCp[4] = {};  // index into cps of each start (Chinese only)
   int run = 0;
   if (Dictionary::bookLang() == static_cast<uint8_t>(DictLang::Chinese)) {
     // Chinese: no kana to mark a word's start, so the last 3..1 hanzi, longest first.
@@ -961,6 +1019,7 @@ size_t DictionaryWordSelectActivity::resolvePageStartWord(const int currIdx, con
     while (i > 0 && isKanji(cps[i - 1]) && count - (i - 1) <= 3) i--;
     for (int j = i; j < count; j++) {
       if (j == count - 1 && isLoneChineseFunctionChar(cps[j])) continue;  // 的|人 is not a join
+      startCp[run] = j;
       starts[run++] = offs[j];
     }
     // Nor a page opening on one: 了 of 了解 only rarely starts a page, the particle often does.
@@ -1034,6 +1093,8 @@ size_t DictionaryWordSelectActivity::resolvePageStartWord(const int currIdx, con
     const std::string word = listedKatakanaJoin(run, prefixChars + 1);
     if (!word.empty()) {
       form = word;
+      edgeCarryIdx_ = currIdx;
+      edgeCarry_ = static_cast<uint8_t>(std::min(prefixChars, 255));
       return readListedWord(word);
     }
   }
@@ -1042,25 +1103,49 @@ size_t DictionaryWordSelectActivity::resolvePageStartWord(const int currIdx, con
   const int kMaxProbes = chinese ? 9 : 24;
   int probes = 0;
   std::string held;
+  uint8_t heldCarry = 0;
+  int prefixCarry = 0;
   const auto probe = [&](const std::string& text) -> size_t {
     probes++;
     size_t n = DictGloss::readEntry(glossCtx(), glossDictFile(), text.c_str(), gloss_->raw, sizeof(gloss_->raw));
     if (n > 0 && DictGloss::kanaTokenHitKanjiWord(text.c_str(), gloss_->raw)) {
-      if (held.empty()) held = text;
+      if (held.empty()) {
+        held = text;
+        heldCarry = static_cast<uint8_t>(prefixCarry);
+      }
       n = 0;
     }
     return n;
+  };
+  // Chinese: a borrowed prefix that ends a word already whole on the previous page stays there
+  // (时间|隔 is 时间 + 隔, not 间隔). Asked only once a join hit, so it costs one read; a miss puts the
+  // join's entry back in the buffer the check borrowed.
+  const auto ownedByPrevWord = [&](const int k, const std::string& joined, size_t& n) {
+    const int idx = startCp[k];
+    if (!chinese || idx <= 0 || !isKanji(cps[idx - 1])) return false;
+    const std::string whole = prevPageEnd_.substr(offs[idx - 1]);
+    probes++;
+    if (DictGloss::readEntry(glossCtx(), glossDictFile(), whole.c_str(), gloss_->raw, sizeof(gloss_->raw)) > 0) {
+      SdDebugLog::log("DWS", "page-start join '%s' refused: '%s' is a word", joined.c_str(), whole.c_str());
+      return true;
+    }
+    n = DictGloss::readEntry(glossCtx(), glossDictFile(), joined.c_str(), gloss_->raw, sizeof(gloss_->raw));
+    return false;
   };
   // Each join, longest first, exact and then its dictionary forms (通り過ぎよう -> 通り過ぎる before
   // the shorter 通り), a few forms each: the right one is nearly always among the first.
   constexpr int kFormsPerJoin = 4;
   for (int k = 0; k < run && probes < kMaxProbes; k++) {
     const std::string prefix = prevPageEnd_.substr(starts[k]);
+    prefixCarry = std::min(utf8CodepointCount(prefix.c_str()), 255);
     for (int m = headChars; m >= tokenChars && probes < kMaxProbes; m--) {
       const std::string joined = prefix + head.substr(0, headEnds[m - 1]);
       size_t n = probe(joined);
+      if (n > 0 && ownedByPrevWord(k, joined, n)) break;
       if (n > 0) {
         form = joined;
+        edgeCarryIdx_ = currIdx;
+        edgeCarry_ = static_cast<uint8_t>(prefixCarry);
         return n;
       }
       const uint32_t last = utf8LastCodepoint(joined);
@@ -1072,6 +1157,8 @@ size_t DictionaryWordSelectActivity::resolvePageStartWord(const int currIdx, con
         n = probe(c.text);
         if (n > 0) {
           form = c.text;
+          edgeCarryIdx_ = currIdx;
+          edgeCarry_ = static_cast<uint8_t>(prefixCarry);
           return n;
         }
       }
@@ -1079,7 +1166,11 @@ size_t DictionaryWordSelectActivity::resolvePageStartWord(const int currIdx, con
   }
   if (!held.empty()) {
     const size_t n = DictGloss::readEntry(glossCtx(), glossDictFile(), held.c_str(), gloss_->raw, sizeof(gloss_->raw));
-    if (n > 0) form = held;
+    if (n > 0) {
+      form = held;
+      edgeCarryIdx_ = currIdx;
+      edgeCarry_ = heldCarry;
+    }
     return n;
   }
   return 0;
@@ -1087,6 +1178,7 @@ size_t DictionaryWordSelectActivity::resolvePageStartWord(const int currIdx, con
 
 size_t DictionaryWordSelectActivity::resolvePageEndWord(const int currIdx, const std::string& token,
                                                         std::string& form) {
+  edgeCarry_ = 0;
   if (!gloss_ || nextPageTail_.empty() || token.empty() || currIdx != navigator.lastInReadingOrder()) return 0;
   if (Dictionary::bookLang() == static_cast<uint8_t>(DictLang::Chinese)) {
     const auto* tp = reinterpret_cast<const unsigned char*>(token.c_str());
@@ -1130,6 +1222,8 @@ size_t DictionaryWordSelectActivity::resolvePageEndWord(const int currIdx, const
       const std::string word = listedKatakanaJoin(token + nextPageTail_.substr(0, ends[run - 1]), tokenChars + 1);
       if (!word.empty()) {
         form = word;
+        edgeCarryIdx_ = currIdx;
+        edgeCarry_ = static_cast<uint8_t>(std::clamp(utf8CodepointCount(word.c_str()) - tokenChars, 0, 255));
         return readListedWord(word);
       }
     }
@@ -1140,16 +1234,34 @@ size_t DictionaryWordSelectActivity::resolvePageEndWord(const int currIdx, const
   constexpr int kMaxProbes = 16;
   int probes = 0;
   std::string held;
+  uint8_t heldCarry = 0;
+  const bool chinese = Dictionary::bookLang() == static_cast<uint8_t>(DictLang::Chinese);
   for (int k = run; k >= 1 && probes < kMaxProbes; k--) {
     const std::string joined = token + nextPageTail_.substr(0, ends[k - 1]);
     size_t n = DictGloss::readEntry(glossCtx(), glossDictFile(), joined.c_str(), gloss_->raw, sizeof(gloss_->raw));
     probes++;
+    // Chinese: borrowed characters that start a word whole on the next page stay there (移|动作 is
+    // 移 + 动作). One read, only after a hit; a miss re-reads the join's entry.
+    if (n > 0 && chinese && k < run) {
+      const std::string whole = nextPageTail_.substr(0, ends[k]);
+      probes++;
+      if (DictGloss::readEntry(glossCtx(), glossDictFile(), whole.c_str(), gloss_->raw, sizeof(gloss_->raw)) > 0) {
+        SdDebugLog::log("DWS", "page-end join '%s' refused: '%s' is a word", joined.c_str(), whole.c_str());
+        continue;
+      }
+      n = DictGloss::readEntry(glossCtx(), glossDictFile(), joined.c_str(), gloss_->raw, sizeof(gloss_->raw));
+    }
     if (n > 0 && DictGloss::kanaTokenHitKanjiWord(joined.c_str(), gloss_->raw)) {
-      if (held.empty()) held = joined;
+      if (held.empty()) {
+        held = joined;
+        heldCarry = static_cast<uint8_t>(k);
+      }
       n = 0;
     }
     if (n > 0) {
       form = joined;
+      edgeCarryIdx_ = currIdx;
+      edgeCarry_ = static_cast<uint8_t>(k);
       return n;
     }
     const uint32_t last = utf8LastCodepoint(joined);
@@ -1160,18 +1272,27 @@ size_t DictionaryWordSelectActivity::resolvePageEndWord(const int currIdx, const
       n = DictGloss::readEntry(glossCtx(), glossDictFile(), c.text.c_str(), gloss_->raw, sizeof(gloss_->raw));
       probes++;
       if (n > 0 && DictGloss::kanaTokenHitKanjiWord(c.text.c_str(), gloss_->raw)) {
-        if (held.empty()) held = c.text;
+        if (held.empty()) {
+          held = c.text;
+          heldCarry = static_cast<uint8_t>(k);
+        }
         n = 0;
       }
       if (n > 0) {
         form = c.text;
+        edgeCarryIdx_ = currIdx;
+        edgeCarry_ = static_cast<uint8_t>(k);
         return n;
       }
     }
   }
   if (!held.empty()) {
     const size_t n = DictGloss::readEntry(glossCtx(), glossDictFile(), held.c_str(), gloss_->raw, sizeof(gloss_->raw));
-    if (n > 0) form = held;
+    if (n > 0) {
+      form = held;
+      edgeCarryIdx_ = currIdx;
+      edgeCarry_ = heldCarry;
+    }
     return n;
   }
   return 0;
@@ -1299,7 +1420,31 @@ void DictionaryWordSelectActivity::applyCardDictForLookup(const std::string& cle
 }
 
 void DictionaryWordSelectActivity::loop() {
+  if (passEmptyPage_) {
+    passEmptyPage_ = false;
+    SdDebugLog::log("DWS", "gloss page has no stop: turning on dir=%d", startEdge_);
+    GlossPageTurnResult turn{startEdge_ > 0, 0};
+    turn.passedEmpty = true;
+    setResult(ActivityResult{turn});
+    finish();
+    return;
+  }
   if (!controller.isActive()) lookupStarting_ = false;
+  if (pendingEnterLookup_ && !controller.isActive()) {
+    pendingEnterLookup_ = false;
+    if (autoRangeActive()) {
+      // The card word under the point, whole: as a tap inside it would.
+      const int lo = autoLo_;
+      const int hi = autoHi_;
+      navigator.endMultiSelect();
+      autoLo_ = autoHi_ = -1;
+      navigator.selectFlatIndex(hi);
+      controller.lookupOrPopup(navigator.buildPhrase(lo, hi));
+      return;
+    }
+    lookupSelectedWord();
+    return;
+  }
   if (controller.isActive()) {
     switch (controller.handleInput()) {
       case DictionaryLookupController::LookupEvent::FoundDefinition: {
@@ -1458,7 +1603,16 @@ void DictionaryWordSelectActivity::loop() {
   const bool stepAllowed = !gateSteps || !stepFramePending_.load();
   // A board with no front buttons walks the gloss box word by word on its side pair; rows are a touch away.
   const bool swapAxes = SETTINGS.getReaderSwapWordSelectAxes() || (gloss_ && !mappedInput.hasFrontButtons());
-  if (stepAllowed && navigator.handleNavigation(mappedInput, renderer, swapAxes)) {
+  // With the gloss box up a vertical swipe anywhere steps one word like the side buttons: down is
+  // the next word, up the previous. Only the Home swipe (boards without a Home key) is kept.
+  int swipeStep = 0;
+  if (gloss_ && mode_ == Mode::Dictionary && mappedInput.hasTouch() && !mappedInput.wasHomeGesture()) {
+    const auto dir = mappedInput.wasSwipe();
+    swipeStep = dir == MappedInputManager::SwipeDir::Down ? 1 : (dir == MappedInputManager::SwipeDir::Up ? -1 : 0);
+    // A swipe is never a tap: its lift must not look the word up.
+    if (swipeStep != 0) touchDownSeen_ = false;
+  }
+  if (stepAllowed && navigator.handleNavigation(mappedInput, renderer, swapAxes, swipeStep)) {
     if (gateSteps) stepFramePending_.store(true);
     lastStepMs_ = std::max<unsigned long>(1, millis());
     stepAcceptedMs_.store(lastStepMs_);
@@ -1491,12 +1645,16 @@ void DictionaryWordSelectActivity::loop() {
   }
   // The gloss box ran off the page: the reader turns it and opens this screen again there.
   if (const int edge = navigator.takePageEdge(); edge != 0) {
+    HangTrace::mark(HangTrace::Loop, HangTrace::DwsLoopEdge);
     if (mode_ == Mode::HighlightRange) {
       if (edge > 0 && navigator.isMultiSelecting()) emitContinueResult();
       return;
     }
-    SdDebugLog::log("DWS", "gloss page edge dir=%d", edge);
-    setResult(ActivityResult{GlossPageTurnResult{edge > 0}});
+    // The joined gloss on the edge word already showed the other page's first (or last) characters:
+    // the next page opens past them.
+    const uint8_t skip = edgeCarryIdx_ == navigator.getCurrentFlatIndex() ? edgeCarry_ : 0;
+    SdDebugLog::log("DWS", "gloss page edge dir=%d skip=%u", edge, static_cast<unsigned>(skip));
+    setResult(ActivityResult{GlossPageTurnResult{edge > 0, skip}});
     finish();
     return;
   }
@@ -1616,6 +1774,12 @@ void DictionaryWordSelectActivity::loop() {
             maybeAutoSelectCardWord();
             requestUpdate();
           }
+          return;
+        }
+        // A word of the book's other language has no gloss box: one tap opens its definition page.
+        if (glossRanging && !autoRangeActive() && isOtherLangWordAt(hit)) {
+          navigator.selectFlatIndex(hit, /*allowSkipped=*/true);
+          lookupSelectedWord();
           return;
         }
         if (glossRanging && !wasSelected) {
@@ -1818,7 +1982,7 @@ void DictionaryWordSelectActivity::resolveGlossFont() {
   gloss_->hanInkHeight = 0;  // re-measured for the new font by measureHanInk
   gloss_->bandHeight = 0;
   gloss_->cellHeight = 0;
-  gloss_->rowsHeight = DictGloss::GlossResult::kMaxRows * gloss_->lineHeight;
+  gloss_->rowsHeight = DictGloss::GlossResult::kDefaultRows * gloss_->lineHeight;
   gloss_->baseHeight = gloss_->rowsHeight + 2 * (kGlossPad + kGlossFrame);
   gloss_->height = gloss_->baseHeight;
   // Height budget for an enlarged cell: the rows it spans, over the font's own ascender, which is
@@ -2117,7 +2281,21 @@ void DictionaryWordSelectActivity::initGloss() {
   //
   // Note the book's script is deliberately NOT part of this gate: a CJK page read with a markup
   // dictionary still could not be rendered here, so the script decides nothing on its own.
-  const std::string dictPath = Dictionary::activeDictPath(cachePath.c_str());
+  std::string dictPath = Dictionary::activeDictPath(cachePath.c_str());
+  // The gloss reads the book's own dictionary. A fallback promotion belongs to the definition it
+  // answered (an English word's, in a bilingual book), and in a Chinese or Japanese book a
+  // Latin-script dictionary answers only the other language's words, which have no box.
+  const uint8_t lang = Dictionary::bookLang();
+  const bool cjkBook =
+      lang == static_cast<uint8_t>(DictLang::Chinese) || lang == static_cast<uint8_t>(DictLang::Japanese);
+  if (Dictionary::sessionPathIsFallbackPromotion() ||
+      (cjkBook && DictionaryRegistry::langForBasePath(dictPath) == DictLang::Other)) {
+    std::string own = Dictionary::readDictPath(cachePath.c_str());
+    SdDebugLog::log("DGL", "gloss dict %s -> %s (promotion=%d)", dictPath.c_str(), own.c_str(),
+                    Dictionary::sessionPathIsFallbackPromotion() ? 1 : 0);
+    if (!own.empty()) dictPath = std::move(own);
+  }
+  SdDebugLog::log("DGL", "gloss dict=%s other=%s", dictPath.c_str(), Dictionary::bookOtherDict());
   if (dictPath.empty()) return;
   const int regIdx = dictionaryRegistry.indexOf(dictPath);
   bool plainDict = regIdx >= 0 && dictionaryRegistry.getEntries()[regIdx].nameIsSt;
@@ -2191,7 +2369,7 @@ void DictionaryWordSelectActivity::initGloss() {
 
   // One ctx for the whole session: .idx and the page index stay open, so a cursor move costs
   // one seek+scan instead of the four SD opens a fresh locate() pays (Dictionary.h:140-155).
-  if (!Dictionary::openLookupCtx(state->ctx, cachePath.c_str())) {
+  if (!Dictionary::openLookupCtxAt(state->ctx, dictPath.c_str())) {
     LOG_DBG("DGL", "off: dictionary unreadable");
     return;
   }
@@ -2437,14 +2615,24 @@ void DictionaryWordSelectActivity::leaveAutoRange() {
 
 void DictionaryWordSelectActivity::selectGlossDict(const std::string& token) {
   gloss_->useAlt = false;
-  if (gloss_->cardDictCount == 0 || token.empty()) return;
-  uint16_t len = 0;
-  const uint32_t h = LookupMarks::hashAppend(LookupMarks::FNV_OFFSET, token.c_str(), token.size(), &len);
-  for (int i = 0; i < gloss_->cardDictCount; i++) {
-    const GlossCardDict& e = gloss_->cardDicts[i];
-    if (e.wordHash != h || e.byteLen != len) continue;
-    gloss_->useAlt = openGlossAltDict(e.dictHash);
-    return;
+  if (token.empty()) return;
+  if (gloss_->cardDictCount > 0) {
+    uint16_t len = 0;
+    const uint32_t h = LookupMarks::hashAppend(LookupMarks::FNV_OFFSET, token.c_str(), token.size(), &len);
+    for (int i = 0; i < gloss_->cardDictCount; i++) {
+      const GlossCardDict& e = gloss_->cardDicts[i];
+      if (e.wordHash != h || e.byteLen != len) continue;
+      gloss_->useAlt = openGlossAltDict(e.dictHash);
+      return;
+    }
+  }
+  // A word of a bilingual book's other language reads from that language's dictionary.
+  if (const char* other = Dictionary::otherDictFor(token.c_str())) {
+    const int idx = dictionaryRegistry.indexOf(other);
+    if (idx >= 0) {
+      gloss_->useAlt =
+          openGlossAltDict(DictionaryRegistry::nameHash(dictionaryRegistry.getEntries()[idx].name.c_str()));
+    }
   }
 }
 
@@ -2498,12 +2686,26 @@ size_t DictionaryWordSelectActivity::readGlossFallback(const std::string& token)
       return n;
     }
   }
+  // Book notes first: they hold the book's own names, which the general dictionaries lack, and a
+  // notes dictionary is small, so the probe is cheap. They do not count against the hop limit.
+  for (int idx = dictionaryRegistry.nextEntryIndexInGroup(start); idx >= 0 && idx != start;
+       idx = dictionaryRegistry.nextEntryIndexInGroup(idx)) {
+    if (entries[idx].name.find("booknotes") == std::string::npos) continue;
+    const uint32_t hash = DictionaryRegistry::nameHash(entries[idx].name.c_str());
+    if (hash == gloss_->fallbackHash) continue;  // tried above
+    if (const size_t n = probe(hash)) {
+      gloss_->fallbackHash = hash;
+      gloss_->useAlt = true;
+      SdDebugLog::log("DGL", "fallback %s (notes) %lums", entries[idx].name.c_str(), millis() - t0);
+      return n;
+    }
+  }
   int tried = 0;
   for (int idx = start; tried < kMaxGlossFallbacks;) {
     idx = dictionaryRegistry.nextEntryIndexInGroup(idx);
     if (idx < 0 || idx == start) break;
     const uint32_t hash = DictionaryRegistry::nameHash(entries[idx].name.c_str());
-    if (hash == gloss_->fallbackHash) continue;  // tried above
+    if (hash == gloss_->fallbackHash || entries[idx].name.find("booknotes") != std::string::npos) continue;
     tried++;
     if (const size_t n = probe(hash)) {
       gloss_->fallbackHash = hash;
@@ -2546,6 +2748,11 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
   // box can never sit inside the highlight.
   const int anchor = navigator.isMultiSelecting() ? navigator.getAnchorFlatIndex() : -1;
   const bool ranged = anchor >= 0 && anchor != currIdx && navigator.getWordAt(anchor) != nullptr;
+  // No box for a single word of the book's other language: Confirm or a tap opens its page.
+  if (!ranged && isOtherLangWordAt(currIdx)) {
+    gloss_->place = false;
+    return false;
+  }
   // A long word's headword band makes the box taller, so whether one fits here is decided now,
   // before the peek that chooses between band and side cell.
   const uint8_t bookLang = Dictionary::bookLang();
@@ -2680,15 +2887,17 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
         HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossFallback);
         n = readGlossFallback(token);
       }
-      // A ・ name no dictionary holds whole (ハリー・ポッター): its first part with an entry, as the
-      // full lookup falls back to its parts -- after the group, where book notes may hold the name.
-      static constexpr char kNakaguro[] = "\xE3\x83\xBB";
-      for (size_t from = 0; n == 0 && token.find(kNakaguro) != std::string::npos && from < token.size();) {
-        const size_t sep = token.find(kNakaguro, from);
+      // A joined name no dictionary holds whole (ハリー・ポッター, 弗农·德思礼): its first part with an
+      // entry, as the full lookup falls back to its parts -- after the group, where book notes may
+      // hold the name.
+      const char* joiner = n == 0 ? DictionaryLookupController::nameSeparator(token) : nullptr;
+      const size_t joinerLen = joiner ? strlen(joiner) : 0;
+      for (size_t from = 0; n == 0 && joiner && from < token.size();) {
+        const size_t sep = token.find(joiner, from);
         const size_t end = sep == std::string::npos ? token.size() : sep;
         const std::string part = token.substr(from, end - from);
-        from = sep == std::string::npos ? token.size() : sep + sizeof(kNakaguro) - 1;
-        if (part.size() < 6) continue;  // a katakana part is 3 bytes a character: two at least
+        from = sep == std::string::npos ? token.size() : sep + joinerLen;
+        if (part.size() < 6) continue;  // a CJK part is 3 bytes a character: two at least
         n = DictGloss::readEntry(glossCtx(), glossDictFile(), part.c_str(), gloss_->raw, sizeof(gloss_->raw));
       }
       // The page's last word cut by the page end (立ち止|まっていた): with the next page's text.
@@ -2799,7 +3008,12 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
       DictGloss::FitOptions opts;
       opts.dropLeadingField = gloss_->dropField;
       opts.omitReading = gloss_->readingInCell && !gloss_->readingPartial;
-      if (gloss_->bandCount > 0) opts.maxRows = GlossState::kBandRows;
+      // The box may be taller than the default rows (grown for a cell): fill what fits.
+      opts.maxRows = gloss_->bandCount > 0
+                         ? GlossState::kBandRows
+                         : std::clamp((gloss_->baseHeight - 2 * kGlossFrame - kGlossPadTop - kGlossPad) /
+                                          std::max(1, gloss_->lineHeight),
+                                      1, static_cast<int>(DictGloss::GlossResult::kMaxRows));
       HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossFit);
       DictGloss::fit(gloss_->raw, wrapMetrics, measure, gloss_->result, opts);
     }
@@ -2850,6 +3064,13 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
   // A band of columns cannot be re-rendered on its own: the vertical page is redrawn whole.
   if (navigator.isVertical()) return moving;
   return moving && stripNeedsFullRepaint(gloss_->drawnY, gloss_->drawnHeight);
+}
+
+int DictionaryWordSelectActivity::rubyBandAbove(const int textTop) const {
+  for (uint8_t i = 0; i < rubyRowCount_; i++) {
+    if (rubyRows_[i].textTop == textTop) return rubyRows_[i].band;
+  }
+  return 0;
 }
 
 void DictionaryWordSelectActivity::placeGlossBox(const int currIdx, const int selectionLineHeight, const int h) {
@@ -2935,7 +3156,7 @@ void DictionaryWordSelectActivity::placeGlossBox(const int currIdx, const int se
       if (end && end->row == lastRow)
         lastRowHeight = std::max(lastRowHeight, navigator.lineHeightFor(*end, selectionLineHeight));
     }
-    const int above = navigator.rowY(firstRow) - kGlossClearance - h;
+    const int above = navigator.rowY(firstRow) - rubyBandAbove(navigator.rowY(firstRow)) - kGlossClearance - h;
     const int below = navigator.rowY(lastRow) + lastRowHeight + kGlossClearance;
     if (above >= gloss_->topY) {
       gloss_->y = above;
@@ -3106,7 +3327,9 @@ void DictionaryWordSelectActivity::drawGloss() {
   if (manualRangeActive()) renderer.drawRect(gloss_->x, y, gloss_->width, gloss_->height, 3, true);
 
   const int textX = gloss_->textX;
-  int textY = y + kGlossFrame + kGlossPad;
+  int textY = y + kGlossFrame + kGlossPadTop;
+  // The enlarged cell keeps the full pad, so it does not move with the text.
+  const int cellTop = y + kGlossFrame + kGlossPad;
 
   // Enlarged character column(s), each closed by a rule so the eye reads them as cells rather
   // than as oversized text that happens to precede the definition. Centred on the rows they span:
@@ -3173,9 +3396,9 @@ void DictionaryWordSelectActivity::drawGloss() {
     const int areaHeight = gloss_->baseHeight - 2 * (kGlossPad + kGlossFrame);
     const int px = gloss_->cellInk;
     const int hanInk = gloss_->hanInkHeight;
-    const int glyphTop = gloss_->readingInCell ? textY + areaHeight - kCellBottomGap - px -
+    const int glyphTop = gloss_->readingInCell ? cellTop + areaHeight - kCellBottomGap - px -
                                                      (gloss_->ascender - gloss_->hanInkTop) * px / hanInk
-                                               : textY + (areaHeight - gloss_->ascender * px / hanInk) / 2;
+                                               : cellTop + (areaHeight - gloss_->ascender * px / hanInk) / 2;
     const unsigned long tCells = millis();
     int ttfCells = 0;
     int cellX = gloss_->x + kGlossFrame + kGlossPad;

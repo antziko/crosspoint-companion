@@ -72,6 +72,7 @@
 #include "SdCardFontSystem.h"
 #include "SyncScopeSelectionActivity.h"
 #include "WordSelectionScan.h"
+#include "activities/TapFeedback.h"
 #include "activities/util/ChoicePromptActivity.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "activities/util/IntervalSelectionActivity.h"
@@ -1490,6 +1491,7 @@ void EpubReaderActivity::loop() {
       openWordSelect(/*framebufferContainsPage=*/true);
       glossStartEdge_ = 0;
     }
+    glossPageSkip_ = 0;
     // Word-select did not open over the deferred page: the reader pushes it itself.
     if (deferred && !wordSelectStarted_) {
       SdDebugLog::log("ERS", "gloss page turn: deferred page shown by the reader");
@@ -1808,6 +1810,11 @@ void EpubReaderActivity::loop() {
       const auto* link = EpubReaderUtils::linkAtPoint(currentPageLinks, touchX, touchY, currentPageLinkMarginLeft,
                                                       currentPageLinkMarginTop);
       if (link) {
+        // Show the tap landed on the marker before the (slower) jump repaints the page.
+        constexpr int kFlashPad = 3;
+        flashTap(renderer, currentPageLinkMarginLeft + link->x - kFlashPad,
+                 currentPageLinkMarginTop + link->y - kFlashPad, link->width + kFlashPad * 2,
+                 link->height + kFlashPad * 2);
         char term[IndexTerm::kMaxEntry];
         const size_t linkIndex = static_cast<size_t>(link - currentPageLinks.data());
         const bool fromIndex = indexTermForCurrentLink(linkIndex, term, sizeof(term));
@@ -1816,6 +1823,8 @@ void EpubReaderActivity::loop() {
       }
     }
   }
+
+  if (!atEndOfBook && handleMarkDoubleTap()) return;
 
   // A hold on the page opens the word action menu (Look Up / Highlight). On a touch-only
   // board this is the only route to either: hold-Back below never fires without a Back
@@ -2446,9 +2455,11 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
     return;
   }
   attachGlossCursorMemory(*wordSelect, section->currentPage, section->pageCount, !section->isBuildComplete());
-  wordSelect->setStartAtPageEdge(glossStartEdge_);
+  wordSelect->setStartAtPageEdge(glossStartEdge_, glossPageSkip_);
   wordSelect->setPhraseStart(phrase);
   if (phrase && pageActionHasMark_ && pageActionMark_.multiWord) wordSelect->setPhraseMark(pageActionMark_);
+  wordSelect->setLookupOnEnter(openWordSelectLookup_);
+  openWordSelectLookup_ = false;
   wordSelect->setPageMarkKey(currentPageMarkKey());
   wordSelect->setMarksReloader(this, &EpubReaderActivity::reloadLookupMarksThunk);
   wordSelect->setNextPageTail(std::move(nextPageTail));
@@ -2473,15 +2484,30 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
   startActivityForResult(std::move(wordSelect), [this](const ActivityResult& result) {
     ignoreBackUntilRelease = true;
     if (const auto* turn = std::get_if<GlossPageTurnResult>(&result.data)) {
-      glossPageTurn_ = turn->forward ? 1 : -1;  // loop() turns the page and repaints
+      acceptGlossPageTurn(*turn);
       return;
     }
+    glossHops_ = 0;  // the box closed on a page it stopped on
     // A lookup enrolls a flashcard, which is what anchors the page underline — so the word
     // just looked up is underlined on the repaint below.
     reloadLookupMarks();
     requestUpdate();
   });
   SdDebugLog::log("WSO", "push=%lu", millis() - wsoMake);
+}
+
+void EpubReaderActivity::acceptGlossPageTurn(const GlossPageTurnResult& turn) {
+  glossHops_ = turn.passedEmpty ? glossHops_ + 1 : 0;
+  if (glossHops_ > kMaxGlossHops) {
+    // A long run of the other language: stop on this page, box closed. Word select never painted
+    // it (the turn's display was deferred to it), so the reader shows it now.
+    SdDebugLog::log("ERS", "gloss hop cap reached at %u pages", static_cast<unsigned>(kMaxGlossHops));
+    glossHops_ = 0;
+    requestUpdate();
+    return;
+  }
+  glossPageTurn_ = turn.forward ? 1 : -1;  // loop() turns the page and repaints
+  glossPageSkip_ = turn.skipChars;
 }
 
 PageMarks::PageKey EpubReaderActivity::currentPageMarkKey() {
@@ -2582,6 +2608,75 @@ bool EpubReaderActivity::openImageViewer(const int x, const int y) {
     onFramebufferInvalidated();
     requestUpdate();
   });
+  return true;
+}
+
+namespace {
+constexpr unsigned long kMarkDoubleTapMs = 350;
+}  // namespace
+
+bool EpubReaderActivity::lookupMarkAt(const int x, const int y, LookupMarks::Mark& out) {
+  if (!section || section->pageCount <= 0) return false;
+  // Pages without a mark pay only this table walk, not the page load below.
+  const PageMarks::PageKey key = currentPageMarkKey();
+  const LookupMarks::Mark* hits[1] = {};
+  if (LookupMarks::getInstance().collectForPage(key.chapterHash, key.pageNumber, key.markPageCount, hits, 1) == 0) {
+    return false;
+  }
+  int marginTop, marginRight, marginBottom, marginLeft;
+  renderer.getOrientedViewableTRBL(&marginTop, &marginRight, &marginBottom, &marginLeft);
+  marginTop += SETTINGS.getReaderScreenMargin();
+  marginLeft += SETTINGS.getReaderScreenMargin();
+  const auto page = section->loadPage(section->currentPage);
+  if (!page) return false;
+  const LookupMarks::Mark* mark =
+      PageMarks::lookupMarkAtPoint(renderer, *page, SETTINGS.getReaderFontId(), marginLeft, marginTop, x, y,
+                                   currentChapterHash(), section->currentPage + 1, section->estimatedTotalPages());
+  if (!mark) return false;
+  out = *mark;  // copied: reloadLookupMarks() rebuilds the table wholesale
+  return true;
+}
+
+bool EpubReaderActivity::handleMarkDoubleTap() {
+  // The replayed tap belongs to the page-turn and menu handlers below, not to this one.
+  if (markTapReplayFrame_) {
+    markTapReplayFrame_ = false;
+    return false;
+  }
+  if (markTapPending_ && millis() - markTapMs_ >= kMarkDoubleTapMs) {
+    markTapPending_ = false;
+    markTapReplayFrame_ = true;
+    mappedInput.replayTap(markTapX_, markTapY_);
+    return false;
+  }
+  if (!SETTINGS.lookupUnderline || !SETTINGS.touchReaderControls || !mappedInput.hasTouch() || !hasPage() ||
+      verticalSection) {
+    return false;
+  }
+  int x = 0;
+  int y = 0;
+  if (!mappedInput.wasScreenTapped(x, y)) return false;
+  LookupMarks::Mark mark{};
+  const bool onMark = lookupMarkAt(x, y, mark);
+  if (markTapPending_) {
+    markTapPending_ = false;
+    if (onMark && mark.wordHash == markTapWordHash_) {
+      SdDebugLog::log("ERS", "mark double tap at (%d,%d)", x, y);
+      openWordSelectLookup_ = true;
+      openWordSelect(/*framebufferContainsPage=*/true, x, y);
+      return true;
+    }
+    // A second tap off the word: the first still does what it would have; this one is dropped.
+    mappedInput.replayTap(markTapX_, markTapY_);
+    markTapReplayFrame_ = true;
+    return true;
+  }
+  if (!onMark) return false;
+  markTapPending_ = true;
+  markTapX_ = x;
+  markTapY_ = y;
+  markTapMs_ = millis();
+  markTapWordHash_ = mark.wordHash;
   return true;
 }
 
@@ -4495,6 +4590,11 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     SdDebugLog::setEnabled(true);
     SdDebugLog::log("MEM", "epub-page free=%u largest=%u minEver=%u", (unsigned)ESP.getFreeHeap(),
                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (unsigned)ESP.getMinFreeHeap());
+    // Which screen state this repaint drew and how long it took, page to glass: names the
+    // redraws a night-mode menu waits behind (each costs a full refresh there).
+    SdDebugLog::log("ERS", "page paint ms=%lu overlay=%d popup=%d chose=%d spine=%d page=%d", millis() - start,
+                    static_cast<int>(overlay), pageActionPopup.isActive() ? 1 : 0, pageActionChose_ ? 1 : 0,
+                    currentSpineIndex, section ? section->currentPage : -1);
   }
   finishPageRender(viewportWidth, viewportHeight);
 }
@@ -5343,6 +5443,7 @@ enum TextRowId : uint8_t {
   kTextRowFurigana,
   kTextRowBookLanguage,
   kTextRowOtherLangSize,
+  kTextRowOtherLangDict,
   kTextRowMore,
 };
 // Every book: its type first, then how it is set. More opens a screen, so it stays last.
@@ -5350,9 +5451,9 @@ constexpr TextRowId kLatinTextRows[] = {kTextRowFont,  kTextRowSize,         kTe
                                         kTextRowFocus, kTextRowBookLanguage, kTextRowOtherLangSize, kTextRowMore};
 // Japanese/Chinese: the layout choices right after spacing; alignment only for horizontal
 // text, and no Focus Reading (it bolds the head of Latin words).
-constexpr TextRowId kCjkTextRows[] = {kTextRowFont,         kTextRowSize,          kTextRowSpacing,
-                                      kTextRowVertical,     kTextRowFurigana,      kTextRowAlign,
-                                      kTextRowBookLanguage, kTextRowOtherLangSize, kTextRowMore};
+constexpr TextRowId kCjkTextRows[] = {kTextRowFont,          kTextRowSize,  kTextRowSpacing,      kTextRowVertical,
+                                      kTextRowFurigana,      kTextRowAlign, kTextRowBookLanguage, kTextRowOtherLangSize,
+                                      kTextRowOtherLangDict, kTextRowMore};
 constexpr StrId kAlignIds[] = {StrId::STR_JUSTIFY, StrId::STR_ALIGN_LEFT, StrId::STR_CENTER, StrId::STR_ALIGN_RIGHT,
                                StrId::STR_BOOK_S_STYLE};
 constexpr StrId kBookLanguageIds[] = {StrId::STR_BOOK_LANG_AUTO, StrId::STR_BOOK_LANG_JA, StrId::STR_BOOK_LANG_ZH_HANS,
@@ -5436,6 +5537,8 @@ std::string EpubReaderActivity::textRowName(const int row) const {
       return tr(STR_BOOK_LANGUAGE);
     case kTextRowOtherLangSize:
       return tr(STR_OTHER_LANG_SIZE);
+    case kTextRowOtherLangDict:
+      return tr(STR_OTHER_LANG_DICT);
     case kTextRowMore:
       return tr(STR_MORE_TEXT_SETTINGS);
     default:
@@ -5462,6 +5565,10 @@ std::string EpubReaderActivity::textRowValue(const int row) const {
       return I18N.get(kBookLanguageIds[cjkPrefs.languageOverride % cjk::LANGUAGE_CHOICE_COUNT]);
     case kTextRowOtherLangSize:
       return I18N.get(kOtherLangSizeIds[otherLangSizeIndex(cjkPrefs.otherLangPercent)]);
+    case kTextRowOtherLangDict: {
+      const char* other = Dictionary::bookOtherDict();
+      return other[0] != '\0' ? DictUtils::dictDisplayName(other) : std::string(tr(STR_DICT_NONE));
+    }
     default:  // Vertical Text, Furigana and Focus Reading draw a checkbox instead
       return "";
   }
@@ -5581,6 +5688,30 @@ void EpubReaderActivity::showTextRowPopup(const int rowId) {
                           applyCjkPrefsChange(/*languageChanged=*/false);
                         });
       break;
+    case kTextRowOtherLangDict: {
+      // None, then the Latin-script (English/other) dictionaries: the words this applies to.
+      std::vector<std::string> labels;
+      std::vector<std::string> paths;
+      labels.reserve(OptionPopup::MAX_OPTIONS);
+      paths.reserve(OptionPopup::MAX_OPTIONS);
+      labels.emplace_back(tr(STR_DICT_NONE));
+      paths.emplace_back();
+      const std::string current = Dictionary::bookOtherDict();
+      int curIdx = 0;
+      for (const auto& entry : dictionaryRegistry.getEntries()) {
+        if (entry.lang != DictLang::Other) continue;
+        if (static_cast<int>(labels.size()) >= OptionPopup::MAX_OPTIONS) break;
+        if (entry.basePath == current) curIdx = static_cast<int>(labels.size());
+        labels.push_back(entry.name);
+        paths.push_back(entry.basePath);
+      }
+      overlayPopup.show(StrId::STR_OTHER_LANG_DICT, labels, curIdx, [this, paths](int idx) {
+        if (idx < 0 || idx >= static_cast<int>(paths.size()) || !epub) return;
+        Dictionary::saveBookOtherDictPath(epub->getCachePath().c_str(), paths[idx].c_str());
+        requestUpdate();
+      });
+      break;
+    }
     default:
       return;
   }

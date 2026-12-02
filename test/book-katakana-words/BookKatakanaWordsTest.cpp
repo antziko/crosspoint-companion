@@ -113,3 +113,63 @@ TEST_F(BookKatakanaWordsLoad, NoListLoadsNothing) {
   EXPECT_EQ(BookKatakanaWords::load("/books/none.epub", keys), 0u);
   EXPECT_TRUE(keys.empty());
 }
+
+TEST(BookKatakanaWords, IsListWordAcceptsHanziNames) {
+  uint8_t chars = 0;
+  EXPECT_TRUE(isListWord("邓布利多", chars));
+  EXPECT_EQ(chars, 4);
+  EXPECT_TRUE(isListWord("阿不思·邓布利多", chars));
+  EXPECT_EQ(chars, 8);
+  EXPECT_TRUE(isListWord("敏西－波平顿", chars));
+  EXPECT_TRUE(isListWord("敏西-波平顿", chars));
+  EXPECT_TRUE(isListWord("贝拉特里克斯·莱斯特兰奇", chars));
+  EXPECT_EQ(chars, 12);
+}
+
+TEST(BookKatakanaWords, IsListWordRejectsBadHanziNames) {
+  uint8_t chars = 0;
+  EXPECT_FALSE(isListWord("邓", chars));              // one character
+  EXPECT_FALSE(isListWord("·邓布利多", chars));       // leading joiner
+  EXPECT_FALSE(isListWord("邓布利多·", chars));       // trailing joiner
+  EXPECT_FALSE(isListWord("阿不思··邓", chars));      // doubled joiner
+  EXPECT_FALSE(isListWord("哈利波特a", chars));       // Latin
+  EXPECT_FALSE(isListWord("!本赛季", chars));         // a dropped word
+  EXPECT_FALSE(isListWord("哈利・ポッター", chars));  // hanzi and katakana mixed
+}
+
+TEST(BookKatakanaWords, NormalizeJoinersSpellsEveryDotAlike) {
+  char buf[64];
+  const auto norm = [&](const char* w) {
+    return std::string(buf, BookKatakanaWords::normalizeJoiners(w, buf, sizeof(buf)));
+  };
+  EXPECT_EQ(norm("阿不思•邓布利多"), "阿不思·邓布利多");
+  EXPECT_EQ(norm("阿不思‧邓布利多"), "阿不思·邓布利多");
+  EXPECT_EQ(norm("敏西-波平顿"), "敏西－波平顿");
+  EXPECT_EQ(norm("敏西–波平顿"), "敏西－波平顿");
+}
+
+TEST(BookKatakanaWords, NamesPathReplacesExtension) {
+  EXPECT_EQ(BookKatakanaWords::namesPathFor("/books/哈利.epub"), "/books/哈利.names");
+  EXPECT_EQ(BookKatakanaWords::namesPathFor(""), "");
+}
+
+TEST_F(BookKatakanaWordsLoad, LoadsNamesBesideKatakana) {
+  writeList("ハリー\n");
+  std::ofstream(root_ / "books" / "hp.names", std::ios::binary)
+      << "# names\n邓布利多 = Dumbledore  # 4080\n阿不思·邓布利多 = Albus Dumbledore  # 50\n敏西-波平顿  # 2\n"
+         "!本赛季\n\n# --- dropped\n";
+  std::vector<RubyGlossary::SpanKey> keys;
+  EXPECT_NE(BookKatakanaWords::load("/books/hp.epub", keys), 0u);
+  EXPECT_EQ(keys.size(), 4u);
+  EXPECT_EQ(spanAt(keys, "邓布利多说"), 4);
+  EXPECT_EQ(spanAt(keys, "阿不思·邓布利多说"), 8);
+  EXPECT_EQ(spanAt(keys, "敏西－波平顿的"), 6);  // the scan spells joiners as normalizeJoiners does
+  EXPECT_EQ(spanAt(keys, "本赛季"), 0);
+}
+
+TEST_F(BookKatakanaWordsLoad, NamesAloneLoad) {
+  std::ofstream(root_ / "books" / "hp.names", std::ios::binary) << "赫敏\n海格\n";
+  std::vector<RubyGlossary::SpanKey> keys;
+  EXPECT_NE(BookKatakanaWords::load("/books/hp.epub", keys), 0u);
+  EXPECT_EQ(keys.size(), 2u);
+}

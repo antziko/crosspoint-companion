@@ -31,6 +31,9 @@ struct Entry {
 
 inline constexpr int CAPACITY = 64;
 
+// Optional diagnostic hook, called once for each newly recorded pair (outside the lock).
+inline void (*onNew)(uint32_t cp) = nullptr;
+
 namespace detail {
 inline Entry entries[CAPACITY];
 inline int count = 0;

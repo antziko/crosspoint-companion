@@ -1,5 +1,6 @@
 #pragma once
 #include <I18n.h>
+#include <SdDebugLog.h>
 
 #include <algorithm>
 #include <atomic>
@@ -65,9 +66,11 @@ class OptionPopup {
       // Interactions are registered on the render task; only route once the
       // first render after show() has populated the table (uiReady handshake).
       if (uiReady) {
+        if (snap.touchPressed) pressRouted = true;
         const freeink::ui::ActionEvent event = interactions.routePublished(snap);
         if (event && event.action == ACTION_OPTION) {
           // Tap released on an option: select it, fire, dismiss.
+          pressRouted = false;
           selectedIndex = event.value;
           active = false;
           if (onSelectCallback) onSelectCallback(selectedIndex.load());
@@ -78,9 +81,25 @@ class OptionPopup {
           // Taps on the dialog chrome (title, padding) keep the popup open.
           return true;
         }
+        if (snap.touchReleased && snap.touchX >= 0 && !pressRouted) {
+          // The touch went down before this popup's buttons were published (the render was still
+          // drawing it), so route() never latched it: judge the lift by where it landed. An option
+          // fires; anywhere else keeps the popup, since the press was not aimed at it.
+          const freeink::ui::Interaction* hit = interactions.publishedHitAt(snap.touchX, snap.touchY);
+          SdDebugLog::log("POP", "release without press at (%d,%d) hit=%d", snap.touchX, snap.touchY,
+                          hit ? static_cast<int>(hit->action) : -1);
+          if (hit && hit->action == ACTION_OPTION) {
+            selectedIndex = hit->value;
+            active = false;
+            if (onSelectCallback) onSelectCallback(selectedIndex.load());
+            requestUpdate();
+          }
+          return true;
+        }
         if (snap.touchReleased && snap.touchX >= 0) {
           // Tap released outside the dialog: dismiss without firing. Swipe-end
           // releases arrive with -1,-1 coords and fall through (no dismiss).
+          pressRouted = false;
           active = false;
           requestUpdate();
           return true;
@@ -98,6 +117,7 @@ class OptionPopup {
           }
         }
       }
+      if (snap.touchReleased) pressRouted = false;
       if (!snap.touchReleased || snap.touchX >= 0) return true;
     }
 
@@ -295,6 +315,7 @@ class OptionPopup {
     followSelection = true;
     onSelectCallback = std::move(onSelect);
     uiReady = false;
+    pressRouted = false;
     active = count > 0;
   }
 
@@ -312,4 +333,7 @@ class OptionPopup {
   // uiReady closes the rebuild window exactly like UiListActivity::uiReady.
   mutable freeink::ui::InteractionBuffer<INTERACTION_CAPACITY> interactions;
   mutable std::atomic<bool> uiReady{false};
+  // A touch-down was routed while the buttons were published (loop task only). A lift without
+  // one belongs to a touch that began before the popup could take it.
+  bool pressRouted = false;
 };

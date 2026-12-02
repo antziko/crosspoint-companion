@@ -11,6 +11,14 @@
 
 namespace DictLayout {
 
+namespace {
+// Han or kana: breakable between any two characters. Hangul is space-delimited, so not.
+bool startsCjkRun(const char* tok) {
+  const uint32_t cp = utf8FirstCodepoint(tok);
+  return cp != 0 && utf8IsCjkBreakable(cp) && !utf8IsHangul(cp);
+}
+}  // namespace
+
 Wrapper::Wrapper(const WrapMetrics& metrics, const Measurer& measure, const LineSink& sink, const IpaFontCoverage& cov)
     : maxWidth_(metrics.maxWidth),
       indentStep_(metrics.indentStep),
@@ -125,6 +133,10 @@ void Wrapper::breakToken(const char* tok, EpdFontFamily::Style style, uint8_t in
   const auto* bp = reinterpret_cast<const uint8_t*>(tok);
   pending_.clear();
   int pendingWidth = 0;
+  // The last codepoint in pending_, kept so a closing mark can take it along to the next line.
+  int pendingCps = 0;
+  size_t lastLen = 0;
+  int lastBase = 0;
   bool prevIsIpa = false;
   uint32_t cp;
   while ((cp = utf8NextCodepoint(&bp))) {
@@ -137,19 +149,46 @@ void Wrapper::breakToken(const char* tok, EpdFontFamily::Style style, uint8_t in
     // Measured alone, a codepoint carries none of the tracking it gets beside its neighbour.
     const int cpBase = measure_(cpBuf, style, cpIsIpa);
     int cpWidth = cpBase + (pending_.empty() ? joinGap(cpBuf) : (cp == ' ' ? 0 : tracking_));
+    // A CJK run started mid-line (see onSpan) whose first character does not fit there.
+    if (pending_.empty() && !currentLine_.segments.empty() && currentX_ + cpWidth > maxWidth_) {
+      flushLine();
+      startLine(indentLevel, false);
+      cpWidth = cpBase;
+    }
     if (!pending_.empty() && currentX_ + pendingWidth + cpWidth > maxWidth_) {
+      // A closing mark (。，」) never opens a line: the character before it moves down with it.
+      char carry[5] = {};
+      int carryBase = 0;
+      if (utf8IsCjkNoLineStart(cp) && pendingCps >= 2 && lastLen > 0 && lastLen < sizeof(carry)) {
+        memcpy(carry, pending_.data() + pending_.size() - lastLen, lastLen);
+        carryBase = lastBase;
+        pending_.resize(pending_.size() - lastLen);
+      }
       appendMixed(pending_.c_str(), style, force);
       flushLine();
       startLine(indentLevel, false);
       pending_.clear();
       pendingWidth = 0;
+      pendingCps = 0;
       cpWidth = cpBase;
+      if (carry[0] != '\0') {
+        if (!appendNoThrow(pending_, carry, strlen(carry))) {
+          oom_ = true;
+          return;
+        }
+        pendingWidth = carryBase;
+        pendingCps = 1;
+        cpWidth = cpBase + tracking_;
+      }
     }
     if (!appendNoThrow(pending_, cpBuf, static_cast<size_t>(cpLen))) {
       oom_ = true;
       return;
     }
     pendingWidth += cpWidth;
+    pendingCps++;
+    lastLen = static_cast<size_t>(cpLen);
+    lastBase = cpBase;
   }
   if (!pending_.empty()) appendMixed(pending_.c_str(), style, force);
 }
@@ -207,6 +246,14 @@ void Wrapper::onSpan(const StyledSpan& span) {
       const int spaceWidth = useSpace ? measure_(" ", style, false) : 0;
 
       if (currentX_ + spaceWidth + tokWidth > maxWidth_ && !lineIsEmpty) {
+        // A CJK run has a break opportunity between every two characters, so it fills the rest
+        // of this line rather than moving down whole: a gloss box has three rows, and a run
+        // pushed to a fourth was cut, leaving the third row half empty behind an ellipsis.
+        if (startsCjkRun(tok_.c_str())) {
+          if (useSpace) appendToLine(" ", 1, style, false, spaceWidth);
+          breakToken(tok_.c_str(), style, span.indentLevel);
+          continue;
+        }
         flushLine();
         startLine(span.indentLevel, false);
         useSpace = false;

@@ -182,7 +182,9 @@ namespace {
 //       column's lines at their own heights, column by column; ™ composes from T and M.
 // v106: Ruby sits a gap above its base (rubyGap), and ruby lines reserve that gap.
 // v107: rubyGap widened from an eighth to a sixth of the ascender.
-constexpr uint8_t SECTION_FILE_VERSION = 107;
+// v108: A middle dot (U+00B7, U+2027) beside a CJK character is no break opportunity.
+// v109: Lines of a Japanese book with furigana on all reserve the ruby band (BlockStyle bit 2).
+constexpr uint8_t SECTION_FILE_VERSION = 109;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects

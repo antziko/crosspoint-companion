@@ -1305,6 +1305,10 @@ void BaseTheme::drawStatusBar(GfxRenderer& renderer, const float bookProgress, c
                               const bool fillMargin, const bool isPageBookmarked, const bool isReturnMark,
                               const bool isPageQuoted, const bool pageCountEstimated, const int insetLeft,
                               const int insetRight, const char* backLabel) const {
+  // The UI fonts carry no ™; spelled out, a product name in a chapter title still reads.
+  for (size_t at = title.find("\xE2\x84\xA2"); at != std::string::npos; at = title.find("\xE2\x84\xA2", at)) {
+    title.replace(at, 3, "TM");
+  }
   // Hidden by the Home-key "Toggle Status Bar" gesture. The progress bar is exempt (see the
   // return below); everything else in the band is skipped, and getStatusBarHeight() hands the
   // band's strip to the page. The callers all clearScreen() before rendering the page, so no

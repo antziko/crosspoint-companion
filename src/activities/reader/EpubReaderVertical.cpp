@@ -687,7 +687,7 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
                               {this, &EpubReaderActivity::paintVerticalPageThunk});
   wordSelect->setMarksReloader(this, &EpubReaderActivity::reloadLookupMarksThunk);
   if (!highlight) attachGlossCursorMemory(*wordSelect, currentPage, pageCount);
-  wordSelect->setStartAtPageEdge(glossStartEdge_);
+  wordSelect->setStartAtPageEdge(glossStartEdge_, glossPageSkip_);
   wordSelect->setPhraseStart(phrase);
   if (phrase && pageActionHasMark_ && pageActionMark_.multiWord) wordSelect->setPhraseMark(pageActionMark_);
   if (wordScan) {
@@ -701,9 +701,10 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
                                                  marginTop](const ActivityResult& result) {
     ignoreBackUntilRelease = true;
     if (const auto* turn = std::get_if<GlossPageTurnResult>(&result.data)) {
-      glossPageTurn_ = turn->forward ? 1 : -1;
+      acceptGlossPageTurn(*turn);
       return;
     }
+    glossHops_ = 0;  // the box closed on a page it stopped on
     const auto* hr = result.isCancelled ? nullptr : std::get_if<HighlightRangeResult>(&result.data);
     if (!hr) {
       // A lookup enrolls a flashcard, which anchors the underline drawn on the repaint below.

@@ -120,7 +120,12 @@ class DictionaryWordSelectActivity final : public Activity {
   }
   // The gloss box arrived here by running off the previous page (+1: open on the first word) or
   // the next one (-1: open on the last word). Overrides the gloss memory; a pointed word wins.
-  void setStartAtPageEdge(const int edge) { startEdge_ = edge; }
+  // skip: characters at that edge the previous page's joined gloss already showed (移|动 -> 动);
+  // whole words they cover are passed over.
+  void setStartAtPageEdge(const int edge, const uint8_t skip = 0) {
+    startEdge_ = edge;
+    startSkip_ = skip;
+  }
   // HighlightRange: this page carries on a highlight begun on an earlier one. The range opens
   // already anchored on the first word, and Back drops the whole highlight.
   void setContinuingHighlight(const bool on) { continuingHighlight_ = on; }
@@ -131,6 +136,9 @@ class DictionaryWordSelectActivity final : public Activity {
   void setPhraseStart(const bool on) { phraseStart_ = on; }
   // The pointed-at word is part of this already-underlined phrase: look the whole phrase up at
   // once instead of waiting for the end word.
+  // Look the pointed-at word up at once even with the gloss box up (a double tap on a marked word).
+  // A card word under the point is looked up whole.
+  void setLookupOnEnter(const bool on) { lookupOnEnter_ = on; }
   void setPhraseMark(const LookupMarks::Mark& mark) {
     phraseMark_ = mark;
     hasPhraseMark_ = true;
@@ -173,6 +181,9 @@ class DictionaryWordSelectActivity final : public Activity {
   // finds it, and Confirm on that word then looks up the same form. pageEndIdx_ is its flat index.
   std::string pageEndForm_;
   int pageEndIdx_ = -1;
+  // Characters of the neighbouring page the edge word's joined gloss used, and that word's index.
+  uint8_t edgeCarry_ = 0;
+  int edgeCarryIdx_ = -1;
   size_t resolvePageEndWord(int currIdx, const std::string& token, std::string& form);
   std::string prevPageEnd_;
   std::unique_ptr<Page> nextPage_;
@@ -186,6 +197,10 @@ class DictionaryWordSelectActivity final : public Activity {
   void stepNextPagePrescan();
   void dropNextPagePrescan();
   // The page's first word resolved with the previous page's end (た after 怒鳴っ -> 怒鳴る).
+  // From the edge word, past the words the carried characters cover (see setStartAtPageEdge).
+  int skipCarriedWords(int edgeIdx, bool forward) const;
+  // A word of a bilingual book's other language, while it has a dictionary of its own.
+  bool isOtherLangWordAt(int idx) const;
   size_t resolvePageStartWord(int currIdx, const std::string& token, std::string& form);
   bool edgeJoinFirst(bool atStart, const std::string& token) const;
   // The book katakana list's word that a katakana run crossing the page edge spells (ダー|ズリー ->
@@ -356,6 +371,16 @@ class DictionaryWordSelectActivity final : public Activity {
   // The page's lines in reading order, in character indices (extractWords); 0 = flat order.
   WordSelectNavigator::Range orderChars_[WordSelectNavigator::kMaxOrderRanges] = {};
   uint8_t orderCharCount_ = 0;
+  // The ruby band above each line that has one (extractWords): the line's text top and the band's
+  // height. The gloss box placed above a line ends above its band, clear of the furigana.
+  struct RubyRow {
+    int16_t textTop;
+    uint8_t band;
+  };
+  static constexpr uint8_t kMaxRubyRows = 48;
+  RubyRow rubyRows_[kMaxRubyRows] = {};
+  uint8_t rubyRowCount_ = 0;
+  int rubyBandAbove(int textTop) const;
   size_t mergedScanWords_ = 0;  // scan words the current merge was built from
   unsigned long lastMergeMs_ = 0;
   // Last refused merge: largest block then, and when (0 = none); see stepWordScan's back-off.
@@ -381,6 +406,13 @@ class DictionaryWordSelectActivity final : public Activity {
   // Set by the render task once a frame has been pushed; read by the loop's scan step.
   std::atomic<bool> firstFrameShown_{false};
   int startEdge_ = 0;
+  // Opened at a page edge on a page with no word to stop on: the first loop asks for the next turn.
+  bool passEmptyPage_ = false;
+  uint8_t startSkip_ = 0;
+  // Opened pointing at an other-language word, or asked to (setLookupOnEnter): look the word up
+  // on the first loop (see onEnter).
+  bool pendingEnterLookup_ = false;
+  bool lookupOnEnter_ = false;
   bool continuingHighlight_ = false;
   bool highlightCanContinue_ = false;
   bool scanCompactTried_ = false;

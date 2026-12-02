@@ -4,6 +4,7 @@
 
 #include <algorithm>
 
+#include "activities/RenderLock.h"
 #include "components/UITheme.h"
 
 // Bottom-anchored on-screen buttons for the prompt screens.
@@ -49,10 +50,43 @@ class TouchActionBar {
   int reservedHeight() const { return count_ > 0 ? height_ + kMargin : 0; }
   bool active() const { return count_ > 0; }
 
-  // `labels` must hold at least the count passed to layout(). primaryIndex draws that
-  // one filled with inverted text (-1 for none).
-  void draw(const GfxRenderer& renderer, const int fontId, const char* const* labels,
-            const int primaryIndex = -1) const {
+  // `labels` must hold at least the count passed to layout(). All buttons draw outlined; only
+  // a tap fills one. The label pointers are kept for the tap feedback in hitAt, so they must
+  // outlive the screen (I18N strings and members do).
+  void draw(const GfxRenderer& renderer, const int fontId, const char* const* labels) const {
+    for (int i = 0; i < count_; i++) lastLabels_[i] = labels[i];
+    lastFontId_ = fontId;
+    drawn_ = true;
+    drawButtons(renderer, fontId, labels, -1);
+  }
+
+  // Index of the button containing (x, y), or -1. The hit button is redrawn filled so the tap
+  // is seen to land before whatever it does. The action that follows repaints the screen.
+  // Not for screens showing a grayscale image: use hitIndex there.
+  int hitAt(const GfxRenderer& renderer, const int x, const int y) const {
+    const int i = hitIndex(x, y);
+    if (i >= 0 && drawn_) {
+      RenderLock lock;
+      drawButtons(renderer, lastFontId_, lastLabels_, i);
+      const Button& first = buttons_[0];
+      const Button& last = buttons_[count_ - 1];
+      renderer.displayWindowRegion(first.x, first.y, last.x + last.w - first.x, first.h);
+    }
+    return i;
+  }
+
+  // As hitAt, without the feedback.
+  int hitIndex(const int x, const int y) const {
+    for (int i = 0; i < count_; i++) {
+      const Button& b = buttons_[i];
+      if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) return i;
+    }
+    return -1;
+  }
+
+ private:
+  void drawButtons(const GfxRenderer& renderer, const int fontId, const char* const* labels,
+                   const int primaryIndex) const {
     const int radius = UITheme::getInstance().getMetrics().controlRadius;
     for (int i = 0; i < count_; i++) {
       const Button& b = buttons_[i];
@@ -80,16 +114,6 @@ class TouchActionBar {
     }
   }
 
-  // Index of the button containing (x, y), or -1.
-  int hitAt(const int x, const int y) const {
-    for (int i = 0; i < count_; i++) {
-      const Button& b = buttons_[i];
-      if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) return i;
-    }
-    return -1;
-  }
-
- private:
   struct Button {
     int x = 0;
     int y = 0;
@@ -103,6 +127,10 @@ class TouchActionBar {
   static constexpr int kPaddingY = 12;
 
   Button buttons_[kMaxButtons];
+  // What draw() last showed, for the tap feedback.
+  mutable const char* lastLabels_[kMaxButtons] = {};
+  mutable int lastFontId_ = 0;
+  mutable bool drawn_ = false;
   int count_ = 0;
   int height_ = 0;
 };

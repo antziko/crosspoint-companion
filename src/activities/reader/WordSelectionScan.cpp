@@ -1450,32 +1450,59 @@ bool isGrammarLead(const uint32_t cp) {
 constexpr int16_t kGrammarLeadPenalty = 48;
 }  // namespace
 
+bool WordSelectionScan::isChineseRunCell(const size_t idx, const uint32_t paraIdx) const {
+  if (idx >= allGlyphs.size() || allGlyphs[idx].paragraphIndex != paraIdx) return false;
+  const uint32_t cp = allGlyphs[idx].codepoint;
+  if (isCJK(cp)) return true;
+  if (kataKeys_.empty() || BookKatakanaWords::nameJoinerOf(cp) == 0) return false;
+  return idx > 0 && idx + 1 < allGlyphs.size() && allGlyphs[idx - 1].paragraphIndex == paraIdx &&
+         allGlyphs[idx + 1].paragraphIndex == paraIdx && isCJK(allGlyphs[idx - 1].codepoint) &&
+         isCJK(allGlyphs[idx + 1].codepoint);
+}
+
 bool WordSelectionScan::scanChineseRun(const size_t from) {
   const uint32_t paraIdx = allGlyphs[from].paragraphIndex;
-  // The run: consecutive hanzi of one paragraph. Punctuation, digits, Latin and tate-chu-yoko
-  // runs end it, and so does the page's context boundary extended by one lookup window.
+  // The run: consecutive hanzi of one paragraph, and the name joiners between them when the book
+  // lists names. Other punctuation, digits, Latin and tate-chu-yoko runs end it, and so does the
+  // page's context boundary extended by one lookup window.
   size_t n = 0;
-  while (from + n < allGlyphs.size() && n < kRunMax && allGlyphs[from + n].paragraphIndex == paraIdx &&
-         isCJK(allGlyphs[from + n].codepoint)) {
-    n++;
-  }
+  while (from + n < allGlyphs.size() && n < kRunMax && isChineseRunCell(from + n, paraIdx)) n++;
   if (n == 0) return false;
 
-  // Lookup text: the run plus whatever hanzi follow it, so a word that begins near the end of a
-  // run cut at kRunMax still sees its full window. Byte offsets per run cell for the probes.
+  // Lookup text: the run plus whatever run cells follow it, so a word that begins near the end of
+  // a run cut at kRunMax still sees its full window, and a listed name its full length. Joiners
+  // are spelled as the list spells them. Byte offsets per run cell for the probes.
+  constexpr size_t kTail = static_cast<size_t>(std::max(kMaxLookupChars, BookKatakanaWords::kMaxChars)) - 1;
   std::string text;
-  text.reserve((n + static_cast<size_t>(kMaxLookupChars)) * 3);
+  text.reserve((n + kTail + 1) * 3);
   uint16_t byteAt[kRunMax + 1];
-  for (size_t j = 0; j < n + static_cast<size_t>(kMaxLookupChars) - 1; j++) {
+  for (size_t j = 0; j < n + kTail; j++) {
     const size_t idx = from + j;
     if (j <= n) byteAt[j] = static_cast<uint16_t>(text.size());
-    if (idx >= allGlyphs.size() || allGlyphs[idx].paragraphIndex != paraIdx || !isCJK(allGlyphs[idx].codepoint)) break;
-    encodeUtf8(allGlyphs[idx].codepoint, text);
+    if (!isChineseRunCell(idx, paraIdx)) break;
+    const uint32_t cp = allGlyphs[idx].codepoint;
+    const uint32_t joiner = BookKatakanaWords::nameJoinerOf(cp);
+    encodeUtf8(isCJK(cp) || joiner == 0 ? cp : joiner, text);
   }
 
   for (size_t p = 0; p < n; p++) {
     std::memset(runPriority_[p], 0, sizeof(runPriority_[p]));
+    runListLen_[p] = 0;
+    if (!isCJK(allGlyphs[from + p].codepoint)) {
+      runFound_[p] = 0;  // a joiner: never a word, nor the start of one
+      continue;
+    }
     runFound_[p] = WordLookup::lookupAll(text, byteAt[p], runPriority_[p], kChineseMaxWindow);
+    // A name the book lists (邓布利多) is a word though the dictionary only knows its characters,
+    // scored as a common one like the ruby names below.
+    const int listed =
+        RubyGlossary::longestKeyAt(kataKeys_, std::string_view(text).substr(byteAt[p]), BookKatakanaWords::kMaxChars);
+    if (listed > kMaxLookupChars) {
+      runListLen_[p] = static_cast<uint8_t>(listed);
+    } else if (listed >= 2) {
+      runFound_[p] |= static_cast<uint8_t>(1u << (listed - 1));
+      runPriority_[p][listed - 1] = std::max<uint8_t>(runPriority_[p][listed - 1], 200);
+    }
     // A name the book annotated as one ruby group (王小明) is a word, though the dictionary only
     // knows its characters; it is scored as a common one.
     const int gloss = glossarySpanAt(std::string_view(text).substr(byteAt[p]), kMaxLookupChars);
@@ -1513,6 +1540,14 @@ bool WordSelectionScan::scanChineseRun(const size_t from) {
       if (score > best || (score == best && len > bestLen)) {
         best = score;
         bestLen = static_cast<uint8_t>(len);
+      }
+    }
+    if (runListLen_[p] > 0) {
+      const size_t next = std::min(n, p + runListLen_[p]);
+      const auto score = static_cast<int16_t>(runBest_[next] + kWordCost + 200);
+      if (score >= best) {
+        best = score;
+        bestLen = runListLen_[p];
       }
     }
     if (best == INT16_MIN) {

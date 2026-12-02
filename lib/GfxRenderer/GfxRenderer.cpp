@@ -2325,6 +2325,11 @@ void GfxRenderer::displayBuffer(HalDisplay::RefreshMode refreshMode) const {
   const unsigned long paintStartMs = millis();
   display.displayBuffer(mode, fadingFix);
   notePaint(mode);
+  // Every slow paint, promoted or not: which mode it ran and what was asked for.
+  if (!promoted && millis() - paintStartMs >= 800) {
+    SdDebugLog::log("GFX", "slow paint mode=%s asked=%s ms=%lu inverted=%u", refreshModeName(mode),
+                    refreshModeName(asked), millis() - paintStartMs, display.isInverted() ? 1u : 0u);
+  }
   if (promoted) {
     // Duration is the load-bearing field: a HALF that returns in a FAST's time never ran the
     // GC waveform, and no other evidence of that exists after the fact. inverted+ink say which

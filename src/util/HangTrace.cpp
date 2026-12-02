@@ -5,6 +5,8 @@
 #include <esp_attr.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 namespace {
 constexpr uint32_t kMagic = 0x48545243;  // "HTRC"
@@ -18,6 +20,8 @@ RTC_NOINIT_ATTR Crumb g_crumbs[2];
 bool g_havePrev = false;
 Crumb g_prev[2];
 constexpr uint32_t kStallMs = 5000;
+// A chapter build runs inside render() and takes up to ~7 s on a long CJK chapter.
+constexpr uint32_t kRenderStallMs = 12000;
 constexpr uint32_t kStallRepeatMs = 10000;
 // The render crumb last reported as stalled, and when; a new step or start time reports afresh.
 Crumb g_stallSeen = {0, 0};
@@ -59,7 +63,7 @@ void pollLiveStall() {
   if (c.step == RenderWait || c.step == DwsDone || c.step == 0) return;
   const uint32_t now = millis();
   const uint32_t held = now - c.ms;
-  if (held < kStallMs) return;
+  if (held < kRenderStallMs) return;
   const bool sameStall = g_stallSeen.step == c.step && g_stallSeen.ms == c.ms;
   if (sameStall && now - g_stallLoggedMs < kStallRepeatMs) return;
   g_stallSeen = c;
@@ -67,6 +71,29 @@ void pollLiveStall() {
   SdDebugLog::log("HANG", "live render step=%lu for %lums free=%u largest=%u", static_cast<unsigned long>(c.step),
                   static_cast<unsigned long>(held), static_cast<unsigned>(ESP.getFreeHeap()),
                   static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+}
+
+void startLoopWatch() {
+  if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0) return;
+  static bool started = false;
+  if (started) return;
+  const auto watch = [](void*) {
+    Crumb seen = {0, 0};
+    for (;;) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      const Crumb c = g_crumbs[Loop];
+      // Top and Idle are between iterations: a loop parked there (light sleep) is not stuck.
+      if (c.step == LoopTop || c.step == LoopIdle || c.step == 0) continue;
+      if (millis() - c.ms < kStallMs) continue;
+      if (seen.step == c.step && seen.ms == c.ms) continue;  // once per stall
+      seen = c;
+      SdDebugLog::log("HANG", "live loop step=%lu for %lums render=%lu@%lu free=%u", static_cast<unsigned long>(c.step),
+                      static_cast<unsigned long>(millis() - c.ms), static_cast<unsigned long>(g_crumbs[Render].step),
+                      static_cast<unsigned long>(millis() - g_crumbs[Render].ms),
+                      static_cast<unsigned>(ESP.getFreeHeap()));
+    }
+  };
+  started = xTaskCreate(watch, "HangWatch", 4096, nullptr, 1, nullptr) == pdPASS;
 }
 
 }  // namespace HangTrace

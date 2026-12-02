@@ -64,7 +64,7 @@ void ClearCacheActivity::render(RenderLock&&) {
 
     if (actionBar_.active()) {
       const char* barLabels[] = {tr(STR_CANCEL), tr(STR_CLEAR_BUTTON)};
-      actionBar_.draw(renderer, UI_10_FONT_ID, barLabels, /*primaryIndex=*/1);
+      actionBar_.draw(renderer, UI_10_FONT_ID, barLabels);
     }
     const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), tr(STR_CLEAR_BUTTON), "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
@@ -95,7 +95,7 @@ void ClearCacheActivity::render(RenderLock&&) {
 
     if (actionBar_.active()) {
       const char* barLabels[] = {tr(STR_CANCEL), tr(STR_REMOVE_BUTTON)};
-      actionBar_.draw(renderer, UI_10_FONT_ID, barLabels, /*primaryIndex=*/1);
+      actionBar_.draw(renderer, UI_10_FONT_ID, barLabels);
     }
     const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), tr(STR_REMOVE_BUTTON), "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
@@ -299,7 +299,7 @@ void ClearCacheActivity::loop() {
   // A tap on the on-screen boxes answers the two states that ask a question.
   int tapX = 0;
   int tapY = 0;
-  const int tappedButton = mappedInput.wasScreenTapped(tapX, tapY) ? actionBar_.hitAt(tapX, tapY) : -1;
+  const int tappedButton = mappedInput.wasScreenTapped(tapX, tapY) ? actionBar_.hitAt(renderer, tapX, tapY) : -1;
 
   if (state == WARNING) {
     if (tappedButton == 0) {

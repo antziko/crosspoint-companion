@@ -17,6 +17,7 @@
 #include <I18n.h>
 #include <InflateReader.h>
 #include <Logging.h>
+#include <MissingGlyphLog.h>
 #include <SPI.h>
 #include <SdDebugLog.h>
 #include <TrustedTime.h>
@@ -466,6 +467,11 @@ void setupDisplayAndFonts(bool seamless = false) {
   renderer.insertFont(NOTOSANS_18_FONT_ID, notosans18FontFamily);
 #endif  // OMIT_FONTS
   renderer.insertFont(UI_10_FONT_ID, ui10FontFamily);
+  // Names the screen that drew a missing glyph; the SD report only knows the reader's page.
+  MissingGlyphLog::onNew = [](const uint32_t cp) {
+    const char* act = activityManager.foregroundName();
+    SdDebugLog::log("GLYPH", "miss U+%04lX act=%s", static_cast<unsigned long>(cp), act ? act : "-");
+  };
   renderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
   renderer.insertFont(SMALL_FONT_ID, smallFontFamily);
   renderer.insertFont(IPA_12_FONT_ID, ipa12FontFamily);
@@ -1086,6 +1092,7 @@ void setup() {
                     hold.requiredMs, readyMs);
   }
   HangTrace::reportPreviousBoot();
+  HangTrace::startLoopWatch();
 }
 
 // delay() counts ticks, and the tick stops while onEinkBusyWaitSlice() light-sleeps

@@ -340,6 +340,7 @@ void EpdFont::recordMissing(const uint32_t cp) const {
     }
   }
   MissingGlyphLog::record(entry);
+  if (MissingGlyphLog::onNew) MissingGlyphLog::onNew(cp);
 }
 
 const EpdGlyph* EpdFont::getGlyph(const uint32_t cp) const {

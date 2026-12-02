@@ -49,7 +49,7 @@ void SleepImageReviewActivity::renderImage() {
   const auto drawControls = [&]() {
     if (actionBar_.active()) {
       const char* barLabels[] = {tr(STR_SKIP), tr(STR_KEEP), tr(STR_REMOVE)};
-      actionBar_.draw(renderer, UI_10_FONT_ID, barLabels, /*primaryIndex=*/1);
+      actionBar_.draw(renderer, UI_10_FONT_ID, barLabels);
     }
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   };
@@ -192,11 +192,22 @@ bool moveOrDropDuplicate(const std::string& from, const std::string& to) {
   if (Storage.exists(to.c_str())) return Storage.remove(from.c_str());
   return Storage.rename(from.c_str(), to.c_str());
 }
+// The pressed action's name, so a tap shows it landed (no tap flash over the photo).
+void drawActionPopup(const GfxRenderer& renderer, const char* label) {
+  char text[48];
+  snprintf(text, sizeof(text), "%s...", label);
+  GUI.drawPopup(renderer, text);
+}
 }  // namespace
+
+void SleepImageReviewActivity::doSkip() {
+  drawActionPopup(renderer, tr(STR_SKIP));
+  finishToDestination();
+}
 
 void SleepImageReviewActivity::doKeep() {
   const unsigned long t0 = millis();
-  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+  drawActionPopup(renderer, tr(STR_KEEP));
   const unsigned long tPopup = millis();
 
   // "<dir>/<name>.bmp" -> "<dir>/<name>.keep.bmp". hasBmpExtension still matches, so
@@ -213,9 +224,10 @@ void SleepImageReviewActivity::doKeep() {
   // cycle. Zero allocation — resetSleepDeck() only clears the existing 64-byte bitset.
   if (ok) APP_STATE.resetSleepDeck(0);
   const unsigned long tFile = millis();
-  GUI.drawPopup(renderer, ok ? tr(STR_DONE) : tr(STR_FAILED_LOWER));
+  // Success needs no second popup: the next screen is the confirmation. Only a failure holds.
+  if (!ok) GUI.drawPopup(renderer, tr(STR_FAILED_LOWER));
   const unsigned long tDone = millis();
-  activityManager.holdForReading(800);
+  if (!ok) activityManager.holdForReading(800);
   SdDebugLog::log("SLPR", "%s timing loadingPopup=%lu file=%lu donePopup=%lu hold=%lu", "keep", tPopup - t0,
                   tFile - tPopup, tDone - tFile, millis() - tDone);
   finishToDestination();
@@ -223,7 +235,7 @@ void SleepImageReviewActivity::doKeep() {
 
 void SleepImageReviewActivity::doRemove() {
   const unsigned long t0 = millis();
-  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+  drawActionPopup(renderer, tr(STR_REMOVE));
   const unsigned long tPopup = millis();
 
   const std::string hidden = hiddenPathFor(imagePath);
@@ -235,9 +247,10 @@ void SleepImageReviewActivity::doRemove() {
   // to the wrong files in between. Zero allocation (clears the existing bitset).
   if (ok) APP_STATE.resetSleepDeck(0);
   const unsigned long tFile = millis();
-  GUI.drawPopup(renderer, ok ? tr(STR_DONE) : tr(STR_FAILED_LOWER));
+  // Success needs no second popup: the next screen is the confirmation. Only a failure holds.
+  if (!ok) GUI.drawPopup(renderer, tr(STR_FAILED_LOWER));
   const unsigned long tDone = millis();
-  activityManager.holdForReading(800);
+  if (!ok) activityManager.holdForReading(800);
   SdDebugLog::log("SLPR", "%s timing loadingPopup=%lu file=%lu donePopup=%lu hold=%lu", "remove", tPopup - t0,
                   tFile - tPopup, tDone - tFile, millis() - tDone);
   finishToDestination();
@@ -301,9 +314,11 @@ void SleepImageReviewActivity::loop() {
   int tapX = 0;
   int tapY = 0;
   if (mappedInput.wasScreenTapped(tapX, tapY)) {
-    switch (actionBar_.hitAt(tapX, tapY)) {
+    // No tap flash: a windowed fast refresh over the grayscale photo smears the bar. Each
+    // action's popup names it instead.
+    switch (actionBar_.hitIndex(tapX, tapY)) {
       case 0:
-        finishToDestination();  // Skip
+        doSkip();
         return;
       case 1:
         doKeep();
@@ -317,7 +332,7 @@ void SleepImageReviewActivity::loop() {
   }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    finishToDestination();  // Skip: leave the image unchanged
+    doSkip();  // leave the image unchanged
     return;
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {

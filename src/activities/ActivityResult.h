@@ -146,6 +146,10 @@ struct HighlightContinueResult {
 // The gloss box stepped past the first or last word: turn the page and reopen word select there.
 struct GlossPageTurnResult {
   bool forward = true;
+  // Characters of the new page the edge word's joined gloss already showed.
+  uint8_t skipChars = 0;
+  // The page turned to had no word the box stops on (all the book's other language): turn on.
+  bool passedEmpty = false;
 };
 
 using ResultVariant =

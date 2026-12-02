@@ -223,7 +223,8 @@ bool DictionaryWordSelectActivity::remergeWords(int cursorChar) {
     navigator.replaceWords(std::move(words), std::move(rows), std::move(pool), cursor);
     spans_ = std::move(spans);
     applyNavRanges();
-    if (navigator.getCurrentFlatIndex() != cursor && !navigator.selectFlatIndex(cursor)) {
+    // allowSkipped: a word only a tap reaches (other-language line, gloss on) keeps the cursor.
+    if (navigator.getCurrentFlatIndex() != cursor && !navigator.selectFlatIndex(cursor, /*allowSkipped=*/true)) {
       SdDebugLog::log("DWS", "merge cursor char=%d -> %d refused (skipped), now %d", cursorChar, cursor,
                       navigator.getCurrentFlatIndex());
     }

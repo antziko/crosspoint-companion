@@ -131,6 +131,9 @@ class DictionaryLookupController {
     return result;
   }
 
+  // The name joiner `word` holds (・ · － • ‧), or nullptr.
+  static const char* nameSeparator(const std::string& word);
+
  private:
   GfxRenderer& renderer;
   MappedInputManager& mappedInput;
@@ -223,8 +226,8 @@ class DictionaryLookupController {
   void runLookup();
   // The .syn search the alt-form prompt asks for (lookup task).
   void runAltFormLookup();
-  // A ・-joined word (ハリー・ポッター) the active dictionary lacks: look up its parts and show
-  // those found together, each labelled. Lookup task.
+  // A joined name the active dictionary lacks (ハリー・ポッター, 阿不思·邓布利多): look up its
+  // parts and show those found together, each labelled. Lookup task.
   void lookupNakaguroParts(Dictionary::LookupCtx& ctx, const DictLookupCallbacks& cbs);
   // Creates and starts the lookup task; false (with the memory error shown) on OOM.
   bool startTask();
@@ -238,6 +241,11 @@ class DictionaryLookupController {
   // (task creation is the barrier); runLookup and sweepOtherLang read only these.
   uint8_t bookLangSnap_ = 0xFF;
   char bookDefaultSnap_[128] = "";
+  // Dictionary this lookup runs against instead of the active one (see chooseBaseOverride), and
+  // whether it is the book's other-language dictionary. Set on the UI task before the task starts.
+  std::string baseOverride_;
+  bool overrideIsOther_ = false;
+  void chooseBaseOverride(const std::string& word);
   DictLocation sweepOtherLang(Dictionary::LookupCtx& ctx, const std::string& activeBase, const DictLocation& primary,
                               const DictLookupCallbacks& cbs);
   bool probeFallback(Dictionary::LookupCtx& ctx, int idx, const DictLookupCallbacks& cbs, int& skipped,

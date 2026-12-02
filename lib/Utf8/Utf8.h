@@ -96,6 +96,40 @@ inline bool utf8IsCjkPunctuation(const uint32_t cp) {
          || (cp >= 0xFF5B && cp <= 0xFF65);  // Fullwidth { | } ~ and halfwidth punctuation
 }
 
+// Codepoints in a NUL-terminated UTF-8 string (0 for null).
+inline int utf8CodepointCount(const char* s) {
+  if (!s) return 0;
+  int n = 0;
+  for (; *s; ++s) {
+    if ((static_cast<unsigned char>(*s) & 0xC0) != 0x80) n++;
+  }
+  return n;
+}
+
+// Closing CJK punctuation that may not open a line (kinsoku): 、。，．）」』】〕〉》！？；：
+inline bool utf8IsCjkNoLineStart(const uint32_t cp) {
+  switch (cp) {
+    case 0x3001:  // 、
+    case 0x3002:  // 。
+    case 0x3009:  // 〉
+    case 0x300B:  // 》
+    case 0x300D:  // 」
+    case 0x300F:  // 』
+    case 0x3011:  // 】
+    case 0x3015:  // 〕
+    case 0xFF01:  // ！
+    case 0xFF09:  // ）
+    case 0xFF0C:  // ，
+    case 0xFF0E:  // ．
+    case 0xFF1A:  // ：
+    case 0xFF1B:  // ；
+    case 0xFF1F:  // ？
+      return true;
+    default:
+      return false;
+  }
+}
+
 // First codepoint of a string, or 0 when empty/null. Takes const char* so callers with a
 // raw pool pointer don't materialise a temporary std::string just to read one codepoint.
 // Named with the utf8 prefix because ParsedText.cpp has its own file-local

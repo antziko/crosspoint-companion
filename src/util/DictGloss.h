@@ -32,7 +32,9 @@ namespace DictGloss {
 constexpr size_t kPeekBytes = 512;
 
 struct GlossResult {
-  static constexpr int kMaxRows = 3;
+  // Rows the box fills by default; a taller box (CJK cell) may ask for up to kMaxRows.
+  static constexpr int kDefaultRows = 3;
+  static constexpr int kMaxRows = 5;
   // Widest row this can be asked to hold: the X3's 792 px landscape width less margins, at the
   // smallest reader font (~16 px per CJK character, ~7 px per ASCII one) is ~46 CJK characters
   // (138 bytes) or ~105 ASCII ones. 160 clears both with margin. Rows are fixed char arrays
@@ -57,7 +59,7 @@ struct GlossResult {
   // A row was produced. False for a miss, so the caller can say so rather than drawing blank.
   bool found = false;
 
-  // Cheaper than assigning a default-constructed temporary: this struct is ~490 bytes, well
+  // Cheaper than assigning a default-constructed temporary: this struct is ~820 bytes, well
   // past the 256-byte budget CLAUDE.md sets for locals.
   void reset() {
     for (int i = 0; i < kMaxRows; i++) {
@@ -176,8 +178,8 @@ struct FitOptions {
   // Leave the reading out of the rows: the caller draws it above the enlarged character. The
   // definition body starts on row 0, and `found` holds even when the reading was all there was.
   bool omitReading = false;
-  // Rows to fill, 1..kMaxRows: the headword band leaves the definition two.
-  int maxRows = GlossResult::kMaxRows;
+  // Rows to fill, 1..kMaxRows: the headword band leaves the definition two, a tall cell box more.
+  int maxRows = GlossResult::kDefaultRows;
 };
 
 // Wrap NUL-terminated buf into at most kMaxRows rows of metrics.maxWidth pixels.

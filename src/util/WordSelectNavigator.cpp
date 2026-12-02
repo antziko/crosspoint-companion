@@ -213,6 +213,11 @@ bool WordSelectNavigator::isSkippedAt(const int flatIdx) const {
   return skipNumbers_ && isNumberAt(flatIdx);
 }
 
+bool WordSelectNavigator::isTapSkippedAt(const int flatIdx) const {
+  if (!skipRangesTappable_) return isSkippedAt(flatIdx);
+  return skipNumbers_ && isNumberAt(flatIdx);
+}
+
 bool WordSelectNavigator::isNumberAt(const int flatIdx) const {
   if (flatIdx < 0 || flatIdx >= static_cast<int>(words.size())) return false;
   const WordInfo& w = words[flatIdx];
@@ -241,7 +246,8 @@ bool WordSelectNavigator::rowSkipped(const int row) const {
 
 void WordSelectNavigator::moveOffSkipped() {
   const int idx = getCurrentFlatIndex();
-  if (idx < 0 || !isSkippedAt(idx)) return;
+  // A word only a tap reaches (setSkipRangesTappable) was put there on purpose: it stays.
+  if (idx < 0 || !isTapSkippedAt(idx)) return;
   const int n = static_cast<int>(words.size());
   for (int d = 1; d < n; ++d) {
     for (const int cand : {idx + d, idx - d}) {
@@ -257,7 +263,7 @@ void WordSelectNavigator::moveOffSkipped() {
 
 int WordSelectNavigator::wordIndexAtPoint(const int x, const int y, const int lineHeight, const int slop) const {
   for (int i = 0; i < static_cast<int>(words.size()); i++) {
-    if (isSkippedAt(i)) continue;
+    if (isTapSkippedAt(i)) continue;
     const WordInfo& w = words[i];
     if (vertical_) {
       if (x >= w.screenX - slop && x < w.screenX + columnWidth_ + slop && y >= w.screenY && y < w.screenY + w.width) {
@@ -276,8 +282,9 @@ int WordSelectNavigator::wordIndexAtPoint(const int x, const int y, const int li
   return -1;
 }
 
-bool WordSelectNavigator::selectFlatIndex(const int idx) {
-  if (idx < 0 || idx >= static_cast<int>(words.size()) || isSkippedAt(idx)) return false;
+bool WordSelectNavigator::selectFlatIndex(const int idx, const bool allowSkipped) {
+  if (idx < 0 || idx >= static_cast<int>(words.size())) return false;
+  if (allowSkipped ? isTapSkippedAt(idx) : isSkippedAt(idx)) return false;
   const int row = words[idx].row;
   if (row < 0 || row >= static_cast<int>(rows.size())) return false;
   const int pos = posInRow(row, idx);
@@ -560,7 +567,7 @@ void WordSelectNavigator::advanceHorizontal(const bool forward) {
 }
 
 bool WordSelectNavigator::handleNavigation(const MappedInputManager& input, const GfxRenderer& renderer,
-                                           const bool swapAxes) {
+                                           const bool swapAxes, const int wordStep) {
   if (rows.empty()) return false;
 
   const auto orient = renderer.getOrientation();
@@ -626,6 +633,8 @@ bool WordSelectNavigator::handleNavigation(const MappedInputManager& input, cons
   bool rowNextPressed = input.wasReleased(rowNext.button, rowNext.applySwap);
   bool wordPrevPressed = input.wasReleased(wordPrev.button, wordPrev.applySwap);
   bool wordNextPressed = input.wasReleased(wordNext.button, wordNext.applySwap);
+  if (wordStep > 0) wordNextPressed = true;
+  if (wordStep < 0) wordPrevPressed = true;
 
   // Auto-repeat the word axis while it is held. Navigation here fires on RELEASE, so the
   // repeat is a separate LEVEL read: hold past WORD_REPEAT_START_MS and the cursor keeps

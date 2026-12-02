@@ -20,6 +20,7 @@ char Dictionary::preFallbackPath[128] = "";
 bool Dictionary::sessionPathIsFallback = false;
 uint8_t Dictionary::bookLang_ = Dictionary::kNoBookLang;
 char Dictionary::bookLangDefault_[128] = "";
+char Dictionary::bookOtherDict_[128] = "";
 
 namespace {
 constexpr char DICT_BIN[] = "dictionary.bin";
@@ -174,6 +175,59 @@ const char* langFileCode(const uint8_t lang) {
 void Dictionary::setBookLang(const uint8_t lang, const char* defaultPath) {
   bookLang_ = lang;
   snprintf(bookLangDefault_, sizeof(bookLangDefault_), "%s", lang != kNoBookLang && defaultPath ? defaultPath : "");
+  if (lang == kNoBookLang) bookOtherDict_[0] = '\0';
+}
+
+namespace {
+constexpr char OTHER_DICT_BIN[] = "dictionary-other.bin";
+}  // namespace
+
+std::string Dictionary::readBookOtherDictPath(const char* cachePath) {
+  if (!cachePath || cachePath[0] == '\0') return "";
+  char binPath[160];
+  snprintf(binPath, sizeof(binPath), "%s/%s", cachePath, OTHER_DICT_BIN);
+  if (!Storage.exists(binPath)) return "";
+  HalFile f;
+  if (!Storage.openFileForRead("DICT", binPath, f)) return "";
+  char buf[128];
+  const int n = f.read(reinterpret_cast<uint8_t*>(buf), sizeof(buf) - 1);
+  if (n <= 0) return "";
+  buf[n] = '\0';
+  return buf;
+}
+
+void Dictionary::saveBookOtherDictPath(const char* cachePath, const char* folderPath) {
+  if (!cachePath || cachePath[0] == '\0') return;
+  char binPath[160];
+  snprintf(binPath, sizeof(binPath), "%s/%s", cachePath, OTHER_DICT_BIN);
+  HalFile f;
+  if (!Storage.openFileForWrite("DICT", binPath, f)) {
+    LOG_ERR("DICT", "Could not write %s", binPath);
+    return;
+  }
+  // Empty = none: a zero-length file reads back as "".
+  if (folderPath && folderPath[0] != '\0') f.write(reinterpret_cast<const uint8_t*>(folderPath), strlen(folderPath));
+  f.close();
+  setBookOtherDict(folderPath);
+  SdDebugLog::log("DICT", "other-language dict saved: %s", folderPath ? folderPath : "");
+}
+
+void Dictionary::setBookOtherDict(const char* folderPath) {
+  snprintf(bookOtherDict_, sizeof(bookOtherDict_), "%s", folderPath ? folderPath : "");
+}
+
+bool Dictionary::isOtherLangWord(const char* word) {
+  if (bookLang_ != 1 && bookLang_ != 2) return false;  // DictLang::Chinese, DictLang::Japanese
+  if (!word) return false;
+  // Decoded by hand: Latin (to U+024F) is one or two bytes, and this file links without Utf8.cpp.
+  const auto b0 = static_cast<unsigned char>(word[0]);
+  uint32_t cp = b0;
+  if (b0 >= 0x80) {
+    // Only a two-byte sequence can be Latin; a three-byte lead (every CJK character) cannot.
+    if ((b0 & 0xE0) != 0xC0) return false;
+    cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(word[1]) & 0x3Fu);
+  }
+  return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= 0xC0 && cp < 0x250);
 }
 
 std::string Dictionary::readLangDictPath(const uint8_t lang) {

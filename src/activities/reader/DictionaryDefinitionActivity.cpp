@@ -25,6 +25,7 @@
 #include "MappedInputManager.h"
 #include "ReaderUtils.h"
 #include "SdCardFontSystem.h"
+#include "activities/TapFeedback.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -48,6 +49,70 @@ namespace {
 // baseline so the box bottom cannot fall off the panel.
 constexpr int kChipPadX = 7;
 constexpr int kChipPadY = 5;
+constexpr int kTouchPad = 12;  // a small label; a finger is not
+
+// The drawn box of a footer control, from its touch rectangle. Chips pad their touch area by
+// kTouchPad on each side; tabs by half that horizontally (their boxes sit closer together).
+struct Box {
+  int x, y, w, h;
+};
+Box chipBox(const int x, const int y, const int w, const int h) {
+  return {x + kTouchPad - kChipPadX, y + kTouchPad - kChipPadY, w - 2 * (kTouchPad - kChipPadX),
+          h - 2 * (kTouchPad - kChipPadY)};
+}
+Box tabBox(const int x, const int y, const int w, const int h) {
+  return {x + kTouchPad / 2, y + kTouchPad - kChipPadY, w - kTouchPad, h - 2 * (kTouchPad - kChipPadY)};
+}
+// Every footer control is the same rounded chip around its label; `filled` marks the active tab.
+constexpr int kChipRadius = 6;
+
+// Tap feedback in the chip's own shape: invert its box, then put the four corners outside the
+// rounded outline back.
+void flashBox(const GfxRenderer& renderer, const Box& b) {
+  if (b.w <= 2 * kChipRadius || b.h <= 2 * kChipRadius) {
+    flashTap(renderer, b.x, b.y, b.w, b.h);
+    return;
+  }
+  RenderLock lock;
+  renderer.invertRect(b.x, b.y, b.w, b.h);
+  for (int dy = 0; dy < kChipRadius; dy++) {
+    // Columns of this corner row that lie outside a circle of kChipRadius centred inside the box.
+    const int fy = kChipRadius - dy;
+    int outside = 0;
+    while (outside < kChipRadius) {
+      const int fx = kChipRadius - outside;
+      if (fx * fx + fy * fy <= kChipRadius * kChipRadius) break;
+      outside++;
+    }
+    if (outside == 0) continue;
+    renderer.invertRect(b.x, b.y + dy, outside, 1);
+    renderer.invertRect(b.x + b.w - outside, b.y + dy, outside, 1);
+    renderer.invertRect(b.x, b.y + b.h - 1 - dy, outside, 1);
+    renderer.invertRect(b.x + b.w - outside, b.y + b.h - 1 - dy, outside, 1);
+  }
+  renderer.displayWindowRegion(b.x, b.y, b.w, b.h);
+}
+void drawChip(const GfxRenderer& renderer, const int labelX, const int labelY, const int contentW, const int labelH,
+              const bool filled) {
+  const int x = labelX - kChipPadX;
+  const int y = labelY - kChipPadY;
+  const int w = contentW + 2 * kChipPadX;
+  const int h = labelH + 2 * kChipPadY;
+  if (filled) {
+    renderer.fillRoundedRect(x, y, w, h, kChipRadius, Color::Black);
+  } else {
+    renderer.drawRoundedRect(x, y, w, h, 1, kChipRadius, true);
+  }
+}
+
+// The dictionary chip's trailing caret: a small downward triangle drawn from lines, so it needs
+// no glyph. kCaretSpan is the room it takes after the name, gap included.
+constexpr int kCaretW = 9;
+constexpr int kCaretSpan = kCaretW + 6;
+void drawCaret(const GfxRenderer& renderer, const int x, const int midY) {
+  const int top = midY - kCaretW / 4;
+  for (int i = 0; i <= kCaretW / 2; i++) renderer.drawLine(x + i, top + i, x + kCaretW - 1 - i, top + i, true);
+}
 
 // A saved note is marked the way a saved quote is on a book page, so both use the same two
 // numbers (PageMarks.cpp:20-25): a rule of this thickness under the span, or a dither band
@@ -429,11 +494,8 @@ int DictionaryDefinitionActivity::getLineHeight() const {
 int DictionaryDefinitionActivity::footerReserve() const {
   const auto& metrics = UITheme::getInstance().getMetrics();
   if (metrics.buttonHintsHeight > 0) return metrics.buttonHintsHeight;
-  // No hints strip (touch board): one line of the footer font, plus room for whichever of the
-  // two things drawn under the baseline reaches lower -- the rule beneath the active-dictionary
-  // label, or the chip outlines beside it.
-  constexpr int kUnderlineSlack = 3;
-  return renderer.getLineHeight(SMALL_FONT_ID) + std::max(kUnderlineSlack, kChipPadY);
+  // No hints strip (touch board): one line of the footer font, plus the chip outline below it.
+  return renderer.getLineHeight(SMALL_FONT_ID) + kChipPadY;
 }
 
 void DictionaryDefinitionActivity::wrapText() {
@@ -509,16 +571,20 @@ void DictionaryDefinitionActivity::wrapText() {
   loadPage(currentPage);
 }
 
-// The headword at its full width of 1-8 characters, all of them CJK. Longer words and any Latin
-// headword keep the plain header.
+// The headword at its full width of 1-8 characters, all of them CJK or a name's middle dot
+// (弗农·德思礼, ジョン・スミス). Longer words and any Latin headword keep the plain header.
 bool DictionaryDefinitionActivity::headwordIsCjk() const {
   constexpr int kMaxHeadBandChars = 8;
   const auto* p = reinterpret_cast<const unsigned char*>(headword.c_str());
   int count = 0;
+  int cjk = 0;
   while (*p) {
-    if (!utf8IsCjkCodepoint(utf8NextCodepoint(&p)) || ++count > kMaxHeadBandChars) return false;
+    const uint32_t cp = utf8NextCodepoint(&p);
+    const bool dot = cp == 0x00B7 || cp == 0x30FB || cp == 0x2027;
+    if ((!dot && !utf8IsCjkCodepoint(cp)) || ++count > kMaxHeadBandChars) return false;
+    if (!dot) cjk++;
   }
-  return count > 0;
+  return cjk > 0;
 }
 
 void DictionaryDefinitionActivity::planHeadBand() {
@@ -2286,28 +2352,59 @@ void DictionaryDefinitionActivity::loop() {
     const auto hit = [&](int x, int y, int w, int h) {
       return w > 0 && tx >= x && tx < x + w && ty >= y && ty < y + h;
     };
+    // Each footer control flashes when tapped (flashTap), then repaints, so an action that changes
+    // nothing on screen cannot leave it inverted.
     if (!controller.isActive() && hit(delChipX_, delChipY_, delChipW_, delChipH_)) {
-      promptDeleteCard();
+      flashBox(renderer, chipBox(delChipX_, delChipY_, delChipW_, delChipH_));
+      promptDeleteCard();  // the confirm dialog, and the return from it, repaint over the flash
       return;
     }
     if (!controller.isActive() && hit(setChipX_, setChipY_, setChipW_, setChipH_)) {
+      flashBox(renderer, chipBox(setChipX_, setChipY_, setChipW_, setChipH_));
       setCardDictToActive();
+      requestUpdate();
       return;
     }
     if (!controller.isActive() && hit(addChipX_, addChipY_, addChipW_, addChipH_)) {
+      flashBox(renderer, chipBox(addChipX_, addChipY_, addChipW_, addChipH_));
       addCurrentCard();
+      requestUpdate();
       return;
     }
     if (tabsDrawn_ && !controller.isActive()) {
       for (int i = 0; i < tabCount_; i++) {
         if (!hit(tabX_[i], tabY_, tabW_[i], tabH_)) continue;
+        // The tapped tab fills and the active one empties, as the repaint will show them.
+        if (i != activeTab_) {
+          RenderLock lock;
+          const Box tapped = tabBox(tabX_[i], tabY_, tabW_[i], tabH_);
+          renderer.invertRect(tapped.x, tapped.y, tapped.w, tapped.h);
+          int left = tapped.x;
+          int right = tapped.x + tapped.w;
+          const int j = activeTab_;
+          if (j >= 0 && j < tabCount_ && j != i) {
+            const Box was = tabBox(tabX_[j], tabY_, tabW_[j], tabH_);
+            renderer.invertRect(was.x, was.y, was.w, was.h);
+            left = std::min(left, was.x);
+            right = std::max(right, was.x + was.w);
+          }
+          renderer.displayWindowRegion(left, tapped.y, right - left, tapped.h);
+        }
         // Same synthetic-Confirm swallow as the name tap below.
-        if (selectTab(i)) dictSwitchReleaseConsumed_ = true;
+        if (selectTab(i)) {
+          dictSwitchReleaseConsumed_ = true;
+        } else {
+          requestUpdate();
+        }
         return;
       }
     }
     if (!controller.isActive() && hit(dictLabelX_, dictLabelY_, dictLabelW_, dictLabelH_)) {
-      if (!cycleDictionary()) return;  // sole member of its group: consume the tap, do nothing
+      flashBox(renderer, chipBox(dictLabelX_, dictLabelY_, dictLabelW_, dictLabelH_));
+      if (!cycleDictionary()) {  // sole member of its group: consume the tap, do nothing
+        requestUpdate();
+        return;
+      }
       // Boards with touch.synthConfirm turn a tap into a Confirm as well. Swallow that one the
       // same way the long-press gesture does, so the tap that cycles cannot also fall through
       // and open word-select. Harmless where no synthetic Confirm follows: the latch clears on
@@ -2627,8 +2724,14 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   // Hash the path already resolved above rather than calling activeDictHash(), which would
   // resolve and allocate a second copy of it on every paint.
   const bool offerSet = setOfferStands(DictUtils::dictHashOfPath(activePath));
-  constexpr int kTouchPad = 12;  // a small label; a finger is not
   const int labelH = renderer.getTextHeight(SMALL_FONT_ID);
+  // A chip's label sits with its capitals centred in the box. The box spans the font's ascender,
+  // which rises well above the capitals, so a label drawn at footerY reads low.
+  int capH = labelH;
+  if (const auto font = renderer.getFontMap().find(SMALL_FONT_ID); font != renderer.getFontMap().end()) {
+    if (const EpdGlyph* h = font->second.getGlyph('H')) capH = std::clamp<int>(h->top, 1, labelH);
+  }
+  const int chipTextY = footerY - (labelH - capH) / 2;
   int cursorX = leftPadding;
   dictLabelW_ = 0;
   setChipW_ = 0;
@@ -2663,6 +2766,7 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
 
   // Tabs in place of the name, when they fit the same budget.
   tabsDrawn_ = false;
+  activeTab_ = -1;
   if (tabCount_ >= 2) {
     static constexpr StrId kTabNames[] = {StrId::STR_DICT_TAB_WORDS, StrId::STR_DICT_TAB_GRAMMAR,
                                           StrId::STR_DICT_TAB_NAMES};
@@ -2682,17 +2786,11 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
         const char* label = labelOf(tabs_[i].slot);
         const int w = renderer.getTextWidth(SMALL_FONT_ID, label);
         const bool active = tabs_[i].registryIdx == activeIdx;
+        if (active) activeTab_ = i;
         const int boxX = cursorX - kChipPadX;
-        const int boxY = footerY - kChipPadY;
         const int boxW = w + 2 * kChipPadX;
-        const int boxH = labelH + 2 * kChipPadY;
-        if (active) {
-          renderer.fillRect(boxX, boxY, boxW, boxH, true);
-          renderer.drawText(SMALL_FONT_ID, cursorX, footerY, label, false);
-        } else {
-          renderer.drawRect(boxX, boxY, boxW, boxH, true);
-          renderer.drawText(SMALL_FONT_ID, cursorX, footerY, label);
-        }
+        drawChip(renderer, cursorX, footerY, w, labelH, active);
+        renderer.drawText(SMALL_FONT_ID, cursorX, chipTextY, label, !active);
         tabX_[i] = boxX - kTouchPad / 2;
         tabW_[i] = boxW + kTouchPad;
         cursorX += w + 2 * kChipPadX + kTouchPad;
@@ -2702,27 +2800,32 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   }
   if (!tabsDrawn_ && dictionaryRegistry.count() > 1) {
     std::string dictName = DictUtils::dictDisplayName(activePath);
+    // A touch control only on touch boards; a button board shows the name as plain feedback.
+    const bool nameChip = mappedInput.hasTouch();
+    const int caretSpan = nameChip ? kCaretSpan : 0;
     // Trim to the budget a character at a time; these names are short and this runs once a
     // paint, so the linear walk costs nothing worth a binary search.
     if (nameBudget > 0) {
-      while (!dictName.empty() && renderer.getTextWidth(SMALL_FONT_ID, dictName.c_str()) + 2 * kTouchPad > nameBudget) {
+      while (!dictName.empty() &&
+             renderer.getTextWidth(SMALL_FONT_ID, dictName.c_str()) + caretSpan + 2 * kTouchPad > nameBudget) {
         dictName.pop_back();
       }
     } else {
       dictName.clear();
     }
-    renderer.drawText(SMALL_FONT_ID, cursorX, footerY, dictName.c_str());
+    renderer.drawText(SMALL_FONT_ID, cursorX, nameChip ? chipTextY : footerY, dictName.c_str());
     // Remember where it landed so a tap can cycle and a hold can open the picker. Padded
     // generously: nothing else is drawn along that edge.
-    const int labelW = renderer.getTextWidth(SMALL_FONT_ID, dictName.c_str());
+    const int labelW = renderer.getTextWidth(SMALL_FONT_ID, dictName.c_str()) + caretSpan;
+    // A chip with a caret, like the controls beside it: a tap cycles, a hold opens the list.
+    if (nameChip) {
+      drawChip(renderer, cursorX, footerY, labelW, labelH, false);
+      drawCaret(renderer, cursorX + labelW - kCaretW, footerY + labelH / 2);
+    }
     dictLabelX_ = cursorX - kTouchPad;
     dictLabelY_ = footerY - kTouchPad;
     dictLabelW_ = labelW + 2 * kTouchPad;
     dictLabelH_ = labelH + 2 * kTouchPad;
-    // Underline it on touch boards so it reads as a control rather than a status line.
-    if (mappedInput.hasTouch()) {
-      renderer.drawLine(cursorX, footerY + labelH + 1, cursorX + labelW, footerY + labelH + 1, true);
-    }
     cursorX += labelW + 2 * kTouchPad;
   }
 
@@ -2735,10 +2838,8 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   // stamped with the one in use.
   if (drawSetChip) {
     const int chipW = renderer.getTextWidth(SMALL_FONT_ID, setLabel);
-    renderer.drawText(SMALL_FONT_ID, cursorX, footerY, setLabel);
-    // Boxed rather than underlined: it has to read as a distinct control from the dictionary
-    // name beside it, on non-touch boards too.
-    renderer.drawRect(cursorX - kChipPadX, footerY - kChipPadY, chipW + 2 * kChipPadX, labelH + 2 * kChipPadY, true);
+    renderer.drawText(SMALL_FONT_ID, cursorX, chipTextY, setLabel);
+    drawChip(renderer, cursorX, footerY, chipW, labelH, false);
     setChipX_ = cursorX - kTouchPad;
     setChipY_ = footerY - kTouchPad;
     setChipW_ = chipW + 2 * kTouchPad;
@@ -2750,8 +2851,8 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   // on screen, reading as "this word is not saved" where Set reads "this card's dictionary".
   if (drawAddChip) {
     const int chipW = renderer.getTextWidth(SMALL_FONT_ID, addLabel);
-    renderer.drawText(SMALL_FONT_ID, cursorX, footerY, addLabel);
-    renderer.drawRect(cursorX - kChipPadX, footerY - kChipPadY, chipW + 2 * kChipPadX, labelH + 2 * kChipPadY, true);
+    renderer.drawText(SMALL_FONT_ID, cursorX, chipTextY, addLabel);
+    drawChip(renderer, cursorX, footerY, chipW, labelH, false);
     addChipX_ = cursorX - kTouchPad;
     addChipY_ = footerY - kTouchPad;
     addChipW_ = chipW + 2 * kTouchPad;
@@ -2763,8 +2864,8 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   // aims at most often.
   if (drawDelChip) {
     const int chipW = renderer.getTextWidth(SMALL_FONT_ID, delLabel);
-    renderer.drawText(SMALL_FONT_ID, cursorX, footerY, delLabel);
-    renderer.drawRect(cursorX - kChipPadX, footerY - kChipPadY, chipW + 2 * kChipPadX, labelH + 2 * kChipPadY, true);
+    renderer.drawText(SMALL_FONT_ID, cursorX, chipTextY, delLabel);
+    drawChip(renderer, cursorX, footerY, chipW, labelH, false);
     delChipX_ = cursorX - kTouchPad;
     delChipY_ = footerY - kTouchPad;
     delChipW_ = chipW + 2 * kTouchPad;

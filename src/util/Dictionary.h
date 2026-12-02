@@ -128,6 +128,22 @@ class Dictionary {
   static uint8_t bookLang() { return bookLang_; }
   static const char* bookLangDefault() { return bookLangDefault_; }
 
+  // --- Other-language dictionary (bilingual books) ---------------------------
+  // A Chinese or Japanese book's dictionary for the words of its other language, from
+  // <cachePath>/dictionary-other.bin; "" = none (those lines stay unselectable in a lookup, and a
+  // Latin word falls back to the English group only after the book's own dictionary misses).
+  // Set by the reader on book open; cleared with the book language. UI task only.
+  static std::string readBookOtherDictPath(const char* cachePath);
+  static void saveBookOtherDictPath(const char* cachePath, const char* folderPath);
+  static void setBookOtherDict(const char* folderPath);
+  static const char* bookOtherDict() { return bookOtherDict_; }
+  // A word of the open CJK book's other language: Latin script in a Chinese or Japanese book.
+  static bool isOtherLangWord(const char* word);
+  // The other-language dictionary when it applies to `word`, else nullptr.
+  static const char* otherDictFor(const char* word) {
+    return bookOtherDict_[0] != '\0' && isOtherLangWord(word) ? bookOtherDict_ : nullptr;
+  }
+
   // Remembered dictionary per language group: /.crosspoint/dictionary-<en|zh|ja>.bin.
   // Saving the global dictionary from Settings also saves it here for its own group.
   static std::string readLangDictPath(uint8_t lang);
@@ -339,6 +355,7 @@ class Dictionary {
   static bool sessionPathIsFallback;
   static uint8_t bookLang_;
   static char bookLangDefault_[128];  // "" = fall through to the global dictionary
+  static char bookOtherDict_[128];    // "" = no other-language dictionary for this book
 
   // Read a null-terminated word from an open file into buf (max bufSize-1 chars).
   // Returns the number of characters read (excluding null), or -1 on error.

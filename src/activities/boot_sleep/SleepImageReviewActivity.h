@@ -23,6 +23,7 @@ class SleepImageReviewActivity final : public Activity {
 
  private:
   void renderImage();
+  void doSkip();
   void doKeep();
   void doRemove();
   static std::string hiddenPathFor(const std::string& path);

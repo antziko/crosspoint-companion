@@ -156,3 +156,18 @@ TEST(DictCleanWord, HandlesTruncatedUtf8WithoutOverreading) {
   // codepoint; the point is that they are not dropped and do not crash.
   EXPECT_EQ(clean("\xE2\x80"), "\xE2\x80");
 }
+
+// A bilingual Chinese or Japanese book routes Latin-script words to its other-language dictionary.
+TEST(IsOtherLangWord, LatinInCjkBookOnly) {
+  Dictionary::setBookLang(1, "");  // DictLang::Chinese
+  EXPECT_TRUE(Dictionary::isOtherLangWord("command"));
+  EXPECT_TRUE(Dictionary::isOtherLangWord("Google"));
+  EXPECT_TRUE(Dictionary::isOtherLangWord("\xC3\xA9t\xC3\xA9"));          // été: two-byte Latin
+  EXPECT_FALSE(Dictionary::isOtherLangWord("\xE8\xAF\xB4\xE6\x98\x8E"));  // 说明: three-byte lead
+  EXPECT_FALSE(Dictionary::isOtherLangWord("\xE4\xB8\x80"));              // 一
+  EXPECT_FALSE(Dictionary::isOtherLangWord("3D"));
+  EXPECT_FALSE(Dictionary::isOtherLangWord(""));
+  Dictionary::setBookLang(0, "");  // DictLang::Other: an English book has no other language
+  EXPECT_FALSE(Dictionary::isOtherLangWord("command"));
+  Dictionary::setBookLang(Dictionary::kNoBookLang, nullptr);
+}

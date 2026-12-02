@@ -183,7 +183,7 @@ void DictPrepareActivity::loop() {
   const bool tapped = mappedInput.wasScreenTapped(tapX, tapY);
 
   if (state == State::CONFIRM) {
-    const int hit = tapped ? confirmBar_.hitAt(tapX, tapY) : -1;
+    const int hit = tapped ? confirmBar_.hitAt(renderer, tapX, tapY) : -1;
     if (mappedInput.wasPressed(MappedInputManager::Button::Back) || hit == 0) {
       DictUtils::cancelAndFinish(*this);
       return;
@@ -197,7 +197,7 @@ void DictPrepareActivity::loop() {
       state = cancelRequested ? State::CANCELLED : (prepareSucceeded ? State::SUCCESS : State::FAILED);
       requestUpdate();
     } else if (!cancelRequested && (mappedInput.wasPressed(MappedInputManager::Button::Back) ||
-                                    (tapped && singleBar_.hitAt(tapX, tapY) == 0))) {
+                                    (tapped && singleBar_.hitAt(renderer, tapX, tapY) == 0))) {
       cancelRequested = true;
       requestUpdate();  // re-render immediately to remove the Cancel button
     }
@@ -205,7 +205,8 @@ void DictPrepareActivity::loop() {
   }
 
   if (state == State::SUCCESS || state == State::FAILED || state == State::CANCELLED) {
-    if (mappedInput.wasPressed(MappedInputManager::Button::Back) || (tapped && singleBar_.hitAt(tapX, tapY) == 0)) {
+    if (mappedInput.wasPressed(MappedInputManager::Button::Back) ||
+        (tapped && singleBar_.hitAt(renderer, tapX, tapY) == 0)) {
       exitWithResult();
     }
     return;
@@ -749,7 +750,7 @@ void DictPrepareActivity::render(RenderLock&&) {
 
     if (confirmBar_.active()) {
       const char* barLabels[] = {tr(STR_CANCEL), tr(STR_CONFIRM)};
-      confirmBar_.draw(renderer, UI_10_FONT_ID, barLabels, /*primaryIndex=*/1);
+      confirmBar_.draw(renderer, UI_10_FONT_ID, barLabels);
     }
     const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), tr(STR_CONFIRM), "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
@@ -823,7 +824,7 @@ void DictPrepareActivity::render(RenderLock&&) {
 
     if (singleBar_.active()) {
       const char* barLabels[] = {tr(STR_BACK)};
-      singleBar_.draw(renderer, UI_10_FONT_ID, barLabels, /*primaryIndex=*/0);
+      singleBar_.draw(renderer, UI_10_FONT_ID, barLabels);
     }
     const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);

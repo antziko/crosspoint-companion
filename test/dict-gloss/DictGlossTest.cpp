@@ -152,11 +152,11 @@ TEST_F(DictGlossTest, FitStopsAtThreeRowsAndSaysItTruncated) {
   fitCopy("alpha bravo charlie delta echo foxtrot golf hotel india juliet", 10, r);
 
   EXPECT_TRUE(r.found);
-  EXPECT_EQ(r.rowCount, DictGloss::GlossResult::kMaxRows);
+  EXPECT_EQ(r.rowCount, DictGloss::GlossResult::kDefaultRows);
   EXPECT_TRUE(r.truncated);
   // The last row must advertise the cut. Three ASCII dots, not U+2026: no font on the card is
   // guaranteed to carry General Punctuation, and a missing glyph draws as '?'.
-  const std::string last = r.rows[DictGloss::GlossResult::kMaxRows - 1];
+  const std::string last = r.rows[DictGloss::GlossResult::kDefaultRows - 1];
   ASSERT_GE(last.size(), 3u);
   EXPECT_EQ(last.substr(last.size() - 3), "...");
 }
@@ -177,7 +177,7 @@ TEST_F(DictGlossTest, FitHonoursARowCapBelowThree) {
 
   // A later fit without the cap gets all three rows back.
   fitCopy("alpha bravo charlie delta echo foxtrot golf hotel india juliet", 10, r);
-  EXPECT_EQ(r.rowCount, DictGloss::GlossResult::kMaxRows);
+  EXPECT_EQ(r.rowCount, DictGloss::GlossResult::kDefaultRows);
 }
 
 TEST_F(DictGlossTest, FitBreaksSpacelessCjkRunPerCodepoint) {
@@ -376,7 +376,7 @@ TEST_F(DictGlossTest, ReadEntryCapsLongCjkEntryOnACodepointBoundary) {
   // And the wrap on top of it still yields three clean rows.
   DictGloss::GlossResult r;
   DictGloss::fit(buf, metricsForChars(6), measurer(), r);
-  EXPECT_EQ(r.rowCount, DictGloss::GlossResult::kMaxRows);
+  EXPECT_EQ(r.rowCount, DictGloss::GlossResult::kDefaultRows);
   EXPECT_TRUE(r.truncated);
 }
 
@@ -765,4 +765,29 @@ TEST(DictGlossCellPinyin, TooLongLeavesTheBufferAlone) {
 TEST(DictGlossCellPinyin, MalformedUtf8Terminates) {
   EXPECT_FALSE(normalized("\xe4\xb8 a").empty());
   EXPECT_FALSE(normalized("\x80\x80").empty());
+}
+
+// A book-notes name entry (scripts/zh_names.py): its reading survives compaction, is found, and
+// pairs one syllable per character with the joiner, so the band draws it above the name.
+TEST(DictGlossBookNotes, NameReadingReachesTheBand) {
+  const std::string entry = compact("[fú2 nóng2 · dé2 sī1 lǐ3]\nVernon Dursley (book)");
+  const DictGloss::ReadingSpan r = DictGloss::findReading(entry.c_str());
+  ASSERT_TRUE(r.found);
+  std::string reading = entry.substr(r.start + 1, r.len - 2);
+  std::vector<char> buf(reading.begin(), reading.end());
+  buf.resize(128, '\0');
+  ASSERT_TRUE(DictGloss::normalizeCellPinyin(buf.data(), buf.size()));
+  reading = buf.data();
+  DictGloss::BandPlan p;
+  ASSERT_TRUE(DictGloss::planBand("弗农·德思礼", false, reading.c_str(), p));
+  EXPECT_TRUE(p.paired);
+  EXPECT_EQ(syllableOf(p, reading.c_str(), 0), "fú2");
+  EXPECT_EQ(syllableOf(p, reading.c_str(), 3), "dé2");
+  EXPECT_EQ(syllableOf(p, reading.c_str(), 5), "lǐ3");
+}
+
+// Capitalised without tone digits it reads as a place tag ("Ōsaka") and loses its brackets.
+TEST(DictGlossBookNotes, CapitalisedReadingWithoutDigitsIsATag) {
+  const std::string entry = compact("[Fú nóng · Dé sī lǐ]\nVernon Dursley (book)");
+  EXPECT_FALSE(DictGloss::findReading(entry.c_str()).found);
 }

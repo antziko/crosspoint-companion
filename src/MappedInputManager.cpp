@@ -162,6 +162,8 @@ constexpr uint8_t LAST_BUTTON = static_cast<uint8_t>(MappedInputManager::Button:
 
 void MappedInputManager::update(const bool deferHomeButtonAction) const {
   gpio.update();
+  replayActive_ = replayPending_;
+  replayPending_ = false;
   // Per-frame: set again by the first hold query the active screen makes (see holdWasQueried).
   holdQueried = false;
   // Resolve the Home key's tap / double-tap / long-press into one configured action for
@@ -216,6 +218,11 @@ void MappedInputManager::rememberTouchHeldTime() const {
 }
 
 bool MappedInputManager::wasScreenTapped(int& x, int& y) const {
+  if (replayActive_) {
+    x = replayX_;
+    y = replayY_;
+    return true;
+  }
   float nx = 0.0f;
   float ny = 0.0f;
   if (!gpio.wasTouchTap(nx, ny)) return false;
