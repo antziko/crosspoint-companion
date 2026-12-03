@@ -27,6 +27,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/BookKatakanaWords.h"
+#include "util/CjkCellSize.h"
 #include "util/Dictionary.h"
 #include "util/DictionaryActivityUtils.h"
 #include "util/DictionaryRegistry.h"
@@ -64,15 +65,11 @@ constexpr int kMaxGlossFallbacks = 3;
 
 // Enlarged characters: the definition font's own glyph, rasterized at the size wanted where the
 // face is TTF (GfxRenderer::drawTtfGlyphScaled), each pixel replicated a whole number of times
-// otherwise (drawGlyphScaled). Sized by INK, not by font: kGlossCellInk is 中's ink height, so the
-// character is the same size in every book whatever the dictionary font's family or point size.
-// 66 px is an 11pt GB face at 3x, the size the X4 Pro box was tuned with.
-constexpr int kGlossCellInk = 66;
-// Smallest a cell or band character is drawn before the layout gives up on it (TTF faces); a
-// replicated font stops at 2x.
-constexpr int kGlossMinCellInk = 40;
+// otherwise (drawGlyphScaled). Sizes shared with the flashcard headword (CjkCellSize.h).
+constexpr int kGlossCellInk = CjkCellSize::kInk;
+constexpr int kGlossMinCellInk = CjkCellSize::kMinInk;
 constexpr int kGlossCellInkStep = 2;
-constexpr int kGlossMaxCellScale = 3;  // replication ceiling for a non-TTF face
+constexpr int kGlossMaxCellScale = CjkCellSize::kMaxScale;
 constexpr int kGlossCellGap = 8;
 // Air between the enlarged character's ink and the box's inner bottom edge (kGlossPad is outside it).
 constexpr int kCellBottomGap = 3;
@@ -175,14 +172,19 @@ void elementExtent(const GfxRenderer& renderer, const PageElement& el, int margi
   outBottom = bottom + pad;
 }
 
-// A display token ends a sentence if its last byte is ASCII '.', '!' or '?'.
-// Multibyte UTF-8 characters end with a continuation byte (>= 0x80), so a raw
-// last-byte test never false-matches them.
+// The token closes a sentence: it ends in . ! ? or their CJK forms 。！？ (or …), optionally
+// followed by closing quotes/brackets (」』）" ' ’ ”), since a quoted sentence ends inside them.
 bool endsSentence(const char* s) {
   if (!s || !*s) return false;
-  const size_t n = strlen(s);
-  const char c = s[n - 1];
-  return c == '.' || c == '!' || c == '?';
+  const auto* p = reinterpret_cast<const unsigned char*>(s);
+  uint32_t c = 0;  // the last codepoint that is not a closer
+  uint32_t cp;
+  while ((cp = utf8NextCodepoint(&p))) {
+    const bool closer = cp == 0x300D || cp == 0x300F || cp == 0xFF09 || cp == ')' || cp == '"' || cp == '\'' ||
+                        cp == 0x2019 || cp == 0x201D;
+    if (!closer) c = cp;
+  }
+  return c == '.' || c == '!' || c == '?' || c == 0x3002 || c == 0xFF01 || c == 0xFF1F || c == 0x2026;
 }
 
 // Single-style prewarm/advance-table bitmask: bit 0 = REGULAR, 1 = BOLD,
@@ -497,6 +499,10 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
   skipCharCount_ = 0;
   orderCharCount_ = 0;
   rubyRowCount_ = 0;
+  paraStartCount_ = 0;
+  if (!punct_) punct_ = makeUniqueNoThrow<PunctGaps>();  // none on OOM: excerpts lose punctuation
+  if (punct_) punct_->clear();
+  if (ruby_) ruby_->clear();
   uint8_t gridCells[WordSelectNavigator::kMaxOrderRanges] = {};
   bool orderOverflow = false;
   bool anyGrid = false;
@@ -632,6 +638,7 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
       scanOrdinal += scanCodepoints(block->wordText(wIdx), block->wordTextLen(wIdx));
       bool isCjkToken = false;
       if (!PageTokens::isSelectable(block->wordText(wIdx), block->wordTextLen(wIdx), isCjkToken)) {
+        if (punct_) punct_->add(static_cast<int>(words.size()), block->wordText(wIdx), block->wordTextLen(wIdx));
         continue;
       }
       // Page composition, reported in the gloss timing lines: CJK pages are the expensive case
@@ -688,6 +695,15 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
             wordWidth = std::max(static_cast<int16_t>(1), std::min(wordWidth, raw));
           }
         }
+        // The book's furigana over this token, for a flashcard excerpt.
+        if (const auto& rubies = block->getRubyTexts(); !rubies.empty()) {
+          const bool continues = (static_cast<uint8_t>(wordStyle) & EpdFontFamily::RUBY_CONTINUE) != 0;
+          const std::string_view reading = wIdx < rubies.size() ? std::string_view(rubies[wIdx]) : std::string_view{};
+          if (continues || !reading.empty()) {
+            if (!ruby_) ruby_ = makeUniqueNoThrow<RubyNotes>();  // none on OOM: no furigana on the card
+            if (ruby_) ruby_->add(static_cast<int>(words.size()), reading.data(), reading.size(), continues);
+          }
+        }
         {
           uint16_t off = WordSelectNavigator::poolAppend(textPool, wordText.c_str(), wordText.size());
           WordSelectNavigator::WordInfo wi;
@@ -714,6 +730,11 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
       } else {
         for (size_t si = 0; si < partCount; si++) {
           const size_t start = parts[si].start;
+          // The dash (or other text) between parts, for a flashcard excerpt.
+          const size_t prevEnd = si == 0 ? 0 : parts[si - 1].end;
+          if (punct_ && start > prevEnd) {
+            punct_->add(static_cast<int>(words.size()), wordText.data() + prevEnd, start - prevEnd);
+          }
           std::string part = wordText.substr(start, parts[si].end - start);
           std::string prefix = wordText.substr(0, start);
           // Dash-split words are rare (~0-2 per page); per-part measurement
@@ -743,7 +764,15 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
             }
           }
         }
+        const size_t tail = partCount > 0 ? parts[partCount - 1].end : 0;
+        if (punct_ && tail < wordText.size()) {
+          punct_->add(static_cast<int>(words.size()), wordText.data() + tail, wordText.size() - tail);
+        }
       }
+    }
+    if (block->isParagraphStart() && words.size() > lineFirstWord && paraStartCount_ < kMaxParaRows) {
+      paraStarts_[paraStartCount_++] = {static_cast<int16_t>(lineFirstWord),
+                                        block->isLangOther() || block->getBlockStyle().otherLang};
     }
     if (words.size() > lineFirstWord) {
       if (orderCharCount_ < WordSelectNavigator::kMaxOrderRanges) {
@@ -1322,12 +1351,411 @@ void DictionaryWordSelectActivity::mergeHyphenatedWords(std::vector<WordSelectNa
       rows.end());
 }
 
-// Page-local sentence the current selection sits in, for the flashcard front
-// face. Walks outward from the selected word (or the anchor..cursor span for a
-// phrase) to the nearest sentence-ending token or page edge, bounded by word
-// count, then windows that span around the selection to fit the deck's excerpt
-// cap. Page-clipped sentences are accepted (the navigator only holds the current
-// page). Returns "" if there is no selection.
+int DictionaryWordSelectActivity::paraFlat(const int i) const {
+  const int charIdx = paraStarts_[i].charIdx;
+  int flat = flatOfChar(charIdx);
+  if (flat >= 0 && charLoOf(flat) < charIdx) flat++;  // begins inside a merged word: the next one
+  return flat;
+}
+
+int DictionaryWordSelectActivity::paragraphOf(const int flat) const {
+  int found = -1;
+  for (uint8_t i = 0; i < paraStartCount_ && paraFlat(i) <= flat; i++) found = i;
+  return found;
+}
+
+bool DictionaryWordSelectActivity::startsParagraph(const int flat) const {
+  if (flat <= 0) return false;
+  for (uint8_t i = 0; i < paraStartCount_; i++) {
+    const int f = paraFlat(i);
+    if (f == flat) return true;
+    if (f > flat) break;
+  }
+  return false;
+}
+
+bool DictionaryWordSelectActivity::mostlyCjk(const int lo, const int hi) const {
+  int cjk = 0, total = 0;
+  for (int i = lo; i <= hi; i++) {
+    const auto* w = navigator.getWordAt(i);
+    if (!w) break;
+    const auto* p = reinterpret_cast<const unsigned char*>(navigator.getDisplay(*w));
+    const uint32_t cp = utf8NextCodepoint(&p);
+    if (cp == 0) continue;
+    total++;
+    if (utf8IsCjkCodepoint(cp)) cjk++;
+  }
+  return total > 0 && cjk * 2 > total;
+}
+
+namespace {
+enum class Script : uint8_t { None, Alpha, Cjk };
+
+// The token's script from its first letter or CJK character; digits and punctuation have none.
+Script scriptOf(const char* s) {
+  const auto* p = reinterpret_cast<const unsigned char*>(s);
+  uint32_t cp;
+  while ((cp = utf8NextCodepoint(&p)) != 0) {
+    if (utf8IsCjkCodepoint(cp)) return Script::Cjk;
+    if ((cp < 0x80 && std::isalpha(static_cast<int>(cp))) || (cp >= 0xC0 && cp < 0x2000 && cp != 0xD7 && cp != 0xF7)) {
+      return Script::Alpha;
+    }
+  }
+  return Script::None;
+}
+
+// Pinyin tone marks no European language uses: macron and caron vowels, and the toned u-umlauts.
+bool isPinyinToneMark(const uint32_t cp) {
+  switch (cp) {
+    case 0x101:
+    case 0x113:
+    case 0x11B:
+    case 0x12B:
+    case 0x14D:
+    case 0x16B:
+    case 0x1CE:
+    case 0x1D0:
+    case 0x1D2:
+    case 0x1D4:
+    case 0x1D6:
+    case 0x1D8:
+    case 0x1DA:
+    case 0x1DC:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// A pinyin syllable group: letters (u-umlaut and tone marks allowed) with a tone digit at the end
+// ("hui2") or a tone mark ("huí" does not count: acute and grave are French and Spanish too).
+bool isMarkedPinyin(const char* s) {
+  const auto* p = reinterpret_cast<const unsigned char*>(s);
+  uint32_t cp;
+  bool letters = false, marked = false;
+  while ((cp = utf8NextCodepoint(&p)) != 0) {
+    if (cp >= '1' && cp <= '5' && letters && *p == 0) return true;  // trailing tone digit
+    if (isPinyinToneMark(cp)) {
+      marked = true;
+    } else if (!((cp < 0x80 && std::isalpha(static_cast<int>(cp))) || cp == 0xFC)) {
+      return false;
+    }
+    letters = true;
+  }
+  return marked;
+}
+
+// Shorten `text` to at most `maxBytes` on a word boundary (a whole codepoint for CJK).
+void trimExcerpt(std::string& text, const size_t maxBytes) {
+  if (text.size() <= maxBytes) return;
+  text.resize(maxBytes);
+  const size_t sp = text.find_last_of(' ');
+  if (sp != std::string::npos && sp > 0) {
+    text.resize(sp);
+  } else {
+    // CJK has no spaces, so there is no word boundary to fall back to and the resize above can
+    // land mid-sequence; a partial sequence renders as a broken glyph on the card.
+    text.resize(static_cast<size_t>(utf8SafeTruncateBuffer(text.data(), static_cast<int>(text.size()))));
+  }
+}
+
+bool isOpener(const uint32_t cp) {
+  return cp == '(' || cp == '[' || cp == 0x201C || cp == 0x2018 || cp == 0x300C || cp == 0x300E || cp == 0xFF08 ||
+         cp == 0x3010 || cp == 0x3008 || cp == 0x300A;
+}
+
+// Punctuation that sits against the text before it, with no space ("word," "word)").
+bool hugsLeft(const uint32_t cp) {
+  return cp == ',' || cp == '.' || cp == ';' || cp == ':' || cp == '!' || cp == '?' || cp == ')' || cp == ']' ||
+         cp == 0x201D || cp == 0x2019 || cp == 0x2026;
+}
+
+// Byte offset of the first opening bracket or quote in `gap`, or its size when none.
+size_t openerAt(const std::string_view gap) {
+  const auto* begin = reinterpret_cast<const unsigned char*>(gap.data());
+  const auto* p = begin;
+  const auto* end = begin + gap.size();
+  while (p < end) {
+    const auto* at = p;
+    const uint32_t cp = utf8NextCodepoint(&p);
+    if (cp == 0) break;
+    if (isOpener(cp)) return static_cast<size_t>(at - begin);
+  }
+  return gap.size();
+}
+
+// A sentence ends in `gap` (。 ！ ？ . ! ? …) before any opening bracket.
+bool gapEndsSentence(const std::string_view gap) {
+  const std::string_view closing = gap.substr(0, openerAt(gap));
+  const auto* p = reinterpret_cast<const unsigned char*>(closing.data());
+  const auto* end = p + closing.size();
+  while (p < end) {
+    const uint32_t cp = utf8NextCodepoint(&p);
+    if (cp == '.' || cp == '!' || cp == '?' || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0x2026) {
+      return true;
+    }
+    if (cp == 0) break;
+  }
+  return false;
+}
+
+// The last base codepoint of `out`: a closing annotation is read through to the text it annotates.
+uint32_t baseTail(const std::string& out) {
+  constexpr size_t kMark = FlashcardDeck::kRubyMarkLen;
+  if (out.size() >= kMark && out.compare(out.size() - kMark, kMark, FlashcardDeck::kRubyClose) == 0) {
+    const size_t sep = out.rfind(FlashcardDeck::kRubySep);
+    if (sep != std::string::npos) return utf8LastCodepoint(out.substr(0, sep));
+  }
+  return utf8LastCodepoint(out);
+}
+
+// Append `piece` to an excerpt with the space the page would have between them.
+void appendPiece(std::string& out, const std::string_view piece) {
+  if (piece.empty()) return;
+  const std::string text(piece);
+  const auto* first = reinterpret_cast<const unsigned char*>(text.c_str());
+  if (text.compare(0, FlashcardDeck::kRubyMarkLen, FlashcardDeck::kRubyOpen) == 0) first += FlashcardDeck::kRubyMarkLen;
+  const uint32_t head = utf8NextCodepoint(&first);
+  const uint32_t tail = out.empty() ? 0 : baseTail(out);
+  if (!out.empty() && !hugsLeft(head) && !isOpener(tail) && !utf8IsCjkBreakable(tail) && !utf8IsCjkBreakable(head)) {
+    out += ' ';
+  }
+  out += text;
+}
+}  // namespace
+
+// A bilingual book's translation of the selection. First a run in the other script ending the
+// selection's own paragraph ("张飞 Zhang Fei" in one table cell); otherwise a following paragraph
+// the book tags in another language or sets in the other script, skipping pinyin lines. When the
+// selection is the n-th of a run of paragraphs followed by a run of as many translations, it takes
+// the n-th (a cell of <br> lines followed by its English lines); otherwise only a translation that
+// directly follows the selection's paragraph.
+bool DictionaryWordSelectActivity::findTranslation(const int lo, const int hi, int& tLo, int& tHi) const {
+  if (paraStartCount_ == 0) return false;  // no paragraph marks (a vertical page)
+  const int last = navigator.wordCount() - 1;
+  const bool srcCjk = mostlyCjk(lo, hi);
+  const auto scriptAt = [this](const int i) {
+    const auto* w = navigator.getWordAt(i);
+    return w ? scriptOf(navigator.getDisplay(*w)) : Script::None;
+  };
+  const auto paraEnd = [&](const int i) { return i + 1 < paraStartCount_ ? paraFlat(i + 1) - 1 : last; };
+  // Most of the lettered words in [a, b] (at most 16) are pinyin.
+  const auto pinyin = [&](const int a, const int b) {
+    int letters = 0, marked = 0;
+    for (int i = a; i <= b && i < a + 16; i++) {
+      const auto* w = navigator.getWordAt(i);
+      if (!w || scriptAt(i) != Script::Alpha) continue;
+      letters++;
+      if (isMarkedPinyin(navigator.getDisplay(*w))) marked++;
+    }
+    return marked > 0 && marked * 2 >= letters;
+  };
+
+  const int e = paragraphOf(hi);
+  const int pEnd = e >= 0 ? paraEnd(e) : (paraStartCount_ > 0 ? paraFlat(0) - 1 : last);
+  int k = -1, otherWords = 0;
+  bool clean = true;
+  for (int i = hi + 1; i <= pEnd && clean; i++) {
+    const Script sc = scriptAt(i);
+    if (sc == Script::None) continue;
+    const bool other = (sc == Script::Cjk) != srcCjk;
+    if (k < 0) {
+      if (other) {
+        k = i;
+        otherWords = 1;
+      }
+    } else if (other) {
+      otherWords++;
+    } else {
+      clean = false;  // the other script inside a sentence, not a translation after it
+    }
+  }
+  if (k >= 0 && clean && otherWords >= 2 && !pinyin(k, pEnd)) {
+    tLo = k;
+    tHi = pEnd;
+    return true;
+  }
+
+  enum class Kind : uint8_t { Same, Other, Pinyin };
+  const bool srcTag = e >= 0 && paraStarts_[e].langOther;
+  const auto kindOf = [&](const int i) {
+    const int a = paraFlat(i);
+    const int b = std::min(paraEnd(i), a + 15);
+    if (pinyin(a, b)) return Kind::Pinyin;
+    return paraStarts_[i].langOther != srcTag || mostlyCjk(a, b) != srcCjk ? Kind::Other : Kind::Same;
+  };
+  static constexpr int kMaxRun = 8;
+  int between = 0, first = -1;  // source-language paragraphs after the selection's; first translation
+  for (int i = e + 1; i < paraStartCount_ && between <= kMaxRun; i++) {
+    const Kind kind = kindOf(i);
+    if (kind == Kind::Pinyin) continue;
+    if (kind == Kind::Other) {
+      first = i;
+      break;
+    }
+    between++;
+  }
+  if (first < 0) return false;
+  int run[kMaxRun];
+  int runLen = 0;
+  for (int i = first; i < paraStartCount_ && runLen < kMaxRun; i++) {
+    const Kind kind = kindOf(i);
+    if (kind == Kind::Pinyin) continue;
+    if (kind != Kind::Other) break;
+    run[runLen++] = i;
+  }
+  // Source-language paragraphs before the selection's, back to the previous translation.
+  int before = 0;
+  bool bounded = false;
+  for (int i = e - 1; i >= 0 && before <= kMaxRun; i--) {
+    const Kind kind = kindOf(i);
+    if (kind == Kind::Pinyin) continue;
+    if (kind == Kind::Other) {
+      bounded = true;
+      break;
+    }
+    before++;
+  }
+  int pick = -1;
+  if (e >= 0 && bounded && before + 1 + between == runLen) {
+    pick = run[before];
+  } else if (between == 0) {
+    pick = first;
+  }
+  if (pick < 0) return false;
+  tLo = paraFlat(pick);
+  tHi = paraEnd(pick);
+  return tHi >= tLo;
+}
+
+std::string_view DictionaryWordSelectActivity::gapBefore(const int flat) const {
+  if (!punct_ || flat <= 0) return {};
+  const int count = navigator.wordCount();
+  if (flat > count) return {};
+  const int charIdx = flat == count ? charHiOf(count - 1) + 1 : charLoOf(flat);
+  return charIdx >= 0 ? punct_->before(charIdx) : std::string_view{};
+}
+
+// Words [a, b] as the page prints them: their punctuation put back, a hyphen-split pair joined,
+// with the closing punctuation after b and the opening punctuation before a.
+std::string DictionaryWordSelectActivity::joinWithPunct(const int a, const int b, int rubyBudget) const {
+  std::string out;
+  const bool withRuby = rubyBudget > 0 && ruby_ && !ruby_->empty() && ruby_->touches(charLoOf(a), charHiOf(b));
+  const int lastChar = charHiOf(b);
+  int open = -1;  // the annotation group open across words
+  const std::string_view lead = gapBefore(a);
+  appendPiece(out, lead.substr(openerAt(lead)));
+  int skipIdx = -1;
+  for (int i = a; i <= b; i++) {
+    const auto* w = navigator.getWordAt(i);
+    if (!w) break;
+    if (i > a) appendPiece(out, gapBefore(i));
+    if (i == skipIdx) continue;  // the hyphenated pair's second half, emitted with the first
+    if (w->continuationIndex >= 0) {
+      appendPiece(out, navigator.getLookup(*w));
+      skipIdx = w->continuationIndex;
+    } else if (withRuby) {
+      appendWordRuby(out, i, navigator.getDisplay(*w), lastChar, rubyBudget, open);
+    } else {
+      appendPiece(out, navigator.getDisplay(*w));
+    }
+  }
+  if (open >= 0) {  // not reached: a group opens only when it closes by b
+    out += FlashcardDeck::kRubySep;
+    out += ruby_->reading(open);
+    out += FlashcardDeck::kRubyClose;
+  }
+  const std::string_view trail = gapBefore(b + 1);
+  appendPiece(out, trail.substr(0, openerAt(trail)));
+  return out;
+}
+
+// Word `flat` (`text`) into the excerpt with the book's furigana as annotations (see
+// FlashcardDeck::kRubyOpen): a group opens at its first character only when it closes by
+// `lastChar` and fits the bytes left in `budget`, so it is never cut. `open` carries a group across
+// a word boundary (a reading over two merged words).
+void DictionaryWordSelectActivity::appendWordRuby(std::string& out, const int flat, const std::string_view text,
+                                                  const int lastChar, int& budget, int& open) const {
+  const int lo = charLoOf(flat), hi = charHiOf(flat);
+  // One token per character is what maps a codepoint to its character index; otherwise plain.
+  int cps = 0;
+  for (const char c : text) cps += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+  if (lo < 0 || hi < lo || cps != hi - lo + 1 || !ruby_->touches(lo, hi)) {
+    appendPiece(out, text);
+    return;
+  }
+  constexpr int kMark = FlashcardDeck::kRubyMarkLen;
+  std::string piece;
+  piece.reserve(text.size() + 32);
+  const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+  const auto* end = p + text.size();
+  for (int c = lo; p < end; c++) {
+    const auto* at = p;
+    utf8NextCodepoint(&p);
+    if (open < 0) {
+      const int g = ruby_->startingAt(c);
+      const int cost = g >= 0 ? 3 * kMark + static_cast<int>(ruby_->reading(g).size()) : 0;
+      if (g >= 0 && ruby_->lastOf(g) <= lastChar && cost <= budget) {
+        piece += FlashcardDeck::kRubyOpen;
+        budget -= cost;
+        open = g;
+      }
+    }
+    piece.append(reinterpret_cast<const char*>(at), static_cast<size_t>(p - at));
+    if (open >= 0 && c == ruby_->lastOf(open)) {
+      piece += FlashcardDeck::kRubySep;
+      piece += ruby_->reading(open);
+      piece += FlashcardDeck::kRubyClose;
+      open = -1;
+    }
+  }
+  appendPiece(out, piece);
+}
+
+// The words [lo, hi] grown from [keepLo, keepHi] outward, alternating sides, while their text and
+// punctuation fit `maxBytes` and `maxWords`, joined with joinWithPunct.
+std::string DictionaryWordSelectActivity::excerptWindow(const int lo, const int hi, const int keepLo, const int keepHi,
+                                                        const int maxBytes, const int maxWords,
+                                                        const bool withRuby) const {
+  const auto cost = [this](const int i) {
+    const auto* w = navigator.getWordAt(i);
+    return w ? static_cast<int>(w->textLen) + 1 + static_cast<int>(gapBefore(i).size()) : 0;
+  };
+  int wLo = keepLo, wHi = keepHi;
+  int used = 0;
+  for (int i = wLo; i <= wHi; i++) used += cost(i);
+  int taken = wHi - wLo + 1, tookLeft = 0, tookRight = 0;
+  bool leftOpen = true, rightOpen = true;
+  while ((leftOpen || rightOpen) && taken < maxWords) {
+    const bool canLeft = leftOpen && wLo > lo && used + cost(wLo - 1) <= maxBytes;
+    const bool canRight = rightOpen && wHi < hi && used + cost(wHi + 1) <= maxBytes;
+    if (!canLeft) leftOpen = false;
+    if (!canRight) rightOpen = false;
+    if (!canLeft && !canRight) break;
+    if (canLeft && (!canRight || tookLeft <= tookRight)) {
+      used += cost(--wLo);
+      tookLeft++;
+    } else {
+      used += cost(++wHi);
+      tookRight++;
+    }
+    taken++;
+  }
+  std::string plain = joinWithPunct(wLo, wHi);
+  // The furigana takes what the text leaves of the cap.
+  const int spare = maxBytes - static_cast<int>(plain.size());
+  if (withRuby && ruby_ && !ruby_->empty() && spare > 3 * FlashcardDeck::kRubyMarkLen) {
+    return joinWithPunct(wLo, wHi, spare);
+  }
+  return plain;
+}
+
+// Page-local sentence the current selection sits in, for the flashcard front face. Walks
+// outward from the selected word (or the anchor..cursor span for a phrase) to the nearest
+// sentence end, paragraph start or page edge, bounded by word count, then windows that span
+// around the selection to fit the deck's excerpt cap. A bilingual book's translation on the page
+// (findTranslation) follows after FlashcardDeck::kTranslationSep. Returns "" if there is no
+// selection.
 std::string DictionaryWordSelectActivity::buildLookupExcerpt() const {
   const int sel = navigator.getCurrentFlatIndex();
   if (sel < 0) return "";
@@ -1340,41 +1768,59 @@ std::string DictionaryWordSelectActivity::buildLookupExcerpt() const {
     hi = std::max(anchor, sel);
   }
 
-  static constexpr int MAX_EXCERPT_WORDS = 40;  // bounds the joined string length
+  // Bounds the joined string; a CJK sentence is one token per word or character.
+  static constexpr int MAX_EXCERPT_WORDS = 64;
   // Sentence bounds around the selection. Each side is scanned independently: sharing one
   // budget let the left side spend all of it and starve the right, which is how the
   // looked-up word ended up outside its own excerpt.
+  // The translation first: one inside the selection's paragraph also ends the sentence.
+  int tLo = -1, tHi = -1;
+  if (!findTranslation(lo, hi, tLo, tHi)) tLo = tHi = -1;
+  const int sentenceLimit = tLo > hi ? tLo - 1 : INT_MAX;
+
   int sLo = lo, sHi = hi;
-  // Extend left until the previous token ends a sentence (or page start).
-  while (sLo > 0 && (lo - sLo) < MAX_EXCERPT_WORDS) {
+  // Extend left until the previous token ends a sentence, this one opens a paragraph, or page start.
+  while (sLo > 0 && (lo - sLo) < MAX_EXCERPT_WORDS && !startsParagraph(sLo)) {
     const auto* prev = navigator.getWordAt(sLo - 1);
-    if (!prev || endsSentence(navigator.getDisplay(*prev))) break;
+    if (!prev || endsSentence(navigator.getDisplay(*prev)) || gapEndsSentence(gapBefore(sLo))) break;
     sLo--;
   }
-  // Extend right until the current token ends a sentence (or page end).
+  // Extend right until the current token ends a sentence, the next opens a paragraph, or page end.
   while ((sHi - hi) < MAX_EXCERPT_WORDS) {
     const auto* cur = navigator.getWordAt(sHi);
-    if (!cur || endsSentence(navigator.getDisplay(*cur))) break;
-    if (!navigator.getWordAt(sHi + 1)) break;  // page edge
+    if (!cur || endsSentence(navigator.getDisplay(*cur)) || gapEndsSentence(gapBefore(sHi + 1))) break;
+    if (!navigator.getWordAt(sHi + 1) || startsParagraph(sHi + 1) || sHi + 1 > sentenceLimit) break;
     sHi++;
   }
+  // The sentence keeps most of the cap; the translation gets what it leaves.
+  static constexpr int kSourceMaxWithTranslation = 180;
+  const int sourceMax = tLo >= 0 ? kSourceMaxWithTranslation : FlashcardDeck::EXCERPT_MAX;
 
-  // Window the sentence around the selection rather than trimming its tail: the card face
-  // underlines the word by finding it in the excerpt, so the word must survive the cap.
-  std::string excerpt = navigator.buildPhraseWindow(sLo, sHi, lo, hi, FlashcardDeck::EXCERPT_MAX, MAX_EXCERPT_WORDS);
-  // Backstop for the one case the window cannot fit: a multi-select phrase whose own text
-  // is over the cap. Trim on a word boundary where possible (the deck also hard-caps, but
-  // this avoids storing a mid-word fragment).
-  if (static_cast<int>(excerpt.size()) > FlashcardDeck::EXCERPT_MAX) {
-    excerpt.resize(FlashcardDeck::EXCERPT_MAX);
-    const size_t sp = excerpt.find_last_of(' ');
-    if (sp != std::string::npos && sp > 0) {
-      excerpt.resize(sp);
-    } else {
-      // CJK excerpts have no spaces, so there is no word boundary to fall back to and
-      // the resize above can land mid-sequence. Trim to the last complete codepoint —
-      // a partial sequence renders as a broken glyph on the flashcard face.
-      excerpt.resize(static_cast<size_t>(utf8SafeTruncateBuffer(excerpt.data(), static_cast<int>(excerpt.size()))));
+  // Window the sentence around the selection rather than trimming its tail: the card face underlines
+  // the word by finding it in the excerpt, so the word must survive the cap. trimExcerpt is the
+  // backstop for the one case the window cannot fit: a multi-select phrase over the cap by itself.
+  std::string excerpt = excerptWindow(sLo, sHi, lo, hi, sourceMax, MAX_EXCERPT_WORDS, /*withRuby=*/true);
+  trimExcerpt(excerpt, static_cast<size_t>(sourceMax));
+
+  if (tLo >= 0 && !excerpt.empty()) {
+    static constexpr char kEllipsis[] = "\xe2\x80\xa6";  // U+2026
+    const int room = FlashcardDeck::EXCERPT_MAX - static_cast<int>(excerpt.size()) - FlashcardDeck::kTranslationSepLen;
+    if (room > 16) {
+      // Windowed from the paragraph's first word, so it reads from its start.
+      const std::string whole = joinWithPunct(tLo, tHi);
+      std::string translation =
+          static_cast<int>(whole.size()) <= room
+              ? whole
+              : excerptWindow(tLo, tHi, tLo, tLo, room, std::min(tHi - tLo + 1, 4 * MAX_EXCERPT_WORDS));
+      // Shorter than the whole paragraph: it was cut, so say so.
+      if (translation.size() < whole.size()) {
+        trimExcerpt(translation, static_cast<size_t>(room - 3));
+        translation += kEllipsis;
+      }
+      if (!translation.empty()) {
+        excerpt += FlashcardDeck::kTranslationSep;
+        excerpt += translation;
+      }
     }
   }
   return excerpt;
@@ -2852,7 +3298,19 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
           return got;
         };
         static constexpr char kSuru[] = "\xE3\x81\x99\xE3\x82\x8B";  // する
+        // Already a する verb (咳払いする): the deinflector hands back the token itself, which the
+        // loop skips, so its noun (咳払い, tagged +する) is tried here.
+        if (token.size() > 6 && token.compare(token.size() - 6, 6, kSuru) == 0) {
+          const std::string noun = token.substr(0, token.size() - 6);
+          n = tryForm(noun, WordCondition::VS, /*mustFit=*/true);
+          probes++;
+          if (n > 0) {
+            via = "form";
+            viaForm = noun;
+          }
+        }
         for (const auto& c : Deinflector::deinflect(token)) {
+          if (n > 0) break;
           if (c.text == token) continue;
           // On the label path a guess must be the class it was guessed as (はいる is godan).
           n = tryForm(c.text, c.condition, kanjiWordHit);

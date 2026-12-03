@@ -16,6 +16,8 @@ namespace PageMarks {
 // True when `page` prints the word `mark` identifies (LookupMarks::markFor), by the same token
 // matching the lookup underline uses. Allocates nothing.
 bool pageHasWord(const Page& page, const LookupMarks::Mark& mark);
+// As above, with the word's first and last token in drawTermBox's numbering.
+bool findWord(const Page& page, const LookupMarks::Mark& mark, uint16_t& start, uint16_t& end);
 
 // Where `page` prints a mark's opening words (Bookmark::snippet): all of them, or a start at its
 // foot that the next page carries on. Snippets shorter than the nearby-relocation minimum never

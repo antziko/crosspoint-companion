@@ -285,6 +285,9 @@ class GfxRenderer {
   // consumed, so a capture says WHICH promotion ran rather than just that one did. Keep it short
   // (PROMOTED_REASON_MAX including the terminator) and free of spaces.
   void promoteNextRefresh(HalDisplay::RefreshMode mode, const char* reason = nullptr) const;
+  // A FAST paint drawn now would not be a plain FAST: it would consume an armed promotion or
+  // clean refresh meant for the next screen, or be upgraded by the dwell scrub.
+  bool hasPendingPromotion() const { return promotedRefreshPending_ || forceCleanRefreshOnce_ || dwellScrubDue(); }
   // Push only the logical rectangle (lx,ly,lw,lh) to the panel using a windowed
   // sub-rectangle refresh. The logical rect is mapped to byte-aligned native panel
   // coordinates via the current orientation transform. Falls back to a full

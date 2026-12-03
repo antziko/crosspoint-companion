@@ -46,4 +46,14 @@ bool lookupMarkAt(const GfxRenderer& renderer, const VerticalPage& page, int fon
                   int cellPx, uint32_t chapterHash, int pageNumber, int pageCount, int x, int y,
                   LookupMarks::Mark& out);
 
+// The page prints the word `mark` identifies (a flashcard's Go to page; PageMarks::pageHasWord
+// for a horizontal page).
+bool pageHasWord(const GfxRenderer& renderer, const VerticalPage& page, int fontId, int marginLeft, int marginTop,
+                 int cellPx, const LookupMarks::Mark& mark);
+
+// Frame the word `mark` identifies, one box per column it runs down (a flashcard's Go to page,
+// as drawTermBox frames an index term on a horizontal page). False when the page lacks it.
+bool drawWordBox(const GfxRenderer& renderer, const VerticalPage& page, int fontId, int marginLeft, int marginTop,
+                 int cellPx, const LookupMarks::Mark& mark);
+
 }  // namespace VerticalPageMarks

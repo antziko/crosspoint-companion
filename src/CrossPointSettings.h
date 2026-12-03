@@ -631,6 +631,17 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t otherDictFontPointSize = 0;
   uint8_t otherDictLineSpacingIdx = 0;
   uint8_t otherDictCharSpacingIdx = 0;
+  // Flashcard face style (Text Settings > Cards), global only. 0 = same as the main dictionary
+  // style; otherwise a point size, and line/character spacing index+1 like dictLineSpacingIdx.
+  uint8_t cardFontPointSize = 0;
+  uint8_t cardLineSpacingIdx = 0;
+  uint8_t cardCharSpacingIdx = 0;
+  // Card text in a language other than the book's (a bilingual book's translation):
+  // CARD_OTHER_SAME_AS_BOOK = the book's own other-language size, CARD_OTHER_SAME_AS_CARD = the
+  // card size, else a point size.
+  static constexpr uint8_t CARD_OTHER_SAME_AS_BOOK = 0;
+  static constexpr uint8_t CARD_OTHER_SAME_AS_CARD = 1;
+  uint8_t cardOtherFontPointSize = CARD_OTHER_SAME_AS_BOOK;
   // Global default of ReaderOverride::swapWordSelectAxes, copied into a book on first open.
   uint8_t swapWordSelectAxes = 0;
   // Stroke thickness of TTF/OTF reader fonts. Stored unsigned; 0..6 maps to -3..+3 steps
@@ -889,6 +900,15 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // resolver cannot load anything itself — see getDefinitionFontId()).
   uint8_t getDefinitionPointSize(bool otherDict = false) const;
   float getDefinitionLineCompression(bool otherDict = false) const;
+  // Flashcard face style: the Cards values, falling back to the main dictionary style.
+  uint8_t getCardPointSize() const;
+  float getCardLineCompression() const;
+  int8_t getCardCharacterSpacing() const;
+  // The book's family (reader font, per-book override included) at the card point size. Look-up
+  // only, like getDefinitionFontId.
+  int getCardFontId() const;
+  // The definition family (getDefinitionFontId's rule) at `pointSize`.
+  int definitionFontIdAt(uint8_t pointSize) const;
 
   // Pinned-font set helpers (see pinnedFonts). `key` is "@b<index>" / "@s<name>".
   bool isFontPinned(const char* key) const;

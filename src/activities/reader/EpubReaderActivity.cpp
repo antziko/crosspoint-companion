@@ -803,7 +803,7 @@ int EpubReaderActivity::nearestPageWhere(bool (*has)(const Page&, int, void*), v
   return -1;
 }
 
-void EpubReaderActivity::seekSavedTextNearCurrentPage() {
+bool EpubReaderActivity::seekSavedTextNearCurrentPage() {
   const std::string card = std::move(pendingSeekCard_);
   const std::string snippet = std::move(pendingSeekSnippet_);
   pendingSeekCard_.clear();
@@ -837,7 +837,7 @@ void EpubReaderActivity::seekSavedTextNearCurrentPage() {
                     section->pageCount, find.miss.best, (unsigned)snippet.size(), find.miss.page, find.miss.want,
                     find.miss.got, find.miss.gotHex, snippet.c_str());
     if (p >= 0) section->currentPage = p;
-    return;
+    return p >= 0;
   }
   const int p = nearestPageWhere(
       [](const Page& page, int, void* ctx) {
@@ -848,9 +848,16 @@ void EpubReaderActivity::seekSavedTextNearCurrentPage() {
   if (p < 0) {
     SdDebugLog::log("ERS", "card seek spine=%d word=\"%.32s\" landed=%d/%d not found", currentSpineIndex, card.c_str(),
                     landed + 1, section->pageCount);
-    return;
+    return false;
   }
   section->currentPage = p;
+  // Framed on the page it opens, like an index term, until another page is drawn.
+  if (const auto landedPage = section->loadPage(p)) {
+    uint16_t start = 0, end = 0;
+    if (PageMarks::findWord(*landedPage, pendingSeekMark_, start, end)) {
+      indexTermMark_ = {true, currentSpineIndex, p, start, end};
+    }
+  }
   // The card now names this page, so the underline and the card's page agree with it.
   const bool repaged = FlashcardDeck::setCardPage(epub->getCachePath(), card, p + 1, section->pageCount);
   if (repaged || (lookupMarksOverflow_ && lookupMarksSpine_ != currentSpineIndex)) reloadLookupMarks();
@@ -875,6 +882,7 @@ void EpubReaderActivity::seekSavedTextNearCurrentPage() {
                     static_cast<unsigned long>(key.chapterHash), mark->page, mark->pageCount, key.pageNumber,
                     key.markPageCount, hit ? 1 : 0);
   }
+  return true;
 }
 
 void EpubReaderActivity::refreshBookmarkSpans() const {
@@ -1800,6 +1808,10 @@ void EpubReaderActivity::loop() {
     restoreSavedPosition();
     return;
   }
+  if (cardBackIndex_ >= 0 && mappedInput.hasTouch() && isStatusBarBackTap()) {
+    returnToFlashcard();
+    return;
+  }
 
   // A tap that lands on a link follows it, ahead of both the reader-menu gesture below and
   // the page-turn zones further down: a footnote marker usually sits in the middle third,
@@ -1896,6 +1908,10 @@ void EpubReaderActivity::loop() {
       mappedInput.getHeldTime() < Dictionary::LONG_PRESS_MS) {
     if (footnoteDepth > 0) {
       restoreSavedPosition();
+      return;
+    }
+    if (cardBackIndex_ >= 0) {
+      returnToFlashcard();
       return;
     }
     leaveReader([this] {
@@ -2147,6 +2163,7 @@ void EpubReaderActivity::jumpToPercent(int percent) {
     RenderLock lock(*this);
     clearDeferredReposition();
     footnoteDepth = 0;  // an explicit jump leaves the followed link behind
+    cardBackIndex_ = -1;
     currentSpineIndex = targetSpineIndex;
     nextPageNumber = 0;
     pendingPercentJump = true;
@@ -3142,6 +3159,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       RenderLock lock(*this);
       clearDeferredReposition();
       footnoteDepth = 0;
+      cardBackIndex_ = -1;
 
       if (currentSpineIndex != targetSpineIndex) {
         currentSpineIndex = targetSpineIndex;
@@ -3195,6 +3213,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
                 RenderLock lock(*this);
                 clearDeferredReposition();
                 footnoteDepth = 0;
+                cardBackIndex_ = -1;
                 currentSpineIndex = chapterResult.spineIndex;
                 pendingAnchor = chapterResult.anchor;
                 nextPageNumber = 0;
@@ -3410,41 +3429,9 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       });
       break;
     }
-    case EpubReaderMenuActivity::MenuAction::FLASHCARDS_LIST: {
-      auto cards = makeUniqueNoThrow<FlashcardListActivity>(renderer, mappedInput, epub->getCachePath(), epub.get());
-      if (!cards) {
-        LOG_ERR("EPUB", "OOM: FlashcardListActivity");
-        openReaderMenu();
-        break;
-      }
-      startActivityForResult(std::move(cards), [this](const ActivityResult& result) {
-        ignoreBackUntilRelease = true;
-        reloadLookupMarks();  // cards can be deleted here, dropping their page underline
-        if (const auto* jump = result.isCancelled ? nullptr : std::get_if<FlashcardJumpResult>(&result.data)) {
-          markFlashcardReturn();
-          // Go to page on a card: the chapter fraction it recorded, then the nearby page that
-          // prints the word (the fraction drifts once the chapter re-paginates).
-          RenderLock lock(*this);
-          pagesUntilFullRefresh = CrossPointSettings::REFRESH_COUNTDOWN_FORCE_FULL;
-          footnoteDepth = 0;
-          currentSpineIndex = jump->spineIndex;
-          pendingSpineProgress = jump->progress;
-          pendingPercentJump = true;
-          pendingParagraphAnchor = UINT16_MAX;
-          pendingVisibleOffset = 0;
-          pendingImageIndex_ = UINT16_MAX;
-          pendingSeekWord_ = jump->hasWord;
-          pendingSeekMark_ = LookupMarks::Mark{};
-          pendingSeekMark_.wordHash = jump->wordHash;
-          pendingSeekMark_.headHash = jump->headHash;
-          pendingSeekMark_.byteLen = jump->byteLen;
-          pendingSeekCard_ = jump->word;
-          resetSections();
-        }
-        requestUpdate();
-      });
+    case EpubReaderMenuActivity::MenuAction::FLASHCARDS_LIST:
+      if (!openFlashcardList(-1, {})) openReaderMenu();
       break;
-    }
     case EpubReaderMenuActivity::MenuAction::SET_BOOK_DICTIONARY: {
       auto dictSelect = makeUniqueNoThrow<DictionarySelectActivity>(renderer, mappedInput, epub->getCachePath());
       if (!dictSelect) {
@@ -3512,6 +3499,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
                 BOOKMARKS.removeReturnMarkAt(bm.spineIndex, bm.paragraphIndex, bm.progress);
                 RenderLock lock(*this);
                 footnoteDepth = 0;
+                cardBackIndex_ = -1;
                 currentSpineIndex = bm.spineIndex;
                 pendingSpineProgress = bm.progress;
                 pendingPercentJump = true;
@@ -3867,6 +3855,7 @@ void EpubReaderActivity::notePageTurn(const bool forward, const bool succeeded) 
     SdDebugLog::log("ERS", "link-back dropped after %d turns (depth=%d)", turnsSinceLink_, footnoteDepth);
     footnoteDepth = 0;
   }
+  if (succeeded && cardBackIndex_ >= 0 && ++turnsSinceCard_ >= LINK_BACK_MAX_TURNS) cardBackIndex_ = -1;
 }
 
 void EpubReaderActivity::prepareForSleep() { flushReaderSession(); }
@@ -4411,7 +4400,12 @@ void EpubReaderActivity::render(RenderLock&& lock) {
       }
       if (pendingSeekWord_) {
         pendingSeekWord_ = false;
-        seekSavedTextNearCurrentPage();
+        const std::string card = pendingSeekCard_;
+        if (!seekSavedTextNearCurrentPage() && cardSeekNextSpine(card)) {
+          resetSections();
+          requestUpdate();
+          return;
+        }
       }
     }
     if (pendingImageIndex_ != UINT16_MAX && section->pageCount > 0) {
@@ -5448,7 +5442,7 @@ void EpubReaderActivity::renderStatusBar() const {
   GUI.drawStatusBar(renderer, bookProgress, currentPage, pageCount, title, 0, textYOffset, true, pointBookmarked,
                     returnMark, quoted,
                     (section && section->isBuilding()) || (verticalSection && verticalSection->isBuilding()), 0, 0,
-                    footnoteDepth > 0 ? tr(STR_BACK) : nullptr);
+                    footnoteDepth > 0 || cardBackIndex_ >= 0 ? tr(STR_BACK) : nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -5984,6 +5978,7 @@ void EpubReaderActivity::handleOverlayInput() {
       RenderLock lock;
       clearDeferredReposition();
       footnoteDepth = 0;
+      cardBackIndex_ = -1;
       nextPageNumber = 0;
       currentSpineIndex = target;
       resetSections();
@@ -6153,6 +6148,7 @@ void EpubReaderActivity::handleOverlayInput() {
           RenderLock lock;
           clearDeferredReposition();
           footnoteDepth = 0;
+          cardBackIndex_ = -1;
           currentSpineIndex = spineIndex;
           pendingAnchor = anchor;
           nextPageNumber = 0;
@@ -6789,6 +6785,77 @@ bool EpubReaderActivity::chapterJumpLeavesPage(const int spineIndex, const std::
     if (const auto page = section->findAnchor(anchor)) destinationPage = *page;
   }
   return destinationPage != section->currentPage;
+}
+
+// The book's flashcard list; `cardIndex` >= 0 reopens it on that card (Back after its Go to page).
+bool EpubReaderActivity::openFlashcardList(const int cardIndex, std::string cardWord) {
+  auto cards = makeUniqueNoThrow<FlashcardListActivity>(renderer, mappedInput, epub->getCachePath(), epub.get(),
+                                                        cardIndex, std::move(cardWord));
+  if (!cards) {
+    LOG_ERR("EPUB", "OOM: FlashcardListActivity");
+    return false;
+  }
+  cardBackIndex_ = -1;  // a jump from this visit sets it again
+  startActivityForResult(std::move(cards), [this](const ActivityResult& result) {
+    ignoreBackUntilRelease = true;
+    reloadLookupMarks();  // cards can be deleted here, dropping their page underline
+    if (const auto* jump = result.isCancelled ? nullptr : std::get_if<FlashcardJumpResult>(&result.data)) {
+      markFlashcardReturn();
+      // Go to page on a card: the chapter fraction it recorded, then the nearby page that
+      // prints the word (the fraction drifts once the chapter re-paginates).
+      RenderLock lock(*this);
+      pagesUntilFullRefresh = CrossPointSettings::REFRESH_COUNTDOWN_FORCE_FULL;
+      footnoteDepth = 0;
+      currentSpineIndex = jump->spineIndex;
+      pendingSpineProgress = jump->progress;
+      pendingPercentJump = true;
+      pendingParagraphAnchor = UINT16_MAX;
+      pendingVisibleOffset = 0;
+      pendingImageIndex_ = UINT16_MAX;
+      pendingSeekWord_ = jump->hasWord;
+      pendingSeekMark_ = LookupMarks::Mark{};
+      pendingSeekMark_.wordHash = jump->wordHash;
+      pendingSeekMark_.headHash = jump->headHash;
+      pendingSeekMark_.byteLen = jump->byteLen;
+      pendingSeekCard_ = jump->word;
+      // Back (or a tap on the status bar's "Back") returns to the card, like a followed link.
+      cardSeekHops_ = 0;
+      cardBackIndex_ = jump->cardIndex;
+      cardBackWord_ = jump->word;
+      turnsSinceCard_ = 0;
+      resetSections();
+    }
+    requestUpdate();
+  });
+  return true;
+}
+
+// Back after a card's Go to page: the list again, open on that card.
+void EpubReaderActivity::returnToFlashcard() {
+  const int index = cardBackIndex_;
+  std::string word = std::move(cardBackWord_);
+  cardBackIndex_ = -1;
+  cardBackWord_.clear();
+  if (!openFlashcardList(index, std::move(word))) requestUpdate();
+}
+
+// A card names its chapter by TOC title, which leads to the chapter's first spine item; a book
+// that gives the chapter heading a file of its own keeps the text in the next one. When the word
+// is not in this spine, carry the jump to the next spine of the same chapter, at the same fraction.
+bool EpubReaderActivity::cardSeekNextSpine(const std::string& card) {
+  static constexpr uint8_t kMaxHops = 4;
+  if (!epub || cardSeekHops_ >= kMaxHops) return false;
+  const int next = currentSpineIndex + 1;
+  if (next >= epub->getSpineItemsCount()) return false;
+  const int toc = epub->getTocIndexForSpineIndex(currentSpineIndex);
+  if (toc < 0 || epub->getTocIndexForSpineIndex(next) != toc) return false;
+  cardSeekHops_++;
+  SdDebugLog::log("ERS", "card seek spine=%d -> %d (same chapter)", currentSpineIndex, next);
+  currentSpineIndex = next;
+  pendingPercentJump = true;  // the fraction pendingSpineProgress still holds
+  pendingSeekWord_ = true;
+  pendingSeekCard_ = card;
+  return true;
 }
 
 void EpubReaderActivity::markFlashcardReturn() {

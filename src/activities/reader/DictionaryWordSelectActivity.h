@@ -6,6 +6,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../Activity.h"
@@ -14,6 +15,8 @@
 #include "util/DictGloss.h"
 #include "util/DictionaryLookupController.h"
 #include "util/PageMarks.h"
+#include "util/PunctGaps.h"
+#include "util/RubyNotes.h"
 #include "util/WordSelectNavigator.h"
 
 class DictionaryWordSelectActivity final : public Activity {
@@ -72,8 +75,11 @@ class DictionaryWordSelectActivity final : public Activity {
     void (*draw)(void* ctx) = nullptr;
   };
   void setVerticalPage(std::vector<WordSelectNavigator::WordInfo> words, std::vector<WordSelectNavigator::Row> rows,
-                       std::string textPool, const int cellPx, const PagePainter painter) {
+                       std::string textPool, const int cellPx, const PagePainter painter,
+                       std::unique_ptr<PunctGaps> punct = nullptr, std::unique_ptr<RubyNotes> ruby = nullptr) {
     verticalWords_ = std::move(words);
+    punct_ = std::move(punct);
+    ruby_ = std::move(ruby);
     verticalRows_ = std::move(rows);
     verticalPool_ = std::move(textPool);
     verticalCellPx_ = cellPx;
@@ -172,6 +178,11 @@ class DictionaryWordSelectActivity final : public Activity {
   std::string verticalPool_;
   int verticalCellPx_ = 0;
   PagePainter painter_;
+  // The page's punctuation, which the token list leaves out (extractWords, or the reader's
+  // vertical token list); a flashcard excerpt puts it back. Null on OOM: no punctuation.
+  std::unique_ptr<PunctGaps> punct_;
+  // The page's furigana, for the same excerpt; allocated on the first reading found.
+  std::unique_ptr<RubyNotes> ruby_;
   void* marksReloadCtx_ = nullptr;
   void (*marksReload_)(void*) = nullptr;
   void drawPage() const;
@@ -388,6 +399,35 @@ class DictionaryWordSelectActivity final : public Activity {
   RubyRow rubyRows_[kMaxRubyRows] = {};
   uint8_t rubyRowCount_ = 0;
   int rubyBandAbove(int textTop) const;
+  // Each line that begins a paragraph (extractWords), in page order: its first word as a character
+  // index, and whether the book tags it in another language. A table cell's block is a paragraph
+  // too. A flashcard excerpt stays inside the selection's paragraph; a bilingual book's
+  // translation is a following one.
+  struct ParaStart {
+    int16_t charIdx;
+    bool langOther;
+  };
+  static constexpr uint8_t kMaxParaRows = 48;
+  ParaStart paraStarts_[kMaxParaRows] = {};
+  uint8_t paraStartCount_ = 0;
+  // First flat word of paraStarts_[i].
+  int paraFlat(int i) const;
+  // Index of the paragraph holding word `flat`, or -1 when it began before the page's first start.
+  int paragraphOf(int flat) const;
+  // Word `flat` opens a paragraph. False for the page's first word (its paragraph may have begun
+  // on the previous page).
+  bool startsParagraph(int flat) const;
+  // Most of the words in [lo, hi] are CJK.
+  bool mostlyCjk(int lo, int hi) const;
+  // The flashcard translation for a selection ending at `hi`, as a flat range; false when none.
+  bool findTranslation(int lo, int hi, int& tLo, int& tHi) const;
+  // Punctuation left out before word `flat` (wordCount(): after the last word).
+  std::string_view gapBefore(int flat) const;
+  // With `rubyBudget` > 0, the book's furigana goes in as annotations while they fit that many bytes.
+  std::string joinWithPunct(int a, int b, int rubyBudget = 0) const;
+  void appendWordRuby(std::string& out, int flat, std::string_view text, int lastChar, int& budget, int& open) const;
+  std::string excerptWindow(int lo, int hi, int keepLo, int keepHi, int maxBytes, int maxWords,
+                            bool withRuby = false) const;
   size_t mergedScanWords_ = 0;  // scan words the current merge was built from
   unsigned long lastMergeMs_ = 0;
   // Last refused merge: largest block then, and when (0 = none); see stepWordScan's back-off.

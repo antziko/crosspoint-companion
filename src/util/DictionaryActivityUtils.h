@@ -41,6 +41,31 @@ inline void ensureDefinitionFontResident(GfxRenderer& renderer) {
   sdFontSystem.ensureFontSize(SETTINGS.getReaderSdFontFamilyName(), SETTINGS.getDefinitionPointSize(), renderer);
 }
 
+// The flashcard screens' twin of the above: the book's SD family (cards always use the book's
+// font) at the Cards font size. No-op for a built-in reader font, which has every size in flash.
+inline void ensureCardFontResident(GfxRenderer& renderer) {
+  if (SETTINGS.getReaderSdFontFamilyName()[0] == '\0') return;
+  sdFontSystem.ensureFontSize(SETTINGS.getReaderSdFontFamilyName(), SETTINGS.getCardPointSize(), renderer);
+  // A fixed Other Font Size (X4 Pro TTF only; 0 elsewhere and the card falls back to its size).
+  if (SETTINGS.cardOtherFontPointSize >= CrossPointSettings::DICT_FONT_POINT_MIN) {
+    sdFontSystem.ensureCardOtherSize(SETTINGS.getReaderSdFontFamilyName(), SETTINGS.cardOtherFontPointSize, renderer);
+  }
+}
+
+// Before a card's definition opens over a flashcard screen. On the boards without PSRAM an
+// extra .cpfont size is a heap block of its own, so the card size is dropped before the
+// definition takes the dictionary size: never both at once. The flashcard screen's onResume()
+// takes it back. With PSRAM a TTF size is a few KB and both stay.
+inline void releaseCardFontForDefinition(GfxRenderer& renderer) {
+#ifndef BOARD_HAS_PSRAM
+  if (SETTINGS.getCardPointSize() == SETTINGS.getDefinitionPointSize()) return;
+  RenderLock lock;  // the render task may still be drawing the card face with it
+  sdFontSystem.releaseExtraSizes(renderer);
+#else
+  (void)renderer;
+#endif
+}
+
 // Undo of the above, for onExit(). An extra .cpfont holds session-lifetime per-style tables
 // mid-heap, and these activities run with the reader still allocated below them — see
 // SdCardFontSystem::releaseExtraSizes(), which keeps the reader-size font and the CJK UI

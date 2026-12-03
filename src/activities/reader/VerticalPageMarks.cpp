@@ -255,4 +255,72 @@ bool lookupMarkAt(const GfxRenderer& renderer, const VerticalPage& page, const i
   return true;
 }
 
+bool pageHasWord(const GfxRenderer& renderer, const VerticalPage& page, const int fontId, const int marginLeft,
+                 const int marginTop, const int cellPx, const LookupMarks::Mark& mark) {
+  struct FindCtx {
+    const LookupMarks::Mark* mark;
+    LookupMarks::RunState state;
+    bool found;
+  } f{&mark, {}, false};
+  forEachVerticalToken(
+      renderer, page, fontId, marginLeft, marginTop, cellPx, &f, [](void* raw, const VerticalToken& t) {
+        auto* c = static_cast<FindCtx*>(raw);
+        uint16_t tokenLen = 0;
+        const uint32_t tokenHash = LookupMarks::hashAppend(LookupMarks::FNV_OFFSET, t.text, t.len, &tokenLen);
+        const auto step = LookupMarks::step(*c->mark, c->state, t.isCjk, tokenHash, tokenLen, t.text, t.len,
+                                            static_cast<int16_t>(t.cell.column));
+        c->found = step == LookupMarks::Step::MatchedToken || step == LookupMarks::Step::MatchedRun;
+        return !c->found;
+      });
+  return f.found;
+}
+
+bool drawWordBox(const GfxRenderer& renderer, const VerticalPage& page, const int fontId, const int marginLeft,
+                 const int marginTop, const int cellPx, const LookupMarks::Mark& mark) {
+  static constexpr uint8_t kMaxCells = 24;  // a longer word keeps its first cells framed
+  struct BoxCtx {
+    const LookupMarks::Mark* mark;
+    LookupMarks::RunState state;
+    VerticalClipCell cells[kMaxCells];
+    uint8_t count;
+    bool found;
+  } b{&mark, {}, {}, 0, false};
+  forEachVerticalToken(
+      renderer, page, fontId, marginLeft, marginTop, cellPx, &b, [](void* raw, const VerticalToken& t) {
+        auto* c = static_cast<BoxCtx*>(raw);
+        uint16_t tokenLen = 0;
+        const uint32_t tokenHash = LookupMarks::hashAppend(LookupMarks::FNV_OFFSET, t.text, t.len, &tokenLen);
+        const auto step = LookupMarks::step(*c->mark, c->state, t.isCjk, tokenHash, tokenLen, t.text, t.len,
+                                            static_cast<int16_t>(t.cell.column));
+        using Step = LookupMarks::Step;
+        if (step == Step::Opened || step == Step::MatchedToken) c->count = 0;
+        if (step == Step::None) {
+          c->count = 0;
+          return true;
+        }
+        if (c->count < kMaxCells) c->cells[c->count++] = t.cell;
+        c->found = step == Step::MatchedToken || step == Step::MatchedRun;
+        return !c->found;
+      });
+  if (!b.found) return false;
+  constexpr int kThick = 3;  // stroke, as drawTermBox
+  constexpr int kGap = 3;    // clear space between the stroke and the characters
+  // One box per column: the cells arrive column by column, top to bottom.
+  for (uint8_t i = 0; i < b.count;) {
+    int x0 = b.cells[i].x, y0 = b.cells[i].y;
+    int x1 = x0 + b.cells[i].width, y1 = y0 + b.cells[i].height;
+    uint8_t j = i + 1;
+    for (; j < b.count && b.cells[j].column == b.cells[i].column; j++) {
+      x0 = std::min<int>(x0, b.cells[j].x);
+      y0 = std::min<int>(y0, b.cells[j].y);
+      x1 = std::max<int>(x1, b.cells[j].x + b.cells[j].width);
+      y1 = std::max<int>(y1, b.cells[j].y + b.cells[j].height);
+    }
+    const int pad = kGap + kThick;
+    renderer.drawRect(x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad, kThick, true);
+    i = j;
+  }
+  return true;
+}
+
 }  // namespace VerticalPageMarks

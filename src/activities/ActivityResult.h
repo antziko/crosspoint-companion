@@ -130,7 +130,8 @@ struct FlashcardJumpResult {
   uint32_t wordHash = 0;
   uint32_t headHash = 0;
   uint16_t byteLen = 0;
-  std::string word;  // the card, so the reader can save the page it found the word on
+  std::string word;    // the card, so the reader can save the page it found the word on
+  int cardIndex = -1;  // the card's place in the list (newest first), for the reader's Back
 };
 
 // A highlight range stepped past the page's last word: the reader turns the page and opens

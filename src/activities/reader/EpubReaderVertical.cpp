@@ -28,6 +28,7 @@
 #include "WordSelectionScan.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
+#include "util/FlashcardDeck.h"
 
 namespace {
 // One build slice: long enough to lay out a few pages, short enough that a press is answered.
@@ -227,6 +228,13 @@ void EpubReaderActivity::drawVerticalMarks(const VerticalPage& vpage, const int 
   const int cellPx = verticalCellPx(renderer, fontId);
   const int page = verticalSection->currentPage;
   const int pageCount = verticalSection->pageCount;
+  if (cardWordBox_.active) {
+    if (cardWordBox_.spine == currentSpineIndex && cardWordBox_.page == page) {
+      VerticalPageMarks::drawWordBox(renderer, vpage, fontId, marginLeft, marginTop, cellPx, cardWordBox_.mark);
+    } else {
+      cardWordBox_.active = false;
+    }
+  }
 
   // Quotes of this chapter whose text is on this page. A quote saved here carries the exact
   // chapter offset of its first character; one saved on a horizontal page carries its page's
@@ -364,6 +372,43 @@ void EpubReaderActivity::tickVerticalBuild() {
   requestUpdate();
 }
 
+// A flashcard's Go to page: from the chapter fraction it landed on, the nearest page printing the
+// card's word (seekSavedTextNearCurrentPage's word search, for a vertical page). One SD read per
+// page tried, only on a deliberate jump.
+bool EpubReaderActivity::seekCardWordVertical() {
+  const std::string card = std::move(pendingSeekCard_);
+  pendingSeekCard_.clear();
+  const int count = verticalSection->pageCount;
+  const int landed = verticalSection->currentPage;
+  int marginTop, marginLeft;
+  readerTextOrigin(renderer, marginTop, marginLeft);
+  const int fontId = SETTINGS.getReaderFontId();
+  const int cellPx = verticalCellPx(renderer, fontId);
+  const int reach = std::max(landed, count - 1 - landed);
+  int found = -1;
+  for (int i = 0; i <= 2 * reach && found < 0; i++) {
+    const int p = landed + ((i % 2) ? (i + 1) / 2 : -(i / 2));  // landed, +1, -1, +2, -2, ...
+    if (p < 0 || p >= count) continue;
+    const VerticalPage* vpage = verticalSection->getPage(p);
+    if (vpage &&
+        VerticalPageMarks::pageHasWord(renderer, *vpage, fontId, marginLeft, marginTop, cellPx, pendingSeekMark_)) {
+      found = p;
+    }
+  }
+  if (found < 0) {
+    SdDebugLog::log("ERS", "card seek (vertical) spine=%d word=\"%.32s\" landed=%d/%d not found", currentSpineIndex,
+                    card.c_str(), landed + 1, count);
+    return false;
+  }
+  verticalSection->currentPage = found;
+  cardWordBox_ = {true, currentSpineIndex, found, pendingSeekMark_};
+  const bool repaged = FlashcardDeck::setCardPage(epub->getCachePath(), card, found + 1, count);
+  if (repaged) reloadLookupMarks();
+  SdDebugLog::log("ERS", "card seek (vertical) spine=%d word=\"%.32s\" landed=%d found=%d/%d repaged=%d",
+                  currentSpineIndex, card.c_str(), landed + 1, found + 1, count, repaged ? 1 : 0);
+  return true;
+}
+
 bool EpubReaderActivity::rebuildVerticalAfterLostText() {
   if (!verticalSection || !verticalSection->lostTextNeedsRebuild()) return false;
   // The retry is a whole-chapter build (the remembered offset needs it), so no page is drawn
@@ -465,14 +510,24 @@ void EpubReaderActivity::renderVertical(const int marginRight, const uint16_t vi
         if (const auto anchored = verticalSection->getPageForAnchor(pendingAnchor)) page = *anchored;
       } else if (pendingVisibleOffset != 0) {
         if (const auto p = verticalSection->getPageForVisibleTextOffset(pendingVisibleOffset, true)) page = *p;
+      } else if (pendingPercentJump && count > 0) {
+        // Ahead of the resume offset below, as on a horizontal page: a jump within the chapter
+        // being read would otherwise land back where reading left off.
+        page = static_cast<int>(pendingSpineProgress * static_cast<float>(count));
       } else if (cachedVisibleTextOffset.has_value() && cachedSpineIndex == currentSpineIndex) {
         if (const auto p =
                 verticalSection->getPageForVisibleTextOffset(*cachedVisibleTextOffset, /*preferFirstAtOffset=*/true))
           page = *p;
-      } else if (pendingPercentJump && count > 0) {
-        page = static_cast<int>(pendingSpineProgress * static_cast<float>(count));
       }
       verticalSection->currentPage = count > 0 ? std::clamp(page, 0, count - 1) : 0;
+      if (pendingSeekWord_ && count > 0) {
+        const std::string card = pendingSeekCard_;
+        if (!seekCardWordVertical() && cardSeekNextSpine(card)) {
+          resetSections();
+          requestUpdate();
+          return;
+        }
+      }
     }
     earlyPageShown_ = false;
     pendingAnchor.clear();
@@ -591,6 +646,9 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
   int pageCount = 0;
   auto wordScan = newWordScan();
   std::vector<CjkWordMerge::TokenGlyphs> scanCells;
+  // The page's punctuation, for a flashcard excerpt; none on OOM.
+  auto punct = makeUniqueNoThrow<PunctGaps>();
+  std::unique_ptr<RubyNotes> ruby;  // its furigana, allocated when the page has some
   {
     // getPage() hands out the section's single page slot: copy everything out under the lock.
     RenderLock lock(*this);
@@ -607,7 +665,7 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
     // height and every cell comes out too narrow.
     cellPx = verticalCellPx(renderer, fontId);
     if (!buildVerticalWordTokens(renderer, *vpage, fontId, marginLeft, marginTop, cellPx, words, rows, textPool,
-                                 wordScan ? &scanCells : nullptr)) {
+                                 wordScan ? &scanCells : nullptr, punct.get(), &ruby)) {
       return;
     }
     if (wordScan) {
@@ -698,7 +756,7 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
   if (nextPageScan && wordScan)
     wordSelect->setNextPageScan(std::move(nextPageScan), static_cast<uint16_t>(currentPage + 1));
   wordSelect->setVerticalPage(std::move(words), std::move(rows), std::move(textPool), cellPx,
-                              {this, &EpubReaderActivity::paintVerticalPageThunk});
+                              {this, &EpubReaderActivity::paintVerticalPageThunk}, std::move(punct), std::move(ruby));
   wordSelect->setMarksReloader(this, &EpubReaderActivity::reloadLookupMarksThunk);
   if (!highlight) attachGlossCursorMemory(*wordSelect, currentPage, pageCount);
   wordSelect->setStartAtPageEdge(glossStartEdge_, glossPageSkip_);

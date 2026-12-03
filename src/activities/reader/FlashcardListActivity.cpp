@@ -37,7 +37,7 @@ void FlashcardListActivity::onEnter() {
 
   // The detail card face renders through getDefinitionFontId() (FlashcardCardFace.cpp:198),
   // so the dictionary's size needs the same font residency the definition viewer arranges.
-  DictUtils::ensureDefinitionFontResident(renderer);
+  DictUtils::ensureCardFontResident(renderer);
 
   // Resolve today in the user's local calendar day (same convention as reading
   // stats / FlashcardReviewActivity); 0 when the RTC is unavailable, which makes
@@ -49,6 +49,12 @@ void FlashcardListActivity::onEnter() {
   tapBar = mappedInput.hasTouch();
 
   refreshCount();
+  if (openCard_ >= 0 && openCard_ < totalCount) {
+    selectedIndex = openCard_;
+    openDetail();
+    // The deck changed since (a card added or deleted): the list at that place instead.
+    if (phase == Phase::Detail && detail.word != openWord_) phase = Phase::List;
+  }
   requestUpdate();
 }
 
@@ -114,6 +120,7 @@ void FlashcardListActivity::jumpToDetailPage() {
     jump.byteLen = mark.byteLen;
     jump.word = detail.word;
   }
+  jump.cardIndex = selectedIndex;
   setResult(ActivityResult{jump});
   finish();
 }
@@ -173,7 +180,7 @@ void FlashcardListActivity::onExit() {
 void FlashcardListActivity::onResume() {
   // A definition opened from the detail face releases the extra size on its way out, so the
   // card would draw at the reader's size again. Re-take it (no-op if still resident).
-  DictUtils::ensureDefinitionFontResident(renderer);
+  DictUtils::ensureCardFontResident(renderer);
 }
 
 void FlashcardListActivity::loop() {
@@ -191,6 +198,7 @@ void FlashcardListActivity::loop() {
           requestUpdate();
           break;
         }
+        DictUtils::releaseCardFontForDefinition(renderer);
         startActivityForResult(std::move(definition), [this](const ActivityResult& result) {
           refreshCount();
           if (!result.isCancelled) {

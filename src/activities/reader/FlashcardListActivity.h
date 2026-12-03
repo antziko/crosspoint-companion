@@ -26,11 +26,15 @@ class Epub;
 class FlashcardListActivity final : public Activity {
  public:
   // `book` resolves a card's chapter to a reader position for Go to page; null hides the action.
+  // `openCard` (a list index) opens on that card's face when it still holds `openWord`: the
+  // reader's Back after Go to page.
   explicit FlashcardListActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string bookCachePath,
-                                 const Epub* book = nullptr)
+                                 const Epub* book = nullptr, const int openCard = -1, std::string openWord = {})
       : Activity("FlashcardList", renderer, mappedInput),
         book(book),
         cachePath(std::move(bookCachePath)),
+        openCard_(openCard),
+        openWord_(std::move(openWord)),
         controller(renderer, mappedInput, *this, cachePath) {}
 
   void onEnter() override;
@@ -59,6 +63,8 @@ class FlashcardListActivity final : public Activity {
   int windowStart = -1;  // newest-first index of window[0]; -1 = invalid
   int windowLen = 0;
   int selectedIndex = 0;
+  int openCard_ = -1;
+  std::string openWord_;
   bool deleteConfirmMode = false;
   bool confirmReleaseConsumed = false;
   int pagesUntilFullRefresh = 0;  // landscape ghost-scrub cadence (0 = scrub next render)

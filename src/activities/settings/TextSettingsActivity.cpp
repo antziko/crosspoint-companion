@@ -27,9 +27,10 @@
 namespace fui = freeink::ui;
 
 namespace {
-// Tab labels for Font | Size | Layout | Style | Dictionary.
-constexpr StrId TAB_NAME_IDS[] = {StrId::STR_FONT, StrId::STR_SIZE, StrId::STR_LAYOUT, StrId::STR_STYLE,
-                                  StrId::STR_READER_DICTIONARY};
+// Tab labels for Font | Size | Layout | Style | Dictionary | Cards.
+constexpr StrId TAB_NAME_IDS[] = {
+    StrId::STR_FONT,        StrId::STR_SIZE, StrId::STR_LAYOUT, StrId::STR_STYLE, StrId::STR_READER_DICTIONARY,
+    StrId::STR_TS_TAB_CARDS};
 
 constexpr StrId LAYOUT_ROW_NAME_IDS[] = {
     StrId::STR_LINE_SPACING,     StrId::STR_WORD_SPACING, StrId::STR_CHARACTER_SPACING, StrId::STR_TS_PARA_SPACING,
@@ -38,8 +39,12 @@ constexpr StrId STYLE_ROW_NAME_IDS[] = {StrId::STR_FOCUS_READING, StrId::STR_HYP
                                         StrId::STR_TS_ANTI_ALIASING, StrId::STR_TS_TEXT_WEIGHT};
 constexpr StrId DICT_ROW_NAME_IDS[] = {
     StrId::STR_TS_GLOSS_BOX,       StrId::STR_TS_SELECT_BUTTONS,     StrId::STR_TS_FONT_FAMILY,
-    StrId::STR_FONT_SIZE,          StrId::STR_LINE_SPACING,          StrId::STR_CHARACTER_SPACING,
+    StrId::STR_TS_FONT_SIZE,       StrId::STR_LINE_SPACING,          StrId::STR_CHARACTER_SPACING,
     StrId::STR_TS_OTHER_FONT_SIZE, StrId::STR_TS_OTHER_LINE_SPACING, StrId::STR_TS_OTHER_CHAR_SPACING};
+constexpr StrId CARD_ROW_NAME_IDS[] = {
+    StrId::STR_TS_FONT_SIZE,       StrId::STR_LINE_SPACING,    StrId::STR_CHARACTER_SPACING,
+    StrId::STR_TS_OTHER_FONT_SIZE, StrId::STR_TS_CARD_TYPE,    StrId::STR_TS_REVIEW_ORDER,
+    StrId::STR_FC_INLINE_INTERVAL, StrId::STR_FC_INLINE_CARDS, StrId::STR_TS_RECOUNT};
 
 // LOCAL(feat): Hold Confirm this long on a Font-tab row to pin/unpin (vs a tap = commit).
 constexpr unsigned long kPinHoldMs = 700;
@@ -241,6 +246,9 @@ void TextSettingsActivity::rebuildRowItems() {
                 "STYLE_ROW_NAME_IDS must name every Style row");
   static_assert(std::size(DICT_ROW_NAME_IDS) == static_cast<size_t>(DictRow::Count),
                 "DICT_ROW_NAME_IDS must name every Dictionary row");
+  static_assert(std::size(CARD_ROW_NAME_IDS) == static_cast<size_t>(CardRow::Count),
+                "CARD_ROW_NAME_IDS must name every Cards row");
+  static_assert(std::size(TAB_NAME_IDS) == static_cast<size_t>(Tab::Count), "TAB_NAME_IDS must name every tab");
 
   if (onFamilyTab()) {
     rowValues_.clear();
@@ -266,6 +274,9 @@ void TextSettingsActivity::rebuildRowItems() {
         break;
       case Tab::Dictionary:
         item.label = I18N.get(DICT_ROW_NAME_IDS[dictRowAt(i)]);
+        break;
+      case Tab::Cards:
+        item.label = I18N.get(CARD_ROW_NAME_IDS[i]);
         break;
       default:
         break;
@@ -551,6 +562,11 @@ void TextSettingsActivity::buildScreen(UiScreen& screen) {
         }
         break;
       }
+      case Tab::Cards: {
+        const auto row = static_cast<CardRow>(i);
+        rowValues_[i] = cardOptionLabel(row, cardCurrent(row));
+        break;
+      }
       default:
         break;
     }
@@ -729,6 +745,9 @@ void TextSettingsActivity::activateRow(int row) {
       break;
     case Tab::Dictionary:
       confirmDictRow(dictRowAt(row));
+      break;
+    case Tab::Cards:
+      confirmCardRow(row);
       break;
     default:
       break;
@@ -1199,11 +1218,181 @@ void TextSettingsActivity::confirmDictRow(const int r) {
   }
 }
 
+namespace {
+// Re-count After: Off, then FC_RECOUNT_STEP-minute steps up to FC_RECOUNT_MAX.
+constexpr int kRecountOptions = CrossPointSettings::FC_RECOUNT_MAX / CrossPointSettings::FC_RECOUNT_STEP + 1;
+constexpr StrId kInlineMinuteIds[] = {StrId::STR_STATE_OFF, StrId::STR_MIN_1,  StrId::STR_MIN_5, StrId::STR_MIN_10,
+                                      StrId::STR_MIN_15,    StrId::STR_MIN_20, StrId::STR_MIN_30};
+constexpr StrId kInlineCardIds[] = {StrId::STR_CARDS_1, StrId::STR_CARDS_2, StrId::STR_CARDS_3, StrId::STR_CARDS_5,
+                                    StrId::STR_CARDS_10};
+static_assert(std::size(kInlineMinuteIds) == std::size(CrossPointSettings::FC_INLINE_MINUTES),
+              "a Review While Reading label per interval");
+static_assert(std::size(kInlineCardIds) == std::size(CrossPointSettings::FC_INLINE_CARDS),
+              "a Cards Per Review label per count");
+}  // namespace
+
+// Option 0 of the three style rows is Same as Dict; the rest follow the dictionary rows' lists.
+int TextSettingsActivity::cardOptionCount(const CardRow row) const {
+  switch (row) {
+    case CardRow::FontSize:
+      return 1 + dictValueCount(DictKind::Size);
+    case CardRow::LineSpacing:
+      return 1 + kLineCount;
+    case CardRow::CharSpacing:
+      return 1 + kCharCount;
+    case CardRow::OtherFontSize:
+      return 2 + dictValueCount(DictKind::Size);
+    case CardRow::CardType:
+    case CardRow::ReviewOrder:
+      return 2;
+    case CardRow::ReviewWhileReading:
+      return static_cast<int>(std::size(kInlineMinuteIds));
+    case CardRow::CardsPerReview:
+      return static_cast<int>(std::size(kInlineCardIds));
+    case CardRow::Recount:
+      return kRecountOptions;
+    default:
+      return 0;
+  }
+}
+
+std::string TextSettingsActivity::cardOptionLabel(const CardRow row, const int option) const {
+  switch (row) {
+    case CardRow::FontSize:
+    case CardRow::LineSpacing:
+    case CardRow::CharSpacing: {
+      if (option <= 0) return tr(STR_SAME_AS_DICT);
+      const DictKind kind = row == CardRow::FontSize      ? DictKind::Size
+                            : row == CardRow::LineSpacing ? DictKind::Line
+                                                          : DictKind::Char;
+      return dictValueLabel(kind, option - 1);
+    }
+    case CardRow::OtherFontSize:
+      if (option <= 0) return tr(STR_SAME_AS_BOOK);
+      if (option == 1) return tr(STR_SAME_AS_CARD);
+      return dictValueLabel(DictKind::Size, option - 2);
+    case CardRow::CardType:
+      return option == CrossPointSettings::FLASHCARD_STYLE_CLOZE ? tr(STR_FLASHCARD_STYLE_CLOZE)
+                                                                 : tr(STR_FLASHCARD_STYLE_WORD_CONTEXT);
+    case CardRow::ReviewOrder:
+      return option == CrossPointSettings::FLASHCARD_SCOPE_DUE_FIRST ? tr(STR_FLASHCARD_SCOPE_DUE_FIRST)
+                                                                     : tr(STR_FLASHCARD_SCOPE_ALL_SHUFFLED);
+    case CardRow::ReviewWhileReading:
+      return I18N.get(kInlineMinuteIds[std::clamp<int>(option, 0, std::size(kInlineMinuteIds) - 1)]);
+    case CardRow::CardsPerReview:
+      return I18N.get(kInlineCardIds[std::clamp<int>(option, 0, std::size(kInlineCardIds) - 1)]);
+    case CardRow::Recount: {
+      if (option <= 0) return tr(STR_STATE_OFF);
+      char buf[16];
+      snprintf(buf, sizeof(buf), tr(STR_MINUTES_VALUE_FORMAT),
+               static_cast<unsigned>(option * CrossPointSettings::FC_RECOUNT_STEP));
+      return buf;
+    }
+    default:
+      return "";
+  }
+}
+
+int TextSettingsActivity::cardCurrent(const CardRow row) const {
+  switch (row) {
+    case CardRow::FontSize:
+      return SETTINGS.cardFontPointSize < CrossPointSettings::DICT_FONT_POINT_MIN
+                 ? 0
+                 : 1 + dictSizeIndex(SETTINGS.cardFontPointSize);
+    case CardRow::LineSpacing:
+      return std::min<int>(SETTINGS.cardLineSpacingIdx, kLineCount);
+    case CardRow::CharSpacing:
+      return std::min<int>(SETTINGS.cardCharSpacingIdx, kCharCount);
+    case CardRow::OtherFontSize:
+      if (SETTINGS.cardOtherFontPointSize < CrossPointSettings::DICT_FONT_POINT_MIN) {
+        return SETTINGS.cardOtherFontPointSize == CrossPointSettings::CARD_OTHER_SAME_AS_CARD ? 1 : 0;
+      }
+      return 2 + dictSizeIndex(SETTINGS.cardOtherFontPointSize);
+    case CardRow::CardType:
+      return SETTINGS.flashcardCardStyle == CrossPointSettings::FLASHCARD_STYLE_CLOZE ? 0 : 1;
+    case CardRow::ReviewOrder:
+      return SETTINGS.flashcardSessionScope == CrossPointSettings::FLASHCARD_SCOPE_ALL_SHUFFLED ? 1 : 0;
+    case CardRow::ReviewWhileReading:
+      return std::min<int>(SETTINGS.flashcardInlineMinutesIdx, std::size(kInlineMinuteIds) - 1);
+    case CardRow::CardsPerReview:
+      return std::min<int>(SETTINGS.flashcardInlineCardsIdx, std::size(kInlineCardIds) - 1);
+    case CardRow::Recount:
+      return std::min<int>(SETTINGS.flashcardRecountMins / CrossPointSettings::FC_RECOUNT_STEP, kRecountOptions - 1);
+    default:
+      return 0;
+  }
+}
+
+void TextSettingsActivity::setCardOption(const CardRow row, const int option) {
+  const auto u8 = [](const int v) { return static_cast<uint8_t>(std::max(v, 0)); };
+  switch (row) {
+    case CardRow::FontSize: {
+      if (option <= 0) {
+        SETTINGS.cardFontPointSize = 0;
+        break;
+      }
+      size_t count = 0;
+      const uint8_t* sizes = dictSizes(count);
+      SETTINGS.cardFontPointSize = sizes[std::clamp<int>(option - 1, 0, static_cast<int>(count) - 1)];
+      break;
+    }
+    case CardRow::LineSpacing:
+      SETTINGS.cardLineSpacingIdx = u8(option);
+      break;
+    case CardRow::CharSpacing:
+      SETTINGS.cardCharSpacingIdx = u8(option);
+      break;
+    case CardRow::OtherFontSize: {
+      if (option <= 1) {
+        SETTINGS.cardOtherFontPointSize =
+            option == 1 ? CrossPointSettings::CARD_OTHER_SAME_AS_CARD : CrossPointSettings::CARD_OTHER_SAME_AS_BOOK;
+        break;
+      }
+      size_t count = 0;
+      const uint8_t* sizes = dictSizes(count);
+      SETTINGS.cardOtherFontPointSize = sizes[std::clamp<int>(option - 2, 0, static_cast<int>(count) - 1)];
+      break;
+    }
+    case CardRow::CardType:
+      SETTINGS.flashcardCardStyle =
+          option == 0 ? CrossPointSettings::FLASHCARD_STYLE_CLOZE : CrossPointSettings::FLASHCARD_STYLE_WORD_CONTEXT;
+      break;
+    case CardRow::ReviewOrder:
+      SETTINGS.flashcardSessionScope = option == 0 ? CrossPointSettings::FLASHCARD_SCOPE_DUE_FIRST
+                                                   : CrossPointSettings::FLASHCARD_SCOPE_ALL_SHUFFLED;
+      break;
+    case CardRow::ReviewWhileReading:
+      SETTINGS.flashcardInlineMinutesIdx = u8(option);
+      break;
+    case CardRow::CardsPerReview:
+      SETTINGS.flashcardInlineCardsIdx = u8(option);
+      break;
+    case CardRow::Recount:
+      SETTINGS.flashcardRecountMins = u8(option * CrossPointSettings::FC_RECOUNT_STEP);
+      break;
+    default:
+      break;
+  }
+}
+
+void TextSettingsActivity::confirmCardRow(const int r) {
+  const auto row = static_cast<CardRow>(r);
+  const int count = cardOptionCount(row);
+  std::vector<std::string> labels;
+  labels.reserve(count);
+  for (int i = 0; i < count; i++) labels.push_back(cardOptionLabel(row, i));
+  optionPopup_.show(CARD_ROW_NAME_IDS[r], labels, cardCurrent(row), [this, row](int idx) {
+    setCardOption(row, idx);
+    persist();
+  });
+  requestUpdate();
+}
+
 // Only Focus Reading shows in the preview (bold prefixes); the other Style rows
 // and every Dictionary row have no distinct preview.
 bool TextSettingsActivity::focusedRowHasNoPreview() const {
   if (ringPos() == 0) return false;
-  if (tab_ == Tab::Dictionary) return true;
+  if (tab_ == Tab::Dictionary || tab_ == Tab::Cards) return true;
   if (tab_ != Tab::Style) return false;
   const StyleRow row = static_cast<StyleRow>(styleRowAt(ringPos() - 1));
   return row == StyleRow::Hyphenation || row == StyleRow::EmbeddedStyle || row == StyleRow::AntiAliasing;
@@ -1232,6 +1421,8 @@ int TextSettingsActivity::listCount() const {
       return styleRowCount_;
     case Tab::Dictionary:
       return dictRowCount_;
+    case Tab::Cards:
+      return static_cast<int>(CardRow::Count);
 
     default:
       return 0;

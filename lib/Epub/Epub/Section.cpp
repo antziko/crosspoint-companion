@@ -184,7 +184,8 @@ namespace {
 // v107: rubyGap widened from an eighth to a sixth of the ascender.
 // v108: A middle dot (U+00B7, U+2027) beside a CJK character is no break opportunity.
 // v109: Lines of a Japanese book with furigana on all reserve the ruby band (BlockStyle bit 2).
-constexpr uint8_t SECTION_FILE_VERSION = 109;
+// v110: A paragraph's first line carries BlockStyle::paragraphStart (bit 4 of the same byte).
+constexpr uint8_t SECTION_FILE_VERSION = 111;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects

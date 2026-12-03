@@ -7,6 +7,8 @@
 #include <vector>
 
 #include "util/FlashcardDeck.h"
+#include "util/PunctGaps.h"
+#include "util/RubyNotes.h"
 
 namespace {
 
@@ -1572,3 +1574,124 @@ TEST_F(FlashcardDeckTest, SurfaceFormHandlesEmptyInput) {
 }
 
 }  // namespace
+
+// --- Bilingual excerpt: sentence + U+2029 + the book's translation -----------------------------
+
+namespace {
+const std::string kSep = FlashcardDeck::kTranslationSep;
+}
+
+TEST_F(FlashcardDeckTest, TranslationExcerptRoundTrips) {
+  const std::string excerpt = "\xe5\x88\x98\xe5\xa4\x87\xe7\xbb\x93\xe8\xaf\x86\xe4\xba\x86\xe5\x85\xb3\xe7\xbe\xbd" +
+                              kSep + "Liu Bei met Guan Yu.";
+  FlashcardDeck::enroll(cachePath, "\xe7\xbb\x93\xe8\xaf\x86", excerpt);
+  EXPECT_EQ(at(0).excerpt, excerpt);
+}
+
+TEST_F(FlashcardDeckTest, SourceLengthStopsAtTheSeparator) {
+  const std::string withTr = "abc" + kSep + "def";
+  EXPECT_EQ(FlashcardDeck::sourceLength(withTr.c_str(), static_cast<int>(withTr.size())), 3);
+  EXPECT_EQ(FlashcardDeck::sourceLength("plain", 5), 5);
+  EXPECT_EQ(FlashcardDeck::sourceLength(nullptr, 0), 0);
+}
+
+// The page underline and Go to page search the excerpt for the word; a word that appears only in
+// the translation must not match, or the mark would point at text the page does not print.
+TEST_F(FlashcardDeckTest, SurfaceFormIgnoresTheTranslation) {
+  const std::string excerpt = "\xe5\x88\x98\xe5\xa4\x87\xe7\xbb\x93\xe8\xaf\x86" + kSep + "Liu Bei met Guan Yu";
+  int len = 0;
+  EXPECT_EQ(FlashcardDeck::findSurfaceForm("met", 3, excerpt.c_str(), static_cast<int>(excerpt.size()), &len), nullptr);
+  const char* hit = FlashcardDeck::findSurfaceForm("\xe7\xbb\x93\xe8\xaf\x86", 6, excerpt.c_str(),
+                                                   static_cast<int>(excerpt.size()), &len);
+  ASSERT_NE(hit, nullptr);
+  EXPECT_EQ(hit - excerpt.c_str(), 6);
+  EXPECT_EQ(len, 6);
+}
+
+// The cap is sized so the longest line (full chapter + full excerpt) still fits the 512-byte
+// streaming buffer: both fields come back whole.
+TEST_F(FlashcardDeckTest, LongestLineFitsTheStreamingBuffer) {
+  const std::string chapter(FlashcardDeck::CHAPTER_MAX, 'c');
+  const std::string excerpt(FlashcardDeck::EXCERPT_MAX, 'x');
+  const std::string word(48, 'w');
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, word, excerpt, chapter));
+  EXPECT_EQ(at(0).word, word);
+  EXPECT_EQ(at(0).chapter, chapter);
+  EXPECT_EQ(at(0).excerpt, excerpt);
+}
+
+// Word select files the punctuation it leaves out under the token after it; adjacent marks merge.
+TEST(PunctGaps, MergesAndFindsGaps) {
+  PunctGaps gaps;
+  gaps.clear();
+  gaps.add(3, "\xe3\x80\x82", 3);  // 。
+  gaps.add(3, "\xe3\x80\x8c", 3);  // 「 straight after: one gap
+  gaps.add(7, "/", 1);
+  EXPECT_EQ(gaps.before(3), std::string_view("\xe3\x80\x82\xe3\x80\x8c"));
+  EXPECT_EQ(gaps.before(7), std::string_view("/"));
+  EXPECT_TRUE(gaps.before(4).empty());
+  EXPECT_TRUE(gaps.before(0).empty());
+}
+
+TEST(PunctGaps, StopsAtItsCapWithoutCorruptingEarlierGaps) {
+  PunctGaps gaps;
+  gaps.clear();
+  for (int i = 0; i < PunctGaps::kMaxGaps + 10; i++) gaps.add(i, ",", 1);
+  EXPECT_EQ(gaps.before(0), std::string_view(","));
+  EXPECT_EQ(gaps.before(PunctGaps::kMaxGaps - 1), std::string_view(","));
+  EXPECT_TRUE(gaps.before(PunctGaps::kMaxGaps).empty());
+}
+
+// A horizontal page files the whole reading on the group's first token; a vertical page splits it
+// over the base characters. Both read back as one group.
+TEST(RubyNotes, GroupsLeaderAndContinuations) {
+  RubyNotes ruby;
+  ruby.clear();
+  ruby.add(2, "\xe3\x81\x82\xe3\x81\x97\xe3\x81\x9f", 9, false);  // 明 あした
+  ruby.add(3, "", 0, true);                                       // 日
+  ruby.add(5, "\xe3\x81\x8b", 3, false);                          // 漢 か
+  ruby.add(6, "\xe3\x82\x93\xe3\x81\x98", 6, true);               // 字 んじ
+  ruby.add(9, "x", 1, true);                                      // orphan continuation: ignored
+  ASSERT_EQ(ruby.startingAt(2), 0);
+  EXPECT_EQ(ruby.lastOf(0), 3);
+  EXPECT_EQ(ruby.reading(0), std::string_view("\xe3\x81\x82\xe3\x81\x97\xe3\x81\x9f"));
+  ASSERT_EQ(ruby.startingAt(5), 1);
+  EXPECT_EQ(ruby.lastOf(1), 6);
+  EXPECT_EQ(ruby.reading(1), std::string_view("\xe3\x81\x8b\xe3\x82\x93\xe3\x81\x98"));
+  EXPECT_EQ(ruby.startingAt(3), -1);
+  EXPECT_TRUE(ruby.touches(3, 4));
+  EXPECT_FALSE(ruby.touches(7, 9));
+}
+
+namespace {
+struct RubySeen {
+  int start = -1, end = -1;
+  std::string reading;
+  int count = 0;
+};
+void seeRuby(void* ctx, int s, int e, const char* r, int n) {
+  auto* seen = static_cast<RubySeen*>(ctx);
+  seen->start = s;
+  seen->end = e;
+  seen->reading.assign(r, static_cast<size_t>(n));
+  seen->count++;
+}
+}  // namespace
+
+// The card face and matching read the base text; the reading comes back with its base's range.
+TEST(FlashcardDeckRuby, StripKeepsBaseAndReportsReading) {
+  const std::string in = std::string("\xe3\x81\xaf") + FlashcardDeck::kRubyOpen + "\xe6\x98\x8e\xe6\x97\xa5" +
+                         FlashcardDeck::kRubySep + "\xe3\x81\x82\xe3\x81\x97\xe3\x81\x9f" + FlashcardDeck::kRubyClose +
+                         "\xe3\x80\x82";  // は￹明日￺あした￻。
+  char out[64];
+  RubySeen seen;
+  const int n = FlashcardDeck::stripRuby(in.data(), static_cast<int>(in.size()), out, 63, seeRuby, &seen);
+  EXPECT_EQ(std::string(out, n), "\xe3\x81\xaf\xe6\x98\x8e\xe6\x97\xa5\xe3\x80\x82");
+  EXPECT_EQ(seen.count, 1);
+  EXPECT_EQ(seen.start, 3);
+  EXPECT_EQ(seen.end, 9);
+  EXPECT_EQ(seen.reading, "\xe3\x81\x82\xe3\x81\x97\xe3\x81\x9f");
+  // Plain text passes through unchanged, and a short buffer never ends mid-character.
+  EXPECT_EQ(FlashcardDeck::stripRuby("abc", 3, out, 63), 3);
+  EXPECT_EQ(FlashcardDeck::stripRuby(in.data(), static_cast<int>(in.size()), out, 5), 3);
+}

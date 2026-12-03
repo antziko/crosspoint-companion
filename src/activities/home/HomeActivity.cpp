@@ -31,6 +31,7 @@
 #include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/BookOpenPopup.h"
 
 namespace {
 // Hold threshold for the long-press "remove from recents" action (matches RecentBooksActivity).
@@ -981,7 +982,10 @@ void HomeActivity::render(RenderLock&&) {
   }
 }
 
-void HomeActivity::onSelectBook(const std::string& path) { activityManager.goToReader(path); }
+void HomeActivity::onSelectBook(const std::string& path) {
+  showBookOpeningPopup(renderer, path);
+  activityManager.goToReader(path);
+}
 
 void HomeActivity::promptRemoveRecentBook(const std::string& path, const std::string& title) {
   auto handler = [this, path](const ActivityResult& res) {

@@ -616,22 +616,33 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
       StrId::STR_LOOKUP_HIST_CAP, &CrossPointSettings::lookupHistoryCap,
       {CrossPointSettings::HIST_CAP_MIN, CrossPointSettings::HIST_CAP_UNLIMITED, CrossPointSettings::HIST_CAP_STEP},
       "lookupHistoryCap", StrId::STR_READER_DICTIONARY));
-  v.push_back(SettingInfo::Value(
-      StrId::STR_FC_RECOUNT_WINDOW, &CrossPointSettings::flashcardRecountMins,
-      {CrossPointSettings::FC_RECOUNT_MIN, CrossPointSettings::FC_RECOUNT_MAX, CrossPointSettings::FC_RECOUNT_STEP},
-      "flashcardRecountMins", StrId::STR_READER_DICTIONARY));
-  v.push_back(SettingInfo::Enum(StrId::STR_FC_INLINE_INTERVAL, &CrossPointSettings::flashcardInlineMinutesIdx,
-                                {StrId::STR_STATE_OFF, StrId::STR_MIN_1, StrId::STR_MIN_5, StrId::STR_MIN_10,
-                                 StrId::STR_MIN_15, StrId::STR_MIN_20, StrId::STR_MIN_30},
-                                "flashcardInlineMinutesIdx", StrId::STR_READER_DICTIONARY));
-  v.push_back(SettingInfo::Enum(
-      StrId::STR_FC_INLINE_CARDS, &CrossPointSettings::flashcardInlineCardsIdx,
-      {StrId::STR_CARDS_1, StrId::STR_CARDS_2, StrId::STR_CARDS_3, StrId::STR_CARDS_5, StrId::STR_CARDS_10},
-      "flashcardInlineCardsIdx", StrId::STR_READER_DICTIONARY));
+  // The three flashcard rows are edited on the device in Text Settings > Cards; inTextSettings
+  // keeps them on the web settings page only.
+  {
+    SettingInfo recount = SettingInfo::Value(
+        StrId::STR_FC_RECOUNT_WINDOW, &CrossPointSettings::flashcardRecountMins,
+        {CrossPointSettings::FC_RECOUNT_MIN, CrossPointSettings::FC_RECOUNT_MAX, CrossPointSettings::FC_RECOUNT_STEP},
+        "flashcardRecountMins", StrId::STR_READER_DICTIONARY);
+    recount.inTextSettings = true;
+    v.push_back(std::move(recount));
+    SettingInfo interval =
+        SettingInfo::Enum(StrId::STR_FC_INLINE_INTERVAL, &CrossPointSettings::flashcardInlineMinutesIdx,
+                          {StrId::STR_STATE_OFF, StrId::STR_MIN_1, StrId::STR_MIN_5, StrId::STR_MIN_10,
+                           StrId::STR_MIN_15, StrId::STR_MIN_20, StrId::STR_MIN_30},
+                          "flashcardInlineMinutesIdx", StrId::STR_READER_DICTIONARY);
+    interval.inTextSettings = true;
+    v.push_back(std::move(interval));
+    SettingInfo cards = SettingInfo::Enum(
+        StrId::STR_FC_INLINE_CARDS, &CrossPointSettings::flashcardInlineCardsIdx,
+        {StrId::STR_CARDS_1, StrId::STR_CARDS_2, StrId::STR_CARDS_3, StrId::STR_CARDS_5, StrId::STR_CARDS_10},
+        "flashcardInlineCardsIdx", StrId::STR_READER_DICTIONARY);
+    cards.inTextSettings = true;
+    v.push_back(std::move(cards));
+  }
   // flashcardCardStyle + flashcardSessionScope are NOT registered here: both are
   // chosen per-session on the FlashcardReviewActivity overview (Up/Down = card
-  // style, Left/Right = due-first / shuffled) and the picks are persisted as the
-  // defaults. Hand-persisted in CrossPointSettings::toJson/fromJson (like dictMarker).
+  // style, Left/Right = due-first / shuffled) and in Text Settings > Cards, and the
+  // picks are persisted as the defaults. Hand-persisted in CrossPointSettings::toJson/fromJson.
   v.push_back(SettingInfo::Toggle(StrId::STR_DICT_FALLBACK, &CrossPointSettings::dictFallbackGroup, "dictFallbackGroup",
                                   StrId::STR_READER_DICTIONARY));
   {

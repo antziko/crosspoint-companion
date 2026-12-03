@@ -437,7 +437,8 @@ bool TextBlock::serialize(HalFile& file) const {
   serialization::writePod(file, blockStyle.characterSpacing);
   serialization::writePod(file, blockStyle.fontPt);
   serialization::writePod(file,
-                          static_cast<uint8_t>((blockStyle.otherLang ? 1 : 0) | (blockStyle.reserveRuby ? 2 : 0)));
+                          static_cast<uint8_t>((blockStyle.otherLang ? 1 : 0) | (blockStyle.reserveRuby ? 2 : 0) |
+                                               (blockStyle.paragraphStart ? 4 : 0) | (blockStyle.langOther ? 8 : 0)));
   serialization::writePod(file, blockStyle.gridCell);
 
   return true;
@@ -548,6 +549,8 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
   serialization::readPod(file, otherLang);
   blockStyle.otherLang = (otherLang & 1) != 0;
   blockStyle.reserveRuby = (otherLang & 2) != 0;
+  blockStyle.paragraphStart = (otherLang & 4) != 0;
+  blockStyle.langOther = (otherLang & 8) != 0;
   serialization::readPod(file, blockStyle.gridCell);
   if ((blockStyle.gridCell & ~BlockStyle::GRID_ROW_BIT) > 8) blockStyle.gridCell = 0;
 

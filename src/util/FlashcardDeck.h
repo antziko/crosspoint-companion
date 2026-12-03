@@ -18,7 +18,8 @@ class HalFile;  // fwd-decl: rewriteDeck's callbacks take a HalFile& (defined in
 // - version : per-word Lamport version for cross-device sync (0 = legacy/unset).
 //             Bumped on enroll; preserved by grade/suspend (schedule is local).
 // - excerpt : page-local sentence the word was looked up from (may be empty).
-//             The remainder of the line, so an embedded '|' here is harmless.
+//             The remainder of the line, so an embedded '|' here is harmless. A
+//             bilingual book appends kTranslationSep + the book's translation.
 //
 // Legacy lines upgrade cleanly: a 5-field "word|box|dueDay|chapter|excerpt" (no
 // version) parses with version 0 (the field between chapter and excerpt is read
@@ -67,8 +68,26 @@ class FlashcardDeck {
                                              // unsuspended (or cleared on PC).
 
   // Excerpt is capped so a line fits the 512-byte streaming buffer with room to
-  // spare for the word + the box/dueDay/chapter fields.
-  static constexpr int EXCERPT_MAX = 160;
+  // spare for the word + the box/dueDay/chapter fields (~40 + CHAPTER_MAX 128 + 280).
+  static constexpr int EXCERPT_MAX = 280;
+  // A bilingual book's excerpt is the sentence, this separator (U+2029 PARAGRAPH SEPARATOR),
+  // then the book's translation of it. It survives sanitizeField (no byte below 0x20) and the
+  // sync blob unchanged; findSurfaceForm and the card face read only the part before it.
+  static constexpr char kTranslationSep[] = "\xe2\x80\xa9";
+  static constexpr int kTranslationSepLen = 3;
+  // Bytes of `excerpt` before the translation separator (all of it when there is none).
+  static int sourceLength(const char* excerpt, int len);
+  // The book's furigana in the sentence, as Unicode interlinear annotation: U+FFF9 base U+FFFA
+  // reading U+FFFB. Matching reads the base text only (stripRuby).
+  static constexpr char kRubyOpen[] = "\xef\xbf\xb9";
+  static constexpr char kRubySep[] = "\xef\xbf\xba";
+  static constexpr char kRubyClose[] = "\xef\xbf\xbb";
+  static constexpr int kRubyMarkLen = 3;
+  // [in, in + len) without its annotations into `out` (room for `cap` bytes plus a NUL); returns
+  // the length written. `visit`, when given, is called per annotation with its base range in the
+  // output and its reading in the input.
+  using RubyVisitor = void (*)(void* ctx, int baseStart, int baseEnd, const char* reading, int readingLen);
+  static int stripRuby(const char* in, int len, char* out, int cap, RubyVisitor visit = nullptr, void* ctx = nullptr);
   // Holds the TOC title plus the " page/pageCount" token the reader appends; a cap that cuts
   // the token leaves the card unanchored (no page underline, no Go to page).
   static constexpr int CHAPTER_MAX = 128;

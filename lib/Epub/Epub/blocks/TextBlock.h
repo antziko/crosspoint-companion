@@ -117,6 +117,9 @@ class TextBlock final : public Block {
     return blockStyle.reserveRuby || hasRuby() ? (ascender / 2 + rubyGap(ascender)) : 0;
   }
   void setReserveRuby(const bool reserve) { blockStyle.reserveRuby = reserve; }
+  void setParagraphStart(const bool start) { blockStyle.paragraphStart = start; }
+  bool isParagraphStart() const { return blockStyle.paragraphStart; }
+  bool isLangOther() const { return blockStyle.langOther; }
   const std::vector<std::string>& getRubyTexts() const { return rubyTexts; }
   std::vector<LinkSpan> takeLinkSpans() { return std::move(linkSpans); }
 

@@ -395,7 +395,14 @@ void resolveForeignRanges(const Page& page, Range* ranges, size_t rangeCount, co
 }  // namespace
 
 bool pageHasWord(const Page& page, const LookupMarks::Mark& mark) {
+  uint16_t start = 0, end = 0;
+  return findWord(page, mark, start, end);
+}
+
+bool findWord(const Page& page, const LookupMarks::Mark& mark, uint16_t& start, uint16_t& end) {
   LookupMarks::RunState state;
+  uint16_t index = 0;  // drawTermBox's numbering: one per token part
+  uint16_t runStart = 0;
   for (const auto& element : page.elements) {
     if (element->getTag() != TAG_PageLine) continue;
     const auto* line = static_cast<const PageLine*>(element.get());
@@ -418,7 +425,13 @@ bool pageHasWord(const Page& page, const LookupMarks::Mark& mark) {
             LookupMarks::hashAppend(LookupMarks::FNV_OFFSET, text + partStart, partLen, &tokenLen);
         const auto step = LookupMarks::step(mark, state, isCjk, tokenHash, tokenLen, text + partStart, partLen,
                                             static_cast<int16_t>(line->yPos));
-        if (step == LookupMarks::Step::MatchedToken || step == LookupMarks::Step::MatchedRun) return true;
+        const uint16_t at = index++;
+        if (step == LookupMarks::Step::Opened) runStart = at;
+        if (step == LookupMarks::Step::MatchedToken || step == LookupMarks::Step::MatchedRun) {
+          start = step == LookupMarks::Step::MatchedRun ? runStart : at;
+          end = at;
+          return true;
+        }
       }
     }
   }

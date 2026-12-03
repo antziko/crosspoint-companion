@@ -81,6 +81,15 @@ class EpubReaderActivity final : public Activity {
     uint16_t end = 0;  // UINT16_MAX: runs off the page
   };
   IndexTermMark indexTermMark_;
+  // The card word a flashcard's Go to page landed on, framed on that vertical page until another
+  // page is drawn (indexTermMark_ does this for a horizontal page).
+  struct CardWordBox {
+    bool active = false;
+    int spine = -1;
+    int page = -1;
+    LookupMarks::Mark mark;
+  };
+  CardWordBox cardWordBox_;
   // seekIndexTerm's search strings: 256 bytes, too many for the render task's stack.
   char indexTermCandidates_[IndexTerm::kMaxCandidates][IndexTerm::kMaxTerm] = {};
   // Control-center orientation parked by onResume() for loop() to adopt. onResume()
@@ -414,6 +423,12 @@ class EpubReaderActivity final : public Activity {
   // means the reader stayed: the return stack is dropped and the status-bar Back goes with it.
   static constexpr int LINK_BACK_MAX_TURNS = 3;
   int turnsSinceLink_ = 0;
+  // A flashcard's Go to page left a way back to the card: its list index, -1 = none. Dropped
+  // like a followed link (LINK_BACK_MAX_TURNS turns, or another jump).
+  int cardBackIndex_ = -1;
+  std::string cardBackWord_;
+  int turnsSinceCard_ = 0;
+  uint8_t cardSeekHops_ = 0;  // spines a card's Go to page moved past (cardSeekNextSpine)
 
   // Viewport of the last render(), captured so loop()'s lazy partial-extension start
   // builds with IDENTICAL layout parameters to the pages already rendered (a mismatch
@@ -469,7 +484,7 @@ class EpubReaderActivity final : public Activity {
   int lookupMarksSpine_ = -1;
   bool lookupMarksOverflow_ = false;
   int nearestPageWhere(bool (*has)(const Page&, int, void*), void* ctx) const;
-  void seekSavedTextNearCurrentPage();
+  bool seekSavedTextNearCurrentPage();  // false: the text is not in this chapter
   // Where each mark of the current chapter lies in this pagination: re-found by its opening
   // words, so it follows the text through a re-flow. A point bookmark also counts its recorded
   // length in words on from there, for its margin bar; one with no recorded length spans just
@@ -882,6 +897,8 @@ class EpubReaderActivity final : public Activity {
   // earlier card jump already placed that mark. A page that already holds a bookmark keeps
   // it and gains the tag.
   void markFlashcardReturn();
+  bool openFlashcardList(int cardIndex, std::string cardWord);
+  void returnToFlashcard();
   // True when jumping away from the current page should offer a return mark: there is a
   // paginated page to mark and it does not already carry a point bookmark.
   bool canOfferReturnMark() const;
@@ -980,6 +997,8 @@ class EpubReaderActivity final : public Activity {
   // After a build that lost characters on low heap: free the caches and rebuild the chapter once
   // now, at the same text position. False when the finished build needs no rebuild.
   bool rebuildVerticalAfterLostText();
+  bool seekCardWordVertical();  // false: not in this spine
+  bool cardSeekNextSpine(const std::string& card);
   // Lays out the rest of a vertical chapter now, behind the indexing popup. False when the build
   // failed or must restart; the caller then abandons what it was opening.
   bool finishVerticalBuildNow();

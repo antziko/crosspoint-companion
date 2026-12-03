@@ -6,6 +6,7 @@
 
 #include "ActivityManager.h"
 #include "components/ListCursor.h"
+#include "util/BookOpenPopup.h"
 #include "util/SysTaskStacks.h"
 
 namespace {
@@ -52,7 +53,10 @@ void Activity::requestUpdateAndWait() { activityManager.requestUpdateAndWait(); 
 
 void Activity::onGoHome(HomeMenuItem item) { activityManager.goHome(item); }
 
-void Activity::onSelectBook(const std::string& path) { activityManager.goToReader(path); }
+void Activity::onSelectBook(const std::string& path) {
+  showBookOpeningPopup(renderer, path);
+  activityManager.goToReader(path);
+}
 
 void Activity::startActivityForResult(std::unique_ptr<Activity>&& activity, ActivityResultHandler resultHandler) {
   this->resultHandler = std::move(resultHandler);

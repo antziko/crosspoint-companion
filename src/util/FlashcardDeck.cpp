@@ -536,9 +536,65 @@ bool anchorLine(void* vc, const char* line, int len) {
 
 }  // namespace
 
+int FlashcardDeck::sourceLength(const char* excerpt, const int len) {
+  if (!excerpt) return 0;
+  for (int i = 0; i + kTranslationSepLen <= len; i++) {
+    if (memcmp(excerpt + i, kTranslationSep, kTranslationSepLen) == 0) return i;
+  }
+  return len;
+}
+
+int FlashcardDeck::stripRuby(const char* in, const int len, char* out, const int cap, const RubyVisitor visit,
+                             void* ctx) {
+  int n = 0, baseStart = -1;
+  const char* reading = nullptr;
+  for (int i = 0; i < len;) {
+    if (i + kRubyMarkLen <= len && memcmp(in + i, kRubyOpen, kRubyMarkLen) == 0) {
+      baseStart = n;
+      reading = nullptr;
+      i += kRubyMarkLen;
+      continue;
+    }
+    if (i + kRubyMarkLen <= len && memcmp(in + i, kRubySep, kRubyMarkLen) == 0) {
+      reading = in + i + kRubyMarkLen;
+      i += kRubyMarkLen;
+      continue;
+    }
+    if (i + kRubyMarkLen <= len && memcmp(in + i, kRubyClose, kRubyMarkLen) == 0) {
+      const char* close = in + i;
+      if (visit && baseStart >= 0 && reading && n > baseStart) {
+        visit(ctx, baseStart, n, reading, static_cast<int>(close - reading));
+      }
+      baseStart = -1;
+      reading = nullptr;
+      i += kRubyMarkLen;
+      continue;
+    }
+    if (!reading) {  // base text (or plain); a reading is skipped
+      if (n >= cap) break;
+      out[n++] = in[i];
+    }
+    i++;
+  }
+  // Never end on a partial sequence (only possible when `cap` cut the text).
+  while (n > 0 && (static_cast<unsigned char>(out[n - 1]) & 0x80) != 0) {
+    int lead = n - 1;
+    while (lead > 0 && (static_cast<unsigned char>(out[lead]) & 0xC0) == 0x80) lead--;
+    const auto b = static_cast<unsigned char>(out[lead]);
+    const int want = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+    if (n - lead >= want) break;
+    n = lead;
+  }
+  out[n] = '\0';
+  return n;
+}
+
 const char* FlashcardDeck::findSurfaceForm(const char* word, const int wordLen, const char* excerpt,
-                                           const int excerptLen, int* outLen) {
-  if (!word || wordLen <= 0 || !excerpt || excerptLen <= 0) return nullptr;
+                                           const int excerptLenIn, int* outLen) {
+  if (!word || wordLen <= 0 || !excerpt || excerptLenIn <= 0) return nullptr;
+  // Only the book's sentence: a translation stored after it names the word in another language.
+  const int excerptLen = sourceLength(excerpt, excerptLenIn);
+  if (excerptLen <= 0) return nullptr;
 
   const bool cjk = hasCjk(word, wordLen);
 

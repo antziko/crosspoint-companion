@@ -50,6 +50,13 @@ class SdCardFontSystem {
   /// resident tables — in which case the caller keeps using the reader-size font. Not for
   /// switching families: use ensureLoaded().
   int ensureFontSize(const char* familyName, uint8_t pointSize, GfxRenderer& renderer);
+  // A second extra size of the vector reader family, for flashcard text in another language
+  // (Text Settings > Cards > Other Font Size). Its own face, so it never takes the dictionary
+  // size's slot or a slot of the book's size table. Vector families only; 0 when unavailable.
+  // releaseExtraSizes() drops it.
+  int ensureCardOtherSize(const char* familyName, uint8_t pointSize, GfxRenderer& renderer);
+  // The face ensureCardOtherSize() loaded for `pointSize`, or 0. Look-up only.
+  int cardOtherFontId(uint8_t pointSize) const;
 
   /// Drop additively-loaded sizes from ensureFontSize(), keeping the reader-size font and the
   /// CJK UI fallback sizes. Each extra .cpfont holds session-lifetime per-style tables
@@ -128,6 +135,7 @@ class SdCardFontSystem {
   void unloadTtf(GfxRenderer& renderer);
   // Drop the dictionary-size face from ensureFontSize(), if any.
   void releaseTtfDict(GfxRenderer& renderer);
+  void releaseTtfCardOther(GfxRenderer& renderer);
   // Extra sizes of the reader TTF for a book's own text sizes (BookFontSizes). loadBookSize loads
   // one and returns its font id (0 when it cannot); resetBookSizes frees them all and points the
   // size table at the reader face as it is now.
@@ -170,9 +178,15 @@ class SdCardFontSystem {
     uint32_t hits = 0;
     uint32_t misses = 0;
     bool streamed = false;
+    // Streamed bold/italic sources defer the prefix read to their first read (warmStreamedSource):
+    // a page with no bold never pays the ~0.4 s 1 MB read at book open.
+    bool warmPending = false;
+    uint8_t style = 0;  // 0=regular, 1=bold, 2=italic, 3=bold-italic
     unsigned long size = 0;
     bool present = false;
   };
+  // Read the streamed source's prefix into PSRAM (and, when `withBlockCache`, set up its block cache).
+  static void warmStreamedSource(TtfSource& s, bool withBlockCache);
   // prefixRead's path past the prefix when the source has a block cache.
   static unsigned long blockRead(TtfSource& s, unsigned long offset, unsigned char* buffer, unsigned long count);
 
@@ -191,6 +205,10 @@ class SdCardFontSystem {
   std::unique_ptr<TtfEpdFont> ttfDict_;
   int ttfDictId_ = 0;
   uint8_t ttfDictSize_ = 0;
+  // Flashcard other-language size from ensureCardOtherSize() (shares ttfSources_); 0 id = none.
+  std::unique_ptr<TtfEpdFont> ttfCardOther_;
+  int ttfCardOtherId_ = 0;
+  uint8_t ttfCardOtherSize_ = 0;
   // Book-size faces from loadBookSize() (share ttfSources_); parallel to their renderer font ids.
   std::vector<std::unique_ptr<TtfEpdFont>> ttfBook_;
   std::vector<int> ttfBookIds_;

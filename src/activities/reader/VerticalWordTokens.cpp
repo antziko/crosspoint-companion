@@ -52,13 +52,15 @@ struct TokenWalk {
   const VerticalPage* page;
   void* ctx;
   VerticalTokenVisitor visit;
+  VerticalTokenVisitor skipped;
   uint16_t index = 0;
 };
 }  // namespace
 
 void forEachVerticalToken(const GfxRenderer& renderer, const VerticalPage& page, const int fontId, const int marginLeft,
-                          const int marginTop, const int cellPx, void* ctx, const VerticalTokenVisitor visit) {
-  TokenWalk walk{&page, ctx, visit};
+                          const int marginTop, const int cellPx, void* ctx, const VerticalTokenVisitor visit,
+                          const VerticalTokenVisitor skipped) {
+  TokenWalk walk{&page, ctx, visit, skipped};
   forEachVerticalClipCell(
       renderer, page, fontId, marginLeft, marginTop, &walk,
       [](void* raw, const VerticalClipCell& cell) {
@@ -66,7 +68,11 @@ void forEachVerticalToken(const GfxRenderer& renderer, const VerticalPage& page,
         char buf[5];
         VerticalToken t{cell};
         t.len = cellText(*w->page, cell, buf, t.text);
-        if (t.len == 0 || !PageTokens::isSelectable(t.text, t.len, t.isCjk)) return true;
+        if (t.len == 0) return true;
+        if (!PageTokens::isSelectable(t.text, t.len, t.isCjk)) {
+          t.index = w->index;
+          return !w->skipped || w->skipped(w->ctx, t);
+        }
         t.index = w->index++;
         return w->visit(w->ctx, t);
       },
@@ -91,6 +97,8 @@ struct BuildCtx {
   std::vector<CjkWordMerge::TokenGlyphs>* scanCells;
   int lastColumn = -1;
   bool ok = true;
+  PunctGaps* punct = nullptr;
+  std::unique_ptr<RubyNotes>* ruby = nullptr;
 };
 
 }  // namespace
@@ -99,7 +107,10 @@ bool buildVerticalWordTokens(const GfxRenderer& renderer, const VerticalPage& pa
                              const int marginLeft, const int marginTop, const int cellPx,
                              std::vector<WordSelectNavigator::WordInfo>& words,
                              std::vector<WordSelectNavigator::Row>& rows, std::string& textPool,
-                             std::vector<CjkWordMerge::TokenGlyphs>* scanCells) {
+                             std::vector<CjkWordMerge::TokenGlyphs>* scanCells, PunctGaps* punct,
+                             std::unique_ptr<RubyNotes>* ruby) {
+  if (punct) punct->clear();
+  if (ruby && *ruby) (*ruby)->clear();
   words.clear();
   rows.clear();
   textPool.clear();
@@ -154,40 +165,58 @@ bool buildVerticalWordTokens(const GfxRenderer& renderer, const VerticalPage& pa
   }
 
   BuildCtx build{&page, &words, &rows, &textPool, scanIndex.get(), scanCells};
-  forEachVerticalToken(renderer, page, fontId, marginLeft, marginTop, cellPx, &build,
-                       [](void* ctx, const VerticalToken& t) {
-                         auto* b = static_cast<BuildCtx*>(ctx);
-                         const VerticalClipCell& cell = t.cell;
-                         uint16_t offset = 0;
-                         if (!TextPool::appendNoThrow(*b->pool, t.text, t.len, offset)) {
-                           b->ok = false;
-                           return false;
-                         }
-                         if (cell.column != b->lastColumn) {
-                           // Row::yPos holds the column's x: a vertical row is a column.
-                           b->rows->push_back({cell.x, static_cast<int16_t>(b->words->size()), 0});
-                           b->lastColumn = cell.column;
-                         }
-                         WordSelectNavigator::WordInfo w;
-                         w.textOffset = offset;
-                         w.textLen = static_cast<uint16_t>(t.len);
-                         w.lookupOffset = offset;
-                         w.lookupLen = static_cast<uint16_t>(t.len);
-                         w.screenX = cell.x;
-                         w.screenY = cell.y;
-                         w.width = cell.height;  // the extent down the column
-                         w.row = static_cast<int16_t>(b->rows->size() - 1);
-                         w.style = static_cast<EpdFontFamily::Style>(b->page->glyphs[cell.glyphIndex].style);
-                         b->words->push_back(w);
-                         b->rows->back().wordCount++;
-                         if (b->scanCells) {
-                           CjkWordMerge::TokenGlyphs tg;
-                           tg.start = b->scanIndex[cell.glyphIndex];
-                           tg.count = tg.start == CjkWordMerge::TokenGlyphs::kNoGlyph ? 0 : 1;
-                           b->scanCells->push_back(tg);
-                         }
-                         return true;
-                       });
+  build.punct = punct;
+  build.ruby = ruby;
+  forEachVerticalToken(
+      renderer, page, fontId, marginLeft, marginTop, cellPx, &build,
+      [](void* ctx, const VerticalToken& t) {
+        auto* b = static_cast<BuildCtx*>(ctx);
+        const VerticalClipCell& cell = t.cell;
+        uint16_t offset = 0;
+        if (!TextPool::appendNoThrow(*b->pool, t.text, t.len, offset)) {
+          b->ok = false;
+          return false;
+        }
+        if (cell.column != b->lastColumn) {
+          // Row::yPos holds the column's x: a vertical row is a column.
+          b->rows->push_back({cell.x, static_cast<int16_t>(b->words->size()), 0});
+          b->lastColumn = cell.column;
+        }
+        WordSelectNavigator::WordInfo w;
+        w.textOffset = offset;
+        w.textLen = static_cast<uint16_t>(t.len);
+        w.lookupOffset = offset;
+        w.lookupLen = static_cast<uint16_t>(t.len);
+        w.screenX = cell.x;
+        w.screenY = cell.y;
+        w.width = cell.height;  // the extent down the column
+        w.row = static_cast<int16_t>(b->rows->size() - 1);
+        w.style = static_cast<EpdFontFamily::Style>(b->page->glyphs[cell.glyphIndex].style);
+        // The furigana over this character (a run's text is its own, not a reading).
+        const VerticalGlyph& g = b->page->glyphs[cell.glyphIndex];
+        if (b->ruby && g.renderKind != VerticalGlyph::RotatedRun && g.renderKind != VerticalGlyph::UprightRun) {
+          const std::string& reading = b->page->glyphTextStr(g);
+          const bool continues = (g.style & EpdFontFamily::RUBY_CONTINUE) != 0;
+          if (continues || !reading.empty()) {
+            if (!*b->ruby) *b->ruby = makeUniqueNoThrow<RubyNotes>();  // none on OOM: no furigana on the card
+            if (*b->ruby) (*b->ruby)->add(t.index, reading.data(), reading.size(), continues);
+          }
+        }
+        b->words->push_back(w);
+        b->rows->back().wordCount++;
+        if (b->scanCells) {
+          CjkWordMerge::TokenGlyphs tg;
+          tg.start = b->scanIndex[cell.glyphIndex];
+          tg.count = tg.start == CjkWordMerge::TokenGlyphs::kNoGlyph ? 0 : 1;
+          b->scanCells->push_back(tg);
+        }
+        return true;
+      },
+      [](void* ctx, const VerticalToken& t) {
+        auto* b = static_cast<BuildCtx*>(ctx);
+        if (b->punct) b->punct->add(t.index, t.text, t.len);
+        return true;
+      });
   if (!build.ok) {
     words.clear();
     rows.clear();

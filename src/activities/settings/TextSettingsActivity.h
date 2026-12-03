@@ -33,11 +33,12 @@
 // syncTabListViewport(); and navigation honours the pane's nav-lock.
 class TextSettingsActivity final : public UiTabListActivity {
  public:
-  enum class Tab : uint8_t { Family, Size, Layout, Style, Dictionary, Count };
+  enum class Tab : uint8_t { Family, Size, Layout, Style, Dictionary, Cards, Count };
   // Where edits land. Settings edits the global defaults with every tab. The Book modes are
   // opened from the reader's Text panel and edit that book's override, written to
   // `bookCachePath`. BookFont shows only the font list; BookMore shows the Layout, Style and
-  // Dictionary rows the Text panel does not already carry. Both modes list the same rows in the
+  // Dictionary rows the Text panel does not already carry. Cards (flashcard style and review) is
+  // global only, so only Settings mode shows it. Both modes list the same rows in the
   // same order; a book row offers "Global (value)" first.
   enum class Mode : uint8_t { Settings, BookFont, BookMore };
 
@@ -78,6 +79,19 @@ class TextSettingsActivity final : public UiTabListActivity {
     OtherCharSpacing,
     Count
   };
+  // Flashcard face style and review options, all global.
+  enum class CardRow {
+    FontSize,
+    LineSpacing,
+    CharSpacing,
+    OtherFontSize,  // card text in another language than the book's
+    CardType,
+    ReviewOrder,
+    ReviewWhileReading,
+    CardsPerReview,
+    Recount,
+    Count
+  };
 
   // --- UiTabListActivity contract ---
   int listCount() const override;
@@ -102,6 +116,7 @@ class TextSettingsActivity final : public UiTabListActivity {
   void confirmLayoutRow(int row);
   void confirmStyleRow(int row);
   void confirmDictRow(int row);
+  void confirmCardRow(int row);
   // Applies the row at the given list index for the active tab (Confirm and tap share this).
   void activateRow(int row);
 
@@ -117,6 +132,11 @@ class TextSettingsActivity final : public UiTabListActivity {
   void setDictOption(DictRow row, int option);
   // The global value a book row inherits, as text.
   std::string globalDictValueText(DictRow row) const;
+  // Cards rows: every row is a picker over these options.
+  int cardOptionCount(CardRow row) const;
+  std::string cardOptionLabel(CardRow row, int option) const;
+  int cardCurrent(CardRow row) const;
+  void setCardOption(CardRow row, int option);
   // List index -> row enum value for the active mode (book modes hide some rows).
   int layoutRowAt(int index) const { return layoutRows_[index]; }
   int styleRowAt(int index) const { return styleRows_[index]; }

@@ -43,7 +43,7 @@ void FlashcardReviewActivity::onEnter() {
 
   // Card faces render through getDefinitionFontId() (FlashcardCardFace.cpp:198), so the
   // dictionary's size needs the same font residency the definition viewer arranges.
-  DictUtils::ensureDefinitionFontResident(renderer);
+  DictUtils::ensureCardFontResident(renderer);
 
   // Resolve today in the user's local calendar day (same convention as reading
   // stats); if the RTC is unavailable, today stays 0 and the scope falls back to
@@ -322,7 +322,7 @@ void FlashcardReviewActivity::onExit() {
 void FlashcardReviewActivity::onResume() {
   // A definition opened from a card face releases the extra size on its way out, so the
   // next card would draw at the reader's size again. Re-take it (no-op if still resident).
-  DictUtils::ensureDefinitionFontResident(renderer);
+  DictUtils::ensureCardFontResident(renderer);
 }
 
 void FlashcardReviewActivity::loop() {
@@ -348,6 +348,7 @@ void FlashcardReviewActivity::loop() {
           requestUpdate();
           break;
         }
+        DictUtils::releaseCardFontForDefinition(renderer);
         startActivityForResult(std::move(definition), [this](const ActivityResult&) {
           // The back face may have deleted this card, and FlashcardDeck::remove renumbers the
           // newest-first deck indices held in `session`. This activity was suspended while that

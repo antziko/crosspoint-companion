@@ -168,6 +168,10 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["otherDictFontPointSize"] = s.otherDictFontPointSize;
   doc["otherDictLineSpacingIdx"] = s.otherDictLineSpacingIdx;
   doc["otherDictCharSpacingIdx"] = s.otherDictCharSpacingIdx;
+  doc["cardFontPointSize"] = s.cardFontPointSize;
+  doc["cardLineSpacingIdx"] = s.cardLineSpacingIdx;
+  doc["cardCharSpacingIdx"] = s.cardCharSpacingIdx;
+  doc["cardOtherFontPointSize"] = s.cardOtherFontPointSize;
   doc["swapWordSelectAxes"] = s.swapWordSelectAxes;
 
   // Flashcard style + session scope — chosen on the review overview, not in SettingsList.
@@ -383,6 +387,11 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
       clamp(doc["otherDictLineSpacingIdx"] | s.otherDictLineSpacingIdx, S::LINE_COMPRESSION_COUNT + 1, 0);
   s.otherDictCharSpacingIdx =
       clamp(doc["otherDictCharSpacingIdx"] | s.otherDictCharSpacingIdx, S::CHARACTER_SPACING_MAX + 2, 0);
+  s.cardFontPointSize = clamp(doc["cardFontPointSize"] | s.cardFontPointSize, S::DICT_FONT_POINT_MAX + 1, 0);
+  s.cardLineSpacingIdx = clamp(doc["cardLineSpacingIdx"] | s.cardLineSpacingIdx, S::LINE_COMPRESSION_COUNT + 1, 0);
+  s.cardCharSpacingIdx = clamp(doc["cardCharSpacingIdx"] | s.cardCharSpacingIdx, S::CHARACTER_SPACING_MAX + 2, 0);
+  s.cardOtherFontPointSize = clamp(doc["cardOtherFontPointSize"] | s.cardOtherFontPointSize, S::DICT_FONT_POINT_MAX + 1,
+                                   S::CARD_OTHER_SAME_AS_BOOK);
   s.swapWordSelectAxes = clamp(doc["swapWordSelectAxes"] | s.swapWordSelectAxes, 2, 0);
 
   // Flashcard style + session scope — chosen on the review overview, not in SettingsList.
@@ -558,7 +567,7 @@ uint8_t CrossPointSettings::getDefinitionPointSize(const bool otherDict) const {
   return std::clamp(pt, DICT_FONT_POINT_MIN, DICT_FONT_POINT_MAX);
 }
 
-int CrossPointSettings::getDefinitionFontId(const bool otherDict) const {
+int CrossPointSettings::definitionFontIdAt(const uint8_t pointSize) const {
   // "Same as book": the FAMILY follows the reader (including the per-book override and
   // any SD family), but the SIZE stays the dictionary's own setting — a definition read
   // at the book's 18pt wastes most of the screen.
@@ -569,7 +578,6 @@ int CrossPointSettings::getDefinitionFontId(const bool otherDict) const {
   // that has run, the resolver returns the reader-size font and definitions simply render
   // at the book's size rather than failing.
   if (dictionaryFontFamily == DICT_FONT_MATCH_READER) {
-    const uint8_t pointSize = getDefinitionPointSize(otherDict);
     const char* sdFamily = getReaderSdFontFamilyName();
     if (sdFamily[0] != '\0' && sdFontIdResolver) {
       const int id = sdFontIdResolver(sdFontResolverCtx, sdFamily, pointSize);
@@ -579,7 +587,41 @@ int CrossPointSettings::getDefinitionFontId(const bool otherDict) const {
   }
 
   // A built-in dictionary family exists only at BUILTIN_READER_POINT_SIZES; this snaps to them.
-  return computeBuiltinFontId(dictionaryFontFamily, getDefinitionPointSize(otherDict));
+  return computeBuiltinFontId(dictionaryFontFamily, pointSize);
+}
+
+int CrossPointSettings::getDefinitionFontId(const bool otherDict) const {
+  return definitionFontIdAt(getDefinitionPointSize(otherDict));
+}
+
+int CrossPointSettings::getCardFontId() const {
+  // The book's own family, whatever the dictionary font is set to: a card is a piece of the book.
+  const uint8_t pointSize = getCardPointSize();
+  const char* sdFamily = getReaderSdFontFamilyName();
+  if (sdFamily[0] != '\0' && sdFontIdResolver) {
+    const int id = sdFontIdResolver(sdFontResolverCtx, sdFamily, pointSize);
+    if (id != 0) return id;
+  }
+  return computeBuiltinFontId(readerOverride.active ? readerOverride.fontFamily : fontFamily, pointSize);
+}
+
+uint8_t CrossPointSettings::getCardPointSize() const {
+  if (cardFontPointSize >= DICT_FONT_POINT_MIN && cardFontPointSize <= DICT_FONT_POINT_MAX) return cardFontPointSize;
+  return getDefinitionPointSize();
+}
+
+float CrossPointSettings::getCardLineCompression() const {
+  if (cardLineSpacingIdx > 0 && cardLineSpacingIdx <= LINE_COMPRESSION_COUNT) {
+    return lineSpacingMultiplier(cardLineSpacingIdx - 1);
+  }
+  return getDefinitionLineCompression();
+}
+
+int8_t CrossPointSettings::getCardCharacterSpacing() const {
+  if (cardCharSpacingIdx > 0 && cardCharSpacingIdx <= CHARACTER_SPACING_MAX + 1) {
+    return static_cast<int8_t>(cardCharSpacingIdx - 1 - CHARACTER_SPACING_OFFSET);
+  }
+  return getDefinitionCharacterSpacing();
 }
 
 void CrossPointSettings::clearSdFontFamily() {

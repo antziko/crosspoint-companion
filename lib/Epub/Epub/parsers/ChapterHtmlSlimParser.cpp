@@ -658,7 +658,10 @@ void ChapterHtmlSlimParser::flushLongTextBlockIfNeeded() {
   currentTextBlock->layoutAndExtractLines(
       renderer, blockFont, effectiveWidth,
       [this, &topPending](const std::shared_ptr<TextBlock>& textBlock, const uint32_t offset) {
-        if (topPending) applyBlockTopSpacing();
+        if (topPending) {
+          applyBlockTopSpacing();
+          textBlock->setParagraphStart(true);
+        }
         topPending = false;
         this->addLineToPage(textBlock, offset);
       },
@@ -981,6 +984,7 @@ void ChapterHtmlSlimParser::applyPieceLanguage(ParsedText& piece, const bool oth
   BlockStyle& style = piece.getBlockStyle();
   style.otherLang = other;
   style.otherLangDefined = true;
+  style.langOther = other;  // a piece cut from a cell that layoutFontFor already marked
   // Table cells take no CSS size, so the other language is the setting's share of the reader size.
   style.fontScale = other ? static_cast<float>(otherLangPercent) / 100.0f : 1.0f;
   style.fontScaleDefined = other;
@@ -1196,7 +1200,11 @@ void ChapterHtmlSlimParser::finishTableRow() {
       lines.reserve(MAX_GRID_TABLE_CELL_WORDS * 2);
     }
     const uint16_t textWidth = static_cast<uint16_t>(columnWidths[column] - TABLE_CELL_HORIZONTAL_PADDING * 2);
-    const auto collect = [this, &lines](const std::shared_ptr<TextBlock>& line, const uint32_t offset) {
+    // Each piece (a block or language run inside the cell) starts a paragraph of its own.
+    bool pieceStart = false;
+    const auto collect = [this, &lines, &pieceStart](const std::shared_ptr<TextBlock>& line, const uint32_t offset) {
+      if (pieceStart) line->setParagraphStart(true);
+      pieceStart = false;
       lines.push_back(line);
       tableLineVisibleOffsets.push_back(offset);
     };
@@ -1205,6 +1213,7 @@ void ChapterHtmlSlimParser::finishTableRow() {
     const CellLangRuns& runs = tableRowCellLangs[column];
     const auto layOut = [&](ParsedText& piece, const size_t firstWord) {
       if (runs.any()) applyPieceLanguage(piece, runs.otherAt(firstWord));
+      pieceStart = true;
       piece.layoutAndExtractLines(renderer, layoutFontFor(piece), textWidth, collect, true, characterSpacing,
                                   wordSpacingPercent, paragraphIndent);
       if (piece.hadDroppedWords()) signalOutOfMemory("layout: word arena (table cell)");
@@ -3532,14 +3541,15 @@ void ChapterHtmlSlimParser::applyBlockFontScale(BlockStyle& ownStyle, const CssS
   // A lang attribute starts or ends a run in the other language. The run takes the setting's
   // size of its container instead of its own CSS size, once: a nested element in the same
   // language keeps it rather than shrinking again.
+  // The language itself is tracked with the size off too (layoutFontFor keeps it as langOther).
   const uint16_t langCode = OtherLanguage::code(lang);
+  if (bookLanguage != 0 && langCode != 0) {
+    ownStyle.otherLang = langCode != bookLanguage;
+    ownStyle.otherLangDefined = true;
+  }
   if (otherLangPercent != 0 && bookLanguage != 0) {
     const float share = static_cast<float>(otherLangPercent) / 100.0f;
     const bool other = langCode != 0 ? langCode != bookLanguage : parentStyle.otherLang;
-    if (langCode != 0) {
-      ownStyle.otherLang = other;
-      ownStyle.otherLangDefined = true;
-    }
     if (other) {
       // One size per run: CSS sizes nested in the run (small print, notes) would compound with
       // the setting and each take a face of its own.
@@ -3563,6 +3573,8 @@ int ChapterHtmlSlimParser::layoutFontFor(ParsedText& block) {
   // the other-language size give a block a size of its own.
   // Table cells take only the other-language size (applyPieceLanguage), never the book's CSS.
   const bool langSized = style.otherLang && otherLangPercent != 0;
+  // Kept across calls: a soft-flushed block comes back here with otherLang already cleared.
+  style.langOther = style.langOther || style.otherLang;
   // Saved with the line: word select skips the other language's lines in a lookup.
   style.otherLang = langSized;
   const bool inTable = tableDepth > 0 || insideTableCell;
@@ -3897,7 +3909,10 @@ void ChapterHtmlSlimParser::makePages() {
   currentTextBlock->layoutAndExtractLines(
       renderer, blockFont, effectiveWidth,
       [this, &topPending](const std::shared_ptr<TextBlock>& textBlock, const uint32_t offset) {
-        if (topPending) applyBlockTopSpacing();
+        if (topPending) {
+          applyBlockTopSpacing();
+          textBlock->setParagraphStart(true);
+        }
         topPending = false;
         addLineToPage(textBlock, offset);
       },
