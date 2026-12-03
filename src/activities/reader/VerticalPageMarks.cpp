@@ -198,4 +198,61 @@ void draw(const GfxRenderer& renderer, const VerticalPage& page, const int fontI
       });
 }
 
+bool lookupMarkAt(const GfxRenderer& renderer, const VerticalPage& page, const int fontId, const int marginLeft,
+                  const int marginTop, const int cellPx, const uint32_t chapterHash, const int pageNumber,
+                  const int pageCount, const int x, const int y, LookupMarks::Mark& out) {
+  // A finger is wider than a cell: the dots beside the column count, plus a little slop.
+  constexpr int kSlop = 6;
+  struct HitCtx {
+    const LookupMarks::Mark* lookups[kMaxLookupsPerPage];
+    LookupMarks::RunState states[kMaxLookupsPerPage];
+    bool runHit[kMaxLookupsPerPage];
+    size_t lookupCount;
+    int x;
+    int y;
+    const LookupMarks::Mark* found;
+  } c{};
+  c.lookupCount = static_cast<size_t>(
+      LookupMarks::getInstance().collectForPage(chapterHash, pageNumber, pageCount, c.lookups, kMaxLookupsPerPage));
+  if (c.lookupCount == 0) return false;
+  c.x = x;
+  c.y = y;
+  forEachVerticalToken(
+      renderer, page, fontId, marginLeft, marginTop, cellPx, &c, [](void* raw, const VerticalToken& t) {
+        auto* h = static_cast<HitCtx*>(raw);
+        const VerticalClipCell& cell = t.cell;
+        const bool tokenHit = h->x >= cell.x - kLookupGap - kRule - kSlop && h->x < cell.x + cell.width + kSlop &&
+                              h->y >= cell.y - kSlop && h->y < cell.y + cell.height + kSlop;
+        uint16_t tokenLen = 0;
+        const uint32_t tokenHash = LookupMarks::hashAppend(LookupMarks::FNV_OFFSET, t.text, t.len, &tokenLen);
+        for (size_t i = 0; i < h->lookupCount; i++) {
+          using Step = LookupMarks::Step;
+          const Step outcome = LookupMarks::step(*h->lookups[i], h->states[i], t.isCjk, tokenHash, tokenLen, t.text,
+                                                 t.len, static_cast<int16_t>(cell.column));
+          switch (outcome) {
+            case Step::Opened:
+              h->runHit[i] = tokenHit;
+              break;
+            case Step::Extended:
+              h->runHit[i] = h->runHit[i] || tokenHit;
+              break;
+            case Step::MatchedRun:
+              if (h->runHit[i] || tokenHit) h->found = h->lookups[i];
+              break;
+            case Step::MatchedToken:
+              if (tokenHit) h->found = h->lookups[i];
+              break;
+            case Step::None:
+              if (!h->states[i].open) h->runHit[i] = false;
+              break;
+          }
+          if (h->found) return false;
+        }
+        return true;
+      });
+  if (!c.found) return false;
+  out = *c.found;  // copied: reloadLookupMarks() rebuilds the table wholesale
+  return true;
+}
+
 }  // namespace VerticalPageMarks

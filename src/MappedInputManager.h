@@ -96,6 +96,9 @@ class MappedInputManager {
   // surface can exclude it from a plain SwipeDir::Right (see
   // ReaderUtils::handleBackNavigation).
   bool wasBackGesture() const;
+  // The tap wasScreenTapped just reported at x was a Back swipe the panel caught only as a
+  // brief, motionless contact in the swipe's start band. Not for a replayed tap.
+  bool wasBackEdgeBrush(int x) const;
   bool wasHomeGesture() const;
   // A Home-key hold, for surfaces that want a second action from the key. Reads the
   // resolved action, so it stays true only while the hold is still mapped to a menu.

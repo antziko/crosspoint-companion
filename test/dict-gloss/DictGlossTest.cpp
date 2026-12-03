@@ -791,3 +791,10 @@ TEST(DictGlossBookNotes, CapitalisedReadingWithoutDigitsIsATag) {
   const std::string entry = compact("[Fú nóng · Dé sī lǐ]\nVernon Dursley (book)");
   EXPECT_FALSE(DictGloss::findReading(entry.c_str()).found);
 }
+
+// CC-CEDICT names after `dictionary_tools.py tonenumbers`: lowercase keeps the reading; a capital
+// whose every digit follows an accented vowel reads as a place tag and loses it.
+TEST(DictGlossBookNotes, NumberedNamesReadingNeedsLowercase) {
+  EXPECT_TRUE(DictGloss::findReading(compact("[hā1 lì4 · bō1 tè4]\n• Harry Potter").c_str()).found);
+  EXPECT_FALSE(DictGloss::findReading(compact("[Hā1 lì4 · Bō1 tè4]\n• Harry Potter").c_str()).found);
+}

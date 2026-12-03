@@ -82,6 +82,31 @@ TEST(DictStopwords, JapaneseParticles) {
   EXPECT_FALSE(isStopword(std::string_view("サー・ハリー")));
 }
 
+TEST(DictStopwords, HanTableIsSortedAndUnique) {
+  for (size_t i = 1; i < DictStopwords::HAN_STOPWORD_COUNT; ++i) {
+    EXPECT_LT(std::strcmp(DictStopwords::HAN_STOPWORDS[i - 1], DictStopwords::HAN_STOPWORDS[i]), 0)
+        << "out of order or duplicate at index " << i;
+  }
+  for (size_t i = 0; i < DictStopwords::HAN_STOPWORD_COUNT; ++i) {
+    EXPECT_LE(std::strlen(DictStopwords::HAN_STOPWORDS[i]), DictStopwords::MAX_HAN_STOPWORD_LEN);
+    EXPECT_TRUE(DictStopwords::isHanStopword(std::string_view(DictStopwords::HAN_STOPWORDS[i])));
+  }
+}
+
+TEST(DictStopwords, HanStopwords) {
+  using DictStopwords::isHanStopword;
+  EXPECT_TRUE(isHanStopword(std::string_view("的")));
+  EXPECT_TRUE(isHanStopword(std::string_view("了")));
+  EXPECT_TRUE(isHanStopword(std::string_view("我们")));
+  EXPECT_FALSE(isHanStopword(std::string_view("了解")));
+  EXPECT_FALSE(isHanStopword(std::string_view("地方")));
+  EXPECT_FALSE(isHanStopword(std::string_view("书")));
+  EXPECT_FALSE(isHanStopword(std::string_view("")));
+  // The capture filter stays language-blind: kanji such as 地 and 着 are content words in Japanese.
+  EXPECT_FALSE(isStopword(std::string_view("地")));
+  EXPECT_FALSE(isStopword(std::string_view("的")));
+}
+
 TEST(DictStopwords, CaseInsensitive) {
   EXPECT_TRUE(isStopword(std::string_view("The")));
   EXPECT_TRUE(isStopword(std::string_view("SHOULD")));

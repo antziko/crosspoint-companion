@@ -66,6 +66,7 @@ class OptionPopup {
       // Interactions are registered on the render task; only route once the
       // first render after show() has populated the table (uiReady handshake).
       if (uiReady) {
+        if (readySeenMs == 0) readySeenMs = millis() | 1;
         if (snap.touchPressed) pressRouted = true;
         const freeink::ui::ActionEvent event = interactions.routePublished(snap);
         if (event && event.action == ACTION_OPTION) {
@@ -82,16 +83,21 @@ class OptionPopup {
           return true;
         }
         if (snap.touchReleased && snap.touchX >= 0 && !pressRouted) {
-          // The touch went down before this popup's buttons were published (the render was still
-          // drawing it), so route() never latched it: judge the lift by where it landed. An option
-          // fires; anywhere else keeps the popup, since the press was not aimed at it.
+          // A lift whose touch-down was not routed here: either the host passes only lifts, or the
+          // touch went down before the buttons were published. Judge it by where it landed. An
+          // option fires. Elsewhere it dismisses, unless the buttons appeared only just now: then
+          // the touch began before the popup could be seen and was not aimed at it.
           const freeink::ui::Interaction* hit = interactions.publishedHitAt(snap.touchX, snap.touchY);
-          SdDebugLog::log("POP", "release without press at (%d,%d) hit=%d", snap.touchX, snap.touchY,
-                          hit ? static_cast<int>(hit->action) : -1);
+          const bool justShown = millis() - readySeenMs < kFreshPopupMs;
+          SdDebugLog::log("POP", "release without press at (%d,%d) hit=%d fresh=%d", snap.touchX, snap.touchY,
+                          hit ? static_cast<int>(hit->action) : -1, justShown ? 1 : 0);
           if (hit && hit->action == ACTION_OPTION) {
             selectedIndex = hit->value;
             active = false;
             if (onSelectCallback) onSelectCallback(selectedIndex.load());
+            requestUpdate();
+          } else if (!(hit && hit->action == ACTION_CHROME) && !justShown) {
+            active = false;
             requestUpdate();
           }
           return true;
@@ -286,7 +292,8 @@ class OptionPopup {
   // Public because callers that GENERATE their option list (rather than passing a
   // fixed enum) must check the count fits first -- past this cap the extra rows are
   // silently unreachable, so such a setting has to keep its cycle-in-place fallback.
-  static constexpr int MAX_OPTIONS = 16;
+  // 17: a per-book dictionary size row offers Global, Same as Main and the 15 vector sizes.
+  static constexpr int MAX_OPTIONS = 17;
 
  private:
   static constexpr size_t INTERACTION_CAPACITY = MAX_OPTIONS + 1;
@@ -316,6 +323,7 @@ class OptionPopup {
     onSelectCallback = std::move(onSelect);
     uiReady = false;
     pressRouted = false;
+    readySeenMs = 0;
     active = count > 0;
   }
 
@@ -336,4 +344,8 @@ class OptionPopup {
   // A touch-down was routed while the buttons were published (loop task only). A lift without
   // one belongs to a touch that began before the popup could take it.
   bool pressRouted = false;
+  // millis() when the loop first saw the buttons published (0 = not yet), and how long after that
+  // a stray lift still counts as belonging to a touch that began before the popup showed.
+  uint32_t readySeenMs = 0;
+  static constexpr uint32_t kFreshPopupMs = 300;
 };

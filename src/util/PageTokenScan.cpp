@@ -41,9 +41,21 @@ bool containsAsciiAlnum(const char* text, size_t len) {
 // Gutenberg-sourced EPUBs) and separates just the same; a SINGLE '-' must not, or
 // "co-operate" would split in two and every line-break hyphen would stop merging with its
 // continuation. Returning the length lets the caller step over a run of any width.
+// True when the 3-byte codepoint ending just before byte `i` is a hanzi (U+3400-U+9FFF).
+bool hanBefore(const char* text, const size_t i) {
+  if (i < 3) return false;
+  const auto* p = reinterpret_cast<const unsigned char*>(text + i - 3);
+  if ((p[0] & 0xF0) != 0xE0 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return false;
+  const uint32_t cp = ((p[0] & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu);
+  return cp >= 0x3400 && cp <= 0x9FFF;
+}
+
 size_t dashLenAt(const char* text, size_t len, size_t i) {
   if (i + 2 < len && static_cast<uint8_t>(text[i]) == 0xE2 && static_cast<uint8_t>(text[i + 1]) == 0x80 &&
       (static_cast<uint8_t>(text[i + 2]) == 0x93 || static_cast<uint8_t>(text[i + 2]) == 0x94)) {
+    // An en dash after a hanzi joins a name (敏西–波平顿): it stays with that character, as '-'
+    // and － do, so the name's cells run on unbroken. An em dash is always a dash.
+    if (static_cast<uint8_t>(text[i + 2]) == 0x93 && hanBefore(text, i)) return 0;
     return 3;
   }
   if (text[i] == '-' && i + 1 < len && text[i + 1] == '-') {

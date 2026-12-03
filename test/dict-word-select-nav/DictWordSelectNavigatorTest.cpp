@@ -1634,6 +1634,10 @@ static void testVerticalPageNavigation() {
 
   CHECK(nav.wordIndexAtPoint(205, 35, 0) == 1, "a point inside a cell hits that cell");
   CHECK(nav.wordIndexAtPoint(175, 55, 0) == 5, "the left column hit-tests by its own x");
+  CHECK(nav.wordIndexAtPoint(194, 35, 0) == 4, "between columns: the nearer (left) column");
+  CHECK(nav.wordIndexAtPoint(197, 35, 0) == 1, "between columns: the nearer (right) column");
+  CHECK(nav.wordIndexAtPoint(150, 35, 0) == -1, "more than half a column away hits nothing");
+  CHECK(nav.wordIndexAtPoint(205, 200, 0) == -1, "below a column's end hits nothing");
   CHECK(nav.buildPhrase(0, 1) == "\xE9\xAD\x94\xE6\xB3\x95", "a range joins down the column without spaces");
 }
 
@@ -1955,6 +1959,66 @@ static void testSizedWordUsesItsOwnLineHeight() {
   CHECK(nav.wordIndexAtPoint(20, 45, 16, 0) == 1, "the body word keeps the caller's height");
 }
 
+// One row of single hanzi stops: 书 我 了 解. 我 and 了 are Chinese stopwords; 书 and 解 are not.
+static WordSelectNavigator makeHanRowFixture() {
+  static const char* const kChars[] = {"\xe4\xb9\xa6", "\xe6\x88\x91", "\xe4\xba\x86", "\xe8\xa7\xa3"};
+  std::string pool;
+  std::vector<WordSelectNavigator::WordInfo> words;
+  for (int i = 0; i < 4; i++) {
+    WordSelectNavigator::WordInfo w = mkWord(kChars[i], static_cast<int16_t>(10 + 30 * i), 0, 28, 0);
+    w.textOffset = poolAppendString(pool, kChars[i]);
+    w.lookupOffset = w.textOffset;
+    words.push_back(w);
+  }
+  std::vector<WordSelectNavigator::Row> rows;
+  WordSelectNavigator::organizeIntoRows(words, rows);
+  WordSelectNavigator nav;
+  nav.load(std::move(words), std::move(rows), std::move(pool));
+  return nav;
+}
+
+// Chinese stopwords are stepped past only once the page is merged into words: before that 了
+// may be the first half of 了解.
+static void testHanStopwordsWaitForMerge() {
+  std::printf("testHanStopwordsWaitForMerge\n");
+  GfxRenderer renderer;
+  MappedInputManager input;
+  WordSelectNavigator nav = makeHanRowFixture();
+  CHECK(nav.selectFlatIndex(0), "start on 书");
+  step(nav, input, renderer, MappedInputManager::Button::Right);
+  CHECK(nav.getCurrentFlatIndex() == 1, "per-character page: Right stops on 我");
+  nav.setHanStopwordsActive(true);
+  CHECK(nav.selectFlatIndex(0), "back to 书");
+  step(nav, input, renderer, MappedInputManager::Button::Right);
+  CHECK(nav.getCurrentFlatIndex() == 3, "merged page: Right passes 我 and 了, landing on 解");
+  CHECK(nav.selectFlatIndex(2), "a tap still reaches a stopword");
+}
+
+// The definition page's enlarged headword: its characters hit-test and highlight over the
+// band's height, not the body line's.
+static void testInvertBandUsesBandHeight() {
+  std::printf("testInvertBandUsesBandHeight\n");
+  std::string pool;
+  WordSelectNavigator::WordInfo big = mkWord("\xe5\xa5\xb3", 10, 0, 60, 0);
+  big.textOffset = poolAppendString(pool, "\xe5\xa5\xb3");
+  big.lookupOffset = big.textOffset;
+  WordSelectNavigator::WordInfo body = mkWord("body", 10, 80, 40, 1);
+  body.textOffset = poolAppendString(pool, "body");
+  body.lookupOffset = body.textOffset;
+  std::vector<WordSelectNavigator::WordInfo> words = {big, body};
+  std::vector<WordSelectNavigator::Row> rows;
+  WordSelectNavigator::organizeIntoRows(words, rows);
+  WordSelectNavigator nav;
+  nav.load(std::move(words), std::move(rows), std::move(pool));
+  nav.setInvertBand(0, 1, 64);
+  CHECK(nav.inInvertBand(0) && !nav.inInvertBand(1), "only the band's words are in it");
+  CHECK(nav.wordIndexAtPoint(40, 50, 18, 0) == 0, "a tap low on the big character still hits it");
+  CHECK(nav.wordIndexAtPoint(20, 85, 18, 0) == 1, "the body word keeps the line height");
+  CHECK(nav.wordIndexAtPoint(40, 70, 18, 0) == -1, "below the band's height hits nothing");
+  nav.reset();
+  CHECK(!nav.inInvertBand(0), "reset clears the band");
+}
+
 // A bilingual book's other-language line (row 1, "solo") is passed over by every way of
 // moving: the start position, Up/Down, Left/Right across the row break, taps and selects.
 static void testSkipRangesPassOverLines() {
@@ -2162,6 +2226,8 @@ int main() {
   testReadingOrderPageEdges();
   testReadingOrderWithSkippedLine();
   testSkipNumbers();
+  testHanStopwordsWaitForMerge();
+  testInvertBandUsesBandHeight();
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

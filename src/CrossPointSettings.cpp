@@ -163,6 +163,12 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["dictMarkerT1Idx"] = s.dictMarkerT1Idx;
   doc["dictMarkerT2Idx"] = s.dictMarkerT2Idx;
   doc["dictInlineGlossEnabled"] = s.dictInlineGlossEnabled;
+  // Text Settings > Dictionary tab globals (device-only, index-coded so 0 is the fallback).
+  doc["dictLineSpacingIdx"] = s.dictLineSpacingIdx;
+  doc["otherDictFontPointSize"] = s.otherDictFontPointSize;
+  doc["otherDictLineSpacingIdx"] = s.otherDictLineSpacingIdx;
+  doc["otherDictCharSpacingIdx"] = s.otherDictCharSpacingIdx;
+  doc["swapWordSelectAxes"] = s.swapWordSelectAxes;
 
   // Flashcard style + session scope — chosen on the review overview, not in SettingsList.
   doc["flashcardCardStyle"] = s.flashcardCardStyle;
@@ -370,6 +376,14 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   s.dictMarkerT2Idx = clamp(doc["dictMarkerT2Idx"] | s.dictMarkerT2Idx, kDictMarkerT2Count, s.dictMarkerT2Idx);
   s.dictInlineGlossEnabled =
       clamp(doc["dictInlineGlossEnabled"] | s.dictInlineGlossEnabled, 2, s.dictInlineGlossEnabled);
+  s.dictLineSpacingIdx = clamp(doc["dictLineSpacingIdx"] | s.dictLineSpacingIdx, S::LINE_COMPRESSION_COUNT + 1, 0);
+  s.otherDictFontPointSize =
+      clamp(doc["otherDictFontPointSize"] | s.otherDictFontPointSize, S::DICT_FONT_POINT_MAX + 1, 0);
+  s.otherDictLineSpacingIdx =
+      clamp(doc["otherDictLineSpacingIdx"] | s.otherDictLineSpacingIdx, S::LINE_COMPRESSION_COUNT + 1, 0);
+  s.otherDictCharSpacingIdx =
+      clamp(doc["otherDictCharSpacingIdx"] | s.otherDictCharSpacingIdx, S::CHARACTER_SPACING_MAX + 2, 0);
+  s.swapWordSelectAxes = clamp(doc["swapWordSelectAxes"] | s.swapWordSelectAxes, 2, 0);
 
   // Flashcard style + session scope — chosen on the review overview, not in SettingsList.
   s.flashcardCardStyle =
@@ -528,14 +542,23 @@ int CrossPointSettings::getEffectiveRefreshFrequency() const {
   return night > 0 ? night : base;
 }
 
-uint8_t CrossPointSettings::getDefinitionPointSize() const {
-  const uint8_t pt = readerOverride.active && readerOverride.dictFontPointSize != ReaderOverride::DICT_FONT_SIZE_GLOBAL
-                         ? readerOverride.dictFontPointSize
-                         : dictionaryFontPointSize;
+uint8_t CrossPointSettings::getDefinitionPointSize(const bool otherDict) const {
+  uint8_t pt = readerOverride.active && readerOverride.dictFontPointSize != ReaderOverride::DICT_FONT_SIZE_GLOBAL
+                   ? readerOverride.dictFontPointSize
+                   : dictionaryFontPointSize;
+  if (otherDict) {
+    const uint8_t book =
+        readerOverride.active ? readerOverride.otherDictFontPointSize : ReaderOverride::OTHER_DICT_GLOBAL;
+    if (book != ReaderOverride::OTHER_DICT_GLOBAL) {
+      if (book != ReaderOverride::OTHER_DICT_SAME_AS_MAIN) pt = book;
+    } else if (otherDictFontPointSize >= DICT_FONT_POINT_MIN) {
+      pt = otherDictFontPointSize;
+    }
+  }
   return std::clamp(pt, DICT_FONT_POINT_MIN, DICT_FONT_POINT_MAX);
 }
 
-int CrossPointSettings::getDefinitionFontId() const {
+int CrossPointSettings::getDefinitionFontId(const bool otherDict) const {
   // "Same as book": the FAMILY follows the reader (including the per-book override and
   // any SD family), but the SIZE stays the dictionary's own setting — a definition read
   // at the book's 18pt wastes most of the screen.
@@ -546,7 +569,7 @@ int CrossPointSettings::getDefinitionFontId() const {
   // that has run, the resolver returns the reader-size font and definitions simply render
   // at the book's size rather than failing.
   if (dictionaryFontFamily == DICT_FONT_MATCH_READER) {
-    const uint8_t pointSize = getDefinitionPointSize();
+    const uint8_t pointSize = getDefinitionPointSize(otherDict);
     const char* sdFamily = getReaderSdFontFamilyName();
     if (sdFamily[0] != '\0' && sdFontIdResolver) {
       const int id = sdFontIdResolver(sdFontResolverCtx, sdFamily, pointSize);
@@ -556,7 +579,7 @@ int CrossPointSettings::getDefinitionFontId() const {
   }
 
   // A built-in dictionary family exists only at BUILTIN_READER_POINT_SIZES; this snaps to them.
-  return computeBuiltinFontId(dictionaryFontFamily, getDefinitionPointSize());
+  return computeBuiltinFontId(dictionaryFontFamily, getDefinitionPointSize(otherDict));
 }
 
 void CrossPointSettings::clearSdFontFamily() {
@@ -586,10 +609,28 @@ int CrossPointSettings::getReaderFontId() const {
   return computeBuiltinFontId(fontFamily, fontPointSize);
 }
 
-float CrossPointSettings::getDefinitionLineCompression() const {
-  uint8_t spacing = readerOverride.active ? readerOverride.lineSpacing : lineSpacing;
-  if (readerOverride.active && readerOverride.dictLineSpacing < LINE_COMPRESSION_COUNT) {
-    spacing = readerOverride.dictLineSpacing;
+float CrossPointSettings::getDefinitionLineCompression(const bool otherDict) const {
+  const uint8_t text = readerOverride.active ? readerOverride.lineSpacing : lineSpacing;
+  // Main dictionary spacing: the book's level, its explicit "same as text", else the global.
+  uint8_t spacing =
+      dictLineSpacingIdx > 0 && dictLineSpacingIdx <= LINE_COMPRESSION_COUNT ? dictLineSpacingIdx - 1 : text;
+  if (readerOverride.active) {
+    const uint8_t book = readerOverride.dictLineSpacing;
+    if (book < LINE_COMPRESSION_COUNT) {
+      spacing = book;
+    } else if (book == ReaderOverride::DICT_LINE_SPACING_SAME_AS_TEXT) {
+      spacing = text;
+    }
+  }
+  if (otherDict) {
+    const uint8_t book =
+        readerOverride.active ? readerOverride.otherDictLineSpacing : ReaderOverride::OTHER_DICT_GLOBAL;
+    if (book < LINE_COMPRESSION_COUNT) {
+      spacing = book;
+    } else if (book == ReaderOverride::OTHER_DICT_GLOBAL && otherDictLineSpacingIdx > 0 &&
+               otherDictLineSpacingIdx <= LINE_COMPRESSION_COUNT) {
+      spacing = otherDictLineSpacingIdx - 1;
+    }
   }
   return lineSpacingMultiplier(spacing);
 }
@@ -653,10 +694,20 @@ uint8_t CrossPointSettings::getReaderWordSpacing() const {
   return readerOverride.active ? readerOverride.wordSpacing : wordSpacing;
 }
 
-int8_t CrossPointSettings::getDefinitionCharacterSpacing() const {
+int8_t CrossPointSettings::getDefinitionCharacterSpacing(const bool otherDict) const {
   uint8_t v = dictCharacterSpacing;
   if (readerOverride.active && readerOverride.dictCharacterSpacing <= CHARACTER_SPACING_MAX) {
     v = readerOverride.dictCharacterSpacing;
+  }
+  if (otherDict) {
+    const uint8_t book =
+        readerOverride.active ? readerOverride.otherDictCharSpacing : ReaderOverride::OTHER_DICT_GLOBAL;
+    if (book <= CHARACTER_SPACING_MAX) {
+      v = book;
+    } else if (book == ReaderOverride::OTHER_DICT_GLOBAL && otherDictCharSpacingIdx > 0 &&
+               otherDictCharSpacingIdx <= CHARACTER_SPACING_MAX + 1) {
+      v = otherDictCharSpacingIdx - 1;
+    }
   }
   return static_cast<int8_t>(std::min(v, CHARACTER_SPACING_MAX) - CHARACTER_SPACING_OFFSET);
 }

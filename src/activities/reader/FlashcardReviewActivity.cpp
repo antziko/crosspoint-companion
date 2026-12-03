@@ -13,6 +13,7 @@
 #include "DictionaryDefinitionActivity.h"
 #include "MappedInputManager.h"
 #include "ReadingTimeHistory.h"  // readingHistoryDayIndex
+#include "activities/TouchActionBar.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
@@ -661,7 +662,7 @@ FlashcardReviewActivity::TapBarRect FlashcardReviewActivity::tapBarRect() const 
   return TapBarRect{safe.x + inset, y, safe.width - inset * 2, height};
 }
 
-void FlashcardReviewActivity::drawTapBar() {
+void FlashcardReviewActivity::drawTapBar(const int filledIdx) {
   Tap actions[MAX_TAP_ACTIONS];
   const char* labels[MAX_TAP_ACTIONS];
   const int count = buildTapActions(actions, labels);
@@ -669,18 +670,9 @@ void FlashcardReviewActivity::drawTapBar() {
   const TapBarRect bar = tapBarRect();
   const int step = bar.width / count;
   const int width = step - TAP_BUTTON_GAP;
-  const int radius = UITheme::getInstance().getMetrics().controlRadius;
-  const int lineHeight = renderer.getLineHeight(UI_10_FONT_ID);
   for (int i = 0; i < count; ++i) {
-    const int x = bar.x + step * i;
-    if (radius > 0) {
-      renderer.drawRoundedRect(x, bar.y, width, bar.height, 1, radius, true);
-    } else {
-      renderer.drawRect(x, bar.y, width, bar.height);
-    }
-    const int textWidth = renderer.getTextWidth(UI_10_FONT_ID, labels[i]);
-    renderer.drawText(UI_10_FONT_ID, x + (width - textWidth) / 2, bar.y + (bar.height - lineHeight) / 2, labels[i],
-                      true);
+    TouchActionBar::drawButton(renderer, UI_10_FONT_ID, bar.x + step * i, bar.y, width, bar.height, labels[i],
+                               i == filledIdx);
   }
 }
 
@@ -699,7 +691,16 @@ bool FlashcardReviewActivity::handleTapBar() {
     return false;
   }
   if (column < 0 || column >= count) return false;
+  {
+    // Tap feedback: the hit button filled before the action runs; the action's repaint clears it.
+    RenderLock lock;
+    drawTapBar(column);
+    renderer.displayWindowRegion(bar.x, bar.y, bar.width, bar.height);
+  }
+  const size_t cursorBefore = cursor;
   runTapAction(actions[column]);
+  // Prev/Next at the session's ends change nothing and paint nothing: repaint to clear the fill.
+  if ((actions[column] == Tap::Prev || actions[column] == Tap::Next) && cursor == cursorBefore) requestUpdate();
   return true;
 }
 

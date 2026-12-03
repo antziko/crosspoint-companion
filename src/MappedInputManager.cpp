@@ -397,6 +397,14 @@ bool MappedInputManager::wasBackGesture() const {
   return hit;
 }
 
+bool MappedInputManager::wasBackEdgeBrush(const int x) const {
+  // A real tap lasts 40 ms or more on the X4 Pro; an edge swipe the panel lost after two frames
+  // reported 17 ms and no travel.
+  constexpr unsigned long kBrushMaxMs = 30;
+  if (replayActive_) return false;
+  return gpio.lastTouchHeldMs() < kBrushMaxMs && x <= renderer.getScreenWidth() * LEFT_EDGE_BACK_GESTURE_FRAC_X;
+}
+
 bool MappedInputManager::wasMenuGesture() const {
   // Downward swipe starting at the top edge (mirror of the bottom-edge home gesture).
   int sx = 0;

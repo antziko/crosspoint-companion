@@ -38,6 +38,9 @@ class LookupChain {
   struct Entry {
     uint8_t histIndex = 0;  // distance-from-newest of the headword in the history log
     uint16_t page = 0;      // page the user was on when they chained away
+    // The screen's opening word, which is not in the log (a flashcard flip records no history):
+    // the owner keeps it by name, so histIndex means nothing and the log never moves it.
+    bool root = false;
   };
 
   // historyCap = live history capacity (SETTINGS.getLookupHistoryCapValue()).
@@ -46,12 +49,21 @@ class LookupChain {
   void reset(int historyCap) {
     entries_.clear();
     currentHistIndex_ = -1;
+    atRoot_ = false;
     cap_ = historyCap;
   }
 
   // Distance-from-newest of the currently displayed word (0 = newest).
   // -1 means the current word is not in the history log (cannot be referenced).
-  void setCurrentHistIndex(int idx) { currentHistIndex_ = idx; }
+  void setCurrentHistIndex(int idx) {
+    currentHistIndex_ = idx;
+    atRoot_ = false;
+  }
+  // The displayed word is the opening word and is not in the log: leaving it pushes a root entry.
+  void setAtUnloggedRoot() {
+    currentHistIndex_ = -1;
+    atRoot_ = true;
+  }
   int currentHistIndex() const { return currentHistIndex_; }
 
   bool empty() const { return entries_.empty(); }
@@ -74,6 +86,7 @@ class LookupChain {
   // routes its own write through it.
   void onHistoryWrite(int dupIndex) {
     for (auto& e : entries_) {
+      if (e.root) continue;
       const int moved = shifted(e.histIndex, dupIndex);
       e.histIndex = static_cast<uint8_t>(moved > 0xFF ? 0xFF : moved);
     }
@@ -98,7 +111,13 @@ class LookupChain {
       e.page = page;
       entries_.push_back(e);
       trimEvicted();
+    } else if (atRoot_) {
+      Entry e;
+      e.page = page;
+      e.root = true;
+      entries_.push_back(e);
     }
+    atRoot_ = false;
     currentHistIndex_ = appended ? 0 : -1;
   }
 
@@ -126,11 +145,13 @@ class LookupChain {
   // erase cannot shift an index not yet visited.
   void trimEvicted() {
     for (size_t i = entries_.size(); i-- > 0;) {
-      if (entries_[i].histIndex >= cap_) entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+      if (!entries_[i].root && entries_[i].histIndex >= cap_)
+        entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
     }
   }
 
   std::vector<Entry> entries_;  // entries_.back() is the top of the back-stack
   int currentHistIndex_ = -1;
+  bool atRoot_ = false;
   int cap_ = 0;
 };

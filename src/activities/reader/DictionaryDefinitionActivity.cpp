@@ -30,6 +30,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/ButtonNavigator.h"
+#include "util/CjkScript.h"
 #include "util/Dictionary.h"
 #include "util/DictionaryActivityUtils.h"
 #include "util/DictionaryRegistry.h"
@@ -377,14 +378,6 @@ void DictionaryDefinitionActivity::onEnter() {
   if (auto* fcm = renderer.getFontCacheManager()) {
     fcm->clearCache();
   }
-  // "Same as book" follows the reader's FAMILY but keeps the dictionary's own size, so
-  // that family has to be resident at the dictionary's point size before getDefinitionFontId()
-  // can resolve to it. Must run before wrapText(), which caches the resolved id. Declines
-  // itself when the size is already resident, the family ships no such file, or the heap
-  // is too tight — the definition then renders at the book's size, as before.
-  if (SETTINGS.dictionaryFontFamily == CrossPointSettings::DICT_FONT_MATCH_READER) {
-    sdFontSystem.ensureFontSize(SETTINGS.getReaderSdFontFamilyName(), SETTINGS.getDefinitionPointSize(), renderer);
-  }
   refreshTabs();
   wrapText();
   // No forceCleanRefreshNextPaint() here. The frame this replaces may be carrying the "Looking
@@ -418,7 +411,12 @@ void DictionaryDefinitionActivity::onEnter() {
   // (history disabled, empty word, the stopword filter, an SD failure). A word with no
   // history slot cannot be referenced by an index, hence -1.
   chain_.reset(SETTINGS.getLookupHistoryCapValue());
+  // A kanji picked on this page opens in the Chinese dictionary (falling back to the book's own).
+  controller.setKanjiToChinese(kanjiToChinese());
   chain_.setCurrentHistIndex(initialWrite.wrote ? 0 : -1);
+  // Not in the log (a flashcard flip records none, nor does a stopword): Back still returns to
+  // it, by name (historyWord) rather than by history index.
+  if (!initialWrite.wrote && !historyWord.empty()) chain_.setAtUnloggedRoot();
 }
 
 void DictionaryDefinitionActivity::onExit() {
@@ -484,7 +482,7 @@ void DictionaryDefinitionActivity::onExit() {
 }
 
 int DictionaryDefinitionActivity::getLineHeight() const {
-  return renderer.getLineHeight(defFontId_, SETTINGS.getDefinitionLineCompression());
+  return renderer.getLineHeight(defFontId_, SETTINGS.getDefinitionLineCompression(otherDictStyle_));
 }
 
 // ---------------------------------------------------------------------------
@@ -503,9 +501,22 @@ void DictionaryDefinitionActivity::wrapText() {
   navigator.reset();
   currentPage = 0;  // new definition always starts at page 0
 
-  // Resolve the per-definition invariants once (see defFontId_ / defIsMarkup_).
-  defFontId_ = SETTINGS.getDefinitionFontId();
-  tracking_ = SETTINGS.getDefinitionCharacterSpacing();
+  // Resolve the per-definition invariants once (see defFontId_ / defIsMarkup_). An entry from the
+  // other-language dictionary of a zh/ja book takes that dictionary's style.
+  const uint8_t bookLang = Dictionary::bookLang();
+  otherDictStyle_ =
+      (bookLang == static_cast<uint8_t>(DictLang::Chinese) || bookLang == static_cast<uint8_t>(DictLang::Japanese)) &&
+      DictionaryRegistry::langForBasePath(foundLocation.folderPath) == DictLang::Other;
+  // "Same as book" follows the reader's FAMILY but keeps the dictionary's own size, so
+  // that family has to be resident at the dictionary's point size before getDefinitionFontId()
+  // can resolve to it. Declines itself when the size is already resident, the family ships no
+  // such file, or the heap is too tight — the definition then renders at the book's size.
+  if (SETTINGS.dictionaryFontFamily == CrossPointSettings::DICT_FONT_MATCH_READER) {
+    sdFontSystem.ensureFontSize(SETTINGS.getReaderSdFontFamilyName(), SETTINGS.getDefinitionPointSize(otherDictStyle_),
+                                renderer);
+  }
+  defFontId_ = SETTINGS.getDefinitionFontId(otherDictStyle_);
+  tracking_ = SETTINGS.getDefinitionCharacterSpacing(otherDictStyle_);
   const DictInfo info = Dictionary::readInfo(foundLocation.folderPath.c_str());
   // 'h' is HTML, 'x' is XDXF. Both go to DictHtmlRenderer, which registers the two tag
   // vocabularies in one table (DictHtmlRenderer::classify). XDXF used to miss this test and
@@ -573,8 +584,11 @@ void DictionaryDefinitionActivity::wrapText() {
 
 // The headword at its full width of 1-8 characters, all of them CJK or a name's middle dot
 // (弗农·德思礼, ジョン・スミス). Longer words and any Latin headword keep the plain header.
+bool DictionaryDefinitionActivity::kanjiToChinese() {
+  return Dictionary::bookLang() == static_cast<uint8_t>(DictLang::Japanese);
+}
+
 bool DictionaryDefinitionActivity::headwordIsCjk() const {
-  constexpr int kMaxHeadBandChars = 8;
   const auto* p = reinterpret_cast<const unsigned char*>(headword.c_str());
   int count = 0;
   int cjk = 0;
@@ -594,6 +608,7 @@ void DictionaryDefinitionActivity::planHeadBand() {
   headBandScale_ = 0;
   headBandLines_ = 0;
   headBandPx_ = 0;
+  headCharCount_ = 0;
   if (!headwordIsCjk()) return;
   const int lineHeight = getLineHeight();
   const int ascender = renderer.getFontAscenderSize(defFontId_);
@@ -630,6 +645,7 @@ void DictionaryDefinitionActivity::planHeadBand() {
     headBandLines_ = lines;
     headBandPx_ = px;
     headInkAbove_ = inkAbove;
+    headInkPx_ = (inkAbove + inkBelow) * scale;
     return;
   }
 }
@@ -640,12 +656,16 @@ void DictionaryDefinitionActivity::drawHeadBand() const {
   // the body's first pixel row.
   const int yTop = bodyStartY + (headInkAbove_ - renderer.getFontAscenderSize(defFontId_)) * headBandScale_;
   int x = leftPadding;
+  uint8_t count = 0;
   const auto* p = reinterpret_cast<const unsigned char*>(headword.c_str());
   while (*p) {
     const uint32_t cp = utf8NextCodepoint(&p);
+    if (count < kMaxHeadBandChars) headCharX_[count++] = static_cast<int16_t>(x);
     const int drawn = renderer.drawTtfGlyphScaled(defFontId_, cp, x, yTop, headBandScale_, true);
     x += drawn > 0 ? drawn : renderer.drawGlyphScaled(defFontId_, cp, x, yTop, headBandScale_, true);
   }
+  headCharX_[count] = static_cast<int16_t>(x);
+  headCharCount_ = count;
 }
 
 // ---------------------------------------------------------------------------
@@ -1468,10 +1488,94 @@ void DictionaryDefinitionActivity::extractWordsFromLayout() {
   // there is a 6 KB block to serve it. The cap keeps that first allocation at 4 KB; a page
   // needing more still grows, just from a base that covers the common case.
   words.reserve(std::min<size_t>(static_cast<size_t>(linesPerPage) * 12, 128));
+  // CJK runs split into one stop per character only while the page stays under this many stops
+  // (256 x 32 B = 8 KB at most, one growth past the reserve); a run that would cross it stays whole.
+  constexpr size_t kMaxDefSelectStops = 256;
+  // Which characters take a stop of their own, by the language of the page: its dictionary's, else
+  // the book's. Chinese: every CJK character. Japanese: kanji only, since a single kana names
+  // nothing (食べる -> 食 + べる). Anything else: none.
+  DictLang pageLang =
+      DictionaryRegistry::langForBasePath(Dictionary::activeDictPath(cachePath.empty() ? nullptr : cachePath.c_str()));
+  if (pageLang == DictLang::Other) {
+    const uint8_t book = Dictionary::bookLang();
+    if (book == static_cast<uint8_t>(DictLang::Chinese) || book == static_cast<uint8_t>(DictLang::Japanese)) {
+      pageLang = static_cast<DictLang>(book);
+    }
+  }
+  const bool splitHan = pageLang != DictLang::Other;
+  const bool kanjiOnly = pageLang == DictLang::Japanese;
+  // A name's middle dot (哈利·波特) and 々 split with the characters around them, then are no stop.
+  const auto isNameDot = [](const uint32_t cp) { return cp == 0x00B7 || cp == 0x30FB || cp == 0x2027 || cp == 0x3005; };
+  const auto takesOwnStop = [kanjiOnly](const uint32_t cp) {
+    return kanjiOnly ? cjk::isHan(cp) : utf8IsCjkCodepoint(cp);
+  };
   std::vector<WordSelectNavigator::Row> rows;
   rows.reserve(16);
   std::string textPool;
   textPool.reserve(512);
+
+  // One stop per text run, at x on the line at lineY: its display text, the lookup key cleaned
+  // from it, and its ink width. Returns false when cleaning leaves nothing to look up.
+  const auto addStop = [&](const char* text, const size_t len, const int stopX, const int16_t stopY, const int fontId,
+                           const EpdFontFamily::Style style, const bool isIpa) {
+    const std::string run(text, len);
+    const std::string cleaned = Dictionary::cleanWord(run);
+    if (cleaned.empty()) return false;
+    WordSelectNavigator::WordInfo wi;
+    wi.textOffset = WordSelectNavigator::poolAppend(textPool, run.c_str(), run.size());
+    wi.textLen = static_cast<uint16_t>(run.size());
+    wi.lookupOffset = WordSelectNavigator::poolAppend(textPool, cleaned.c_str(), cleaned.size());
+    wi.lookupLen = static_cast<uint16_t>(cleaned.size());
+    wi.screenX = static_cast<int16_t>(stopX);
+    wi.screenY = stopY;
+    wi.width = static_cast<int16_t>(trackedInkWidth(fontId, run.c_str(), style));
+    wi.style = style;
+    wi.isIpa = isIpa;
+    words.push_back(wi);
+    return true;
+  };
+  // One stop for a single CJK character, without addStop's two temporary strings: cleanWord leaves
+  // a lone character unchanged, so it is its own lookup key. Punctuation and a name's middle dot
+  // (cleanWord keeps ·) are not stops. `charBuf` also serves the caller's advance measurement.
+  char charBuf[5];
+  const auto addCharStop = [&](const unsigned char* start, const size_t len, const uint32_t cp, const int stopX,
+                               const int16_t stopY, const EpdFontFamily::Style style) {
+    std::memcpy(charBuf, start, len);
+    charBuf[len] = '\0';
+    if (utf8IsCjkPunctuation(cp) || isNameDot(cp)) return false;
+    WordSelectNavigator::WordInfo wi;
+    wi.textOffset = WordSelectNavigator::poolAppend(textPool, charBuf, len);
+    wi.textLen = static_cast<uint16_t>(len);
+    wi.lookupOffset = wi.textOffset;
+    wi.lookupLen = wi.textLen;
+    wi.screenX = static_cast<int16_t>(stopX);
+    wi.screenY = stopY;
+    wi.width = static_cast<int16_t>(trackedInkWidth(defFontId_, charBuf, style));
+    wi.style = style;
+    words.push_back(wi);
+    return true;
+  };
+
+  // The enlarged headword's characters, each its own stop at the place drawHeadBand() drew it.
+  // They come first, so the band is flat indices [0, bandCount).
+  int bandCount = 0;
+  if (splitHan && currentPage == 0 && headBandScale_ > 0 && headCharCount_ > 0) {
+    const auto* hp = reinterpret_cast<const unsigned char*>(headword.c_str());
+    for (int c = 0; *hp && c < headCharCount_; c++) {
+      const auto* charStart = hp;
+      const uint32_t cp = utf8NextCodepoint(&hp);
+      // Kana in a Japanese headword is not a stop of its own; nor is a name's middle dot.
+      if (!takesOwnStop(cp) ||
+          !addCharStop(charStart, static_cast<size_t>(hp - charStart), cp, headCharX_[c], 0, EpdFontFamily::REGULAR)) {
+        continue;
+      }
+      // The band's own box: flush between the drawn advances, the ink's height with 2 px to spare.
+      auto& wi = words.back();
+      wi.screenY = static_cast<int16_t>(bodyStartY - 2);
+      wi.width = static_cast<int16_t>(headCharX_[c + 1] - headCharX_[c]);
+      bandCount++;
+    }
+  }
 
   const int lineHeight = getLineHeight();  // cached for loop
   for (int i = 0; i < linesPerPage && i < static_cast<int>(layoutLines.size()); i++) {
@@ -1509,29 +1613,59 @@ void DictionaryDefinitionActivity::extractWordsFromLayout() {
 
         for (size_t pi = 0; pi < partCount; pi++) {
           const size_t partStart = parts[pi].start;
-          const std::string part = tok.substr(partStart, parts[pi].end - partStart);
-          std::string cleaned = Dictionary::cleanWord(part);
-          if (cleaned.empty()) continue;
+          const char* part = tok.data() + partStart;
+          const size_t partLen = parts[pi].end - partStart;
           // Only a split token needs its prefix measured to place the part; the common case
           // is one part at offset 0, where that measurement would be wasted work.
-          const int partOffsetX = partStart == 0 ? 0
-                                                 : renderer.getTextAdvanceX(segFontId, tok.substr(0, partStart).c_str(),
-                                                                            seg.style, tracking_) +
-                                                       tracking_;
-          const int partWidth = trackedInkWidth(segFontId, part.c_str(), seg.style);
-          uint16_t tokOff = WordSelectNavigator::poolAppend(textPool, part.c_str(), part.size());
-          uint16_t cleanedOff = WordSelectNavigator::poolAppend(textPool, cleaned.c_str(), cleaned.size());
-          WordSelectNavigator::WordInfo wi;
-          wi.textOffset = tokOff;
-          wi.textLen = static_cast<uint16_t>(part.size());
-          wi.lookupOffset = cleanedOff;
-          wi.lookupLen = static_cast<uint16_t>(cleaned.size());
-          wi.screenX = static_cast<int16_t>(x + partOffsetX);
-          wi.screenY = lineY;
-          wi.width = static_cast<int16_t>(partWidth);
-          wi.style = seg.style;
-          wi.isIpa = seg.isIpa;
-          words.push_back(wi);
+          const int partX = x + (partStart == 0 ? 0
+                                                : renderer.getTextAdvanceX(segFontId, tok.substr(0, partStart).c_str(),
+                                                                           seg.style, tracking_) +
+                                                      tracking_);
+
+          // A run of CJK has no spaces, so it is one part: give each character its own stop (each
+          // kanji, on a Japanese page), so a single character can be looked up. The text between
+          // (Latin, or kana) stays one stop. Past kMaxDefSelectStops the run stays whole, which
+          // bounds the word array.
+          const auto splitsAlone = [&](const uint32_t cp) { return takesOwnStop(cp) || isNameDot(cp); };
+          int runs = 0;
+          bool hasOwnStop = false;  // a dot alone (pinyin fú·nóng) does not split the part
+          {
+            const auto* q = reinterpret_cast<const unsigned char*>(part);
+            const auto* end = q + partLen;
+            bool prevLatin = false;
+            while (q < end) {
+              const uint32_t cp = utf8NextCodepoint(&q);
+              const bool alone = splitsAlone(cp);
+              hasOwnStop |= takesOwnStop(cp);
+              if (alone || !prevLatin) runs++;
+              prevLatin = !alone;
+            }
+          }
+          if (!splitHan || seg.isIpa || !hasOwnStop || words.size() + runs > kMaxDefSelectStops) {
+            addStop(part, partLen, partX, lineY, segFontId, seg.style, seg.isIpa);
+            continue;
+          }
+          int runX = partX;
+          const auto* q = reinterpret_cast<const unsigned char*>(part);
+          const auto* end = q + partLen;
+          while (q < end) {
+            const auto* runStart = q;
+            const uint32_t cp = utf8NextCodepoint(&q);
+            if (splitsAlone(cp)) {
+              addCharStop(runStart, static_cast<size_t>(q - runStart), cp, runX, lineY, seg.style);
+              runX += renderer.getTextAdvanceX(segFontId, charBuf, seg.style, tracking_) + tracking_;
+              continue;
+            }
+            // The run between: up to the next character that splits alone.
+            while (q < end) {
+              const auto* next = q;
+              if (splitsAlone(utf8NextCodepoint(&next))) break;
+              q = next;
+            }
+            const std::string run(reinterpret_cast<const char*>(runStart), static_cast<size_t>(q - runStart));
+            addStop(run.data(), run.size(), runX, lineY, segFontId, seg.style, false);
+            runX += renderer.getTextAdvanceX(segFontId, run.c_str(), seg.style, tracking_) + tracking_;
+          }
         }
         x += tokAdvanceX;
       }
@@ -1544,6 +1678,7 @@ void DictionaryDefinitionActivity::extractWordsFromLayout() {
   navigator.setFonts(defFontId_, ipaFontId(), ipaBaselineOffset());
   navigator.setTracking(tracking_);
   navigator.load(std::move(words), std::move(rows), std::move(textPool));
+  navigator.setInvertBand(0, bandCount, headInkPx_ + 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -1796,7 +1931,10 @@ void DictionaryDefinitionActivity::applyDictSwitch(const int curIdx, const int n
   // The word the user looked up, not `headword`: after a stem hit headword holds the stem, and
   // re-resolving that would skip the next dictionary's exact match ("interloper" -> "interlope").
   // recordHistory=false: the word is already in history from the original lookup.
+  // A switch names its dictionary: no per-word routing may send the word elsewhere.
+  controller.setKeepActiveDict(true);
   controller.startLookup(currentWord_.empty() ? headword : currentWord_, false);
+  controller.setKeepActiveDict(false);
 }
 
 bool DictionaryDefinitionActivity::cardActionable() const {
@@ -2091,7 +2229,11 @@ void DictionaryDefinitionActivity::loop() {
         wrapText();  // resets currentPage to 0 and loads page 0
         if (wasBackNav) {
           // Re-derive the now-current word's history position and restore its page.
-          chain_.setCurrentHistIndex(pendingBack_.histIndex);
+          if (pendingBack_.root) {
+            chain_.setAtUnloggedRoot();
+          } else {
+            chain_.setCurrentHistIndex(pendingBack_.histIndex);
+          }
           currentPage = (pendingBack_.page < totalPages) ? pendingBack_.page : (totalPages - 1);
           if (currentPage < 0) currentPage = 0;
           if (currentPage > 0) loadPage(currentPage);
@@ -2412,6 +2554,11 @@ void DictionaryDefinitionActivity::loop() {
       dictSwitchReleaseConsumed_ = true;
       return;
     }
+    // A Back swipe the panel lost after its first frames: paging back would wrap page 1 to the last.
+    if (mappedInput.wasBackEdgeBrush(tx)) {
+      SdDebugLog::log("DDA", "edge brush tap at (%d,%d) ignored", tx, ty);
+      return;
+    }
     turnPage(tx >= renderer.getScreenWidth() / 3);
     return;
   }
@@ -2461,10 +2608,15 @@ void DictionaryDefinitionActivity::loop() {
       // Streaming single-word fetch: the reader is still resident underneath us and
       // the heap is at its most fragmented here -- materializing the whole history
       // (the old LookupHistory::load call) could OOM-abort.
-      const std::string priorWord = LookupHistory::getWordNewestFirst(cachePath, pendingBack_.histIndex);
+      const std::string priorWord =
+          pendingBack_.root ? historyWord : LookupHistory::getWordNewestFirst(cachePath, pendingBack_.histIndex);
       if (!priorWord.empty()) {
         chainBackNavInProgress = true;
+        // The page's opening word reopens in the dictionary it opened in; a kanji picked since
+        // went to the Chinese one and goes back there.
+        controller.setKanjiToChinese(kanjiToChinese() && priorWord != historyWord);
         controller.startLookup(priorWord, false);
+        controller.setKanjiToChinese(kanjiToChinese());
         return;
       }
       // Unresolvable (should not happen under the depth cap) — fall through to exit.

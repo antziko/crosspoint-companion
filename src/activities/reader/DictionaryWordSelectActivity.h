@@ -134,11 +134,14 @@ class DictionaryWordSelectActivity final : public Activity {
   void setHighlightCanContinue(const bool on) { highlightCanContinue_ = on; }
   // The pointed-at word anchors a phrase instead of being looked up; the next tapped word ends it.
   void setPhraseStart(const bool on) { phraseStart_ = on; }
+  // Draws the reader's status bar into the reserved bottom strip. Without one the strip is cleared.
+  struct StatusBarPainter {
+    void* ctx = nullptr;
+    void (*fn)(void* ctx) = nullptr;
+  };
+  void setStatusBarPainter(const StatusBarPainter painter) { statusBarPainter_ = painter; }
   // The pointed-at word is part of this already-underlined phrase: look the whole phrase up at
   // once instead of waiting for the end word.
-  // Look the pointed-at word up at once even with the gloss box up (a double tap on a marked word).
-  // A card word under the point is looked up whole.
-  void setLookupOnEnter(const bool on) { lookupOnEnter_ = on; }
   void setPhraseMark(const LookupMarks::Mark& mark) {
     phraseMark_ = mark;
     hasPhraseMark_ = true;
@@ -268,9 +271,13 @@ class DictionaryWordSelectActivity final : public Activity {
   bool framebufferContainsPage_ = false;
 
   // Bottom-of-screen reserved area the caller left below the page text
-  // (status bar OR auto-page-turn indicator). Cleared in the skip-initial
-  // fast path so the entry frame matches the menu→lookup visual state.
+  // (status bar OR auto-page-turn indicator). Kept on screen when a status bar painter is set,
+  // else cleared in the skip-initial fast path.
   int reservedBottomHeight_ = 0;
+  StatusBarPainter statusBarPainter_{};
+  void paintStatusBar() const {
+    if (statusBarPainter_.fn) statusBarPainter_.fn(statusBarPainter_.ctx);
+  }
 
   Mode mode_ = Mode::Dictionary;
 
@@ -409,10 +416,8 @@ class DictionaryWordSelectActivity final : public Activity {
   // Opened at a page edge on a page with no word to stop on: the first loop asks for the next turn.
   bool passEmptyPage_ = false;
   uint8_t startSkip_ = 0;
-  // Opened pointing at an other-language word, or asked to (setLookupOnEnter): look the word up
-  // on the first loop (see onEnter).
+  // Opened pointing at an other-language word: look the word up on the first loop (see onEnter).
   bool pendingEnterLookup_ = false;
-  bool lookupOnEnter_ = false;
   bool continuingHighlight_ = false;
   bool highlightCanContinue_ = false;
   bool scanCompactTried_ = false;

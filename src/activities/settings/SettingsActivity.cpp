@@ -149,13 +149,13 @@ void SettingsActivity::rebuildSettings() {
     addShared();
     // Device-only ACTION rows aren't in the shared (web) list, so append them per sub-group here.
     if (subCategory_ == StrId::STR_READER_DICTIONARY) {
+      // Gloss box, select buttons and the definition font/spacing live in Text Settings > Dictionary.
+      addAction(StrId::STR_DICT_TEXT_SETTINGS, SettingAction::DictTextSettings);
       // Marker-by-dwell options inline here (rather than a further nested sub-screen). These are
       // device-only — CrossPointSettings::toJson/fromJson persists them via explicit fields, not a SettingInfo key — so
       // they carry no key and are edited in place via their member pointers.
       settings.push_back(
           SettingInfo::Toggle(StrId::STR_DICT_MARKER_DWELL, &CrossPointSettings::dictMarkerDwellEnabled));
-      settings.push_back(
-          SettingInfo::Toggle(StrId::STR_DICT_INLINE_GLOSS, &CrossPointSettings::dictInlineGlossEnabled));
       settings.push_back(SettingInfo::Enum(StrId::STR_DICT_MARKER_T1, &CrossPointSettings::dictMarkerT1Idx,
                                            {StrId::STR_SEC_3, StrId::STR_SEC_5, StrId::STR_SEC_8, StrId::STR_SEC_10}));
       settings.push_back(SettingInfo::Enum(StrId::STR_DICT_MARKER_T2, &CrossPointSettings::dictMarkerT2Idx,
@@ -560,6 +560,14 @@ void SettingsActivity::toggleSelectedSetting() {
               rebuildSettings();
             },
             renderer, mappedInput, &sdFontSystem.registry(), TextSettingsActivity::Tab::Family);
+        break;
+      case SettingAction::DictTextSettings:
+        startActivityForResultNoThrow<TextSettingsActivity>(
+            [this](const ActivityResult&) {
+              SETTINGS.saveToFile();
+              rebuildSettings();
+            },
+            renderer, mappedInput, &sdFontSystem.registry(), TextSettingsActivity::Tab::Dictionary);
         break;
       case SettingAction::Language:
         // Row labels are translated once in rebuildSettings() and nothing

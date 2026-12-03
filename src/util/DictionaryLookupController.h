@@ -52,6 +52,13 @@ class DictionaryLookupController {
   // Start a lookup.  Transitions Idle → LookingUp, spawns background task.
   // If recordHistory is true (default), adds the word to lookup history on success.
   void startLookup(const std::string& word, bool recordHistory = true);
+  // In a Japanese book, look a single kanji up in the Chinese dictionaries first, then the book's
+  // own on a miss. Set by the definition page, whose per-kanji stops this serves; read when a
+  // lookup starts, so the page clears it around a lookup that must keep its dictionary.
+  void setKanjiToChinese(const bool on) { kanjiToChinese_ = on; }
+  // While set, a lookup runs against the active dictionary with no per-word routing: a dictionary
+  // switch re-resolving the word on screen in the dictionary just chosen.
+  void setKeepActiveDict(const bool on) { keepActiveDict_ = on; }
 
   // Like startLookup but marks the result as Suggestion (word came from fuzzy suggestions list).
   void startLookupAsSuggestion(const std::string& word);
@@ -245,6 +252,11 @@ class DictionaryLookupController {
   // whether it is the book's other-language dictionary. Set on the UI task before the task starts.
   std::string baseOverride_;
   bool overrideIsOther_ = false;
+  bool kanjiToChinese_ = false;
+  bool keepActiveDict_ = false;
+  // This lookup is a kanji sent to the Chinese dictionaries (baseOverride_): a miss there tries the
+  // book's own dictionary before giving up.
+  bool kanjiOverride_ = false;
   void chooseBaseOverride(const std::string& word);
   DictLocation sweepOtherLang(Dictionary::LookupCtx& ctx, const std::string& activeBase, const DictLocation& primary,
                               const DictLookupCallbacks& cbs);

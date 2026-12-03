@@ -259,4 +259,68 @@ inline bool isStopword(const char* word, size_t len) {
 
 inline bool isStopword(std::string_view word) { return isStopword(word.data(), word.size()); }
 
+// Chinese function words the word-select cursor steps past in a Chinese book: particles,
+// prepositions and conjunctions, pronouns. Kept out of STOPWORDS because the capture filter
+// there is language-blind, and several are content words in Japanese (地, 着, 和).
+// UTF-8 byte order for the binary search; test/dict-stopwords asserts it.
+inline constexpr const char* const HAN_STOPWORDS[] = {
+    "\xe4\xb8\x8e",              // 与
+    "\xe4\xb9\x8b",              // 之
+    "\xe4\xb9\x9f",              // 也
+    "\xe4\xba\x86",              // 了
+    "\xe4\xbb\x96",              // 他
+    "\xe4\xbb\x96\xe4\xbb\xac",  // 他们
+    "\xe4\xbd\xa0",              // 你
+    "\xe4\xbd\xa0\xe4\xbb\xac",  // 你们
+    "\xe5\x8f\x8a",              // 及
+    "\xe5\x90\x97",              // 吗
+    "\xe5\x90\xa7",              // 吧
+    "\xe5\x91\x80",              // 呀
+    "\xe5\x91\xa2",              // 呢
+    "\xe5\x92\x8c",              // 和
+    "\xe5\x95\x8a",              // 啊
+    "\xe5\x98\x9b",              // 嘛
+    "\xe5\x9c\xa8",              // 在
+    "\xe5\x9c\xb0",              // 地
+    "\xe5\xa5\xb9",              // 她
+    "\xe5\xa5\xb9\xe4\xbb\xac",  // 她们
+    "\xe5\xae\x83",              // 它
+    "\xe5\xae\x83\xe4\xbb\xac",  // 它们
+    "\xe5\xb0\xb1",              // 就
+    "\xe5\xbe\x97",              // 得
+    "\xe6\x88\x91",              // 我
+    "\xe6\x88\x91\xe4\xbb\xac",  // 我们
+    "\xe6\x8a\x8a",              // 把
+    "\xe6\x98\xaf",              // 是
+    "\xe7\x9a\x84",              // 的
+    "\xe7\x9d\x80",              // 着
+    "\xe7\xbb\x99",              // 给
+    "\xe8\x80\x8c",              // 而
+    "\xe8\xa2\xab",              // 被
+    "\xe8\xbf\x87",              // 过
+    "\xe8\xbf\x99",              // 这
+    "\xe8\xbf\x99\xe4\xb8\xaa",  // 这个
+    "\xe9\x82\xa3",              // 那
+    "\xe9\x82\xa3\xe4\xb8\xaa",  // 那个
+    "\xe9\x83\xbd",              // 都
+};
+
+inline constexpr size_t HAN_STOPWORD_COUNT = sizeof(HAN_STOPWORDS) / sizeof(HAN_STOPWORDS[0]);
+// Two hanzi of three bytes each.
+inline constexpr size_t MAX_HAN_STOPWORD_LEN = 6;
+
+// True iff `word[0..len)` is in HAN_STOPWORDS. No heap; `word` need not be null-terminated.
+inline bool isHanStopword(const char* word, size_t len) {
+  if (len == 0 || len > MAX_HAN_STOPWORD_LEN) return false;
+  char buf[MAX_HAN_STOPWORD_LEN + 1];
+  std::memcpy(buf, word, len);
+  buf[len] = '\0';
+  const char* const* end = HAN_STOPWORDS + HAN_STOPWORD_COUNT;
+  const char* const* it =
+      std::lower_bound(HAN_STOPWORDS, end, buf, [](const char* a, const char* b) { return std::strcmp(a, b) < 0; });
+  return it != end && std::strcmp(*it, buf) == 0;
+}
+
+inline bool isHanStopword(std::string_view word) { return isHanStopword(word.data(), word.size()); }
+
 }  // namespace DictStopwords

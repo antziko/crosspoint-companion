@@ -228,6 +228,13 @@ inline TouchPageTurn detectTouchPageTurn(const GfxRenderer& renderer, const Mapp
   if (!input.wasScreenTapped(x, y)) {
     return result;
   }
+  // A left-edge swipe the panel lost after two frames arrives as a brief tap there. Where that
+  // swipe pages back anyway (backGestureIsPageTurn), the tap does the same; where it means Back,
+  // paging would be the wrong action, so the tap does nothing.
+  if (input.wasBackEdgeBrush(x) &&
+      !gestureAllowsSwipe(rtlBook ? SETTINGS.pageTurnGesture : SETTINGS.previousPageGesture)) {
+    return result;
+  }
 
   const int16_t width = static_cast<int16_t>(renderer.getScreenWidth());
   const int16_t height = static_cast<int16_t>(renderer.getScreenHeight());

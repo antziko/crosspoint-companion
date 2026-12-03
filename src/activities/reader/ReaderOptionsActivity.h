@@ -36,7 +36,7 @@ class ReaderOptionsActivity final : public Activity {
   void render(RenderLock&&) override;
 
  private:
-  static constexpr int ITEM_COUNT = 19;
+  static constexpr int ITEM_COUNT = 15;
   int itemCount() const { return rowCount_; }
   // Item id of the highlighted row.
   int currentItem() const { return rows_[selectedIndex]; }
@@ -63,7 +63,8 @@ class ReaderOptionsActivity final : public Activity {
   // Cycle the current item to its next value and persist.
   void cycleCurrentItem();
   // Open the Layout/Style rows this list does not carry, editing the same book override.
-  void openMoreTextSettings();
+  // Opens Text Settings for this book on its Layout tab, or its Dictionary tab.
+  void openMoreTextSettings(bool dictionaryTab);
 
   // Embedded font-family picker (no separate screen): the font list replaces the settings
   // list while open, and the preview above shows the highlighted font against the book text.

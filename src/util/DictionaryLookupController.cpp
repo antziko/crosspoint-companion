@@ -24,6 +24,7 @@
 #include "Memory.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/CjkScript.h"
 #include "util/DictGloss.h"
 #include "util/DictTabs.h"
 #include "util/Dictionary.h"
@@ -130,17 +131,41 @@ void DictionaryLookupController::startLookup(const std::string& word, bool recor
 void DictionaryLookupController::chooseBaseOverride(const std::string& word) {
   baseOverride_.clear();
   overrideIsOther_ = false;
+  kanjiOverride_ = false;
   const uint8_t lang = Dictionary::bookLang();
   if (lang != static_cast<uint8_t>(DictLang::Chinese) && lang != static_cast<uint8_t>(DictLang::Japanese)) return;
   const char* session = Dictionary::sessionDictPath();
-  const bool sessionOther = session[0] != '\0' && DictionaryRegistry::langForBasePath(session) == DictLang::Other;
+  // A dictionary switch looks the word up in exactly the dictionary just chosen.
+  if (keepActiveDict_) {
+    SdDebugLog::log("DICT", "route '%s' session=%s -> (active, switch)", word.c_str(), session);
+    return;
+  }
+  const DictLang sessionLang = session[0] != '\0' ? DictionaryRegistry::langForBasePath(session) : DictLang::Other;
+  const bool sessionOther = session[0] != '\0' && sessionLang == DictLang::Other;
+  // The other CJK language's dictionary is in force (switched to after a kanji opened in Chinese):
+  // it cannot answer this book's words, so they go to the book's own, as with sessionOther.
+  const bool sessionOtherCjk = session[0] != '\0' && sessionLang != DictLang::Other && sessionLang != DictLang(lang);
+  bool singleKanji = false;
+  if (kanjiToChinese_ && lang == static_cast<uint8_t>(DictLang::Japanese)) {
+    const auto* p = reinterpret_cast<const unsigned char*>(word.c_str());
+    const uint32_t cp = *p ? utf8NextCodepoint(&p) : 0;
+    singleKanji = *p == '\0' && cjk::isHan(cp);
+  }
   if (Dictionary::isOtherLangWord(word.c_str())) {
     const char* other = Dictionary::otherDictFor(word.c_str());
     if (other && !sessionOther) {
       baseOverride_ = other;
       overrideIsOther_ = true;
     }
-  } else if (sessionOther) {
+  } else if (singleKanji && !sessionOther) {
+    // The Chinese dictionary the user switched to, if one is in force; else the Chinese default.
+    std::string zh = sessionLang == DictLang::Chinese ? std::string(session)
+                                                      : resolveLangDictPath(static_cast<uint8_t>(DictLang::Chinese));
+    if (!zh.empty()) {
+      baseOverride_ = std::move(zh);
+      kanjiOverride_ = true;
+    }
+  } else if (sessionOther || sessionOtherCjk) {
     baseOverride_ = Dictionary::readDictPathFor(cachePath.c_str(), lang, Dictionary::bookLangDefault());
   }
   SdDebugLog::log("DICT", "route '%s' latin=%d other=%s session=%s%s -> %s", word.c_str(),
@@ -931,6 +956,19 @@ void DictionaryLookupController::runLookup() {
     foundLocation.folderPath = ctx.base;
   }
   if (!foundLocation.found) foundLocation = sweepGroup(ctx, activeBase, foundLocation, cbs);
+  // A kanji no Chinese dictionary knows (a Japanese form such as 駅): the book's own dictionary.
+  bool foundInOwn = false;
+  if (!foundLocation.found && kanjiOverride_ && !lookupCancelRequested) {
+    // The book's dictionary, not the active one: that may be the Chinese one the user switched to.
+    const std::string own = Dictionary::readDictPathFor(cachePath.c_str(), bookLangSnap_, bookDefaultSnap_);
+    if (!own.empty() && own != activeBase && Dictionary::openLookupCtxAt(ctx, own.c_str())) {
+      DictLocation loc = Dictionary::locateIn(ctx, lookupWord, cbs, /*collectAll=*/true);
+      if (loc.found) {
+        foundLocation = std::move(loc);
+        foundInOwn = true;
+      }
+    }
+  }
   // Parts of a ・ name only after the group missed it whole: a book-notes dictionary there holds
   // マダム・ポンフリー, which its part マダム ("madam") must not pre-empt. The sweep left ctx on
   // another dictionary, so the active one is reopened.
@@ -943,7 +981,9 @@ void DictionaryLookupController::runLookup() {
     foundLocation = sweepOtherLang(ctx, activeBase, foundLocation, cbs);
   // An override answered: promote it for this entry, as a fallback is, so the definition page
   // names the dictionary it shows and a flashcard records it.
-  if (foundLocation.found && !baseOverride_.empty() && fallbackDictPath_.empty()) fallbackDictPath_ = activeBase;
+  if (foundLocation.found && !baseOverride_.empty() && fallbackDictPath_.empty() && !foundInOwn) {
+    fallbackDictPath_ = activeBase;
+  }
   // Whether the miss can offer the alt-form prompt, decided here so the UI task reads no SD.
   if (!foundLocation.found && !lookupCancelRequested && foundLocation.status != LookupStatus::NoDictionary &&
       foundLocation.status != LookupStatus::ReadError && Dictionary::hasAltFormsAt(activeBase.c_str())) {

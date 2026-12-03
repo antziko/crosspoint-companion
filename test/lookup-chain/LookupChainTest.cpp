@@ -247,6 +247,37 @@ static void testUnloggedCurrentStillShiftsEntries() {
 // entry naming that word drops to 0 while nearer ones grow past it. Eviction must then
 // still find the entry that crossed the cap, wherever it sits — a bottom-only walk stops
 // at the small index now sitting at the bottom and leaves an index nothing can resolve.
+// A flashcard flip opens on a word that is NOT logged. Chaining away from it and back must still
+// return to it (by name, the root entry), and the log's writes and cap never move or drop it.
+static void testUnloggedRootIsReturnedTo() {
+  std::printf("testUnloggedRootIsReturnedTo\n");
+  LookupChain c;
+  c.reset(2);
+  c.setCurrentHistIndex(-1);
+  c.setAtUnloggedRoot();  // viewing the card word R, not in the log
+
+  c.onForward(/*page=*/1, /*appended=*/true);  // R -> X, X logged
+  CHECK(c.depth() == 1 && c.at(0).root, "leaving the root pushes a root entry");
+  CHECK(c.at(0).page == 1, "the root entry keeps its page");
+  c.onForward(0, true);  // X -> Y
+  c.onForward(0, true);  // Y -> Z: X falls out of a cap-2 log
+  CHECK(c.depth() == 2 && c.at(0).root, "the cap never drops the root entry");
+
+  LookupChain::Entry e = c.pop();  // back to Y
+  CHECK(!e.root && e.histIndex == 1, "Y first, by index");
+  c.setCurrentHistIndex(e.histIndex);
+  e = c.pop();  // back to R
+  CHECK(e.root && e.page == 1, "then the root, on its page");
+  c.setAtUnloggedRoot();
+  CHECK(c.empty(), "nothing below the root");
+
+  c.onForward(0, true);  // R -> W again
+  CHECK(c.depth() == 1 && c.at(0).root, "leaving the root again pushes it again");
+  c.setCurrentHistIndex(0);
+  c.onForward(0, true);  // W -> V: an ordinary word, not the root
+  CHECK(c.depth() == 2 && !c.at(1).root, "an indexed word is never mistaken for the root");
+}
+
 static void testEvictionAfterAReorderingReLookup() {
   std::printf("testEvictionAfterAReorderingReLookup\n");
   Log log(4);
@@ -282,6 +313,7 @@ int main() {
   testUnpopRestoresTheLevel();
   testUnloggedCurrentStillShiftsEntries();
   testEvictionAfterAReorderingReLookup();
+  testUnloggedRootIsReturnedTo();
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

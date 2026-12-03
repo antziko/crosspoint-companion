@@ -143,6 +143,7 @@ void WordSelectNavigator::reset() {
   lastWordRepeatMs_ = 0;
   skipRangeCount_ = 0;
   orderCount_ = 0;
+  setInvertBand(-1, 0, 0);
 }
 
 void WordSelectNavigator::setReadingOrder(const Range* ranges, const uint8_t count) {
@@ -274,12 +275,27 @@ int WordSelectNavigator::wordIndexAtPoint(const int x, const int y, const int li
     // drawYFor, not screenY: an IPA run is drawn on a shifted baseline, so its box is
     // where it was painted rather than where the row nominally starts.
     const int top = drawYFor(w);
-    if (x >= w.screenX - slop && x < w.screenX + w.width + slop && y >= top - slop &&
-        y < top + lineHeightFor(w, lineHeight) + slop) {
+    const int height = inInvertBand(i) ? bandHeight_ : lineHeightFor(w, lineHeight);
+    if (x >= w.screenX - slop && x < w.screenX + w.width + slop && y >= top - slop && y < top + height + slop) {
       return i;
     }
   }
-  return -1;
+  if (!vertical_) return -1;
+  // Between two columns: the nearer column's word at that height, within half a column. A tap
+  // there is aimed at a character; past half a column, or beyond a column's end, it is not.
+  int best = -1;
+  int bestDx = columnWidth_ / 2 + 1;
+  for (int i = 0; i < static_cast<int>(words.size()); i++) {
+    if (isSkippedAt(i)) continue;
+    const WordInfo& w = words[i];
+    if (y < w.screenY || y >= w.screenY + w.width) continue;
+    const int dx = x < w.screenX ? w.screenX - x : x - (w.screenX + columnWidth_ - 1);
+    if (dx > 0 && dx < bestDx) {
+      best = i;
+      bestDx = dx;
+    }
+  }
+  return best;
 }
 
 bool WordSelectNavigator::selectFlatIndex(const int idx, const bool allowSkipped) {
@@ -417,7 +433,11 @@ std::string WordSelectNavigator::buildPhraseWindow(int lo, int hi, int keepLo, i
 
 bool WordSelectNavigator::isStopwordAt(int flatIdx) const {
   const WordInfo& w = words[flatIdx];
-  return DictStopwords::isStopword(textPool.data() + w.lookupOffset, w.lookupLen);
+  const char* text = textPool.data() + w.lookupOffset;
+  if (DictStopwords::isStopword(text, w.lookupLen)) return true;
+  // Only once the page is merged into words: before that every character is its own stop, and
+  // 了 may be the first half of 了解.
+  return hanStopwordsActive_ && DictStopwords::isHanStopword(text, w.lookupLen);
 }
 
 int WordSelectNavigator::contentWordNear(int row, int pos) const {
@@ -957,7 +977,7 @@ void WordSelectNavigator::renderHighlight(const GfxRenderer& renderer, int lineH
 void WordSelectNavigator::drawSingleHighlight(const GfxRenderer& renderer, int lineHeight, int wordIndex) const {
   const auto* w = getWordAt(wordIndex);
   if (!w) return;
-  if (vertical_) {
+  if (vertical_ || inInvertBand(wordIndex)) {
     const Rect band = boundsForWord(wordIndex, lineHeight);
     renderer.invertRect(band.x, band.y, band.width, band.height);
     return;
@@ -972,7 +992,7 @@ void WordSelectNavigator::drawSingleHighlight(const GfxRenderer& renderer, int l
 void WordSelectNavigator::drawHollowHighlight(const GfxRenderer& renderer, int lineHeight, int wordIndex) const {
   const auto* w = getWordAt(wordIndex);
   if (!w) return;
-  if (vertical_) {
+  if (vertical_ || inInvertBand(wordIndex)) {
     // The range skips the anchor's inversion; outline it instead.
     const Rect band = boundsForWord(wordIndex, lineHeight);
     renderer.drawRect(band.x, band.y, band.width, band.height, 2, true);
@@ -1028,6 +1048,10 @@ WordSelectNavigator::Rect WordSelectNavigator::boundsForWord(int wordIndex, int 
     // would cancel where they meet. A pixel of slack across it.
     return Rect{static_cast<int>(w->screenX) - 1, static_cast<int>(w->screenY), columnWidth_ + 2,
                 static_cast<int>(w->width)};
+  }
+  if (inInvertBand(wordIndex)) {
+    // Flush side by side for the same reason as a column's cells.
+    return Rect{static_cast<int>(w->screenX), static_cast<int>(w->screenY), static_cast<int>(w->width), bandHeight_};
   }
   // An IPA word is drawn ipaDy_ off the line top, so grow the band in that direction by the
   // same amount rather than clipping the glyphs it moved.

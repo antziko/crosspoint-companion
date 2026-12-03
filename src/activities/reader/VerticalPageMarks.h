@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "util/LookupMarks.h"
+
 class GfxRenderer;
 struct VerticalPage;
 
@@ -38,5 +40,10 @@ bool offsetOfToken(const GfxRenderer& renderer, const VerticalPage& page, int fo
 // glyphs. Allocates nothing.
 void draw(const GfxRenderer& renderer, const VerticalPage& page, int fontId, int marginLeft, int marginTop, int cellPx,
           uint32_t chapterHash, int pageNumber, int pageCount, const QuoteRange* quotes, size_t quoteCount);
+
+// The looked-up word draw() marks at (x, y), matched the same way, copied into `out`.
+bool lookupMarkAt(const GfxRenderer& renderer, const VerticalPage& page, int fontId, int marginLeft, int marginTop,
+                  int cellPx, uint32_t chapterHash, int pageNumber, int pageCount, int x, int y,
+                  LookupMarks::Mark& out);
 
 }  // namespace VerticalPageMarks

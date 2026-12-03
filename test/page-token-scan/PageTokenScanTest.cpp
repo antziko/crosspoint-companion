@@ -99,7 +99,7 @@ static void testPartsMatchOriginalSplit() {
       std::string("double") + EN + EN + "gap",  // adjacent dashes leave an empty part
       std::string(EN),                          // nothing but a dash
       std::string(EN) + EM,                     // nothing but dashes
-      std::string("中") + EN + "文",            // multi-byte either side
+      std::string("中") + EM + "文",            // multi-byte either side (an en dash after hanzi joins)
       "co-operate",                             // ASCII hyphen is not a dash
       "\xC2\xAD"
       "soft",  // soft hyphen is not a dash
@@ -242,6 +242,19 @@ static void testCjkGlueSplits() {
   const std::string digits = "15人";
   n = PageTokens::collectParts(digits.data(), digits.size(), parts, PageTokens::kMaxTokenParts);
   CHECK(n == 1, "digits before one character stay whole");
+
+  // A name's en dash stays with the hanzi before it (layout breaks after it: 西– | 波).
+  const std::string nameDash = "西\xE2\x80\x93";
+  n = PageTokens::collectParts(nameDash.data(), nameDash.size(), parts, PageTokens::kMaxTokenParts);
+  CHECK(n == 1 && partText(nameDash, 0) == nameDash, "西– keeps its en dash");
+  const std::string emDash = "西\xE2\x80\x94";
+  n = PageTokens::collectParts(emDash.data(), emDash.size(), parts, PageTokens::kMaxTokenParts);
+  CHECK(n == 1 && partText(emDash, 0) == "西", "an em dash still separates");
+  const std::string latinDash =
+      "a\xE2\x80\x93"
+      "b";
+  n = PageTokens::collectParts(latinDash.data(), latinDash.size(), parts, PageTokens::kMaxTokenParts);
+  CHECK(n == 2, "an en dash between Latin words still separates");
 }
 
 // --------------------------------------------------------------------------

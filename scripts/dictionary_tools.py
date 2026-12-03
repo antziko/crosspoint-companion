@@ -924,7 +924,7 @@ def _syllable_tone(syllable: str) -> int:
 
 
 def _numbered_reading(reading: str) -> str | None:
-    """"Sān guó zhì" -> "Sān1 guó2 zhì4"; None unless every word is a pinyin syllable without a digit."""
+    """"Sān guó zhì" -> "sān1 guó2 zhì4"; None unless every word is a pinyin syllable without a digit."""
     words = reading.split()
     # Separators (·  ,) and numerals (11 Qū) pass through; everything else must be a syllable.
     passthrough = {"·", ",", "-", "–"}
@@ -932,7 +932,9 @@ def _numbered_reading(reading: str) -> str | None:
         return None
     if not all(_PINYIN_SYLLABLE.match(w) or w in passthrough or w.isdigit() for w in words):
         return None
-    return " ".join(w + str(_syllable_tone(w)) if _PINYIN_SYLLABLE.match(w) else w for w in words)
+    # Lowercase, as st-zh-cedict writes it: a capital with every digit after an accented vowel
+    # ("Hā1 lì4") reads as a place tag to the firmware (DictGloss::isTagToken) and is dropped.
+    return " ".join(w.lower() + str(_syllable_tone(w)) if _PINYIN_SYLLABLE.match(w) else w for w in words)
 
 
 def tone_numbers(src: Path, output: Path) -> None:

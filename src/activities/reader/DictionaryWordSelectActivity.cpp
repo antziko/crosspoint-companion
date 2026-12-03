@@ -371,11 +371,9 @@ void DictionaryWordSelectActivity::onEnter() {
   }
   maybeAutoSelectCardWord();
   // Pointed at a word of the book's other language: it has no gloss box, so its page opens at
-  // once (from the first loop, once this screen is up) rather than on a second tap. Likewise when
-  // the reader asked for the lookup outright.
-  pendingEnterLookup_ =
-      gloss_ && pointedAtWord && mode_ == Mode::Dictionary &&
-      (lookupOnEnter_ || (!navigator.isMultiSelecting() && isOtherLangWordAt(navigator.getCurrentFlatIndex())));
+  // once (from the first loop, once this screen is up) rather than on a second tap.
+  pendingEnterLookup_ = gloss_ && pointedAtWord && mode_ == Mode::Dictionary && !navigator.isMultiSelecting() &&
+                        isOtherLangWordAt(navigator.getCurrentFlatIndex());
   // words= is the page's selectable-token count, which is what extract/merge/load all scale
   // with — without it a slow entry cannot be told from a dense page.
   SdDebugLog::log("DWS",
@@ -1451,7 +1449,9 @@ void DictionaryWordSelectActivity::loop() {
         // Auto-enroll the looked-up word as a flashcard. This is the sole site
         // with live page context for the excerpt; the navigator still holds the
         // page words + current selection here (it is reset on activity exit).
-        if (!cachePath.empty()) {
+        // A word of a CJK book's other language (English in a bilingual book) is looked up but not
+        // enrolled; the definition page's Add offer still makes a card of it.
+        if (!cachePath.empty() && !Dictionary::isOtherLangWord(controller.getLookupWord().c_str())) {
           // Record WHICH dictionary answered, so the card's back face is later rendered from
           // that one rather than whatever happens to be active at review time — the whole point
           // being that a word saved from a Chinese dictionary must not flip to an English
@@ -2354,7 +2354,9 @@ void DictionaryWordSelectActivity::initGloss() {
   const int rightInset = bezelRight + SETTINGS.getReaderScreenMargin() + (isLandscapeCcw ? sideGutter : 0);
   const int width = renderer.getScreenWidth() - x - rightInset;
   const int topY = std::max(marginTop, bezelTop + (isInverted ? hintBand : 0));
-  const int bottomLimit = renderer.getScreenHeight() - bezelBottom - hintBand;
+  // The box stays clear of the status bar when that is kept on screen.
+  const int bottomLimit =
+      renderer.getScreenHeight() - bezelBottom - std::max(hintBand, statusBarPainter_.fn ? reservedBottomHeight_ : 0);
 
   if (width < kGlossMinWidth) {
     LOG_DBG("DGL", "off: no room (w=%d)", width);
@@ -3657,7 +3659,7 @@ void DictionaryWordSelectActivity::render(RenderLock&&) {
       // Clear the bottom strip the caller reserved (status bar OR auto-turn
       // label). Match the menu→lookup path, which wipes via clearScreen() +
       // page->render(); we skipped both, so clear that one region instead.
-      if (reservedBottomHeight_ > 0) {
+      if (reservedBottomHeight_ > 0 && !statusBarPainter_.fn) {
         int bezelTop, bezelRight, bezelBottom, bezelLeft;
         renderer.getOrientedViewableTRBL(&bezelTop, &bezelRight, &bezelBottom, &bezelLeft);
         const int clearY = renderer.getScreenHeight() - bezelBottom - reservedBottomHeight_;
@@ -3721,11 +3723,13 @@ void DictionaryWordSelectActivity::render(RenderLock&&) {
   auto scope = fcm->createPrewarmScope();
   // A vertical page's painter prewarms its own glyphs; the scan pass is a Page operation.
   if (page) page->render(renderer, SETTINGS.getReaderFontId(), marginLeft, marginTop);  // scan pass
+  paintStatusBar();  // in the scan too: a CJK chapter title may come from the SD fallback font
   const unsigned long tScan = millis();
   scope.endScanAndPrewarm();
   const unsigned long tPrewarm = millis();
   HangTrace::mark(HangTrace::Render, HangTrace::DwsPage);
   drawPage();
+  paintStatusBar();
   HangTrace::mark(HangTrace::Render, HangTrace::DwsMarks);
   drawPageMarks();  // before the highlight, which snapshots the pixels under it
   const unsigned long tDraw = millis();

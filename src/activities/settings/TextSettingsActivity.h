@@ -15,7 +15,7 @@
 #include "components/themes/BaseTheme.h"
 
 // Reader text settings with a shared live preview pane: tab bar
-// (Font | Size | Layout | Style) is position 0 of the Up/Down nav ring, same
+// (Font | Size | Layout | Style | Dictionary) is position 0 of the Up/Down nav ring, same
 // idiom as SettingsActivity. Family/Size rows apply on Confirm; Layout/Style
 // rows toggle or open an OptionPopup picker. (Tab::Family/Style are the enum
 // names for the Font/Style tabs.)
@@ -33,11 +33,12 @@
 // syncTabListViewport(); and navigation honours the pane's nav-lock.
 class TextSettingsActivity final : public UiTabListActivity {
  public:
-  enum class Tab : uint8_t { Family, Size, Layout, Style, Count };
+  enum class Tab : uint8_t { Family, Size, Layout, Style, Dictionary, Count };
   // Where edits land. Settings edits the global defaults with every tab. The Book modes are
   // opened from the reader's Text panel and edit that book's override, written to
-  // `bookCachePath`. BookFont shows only the font list; BookMore shows only
-  // the Layout/Style rows the Text panel does not already carry.
+  // `bookCachePath`. BookFont shows only the font list; BookMore shows the Layout, Style and
+  // Dictionary rows the Text panel does not already carry. Both modes list the same rows in the
+  // same order; a book row offers "Global (value)" first.
   enum class Mode : uint8_t { Settings, BookFont, BookMore };
 
   TextSettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const SdCardFontRegistry* registry,
@@ -63,17 +64,18 @@ class TextSettingsActivity final : public UiTabListActivity {
     ScreenMargin,
     Count
   };
-  enum class StyleRow {
-    FocusReading,
-    Hyphenation,
-    EmbeddedStyle,
-    AntiAliasing,
-    TextWeight,
-    WordSelectButtons,
-    InlineGloss,
-    DictLineSpacing,
-    DictFontSize,
-    DictCharSpacing,
+  enum class StyleRow { FocusReading, Hyphenation, EmbeddedStyle, AntiAliasing, TextWeight, Count };
+  enum class DictRow {
+    GlossBox,
+    SelectButtons,
+    FontFamily,  // global only
+    FontSize,
+    LineSpacing,
+    CharSpacing,
+    // Entries from the other-language dictionary of a zh/ja book (per book: zh/ja books only).
+    OtherFontSize,
+    OtherLineSpacing,
+    OtherCharSpacing,
     Count
   };
 
@@ -99,14 +101,26 @@ class TextSettingsActivity final : public UiTabListActivity {
   void rebuildSizeList();
   void confirmLayoutRow(int row);
   void confirmStyleRow(int row);
+  void confirmDictRow(int row);
   // Applies the row at the given list index for the active tab (Confirm and tap share this).
   void activateRow(int row);
 
   std::string layoutValueText(int row) const;
   std::string styleValueText(int row) const;
+  // Dictionary rows with a picker: option list = inherit choices, then values. Options
+  // 0..dictPrefix()-1 are the inherit choices (book: Global first; line spacing adds Same as
+  // Text, the Other rows Same as Main).
+  int dictPrefix(DictRow row) const;
+  int dictOptionCount(DictRow row) const;
+  int dictCurrent(DictRow row) const;
+  std::string dictOptionLabel(DictRow row, int option) const;
+  void setDictOption(DictRow row, int option);
+  // The global value a book row inherits, as text.
+  std::string globalDictValueText(DictRow row) const;
   // List index -> row enum value for the active mode (book modes hide some rows).
   int layoutRowAt(int index) const { return layoutRows_[index]; }
   int styleRowAt(int index) const { return styleRows_[index]; }
+  int dictRowAt(int index) const { return dictRows_[index]; }
   // Position of `tab` in the visible tab list, or -1 when this mode hides it.
   int tabIndex(Tab tab) const;
   bool bookMode() const { return mode_ != Mode::Settings; }
@@ -193,6 +207,8 @@ class TextSettingsActivity final : public UiTabListActivity {
   int layoutRowCount_ = 0;
   std::array<uint8_t, static_cast<size_t>(StyleRow::Count)> styleRows_{};
   int styleRowCount_ = 0;
+  std::array<uint8_t, static_cast<size_t>(DictRow::Count)> dictRows_{};
+  int dictRowCount_ = 0;
   int currentSizeIndex_ = 0;
   // LOCAL(feat): Font tab Confirm = tap-commits / hold-pins (mirrors FontSelectionActivity).
   // confirmArmed_ also serves as the Confirm press-origin latch for every tab: this screen

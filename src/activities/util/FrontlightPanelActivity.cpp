@@ -551,11 +551,14 @@ void FrontlightPanelActivity::addQuickRow(UiScreen& screen) {
       default:
         break;
     }
-    const bool toggle =
-        kind == CrossPointSettings::PANEL_TILE_NIGHT_MODE || kind == CrossPointSettings::PANEL_TILE_TOUCH;
-    const bool enabled = kind == CrossPointSettings::PANEL_TILE_NIGHT_MODE ? SETTINGS.screenInverted != 0
-                         : kind == CrossPointSettings::PANEL_TILE_TOUCH    ? touchOn
-                                                                           : false;
+    // The status bar's state is per book, so it reads as a toggle only over one.
+    const bool toggle = kind == CrossPointSettings::PANEL_TILE_NIGHT_MODE ||
+                        kind == CrossPointSettings::PANEL_TILE_TOUCH ||
+                        (kind == CrossPointSettings::PANEL_TILE_STATUS_BAR && overBook);
+    const bool enabled = kind == CrossPointSettings::PANEL_TILE_NIGHT_MODE   ? SETTINGS.screenInverted != 0
+                         : kind == CrossPointSettings::PANEL_TILE_TOUCH      ? touchOn
+                         : kind == CrossPointSettings::PANEL_TILE_STATUS_BAR ? !APP_STATE.statusBarHidden
+                                                                             : false;
     const char* label = toggle ? I18N.get(enabled ? StrId::STR_STATE_ON : StrId::STR_STATE_OFF)
                         : kind == CrossPointSettings::PANEL_TILE_ORIENTATION ? I18N.get(kOrientNames[orientation])
                         : kind < CrossPointSettings::PANEL_TILE_COUNT        ? I18N.get(kTileNames[kind])

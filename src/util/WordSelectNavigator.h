@@ -186,6 +186,10 @@ class WordSelectNavigator {
   // walks past them. On for lookup, where those words are never the target. Off for quote
   // selection, which has to reach every word of the quote verbatim. Call before load().
   void setSkipStopwords(bool enabled) { skipStopwords_ = enabled; }
+  // DictStopwords::HAN_STOPWORDS (的, 了, 我) are skipped only once set: a page still split one
+  // stop per character would otherwise skip 了 in 了解. Set for a Chinese book once its page's
+  // characters are merged into words.
+  void setHanStopwordsActive(bool active) { hanStopwordsActive_ = active; }
   // Holding a direction jumps instead of repeating: Left/Right to the first/last token of the
   // row, Up/Down to the first/last row (nearest the current column). The hold's release is then
   // swallowed rather than taken as one more step.
@@ -240,6 +244,15 @@ class WordSelectNavigator {
     columnWidth_ = columnWidth;
   }
   bool isVertical() const { return vertical_; }
+  // Words [first, first + count) are characters drawn enlarged (the definition page's CJK headword
+  // band), `height` px tall from their screenY. Their highlight inverts that box, as a vertical
+  // page's does, since redrawing the text would draw it at body size. Cleared by reset().
+  void setInvertBand(int first, int count, int height) {
+    bandFirst_ = count > 0 ? first : -1;
+    bandCount_ = count > 0 ? count : 0;
+    bandHeight_ = height;
+  }
+  bool inInvertBand(int flatIdx) const { return flatIdx >= bandFirst_ && flatIdx < bandFirst_ + bandCount_; }
 
   // Organise a flat word list into rows by Y coordinate (2px tolerance).
   // Sets each word's row field and populates the rows vector.
@@ -460,6 +473,7 @@ class WordSelectNavigator {
   int8_t tracking_ = 0;
   uint8_t sizedLineHeights_[BookFontSizes::MAX_SIZE_INDEX] = {};
   bool skipStopwords_ = true;
+  bool hanStopwordsActive_ = false;
   bool skipNumbers_ = false;
   bool skipRangesTappable_ = false;
   bool isTapSkippedAt(int flatIdx) const;
@@ -479,6 +493,9 @@ class WordSelectNavigator {
   }
   bool vertical_ = false;
   int columnWidth_ = 0;
+  int bandFirst_ = -1;
+  int bandCount_ = 0;
+  int bandHeight_ = 0;
   int currentRow = 0;
   int currentWordInRow = 0;
   bool inMultiSelectMode = false;

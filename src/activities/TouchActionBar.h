@@ -84,33 +84,39 @@ class TouchActionBar {
     return -1;
   }
 
+  // One button in the shared look: outlined on a white ground, or filled with white text (the tap
+  // feedback). For screens that lay their own buttons out (FlashcardReviewActivity's four).
+  static void drawButton(const GfxRenderer& renderer, const int fontId, const int x, const int y, const int w,
+                         const int h, const char* label, const bool filled) {
+    const int radius = UITheme::getInstance().getMetrics().controlRadius;
+    if (filled) {
+      if (radius > 0) {
+        renderer.fillRoundedRect(x, y, w, h, radius, Color::Black);
+      } else {
+        renderer.fillRect(x, y, w, h, true);
+      }
+    } else if (radius > 0) {
+      // White ground under the outline, not just the outline. The bar is drawn over
+      // whatever the screen already holds, and on the sleep-image review that is a
+      // full-bleed photo -- a hairline box and black text on a dark or busy picture is
+      // unreadable. A no-op on the prompt screens, which are white there already.
+      renderer.fillRoundedRect(x, y, w, h, radius, Color::White);
+      renderer.drawRoundedRect(x, y, w, h, 1, radius, true);
+    } else {
+      renderer.fillRect(x, y, w, h, false);
+      renderer.drawRect(x, y, w, h);
+    }
+    if (!label) label = "";
+    const int textWidth = renderer.getTextWidth(fontId, label);
+    renderer.drawText(fontId, x + (w - textWidth) / 2, y + (h - renderer.getLineHeight(fontId)) / 2, label, !filled);
+  }
+
  private:
   void drawButtons(const GfxRenderer& renderer, const int fontId, const char* const* labels,
                    const int primaryIndex) const {
-    const int radius = UITheme::getInstance().getMetrics().controlRadius;
     for (int i = 0; i < count_; i++) {
       const Button& b = buttons_[i];
-      const bool primary = i == primaryIndex;
-      if (primary) {
-        if (radius > 0) {
-          renderer.fillRoundedRect(b.x, b.y, b.w, b.h, radius, Color::Black);
-        } else {
-          renderer.fillRect(b.x, b.y, b.w, b.h, true);
-        }
-      } else if (radius > 0) {
-        // White ground under the outline, not just the outline. The bar is drawn over
-        // whatever the screen already holds, and on the sleep-image review that is a
-        // full-bleed photo -- a hairline box and black text on a dark or busy picture is
-        // unreadable. A no-op on the prompt screens, which are white there already.
-        renderer.fillRoundedRect(b.x, b.y, b.w, b.h, radius, Color::White);
-        renderer.drawRoundedRect(b.x, b.y, b.w, b.h, 1, radius, true);
-      } else {
-        renderer.fillRect(b.x, b.y, b.w, b.h, false);
-        renderer.drawRect(b.x, b.y, b.w, b.h);
-      }
-      const char* label = labels[i] ? labels[i] : "";
-      const int textWidth = renderer.getTextWidth(fontId, label);
-      renderer.drawText(fontId, b.x + (b.w - textWidth) / 2, b.y + kPaddingY, label, !primary);
+      drawButton(renderer, fontId, b.x, b.y, b.w, b.h, labels[i], i == primaryIndex);
     }
   }
 

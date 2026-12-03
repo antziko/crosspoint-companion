@@ -245,6 +245,9 @@ class DictionaryDefinitionActivity final : public Activity {
   int defFontId_ = 0;
   // Extra px between glyphs on this page (getDefinitionCharacterSpacing), resolved with defFontId_.
   int8_t tracking_ = 0;
+  // The entry comes from the other-language dictionary of a zh/ja book: font, tracking and line
+  // spacing use the otherDict* style. Resolved with defFontId_.
+  bool otherDictStyle_ = false;
   // True when the current definition carries markup DictHtmlRenderer can parse — HTML
   // (sametypesequence=h) or XDXF (=x). Not named defIsHtml_: both formats share one tag table,
   // and treating XDXF as non-markup is exactly the bug that drew its tags on screen as text.
@@ -297,9 +300,17 @@ class DictionaryDefinitionActivity final : public Activity {
   int headBandLines_ = 0;
   int headBandPx_ = 0;
   int headInkAbove_ = 0;  // tallest ink above the baseline, unscaled
+  int headInkPx_ = 0;     // the band's ink height, scaled
+  // Each headword character's left edge as drawHeadBand() last placed it, plus the right edge of the
+  // last: the word-select stops of the band. headCharCount_ 0 until the band is drawn.
+  static constexpr int kMaxHeadBandChars = 8;
+  mutable int16_t headCharX_[kMaxHeadBandChars + 1] = {};
+  mutable uint8_t headCharCount_ = 0;
   // Pixels this page leaves above its first text line: headBandPx_ on page 1, else 0.
   int rowOffsetPx_ = 0;
   bool headwordIsCjk() const;
+  // A Japanese book: a single kanji picked here is looked up in the Chinese dictionary.
+  static bool kanjiToChinese();
   void planHeadBand();
   void drawHeadBand() const;
 

@@ -447,7 +447,7 @@ def _with_tone(syllable):
 def word_reading(word, readings):
     """弗农·德思礼 -> "fú2 nóng2 · dé2 sī1 lǐ3"; None if a character has no reading."""
     groups = []
-    for part in re.split(r"[·－\-]", word):
+    for part in re.split(r"[·－\-–]", word):
         syl = [readings.get(c) for c in part]
         if not part or None in syl:
             return None
@@ -465,7 +465,7 @@ def build_notes_dict(list_paths, dictionaries_dir, reading_dicts=()):
         for word, note in read_list(path).items():
             if note and not word.startswith("!"):
                 # Spelled as the reader looks it up: 阿不思·邓布利多 with whatever dot, so all.
-                for w in {word, word.replace("－", "-")}:
+                for w in {word, word.replace("－", "-"), word.replace("－", "–")}:
                     entries[w].append(f"{note} ({title})")
     if not entries:
         print("no notes in the lists: nothing to build")

@@ -40,7 +40,10 @@ namespace {
 // v17: lineSpacing and dictLineSpacing are percent steps; older files hold the six named steps.
 // v18: appended dictFontPointSize; older files use the global definition font size.
 // v19: appended dictCharacterSpacing; older files use the global definition character spacing.
-constexpr uint8_t READER_SETTINGS_FILE_VERSION = 19;
+// v20: appended otherDictFontPointSize, otherDictLineSpacing, otherDictCharSpacing; older files use
+//      the globals. dictLineSpacing 0xFF now means the global dictionary spacing, whose default is
+//      the text's spacing (what 0xFF meant before), and 0xFE is an explicit "same as text".
+constexpr uint8_t READER_SETTINGS_FILE_VERSION = 20;
 constexpr size_t LEGACY_SD_FONT_FAMILY_NAME_SIZE = 32;
 // Oldest layout load() still understands; everything from here up is read field by field.
 constexpr uint8_t READER_SETTINGS_MIN_READABLE_VERSION = 5;
@@ -131,15 +134,17 @@ bool load(const std::string& cachePath, CrossPointSettings::ReaderOverride& out)
     serialization::readPod(f, out.inlineGlossEnabled);
     out.inlineGlossEnabled = out.inlineGlossEnabled ? 1 : 0;
   }
-  out.dictLineSpacing = CrossPointSettings::ReaderOverride::DICT_LINE_SPACING_SAME_AS_TEXT;
+  using RO = CrossPointSettings::ReaderOverride;
+  out.dictLineSpacing = RO::DICT_LINE_SPACING_GLOBAL;
   if (version >= 14) {
     serialization::readPod(f, out.dictLineSpacing);
     // v14..v16 held the six named steps (always the Relaxed numbering).
-    if (version < 17 && out.dictLineSpacing != CrossPointSettings::ReaderOverride::DICT_LINE_SPACING_SAME_AS_TEXT) {
+    if (version < 17 && out.dictLineSpacing != RO::DICT_LINE_SPACING_GLOBAL) {
       out.dictLineSpacing = CrossPointSettings::remapLegacyLineSpacing(out.dictLineSpacing, 6);
     }
-    if (out.dictLineSpacing >= CrossPointSettings::LINE_COMPRESSION_COUNT) {
-      out.dictLineSpacing = CrossPointSettings::ReaderOverride::DICT_LINE_SPACING_SAME_AS_TEXT;
+    if (out.dictLineSpacing >= CrossPointSettings::LINE_COMPRESSION_COUNT &&
+        out.dictLineSpacing != RO::DICT_LINE_SPACING_SAME_AS_TEXT) {
+      out.dictLineSpacing = RO::DICT_LINE_SPACING_GLOBAL;
     }
   }
   out.textWeight = SETTINGS.textWeight;
@@ -160,6 +165,26 @@ bool load(const std::string& cachePath, CrossPointSettings::ReaderOverride& out)
     serialization::readPod(f, out.dictCharacterSpacing);
     if (out.dictCharacterSpacing > CrossPointSettings::CHARACTER_SPACING_MAX) {
       out.dictCharacterSpacing = CrossPointSettings::ReaderOverride::DICT_CHAR_SPACING_GLOBAL;
+    }
+  }
+  out.otherDictFontPointSize = RO::OTHER_DICT_GLOBAL;
+  out.otherDictLineSpacing = RO::OTHER_DICT_GLOBAL;
+  out.otherDictCharSpacing = RO::OTHER_DICT_GLOBAL;
+  if (version >= 20) {
+    serialization::readPod(f, out.otherDictFontPointSize);
+    serialization::readPod(f, out.otherDictLineSpacing);
+    serialization::readPod(f, out.otherDictCharSpacing);
+    const auto inherit = [](const uint8_t v) { return v == RO::OTHER_DICT_GLOBAL || v == RO::OTHER_DICT_SAME_AS_MAIN; };
+    if (!inherit(out.otherDictFontPointSize) &&
+        (out.otherDictFontPointSize < CrossPointSettings::DICT_FONT_POINT_MIN ||
+         out.otherDictFontPointSize > CrossPointSettings::DICT_FONT_POINT_MAX)) {
+      out.otherDictFontPointSize = RO::OTHER_DICT_GLOBAL;
+    }
+    if (!inherit(out.otherDictLineSpacing) && out.otherDictLineSpacing >= CrossPointSettings::LINE_COMPRESSION_COUNT) {
+      out.otherDictLineSpacing = RO::OTHER_DICT_GLOBAL;
+    }
+    if (!inherit(out.otherDictCharSpacing) && out.otherDictCharSpacing > CrossPointSettings::CHARACTER_SPACING_MAX) {
+      out.otherDictCharSpacing = RO::OTHER_DICT_GLOBAL;
     }
   }
   if (version < 16) {
@@ -202,6 +227,9 @@ bool write(const std::string& cachePath, const CrossPointSettings::ReaderOverrid
   serialization::writePod(f, ov.textWeight);
   serialization::writePod(f, ov.dictFontPointSize);
   serialization::writePod(f, ov.dictCharacterSpacing);
+  serialization::writePod(f, ov.otherDictFontPointSize);
+  serialization::writePod(f, ov.otherDictLineSpacing);
+  serialization::writePod(f, ov.otherDictCharSpacing);
   return true;
 }
 

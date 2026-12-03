@@ -428,10 +428,11 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     uint8_t textAntiAliasing = 1;  // TEXT_AA enum
     uint8_t focusReadingEnabled = 0;
     uint8_t inlineGlossEnabled = 0;  // word-select gloss box; defaults to dictInlineGlossEnabled
-    // Line spacing of the gloss box and definition page: a LINE_COMPRESSION index, or
-    // DICT_LINE_SPACING_SAME_AS_TEXT to follow lineSpacing above.
-    static constexpr uint8_t DICT_LINE_SPACING_SAME_AS_TEXT = 0xFF;
-    uint8_t dictLineSpacing = DICT_LINE_SPACING_SAME_AS_TEXT;
+    // Line spacing of the gloss box and definition page: a LINE_COMPRESSION index,
+    // DICT_LINE_SPACING_GLOBAL (the global dictLineSpacingIdx) or DICT_LINE_SPACING_SAME_AS_TEXT.
+    static constexpr uint8_t DICT_LINE_SPACING_GLOBAL = 0xFF;
+    static constexpr uint8_t DICT_LINE_SPACING_SAME_AS_TEXT = 0xFE;
+    uint8_t dictLineSpacing = DICT_LINE_SPACING_GLOBAL;
     // Definition font point size for this book, or DICT_FONT_SIZE_GLOBAL to use dictionaryFontPointSize.
     static constexpr uint8_t DICT_FONT_SIZE_GLOBAL = 0;
     uint8_t dictFontPointSize = DICT_FONT_SIZE_GLOBAL;
@@ -439,6 +440,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     // DICT_CHAR_SPACING_GLOBAL to use dictCharacterSpacing.
     static constexpr uint8_t DICT_CHAR_SPACING_GLOBAL = 0xFF;
     uint8_t dictCharacterSpacing = DICT_CHAR_SPACING_GLOBAL;
+    // Definition style for entries from the other-language dictionary of a zh/ja book: a value,
+    // OTHER_DICT_GLOBAL (the global otherDict* setting) or OTHER_DICT_SAME_AS_MAIN (the three above).
+    static constexpr uint8_t OTHER_DICT_GLOBAL = 0xFF;
+    static constexpr uint8_t OTHER_DICT_SAME_AS_MAIN = 0xFE;
+    uint8_t otherDictFontPointSize = OTHER_DICT_GLOBAL;  // point size
+    uint8_t otherDictLineSpacing = OTHER_DICT_GLOBAL;    // LINE_COMPRESSION index
+    uint8_t otherDictCharSpacing = OTHER_DICT_GLOBAL;    // CHARACTER_SPACING_OFFSET-based
   };
 
   // Night mode: inverted output polarity for the whole UI, resolved once per render
@@ -615,6 +623,16 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t characterSpacing = CHARACTER_SPACING_OFFSET;
   // Character spacing of the definition page and gloss box, same encoding as characterSpacing.
   uint8_t dictCharacterSpacing = CHARACTER_SPACING_OFFSET;
+  // Global dictionary style defaults the per-book rows inherit. Index-coded so 0 is the
+  // fallback: dictLineSpacingIdx 0 = same as the text, i = LINE_COMPRESSION index i-1.
+  // otherDict*: 0 = same as the main dictionary style; font size is a point size, line and
+  // character spacing are index+1 like dictLineSpacingIdx.
+  uint8_t dictLineSpacingIdx = 0;
+  uint8_t otherDictFontPointSize = 0;
+  uint8_t otherDictLineSpacingIdx = 0;
+  uint8_t otherDictCharSpacingIdx = 0;
+  // Global default of ReaderOverride::swapWordSelectAxes, copied into a book on first open.
+  uint8_t swapWordSelectAxes = 0;
   // Stroke thickness of TTF/OTF reader fonts. Stored unsigned; 0..6 maps to -3..+3 steps
   // (0 = the design weight) through getReaderTextWeight().
   static constexpr uint8_t TEXT_WEIGHT_OFFSET = 3;
@@ -862,13 +880,15 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // SD-card font family name honoring the per-book override when active (empty
   // string means "use a built-in font"). Returned pointer is owned by settings.
   const char* getReaderSdFontFamilyName() const;
-  int getDefinitionFontId() const;
+  // otherDict: the entry on screen comes from the other-language dictionary of a zh/ja book,
+  // whose otherDict* style (book, then global) wins over the main dictionary style.
+  int getDefinitionFontId(bool otherDict = false) const;
   // Point size the definition viewer asks for: the book's dictFontPointSize when set, else
   // dictionaryFontPointSize, clamped to its range.
   // Used by the dictionary to make an SD family resident at that size (the font id
   // resolver cannot load anything itself — see getDefinitionFontId()).
-  uint8_t getDefinitionPointSize() const;
-  float getDefinitionLineCompression() const;
+  uint8_t getDefinitionPointSize(bool otherDict = false) const;
+  float getDefinitionLineCompression(bool otherDict = false) const;
 
   // Pinned-font set helpers (see pinnedFonts). `key` is "@b<index>" / "@s<name>".
   bool isFontPinned(const char* key) const;
@@ -900,7 +920,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   int8_t getReaderCharacterSpacing() const;
   // Extra px between glyphs on the definition page and gloss box (-2..+2): the book's
   // dictCharacterSpacing when set, else dictCharacterSpacing.
-  int8_t getDefinitionCharacterSpacing() const;
+  int8_t getDefinitionCharacterSpacing(bool otherDict = false) const;
   int8_t getReaderTextWeight() const;
   uint8_t getReaderEmbeddedStyle() const;
   uint8_t getReaderTextAntiAliasing() const;

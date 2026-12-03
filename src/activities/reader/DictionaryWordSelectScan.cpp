@@ -13,6 +13,8 @@
 #include "DictionaryWordSelectActivity.h"
 #include "MappedInputManager.h"
 #include "activities/RenderLock.h"
+#include "util/Dictionary.h"
+#include "util/DictionaryRegistry.h"
 
 namespace {
 
@@ -234,6 +236,11 @@ bool DictionaryWordSelectActivity::remergeWords(int cursorChar) {
   }
   mergedScanWords_ = found;
   lastMergeMs_ = millis();
+  // A finished scan's merge has joined every word the page holds, so a single character left
+  // standing is a word of its own and its function words can be stepped past.
+  if ((!scan_ || scan_->isDone()) && Dictionary::bookLang() == static_cast<uint8_t>(DictLang::Chinese)) {
+    navigator.setHanStopwordsActive(true);
+  }
   Band after[2];
   bandsOf(after);
   const auto same = [](const Band& a, const Band& b) {

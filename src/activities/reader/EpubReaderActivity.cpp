@@ -502,9 +502,13 @@ void EpubReaderActivity::onEnter() {
       bookOverride.textAntiAliasing = SETTINGS.textAntiAliasing;
       bookOverride.focusReadingEnabled = SETTINGS.focusReadingEnabled;
       bookOverride.inlineGlossEnabled = SETTINGS.dictInlineGlossEnabled;
-      bookOverride.dictLineSpacing = CrossPointSettings::ReaderOverride::DICT_LINE_SPACING_SAME_AS_TEXT;
+      bookOverride.swapWordSelectAxes = SETTINGS.swapWordSelectAxes;
+      bookOverride.dictLineSpacing = CrossPointSettings::ReaderOverride::DICT_LINE_SPACING_GLOBAL;
       bookOverride.dictFontPointSize = CrossPointSettings::ReaderOverride::DICT_FONT_SIZE_GLOBAL;
       bookOverride.dictCharacterSpacing = CrossPointSettings::ReaderOverride::DICT_CHAR_SPACING_GLOBAL;
+      bookOverride.otherDictFontPointSize = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
+      bookOverride.otherDictLineSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
+      bookOverride.otherDictCharSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
       static_assert(sizeof(bookOverride.sdFontFamilyName) == sizeof(SETTINGS.sdFontFamilyName),
                     "sdFontFamilyName size mismatch");
       strncpy(bookOverride.sdFontFamilyName, SETTINGS.sdFontFamilyName, sizeof(bookOverride.sdFontFamilyName) - 1);
@@ -1469,9 +1473,8 @@ void EpubReaderActivity::loop() {
 
   // The gloss box ran off the page: turn it, let it paint, and open the box again on it. An
   // inline flashcard review due at this turn takes it instead, as it does for a page-turn press.
-  if (glossPageTurn_ != 0 && !RenderLock::peek()) {
-    const bool forward = glossPageTurn_ > 0;
-    glossPageTurn_ = 0;
+  if (glossPageTurn_.load() != 0 && !RenderLock::peek()) {
+    const bool forward = glossPageTurn_.exchange(0) > 0;
     if (forward && maybeStartInlineReview()) return;
     const unsigned long turnStart = millis();
     pageTurn(forward);
@@ -2457,9 +2460,15 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
   attachGlossCursorMemory(*wordSelect, section->currentPage, section->pageCount, !section->isBuildComplete());
   wordSelect->setStartAtPageEdge(glossStartEdge_, glossPageSkip_);
   wordSelect->setPhraseStart(phrase);
+  // The status bar stays up under word select; this activity is paused beneath it, so the
+  // section the bar reads cannot change while it is drawn. Touch boards only: elsewhere word
+  // select draws the front-button hints, which sit on the bar's strip (portrait) or its end
+  // (landscape).
+  if ((section || verticalSection) && mappedInput.hasTouch()) {
+    wordSelect->setStatusBarPainter(
+        {this, [](void* self) { static_cast<const EpubReaderActivity*>(self)->renderStatusBar(); }});
+  }
   if (phrase && pageActionHasMark_ && pageActionMark_.multiWord) wordSelect->setPhraseMark(pageActionMark_);
-  wordSelect->setLookupOnEnter(openWordSelectLookup_);
-  openWordSelectLookup_ = false;
   wordSelect->setPageMarkKey(currentPageMarkKey());
   wordSelect->setMarksReloader(this, &EpubReaderActivity::reloadLookupMarksThunk);
   wordSelect->setNextPageTail(std::move(nextPageTail));
@@ -2506,7 +2515,7 @@ void EpubReaderActivity::acceptGlossPageTurn(const GlossPageTurnResult& turn) {
     requestUpdate();
     return;
   }
-  glossPageTurn_ = turn.forward ? 1 : -1;  // loop() turns the page and repaints
+  glossPageTurn_.store(turn.forward ? 1 : -1);  // loop() turns the page and repaints
   glossPageSkip_ = turn.skipChars;
 }
 
@@ -2616,6 +2625,7 @@ constexpr unsigned long kMarkDoubleTapMs = 350;
 }  // namespace
 
 bool EpubReaderActivity::lookupMarkAt(const int x, const int y, LookupMarks::Mark& out) {
+  if (verticalSection) return verticalLookupMarkAt(x, y, out);
   if (!section || section->pageCount <= 0) return false;
   // Pages without a mark pay only this table walk, not the page load below.
   const PageMarks::PageKey key = currentPageMarkKey();
@@ -2649,20 +2659,23 @@ bool EpubReaderActivity::handleMarkDoubleTap() {
     mappedInput.replayTap(markTapX_, markTapY_);
     return false;
   }
-  if (!SETTINGS.lookupUnderline || !SETTINGS.touchReaderControls || !mappedInput.hasTouch() || !hasPage() ||
-      verticalSection) {
+  if (!SETTINGS.lookupUnderline || !SETTINGS.touchReaderControls || !mappedInput.hasTouch() || !hasPage()) {
     return false;
   }
   int x = 0;
   int y = 0;
   if (!mappedInput.wasScreenTapped(x, y)) return false;
+  // A lost edge swipe is not a tap on the word: leave it to the page-turn filter, which a replay
+  // would bypass.
+  if (!markTapPending_ && mappedInput.wasBackEdgeBrush(x)) return false;
   LookupMarks::Mark mark{};
   const bool onMark = lookupMarkAt(x, y, mark);
   if (markTapPending_) {
     markTapPending_ = false;
     if (onMark && mark.wordHash == markTapWordHash_) {
       SdDebugLog::log("ERS", "mark double tap at (%d,%d)", x, y);
-      openWordSelectLookup_ = true;
+      // Word select decides what the word gets: a CJK word its gloss box, an other-language word
+      // (or any word with the box off) its definition page.
       openWordSelect(/*framebufferContainsPage=*/true, x, y);
       return true;
     }
@@ -3928,6 +3941,12 @@ void EpubReaderActivity::render(RenderLock&& lock) {
   // the page in the orientation being left would only put a frame on the panel that the
   // rotation immediately replaces. loop() requests its own update once applied.
   if (pendingOrientationAdopt != CrossPointState::NO_ORIENTATION_REQUEST) {
+    return;
+  }
+  // The gloss box ran off the page and loop() is about to turn it: repainting this page (the
+  // return from word select asks for one) would flash it without the box, a frame that reads as
+  // the next page. The turn's own frame is pushed by word select, box and all.
+  if (glossPageTurn_.load() != 0) {
     return;
   }
 
@@ -5382,7 +5401,18 @@ void EpubReaderActivity::renderStatusBar() const {
   const int currentPage = pageIndex() + 1;
   const float pageCount = pageTotal();
   const float sectionChapterProg = (pageCount > 0) ? (static_cast<float>(currentPage) / pageCount) : 0;
-  const float bookProgress = epub->calculateProgress(currentSpineIndex, sectionChapterProg) * 100;
+  if (statusBarSpine_ != currentSpineIndex) {
+    // Same arithmetic as Epub::calculateProgress, split so only the page fraction varies per paint.
+    const size_t bookSize = epub->getBookSize();
+    const size_t prevSize = currentSpineIndex >= 1 ? epub->getCumulativeSpineItemSize(currentSpineIndex - 1) : 0;
+    const size_t curSize = epub->getCumulativeSpineItemSize(currentSpineIndex) - prevSize;
+    statusBarChapterStart_ = bookSize ? static_cast<float>(prevSize) / static_cast<float>(bookSize) : 0.0f;
+    statusBarChapterShare_ = bookSize ? static_cast<float>(curSize) / static_cast<float>(bookSize) : 0.0f;
+    const int tocIndex = epub->getTocIndexForSpineIndex(currentSpineIndex);
+    statusBarChapterTitle_ = tocIndex != -1 ? epub->getTocItem(tocIndex).title : std::string(tr(STR_UNNAMED));
+    statusBarSpine_ = currentSpineIndex;
+  }
+  const float bookProgress = (statusBarChapterStart_ + sectionChapterProg * statusBarChapterShare_) * 100;
 
   std::string title;
 
@@ -5400,12 +5430,7 @@ void EpubReaderActivity::renderStatusBar() const {
     }
 
   } else if (SETTINGS.statusBarTitle == CrossPointSettings::STATUS_BAR_TITLE::CHAPTER_TITLE) {
-    title = tr(STR_UNNAMED);
-    const int tocIndex = epub->getTocIndexForSpineIndex(currentSpineIndex);
-    if (tocIndex != -1) {
-      const auto tocItem = epub->getTocItem(tocIndex);
-      title = tocItem.title;
-    }
+    title = statusBarChapterTitle_;
 
   } else if (SETTINGS.statusBarTitle == CrossPointSettings::STATUS_BAR_TITLE::BOOK_TITLE) {
     title = epub->getTitle();
@@ -5618,9 +5643,13 @@ void EpubReaderActivity::syncBookOverrideFromGlobals() {
   ov.textAntiAliasing = SETTINGS.textAntiAliasing;
   ov.focusReadingEnabled = SETTINGS.focusReadingEnabled;
   ov.inlineGlossEnabled = SETTINGS.dictInlineGlossEnabled;
-  ov.dictLineSpacing = CrossPointSettings::ReaderOverride::DICT_LINE_SPACING_SAME_AS_TEXT;
+  ov.swapWordSelectAxes = SETTINGS.swapWordSelectAxes;
+  ov.dictLineSpacing = CrossPointSettings::ReaderOverride::DICT_LINE_SPACING_GLOBAL;
   ov.dictFontPointSize = CrossPointSettings::ReaderOverride::DICT_FONT_SIZE_GLOBAL;
   ov.dictCharacterSpacing = CrossPointSettings::ReaderOverride::DICT_CHAR_SPACING_GLOBAL;
+  ov.otherDictFontPointSize = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
+  ov.otherDictLineSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
+  ov.otherDictCharSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
   static_assert(sizeof(ov.sdFontFamilyName) == sizeof(SETTINGS.sdFontFamilyName), "sdFontFamilyName size mismatch");
   strncpy(ov.sdFontFamilyName, SETTINGS.sdFontFamilyName, sizeof(ov.sdFontFamilyName) - 1);
   ov.sdFontFamilyName[sizeof(ov.sdFontFamilyName) - 1] = '\0';

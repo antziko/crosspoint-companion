@@ -21,21 +21,25 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/ButtonNavigator.h"
+#include "util/Dictionary.h"
+#include "util/DictionaryRegistry.h"
 
 namespace fui = freeink::ui;
 
 namespace {
-// Tab labels for Font | Size | Layout | Style.
-constexpr StrId TAB_NAME_IDS[] = {StrId::STR_FONT, StrId::STR_SIZE, StrId::STR_LAYOUT, StrId::STR_STYLE};
+// Tab labels for Font | Size | Layout | Style | Dictionary.
+constexpr StrId TAB_NAME_IDS[] = {StrId::STR_FONT, StrId::STR_SIZE, StrId::STR_LAYOUT, StrId::STR_STYLE,
+                                  StrId::STR_READER_DICTIONARY};
 
 constexpr StrId LAYOUT_ROW_NAME_IDS[] = {
-    StrId::STR_LINE_SPACING,     StrId::STR_WORD_SPACING, StrId::STR_CHARACTER_SPACING, StrId::STR_EXTRA_SPACING,
+    StrId::STR_LINE_SPACING,     StrId::STR_WORD_SPACING, StrId::STR_CHARACTER_SPACING, StrId::STR_TS_PARA_SPACING,
     StrId::STR_PARAGRAPH_INDENT, StrId::STR_ALIGNMENT,    StrId::STR_SCREEN_MARGIN};
-constexpr StrId STYLE_ROW_NAME_IDS[] = {StrId::STR_FOCUS_READING,     StrId::STR_HYPHENATION,
-                                        StrId::STR_EMBEDDED_STYLE,    StrId::STR_TEXT_AA,
-                                        StrId::STR_TEXT_WEIGHT,       StrId::STR_WORD_SELECT_BUTTONS,
-                                        StrId::STR_DICT_INLINE_GLOSS, StrId::STR_DICT_LINE_SPACING,
-                                        StrId::STR_DICT_FONT_SIZE,    StrId::STR_DICT_CHAR_SPACING};
+constexpr StrId STYLE_ROW_NAME_IDS[] = {StrId::STR_FOCUS_READING, StrId::STR_HYPHENATION, StrId::STR_EMBEDDED_STYLE,
+                                        StrId::STR_TS_ANTI_ALIASING, StrId::STR_TS_TEXT_WEIGHT};
+constexpr StrId DICT_ROW_NAME_IDS[] = {
+    StrId::STR_TS_GLOSS_BOX,       StrId::STR_TS_SELECT_BUTTONS,     StrId::STR_TS_FONT_FAMILY,
+    StrId::STR_FONT_SIZE,          StrId::STR_LINE_SPACING,          StrId::STR_CHARACTER_SPACING,
+    StrId::STR_TS_OTHER_FONT_SIZE, StrId::STR_TS_OTHER_LINE_SPACING, StrId::STR_TS_OTHER_CHAR_SPACING};
 
 // LOCAL(feat): Hold Confirm this long on a Font-tab row to pin/unpin (vs a tap = commit).
 constexpr unsigned long kPinHoldMs = 700;
@@ -74,13 +78,6 @@ constexpr StrId CHARACTER_SPACING_IDS[] = {StrId::STR_SPACING_MINUS_2, StrId::ST
 static_assert(std::size(CHARACTER_SPACING_IDS) == CrossPointSettings::CHARACTER_SPACING_MAX + 1,
               "CHARACTER_SPACING_IDS must cover every stored tracking value");
 
-// "Use Global (+1 px)": the per-book dictionary spacing row's inherit option.
-std::string dictCharSpacingGlobalLabel() {
-  const uint8_t g = std::min(SETTINGS.dictCharacterSpacing, CrossPointSettings::CHARACTER_SPACING_MAX);
-  char buf[48];
-  snprintf(buf, sizeof(buf), "%s (%s)", tr(STR_DICT_USE_GLOBAL), I18N.get(CHARACTER_SPACING_IDS[g]));
-  return buf;
-}
 // Indices map straight onto the stored 0..6 value, which getReaderTextWeight() offsets to -3..+3.
 constexpr StrId TEXT_WEIGHT_IDS[] = {
     StrId::STR_TEXT_WEIGHT_MINUS_3, StrId::STR_TEXT_WEIGHT_MINUS_2, StrId::STR_TEXT_WEIGHT_MINUS_1, StrId::STR_NORMAL,
@@ -120,6 +117,7 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
     case Mode::BookMore:
       addTab(Tab::Layout);
       addTab(Tab::Style);
+      addTab(Tab::Dictionary);
       break;
     default:
       for (int t = 0; t < static_cast<int>(Tab::Count); t++) addTab(static_cast<Tab>(t));
@@ -132,15 +130,20 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
   }
   for (int r = 0; r < static_cast<int>(StyleRow::Count); r++) {
     const auto row = static_cast<StyleRow>(r);
-    // Word-select button pair, gloss box and dictionary spacing are per-book override fields: book
-    // modes only (the global gloss default lives in the Dictionary settings).
-    if (!bookMode() && (row == StyleRow::WordSelectButtons || row == StyleRow::InlineGloss ||
-                        row == StyleRow::DictLineSpacing || row == StyleRow::DictFontSize)) {
-      continue;
-    }
     // Only vector (TTF/OTF) fonts can change weight, and only PSRAM builds load them.
     if (!CROSSPOINT_VECTOR_FONTS && row == StyleRow::TextWeight) continue;
     addStyle(row);
+  }
+  // A book's dictionary rows: the family is global only, and the other-language rows apply only
+  // to a Chinese/Japanese book (the one the reader has open, whose language Dictionary holds).
+  const uint8_t lang = Dictionary::bookLang();
+  const bool cjkBook =
+      lang == static_cast<uint8_t>(DictLang::Chinese) || lang == static_cast<uint8_t>(DictLang::Japanese);
+  for (int r = 0; r < static_cast<int>(DictRow::Count); r++) {
+    const auto row = static_cast<DictRow>(r);
+    if (bookMode() && row == DictRow::FontFamily) continue;
+    if (bookMode() && !cjkBook && r >= static_cast<int>(DictRow::OtherFontSize)) continue;
+    dictRows_[dictRowCount_++] = static_cast<uint8_t>(r);
   }
   if (tabIndex(tab_) < 0) tab_ = visibleTabs_[0];
 
@@ -236,6 +239,8 @@ void TextSettingsActivity::rebuildRowItems() {
                 "LAYOUT_ROW_NAME_IDS must name every Layout row");
   static_assert(std::size(STYLE_ROW_NAME_IDS) == static_cast<size_t>(StyleRow::Count),
                 "STYLE_ROW_NAME_IDS must name every Style row");
+  static_assert(std::size(DICT_ROW_NAME_IDS) == static_cast<size_t>(DictRow::Count),
+                "DICT_ROW_NAME_IDS must name every Dictionary row");
 
   if (onFamilyTab()) {
     rowValues_.clear();
@@ -258,6 +263,9 @@ void TextSettingsActivity::rebuildRowItems() {
         break;
       case Tab::Style:
         item.label = I18N.get(STYLE_ROW_NAME_IDS[styleRowAt(i)]);
+        break;
+      case Tab::Dictionary:
+        item.label = I18N.get(DICT_ROW_NAME_IDS[dictRowAt(i)]);
         break;
       default:
         break;
@@ -526,6 +534,23 @@ void TextSettingsActivity::buildScreen(UiScreen& screen) {
         rowValues_[i] = styleRowIsToggle(row) ? std::string() : styleValueText(row);
         break;
       }
+      case Tab::Dictionary: {
+        const auto row = static_cast<DictRow>(dictRowAt(i));
+        if (row == DictRow::GlossBox) {
+          rowValues_[i].clear();
+        } else if (row == DictRow::SelectButtons) {
+          // Names the pair that steps word by word; the other pair moves between rows.
+          const uint8_t swap = bookMode() ? book_.swapWordSelectAxes : SETTINGS.swapWordSelectAxes;
+          rowValues_[i] = swap ? tr(STR_WORD_SELECT_SIDE) : tr(STR_WORD_SELECT_FRONT);
+        } else if (row == DictRow::FontFamily) {
+          rowValues_[i] = SETTINGS.dictionaryFontFamily == CrossPointSettings::DICT_FONT_MATCH_READER
+                              ? tr(STR_SAME_AS_BOOK)
+                              : tr(STR_NOTO_SANS);
+        } else {
+          rowValues_[i] = dictOptionLabel(row, dictCurrent(row));
+        }
+        break;
+      }
       default:
         break;
     }
@@ -533,6 +558,9 @@ void TextSettingsActivity::buildScreen(UiScreen& screen) {
     rowItems_[i].toggle = false;  // rowItems_ slots are reused across tabs
     if (tab_ == Tab::Style && styleRowIsToggle(styleRowAt(i))) {
       GUI.setCheckboxRow(rowItems_[i], styleRowChecked(styleRowAt(i)));
+    }
+    if (tab_ == Tab::Dictionary && dictRowAt(i) == static_cast<int>(DictRow::GlossBox)) {
+      GUI.setCheckboxRow(rowItems_[i], bookMode() ? book_.inlineGlossEnabled : SETTINGS.dictInlineGlossEnabled);
     }
   }
 
@@ -566,6 +594,10 @@ const char* TextSettingsActivity::confirmLabelText() const {
     case Tab::Style:
       // Anti-aliasing opens a tri-state picker; the rest toggle
       return styleRowAt(ringPos() - 1) == static_cast<int>(StyleRow::AntiAliasing) ? tr(STR_SELECT) : tr(STR_TOGGLE);
+    case Tab::Dictionary: {
+      const auto row = static_cast<DictRow>(dictRowAt(ringPos() - 1));
+      return row == DictRow::GlossBox || row == DictRow::SelectButtons ? tr(STR_TOGGLE) : tr(STR_SELECT);
+    }
     default:
       return tr(STR_SELECT);
   }
@@ -695,6 +727,9 @@ void TextSettingsActivity::activateRow(int row) {
     case Tab::Style:
       confirmStyleRow(styleRowAt(row));
       break;
+    case Tab::Dictionary:
+      confirmDictRow(dictRowAt(row));
+      break;
     default:
       break;
   }
@@ -714,7 +749,7 @@ void TextSettingsActivity::applySize(int listIndex) {
 void TextSettingsActivity::confirmLayoutRow(int row) {
   switch (static_cast<LayoutRow>(row)) {
     case LayoutRow::ParaSpacing:
-      optionPopup_.show(StrId::STR_EXTRA_SPACING, PARA_SPACING_IDS, static_cast<int>(std::size(PARA_SPACING_IDS)),
+      optionPopup_.show(StrId::STR_TS_PARA_SPACING, PARA_SPACING_IDS, static_cast<int>(std::size(PARA_SPACING_IDS)),
                         *f_.paragraphSpacing, [this](int idx) {
                           *f_.paragraphSpacing = static_cast<uint8_t>(idx);
                           persist();  // persist immediately (#2806)
@@ -830,88 +865,17 @@ void TextSettingsActivity::confirmStyleRow(int row) {
     case StyleRow::EmbeddedStyle:
       *f_.embeddedStyle = !*f_.embeddedStyle;
       break;
-    case StyleRow::WordSelectButtons:
-      // Input only: persisted with the book, nothing to re-lay out.
-      book_.swapWordSelectAxes = book_.swapWordSelectAxes ? 0 : 1;
-      persist();
-      requestUpdate();
-      return;
-    case StyleRow::InlineGloss:
-      book_.inlineGlossEnabled = book_.inlineGlossEnabled ? 0 : 1;
-      persist();
-      requestUpdate();
-      return;
-    case StyleRow::DictLineSpacing: {
-      // Dictionary screens only: persisted with the book, nothing on the page to re-lay out.
-      const int cur =
-          book_.dictLineSpacing < CrossPointSettings::LINE_COMPRESSION_COUNT ? book_.dictLineSpacing + 1 : 0;
-      optionPopup_.show(StrId::STR_DICT_LINE_SPACING, DICT_LINE_SPACING_IDS,
-                        static_cast<int>(std::size(DICT_LINE_SPACING_IDS)), cur, [this](int idx) {
-                          book_.dictLineSpacing =
-                              idx == 0 ? CrossPointSettings::ReaderOverride::DICT_LINE_SPACING_SAME_AS_TEXT
-                                       : static_cast<uint8_t>(idx - 1);
-                          persist();
-                        });
-      requestUpdate();
-      return;
-    }
-    case StyleRow::DictFontSize: {
-      // Dictionary screens only, like DictLineSpacing. Index 0 = the global size.
-      size_t count = 0;
-      const uint8_t* sizes =
-          dictFontPointSizeList(SETTINGS.dictionaryFontFamily == CrossPointSettings::DICT_FONT_MATCH_READER, count);
-      std::vector<std::string> labels;
-      labels.reserve(count + 1);
-      char buf[48];
-      snprintf(buf, sizeof(buf), "%s (%u pt)", tr(STR_DICT_USE_GLOBAL),
-               static_cast<unsigned>(SETTINGS.dictionaryFontPointSize));
-      labels.emplace_back(buf);
-      int cur = 0;
-      const uint8_t bookPt = book_.dictFontPointSize;
-      const uint8_t snapped = bookPt != CrossPointSettings::ReaderOverride::DICT_FONT_SIZE_GLOBAL
-                                  ? snapToNearestPointSize(sizes, count, bookPt)
-                                  : 0;
-      for (size_t i = 0; i < count; i++) {
-        snprintf(buf, sizeof(buf), tr(STR_POINT_SIZE_VALUE_FORMAT), static_cast<unsigned>(sizes[i]));
-        labels.emplace_back(buf);
-        if (sizes[i] == snapped) cur = static_cast<int>(i) + 1;
-      }
-      optionPopup_.show(StrId::STR_DICT_FONT_SIZE, labels, cur, [this, sizes, count](int idx) {
-        book_.dictFontPointSize = idx > 0 && static_cast<size_t>(idx) <= count
-                                      ? sizes[idx - 1]
-                                      : CrossPointSettings::ReaderOverride::DICT_FONT_SIZE_GLOBAL;
-        persist();
-      });
-      requestUpdate();
-      return;
-    }
-    case StyleRow::DictCharSpacing: {
-      // Dictionary screens only, like DictLineSpacing. Index 0 = the global spacing.
-      std::vector<std::string> labels;
-      labels.reserve(std::size(CHARACTER_SPACING_IDS) + 1);
-      labels.push_back(dictCharSpacingGlobalLabel());
-      for (const StrId id : CHARACTER_SPACING_IDS) labels.emplace_back(I18N.get(id));
-      const uint8_t v = book_.dictCharacterSpacing;
-      const int cur = v <= CrossPointSettings::CHARACTER_SPACING_MAX ? v + 1 : 0;
-      optionPopup_.show(StrId::STR_DICT_CHAR_SPACING, labels, cur, [this](int idx) {
-        book_.dictCharacterSpacing =
-            idx > 0 ? static_cast<uint8_t>(idx - 1) : CrossPointSettings::ReaderOverride::DICT_CHAR_SPACING_GLOBAL;
-        persist();
-      });
-      requestUpdate();
-      return;
-    }
     case StyleRow::AntiAliasing:
       // Tri-state picker, not a toggle: negating it made Sharp unreachable (!2 == 0).
-      optionPopup_.show(StrId::STR_TEXT_AA, TEXT_AA_IDS, static_cast<int>(std::size(TEXT_AA_IDS)), *f_.textAntiAliasing,
-                        [this](int idx) {
+      optionPopup_.show(StrId::STR_TS_ANTI_ALIASING, TEXT_AA_IDS, static_cast<int>(std::size(TEXT_AA_IDS)),
+                        *f_.textAntiAliasing, [this](int idx) {
                           *f_.textAntiAliasing = static_cast<uint8_t>(idx);
                           persist();  // persist immediately (#2806)
                         });
       requestUpdate();
       return;
     case StyleRow::TextWeight:
-      optionPopup_.show(StrId::STR_TEXT_WEIGHT, TEXT_WEIGHT_IDS, static_cast<int>(std::size(TEXT_WEIGHT_IDS)),
+      optionPopup_.show(StrId::STR_TS_TEXT_WEIGHT, TEXT_WEIGHT_IDS, static_cast<int>(std::size(TEXT_WEIGHT_IDS)),
                         *f_.textWeight, [this](int idx) {
                           {
                             // Same RenderLock rationale as applySize(): the reload replaces the
@@ -935,28 +899,6 @@ void TextSettingsActivity::confirmStyleRow(int row) {
 
 std::string TextSettingsActivity::styleValueText(int row) const {
   switch (static_cast<StyleRow>(row)) {
-    case StyleRow::WordSelectButtons:
-      // Names the pair that steps word by word; the other pair moves between rows.
-      return book_.swapWordSelectAxes ? tr(STR_WORD_SELECT_SIDE) : tr(STR_WORD_SELECT_FRONT);
-    case StyleRow::DictLineSpacing:
-      return book_.dictLineSpacing < CrossPointSettings::LINE_COMPRESSION_COUNT
-                 ? I18N.get(DICT_LINE_SPACING_IDS[book_.dictLineSpacing + 1])
-                 : tr(STR_SAME_AS_TEXT);
-    case StyleRow::DictCharSpacing: {
-      const uint8_t v = book_.dictCharacterSpacing;
-      return v <= CrossPointSettings::CHARACTER_SPACING_MAX ? std::string(I18N.get(CHARACTER_SPACING_IDS[v]))
-                                                            : dictCharSpacingGlobalLabel();
-    }
-    case StyleRow::DictFontSize: {
-      char buf[48];
-      if (book_.dictFontPointSize == CrossPointSettings::ReaderOverride::DICT_FONT_SIZE_GLOBAL) {
-        snprintf(buf, sizeof(buf), "%s (%u pt)", tr(STR_DICT_USE_GLOBAL),
-                 static_cast<unsigned>(SETTINGS.dictionaryFontPointSize));
-      } else {
-        snprintf(buf, sizeof(buf), tr(STR_POINT_SIZE_VALUE_FORMAT), static_cast<unsigned>(book_.dictFontPointSize));
-      }
-      return buf;
-    }
     case StyleRow::AntiAliasing: {
       const uint8_t v = *f_.textAntiAliasing;
       return v < std::size(TEXT_AA_IDS) ? I18N.get(TEXT_AA_IDS[v]) : I18N.get(StrId::STR_TEXT_AA_ANTIALIASED);
@@ -974,8 +916,7 @@ std::string TextSettingsActivity::styleValueText(int row) const {
 // On/off Style rows draw a checkbox; the rest show their value text.
 bool TextSettingsActivity::styleRowIsToggle(int row) {
   const auto r = static_cast<StyleRow>(row);
-  return r == StyleRow::FocusReading || r == StyleRow::Hyphenation || r == StyleRow::EmbeddedStyle ||
-         r == StyleRow::InlineGloss;
+  return r == StyleRow::FocusReading || r == StyleRow::Hyphenation || r == StyleRow::EmbeddedStyle;
 }
 
 bool TextSettingsActivity::styleRowChecked(int row) const {
@@ -986,22 +927,286 @@ bool TextSettingsActivity::styleRowChecked(int row) const {
       return *f_.hyphenationEnabled;
     case StyleRow::EmbeddedStyle:
       return *f_.embeddedStyle;
-    case StyleRow::InlineGloss:
-      return book_.inlineGlossEnabled;
 
     default:
       return false;
   }
 }
 
+// --- Dictionary tab ---
+// Pickers list the inherit choices first, then the values. Global rows store index-coded values
+// (0 = Same as Text / Same as Main); book rows store a value or a ReaderOverride sentinel.
+
+namespace {
+using RO = CrossPointSettings::ReaderOverride;
+constexpr uint8_t kCharCount = CrossPointSettings::CHARACTER_SPACING_MAX + 1;
+constexpr uint8_t kLineCount = CrossPointSettings::LINE_COMPRESSION_COUNT;
+
+enum class DictKind : uint8_t { Size, Line, Char };
+
+// By DictRow value (a private enum; dictPrefix() asserts the numbers).
+DictKind dictKindOf(const int row) {
+  switch (row) {
+    case 3:  // FontSize
+    case 6:  // OtherFontSize
+      return DictKind::Size;
+    case 4:  // LineSpacing
+    case 7:  // OtherLineSpacing
+      return DictKind::Line;
+    default:
+      return DictKind::Char;
+  }
+}
+
+const uint8_t* dictSizes(size_t& count) {
+  return dictFontPointSizeList(SETTINGS.dictionaryFontFamily == CrossPointSettings::DICT_FONT_MATCH_READER, count);
+}
+
+// Index of `pt` in the definition size list, snapped to the nearest offered size.
+int dictSizeIndex(const uint8_t pt) {
+  size_t count = 0;
+  const uint8_t* sizes = dictSizes(count);
+  const uint8_t snapped = snapToNearestPointSize(sizes, count, pt);
+  for (size_t i = 0; i < count; i++) {
+    if (sizes[i] == snapped) return static_cast<int>(i);
+  }
+  return 0;
+}
+
+std::string dictValueLabel(const DictKind kind, const int value) {
+  switch (kind) {
+    case DictKind::Size: {
+      size_t count = 0;
+      const uint8_t* sizes = dictSizes(count);
+      char buf[16];
+      snprintf(buf, sizeof(buf), tr(STR_POINT_SIZE_VALUE_FORMAT),
+               static_cast<unsigned>(sizes[std::clamp<int>(value, 0, static_cast<int>(count) - 1)]));
+      return buf;
+    }
+    case DictKind::Line:
+      return I18N.get(DICT_LINE_SPACING_IDS[std::clamp<int>(value, 0, kLineCount - 1) + 1]);
+    default:
+      return I18N.get(CHARACTER_SPACING_IDS[std::clamp<int>(value, 0, kCharCount - 1)]);
+  }
+}
+
+int dictValueCount(const DictKind kind) {
+  if (kind == DictKind::Size) {
+    size_t count = 0;
+    dictSizes(count);
+    return static_cast<int>(count);
+  }
+  return kind == DictKind::Line ? kLineCount : kCharCount;
+}
+}  // namespace
+
+int TextSettingsActivity::dictPrefix(const DictRow row) const {
+  static_assert(static_cast<int>(DictRow::FontSize) == 3 && static_cast<int>(DictRow::LineSpacing) == 4 &&
+                    static_cast<int>(DictRow::OtherFontSize) == 6 && static_cast<int>(DictRow::OtherLineSpacing) == 7,
+                "dictKindOf() numbers the DictRow values");
+  static_assert(RO::OTHER_DICT_GLOBAL == RO::DICT_LINE_SPACING_GLOBAL &&
+                    RO::OTHER_DICT_SAME_AS_MAIN == RO::DICT_LINE_SPACING_SAME_AS_TEXT,
+                "book line spacing shares the other-dictionary sentinels");
+  const bool sameAs = row == DictRow::LineSpacing || row >= DictRow::OtherFontSize;
+  return (bookMode() ? 1 : 0) + (sameAs ? 1 : 0);
+}
+
+int TextSettingsActivity::dictOptionCount(const DictRow row) const {
+  return dictPrefix(row) + dictValueCount(dictKindOf(static_cast<int>(row)));
+}
+
+int TextSettingsActivity::dictCurrent(const DictRow row) const {
+  const int p = dictPrefix(row);
+  // A book's other-language rows and its line spacing share one sentinel pair.
+  const auto bookOption = [p](const uint8_t v, const int value) {
+    if (v == RO::OTHER_DICT_GLOBAL) return 0;        // == DICT_LINE_SPACING_GLOBAL
+    if (v == RO::OTHER_DICT_SAME_AS_MAIN) return 1;  // == DICT_LINE_SPACING_SAME_AS_TEXT
+    return p + value;
+  };
+  switch (row) {
+    case DictRow::FontSize:
+      if (bookMode()) {
+        return book_.dictFontPointSize == RO::DICT_FONT_SIZE_GLOBAL ? 0 : p + dictSizeIndex(book_.dictFontPointSize);
+      }
+      return dictSizeIndex(SETTINGS.dictionaryFontPointSize);
+    case DictRow::CharSpacing: {
+      const uint8_t v = bookMode() ? book_.dictCharacterSpacing : SETTINGS.dictCharacterSpacing;
+      return v >= kCharCount ? 0 : p + v;
+    }
+    case DictRow::LineSpacing:
+      if (bookMode()) return bookOption(book_.dictLineSpacing, std::min<int>(book_.dictLineSpacing, kLineCount - 1));
+      return std::min<int>(SETTINGS.dictLineSpacingIdx, kLineCount);
+    case DictRow::OtherFontSize:
+      if (bookMode()) return bookOption(book_.otherDictFontPointSize, dictSizeIndex(book_.otherDictFontPointSize));
+      return SETTINGS.otherDictFontPointSize < CrossPointSettings::DICT_FONT_POINT_MIN
+                 ? 0
+                 : p + dictSizeIndex(SETTINGS.otherDictFontPointSize);
+    case DictRow::OtherLineSpacing:
+      if (bookMode()) {
+        return bookOption(book_.otherDictLineSpacing, std::min<int>(book_.otherDictLineSpacing, kLineCount - 1));
+      }
+      return std::min<int>(SETTINGS.otherDictLineSpacingIdx, kLineCount);
+    case DictRow::OtherCharSpacing:
+      if (bookMode()) {
+        return bookOption(book_.otherDictCharSpacing, std::min<int>(book_.otherDictCharSpacing, kCharCount - 1));
+      }
+      return std::min<int>(SETTINGS.otherDictCharSpacingIdx, kCharCount);
+    default:
+      return 0;
+  }
+}
+
+std::string TextSettingsActivity::globalDictValueText(const DictRow row) const {
+  switch (row) {
+    case DictRow::FontSize:
+      return dictValueLabel(DictKind::Size, dictSizeIndex(SETTINGS.dictionaryFontPointSize));
+    case DictRow::CharSpacing:
+      return dictValueLabel(DictKind::Char, SETTINGS.dictCharacterSpacing);
+    case DictRow::LineSpacing:
+      return SETTINGS.dictLineSpacingIdx == 0 ? std::string(tr(STR_SAME_AS_TEXT))
+                                              : dictValueLabel(DictKind::Line, SETTINGS.dictLineSpacingIdx - 1);
+    case DictRow::OtherFontSize:
+      return SETTINGS.otherDictFontPointSize < CrossPointSettings::DICT_FONT_POINT_MIN
+                 ? std::string(tr(STR_SAME_AS_MAIN))
+                 : dictValueLabel(DictKind::Size, dictSizeIndex(SETTINGS.otherDictFontPointSize));
+    case DictRow::OtherLineSpacing:
+      return SETTINGS.otherDictLineSpacingIdx == 0
+                 ? std::string(tr(STR_SAME_AS_MAIN))
+                 : dictValueLabel(DictKind::Line, SETTINGS.otherDictLineSpacingIdx - 1);
+    case DictRow::OtherCharSpacing:
+      return SETTINGS.otherDictCharSpacingIdx == 0
+                 ? std::string(tr(STR_SAME_AS_MAIN))
+                 : dictValueLabel(DictKind::Char, SETTINGS.otherDictCharSpacingIdx - 1);
+    default:
+      return "";
+  }
+}
+
+std::string TextSettingsActivity::dictOptionLabel(const DictRow row, const int option) const {
+  const int p = dictPrefix(row);
+  if (option >= p) return dictValueLabel(dictKindOf(static_cast<int>(row)), option - p);
+  if (bookMode() && option == 0) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), tr(STR_GLOBAL_VALUE_FMT), globalDictValueText(row).c_str());
+    return buf;
+  }
+  return row == DictRow::LineSpacing ? tr(STR_SAME_AS_TEXT) : tr(STR_SAME_AS_MAIN);
+}
+
+void TextSettingsActivity::setDictOption(const DictRow row, const int option) {
+  const int p = dictPrefix(row);
+  const int value = option - p;  // < 0: an inherit choice
+  size_t count = 0;
+  const uint8_t* sizes = dictSizes(count);
+  const auto sizeAt = [&](const int i) { return sizes[std::clamp<int>(i, 0, static_cast<int>(count) - 1)]; };
+  // Book sentinel for an inherit choice: option 0 Global, option 1 Same as Text / Same as Main.
+  const auto bookInherit = [](const int opt) { return opt == 0 ? RO::OTHER_DICT_GLOBAL : RO::OTHER_DICT_SAME_AS_MAIN; };
+  switch (row) {
+    case DictRow::FontSize:
+      if (bookMode()) {
+        book_.dictFontPointSize = value < 0 ? RO::DICT_FONT_SIZE_GLOBAL : sizeAt(value);
+      } else {
+        SETTINGS.dictionaryFontPointSize = sizeAt(value);
+      }
+      break;
+    case DictRow::CharSpacing:
+      if (bookMode()) {
+        book_.dictCharacterSpacing = value < 0 ? RO::DICT_CHAR_SPACING_GLOBAL : static_cast<uint8_t>(value);
+      } else {
+        SETTINGS.dictCharacterSpacing = static_cast<uint8_t>(std::max(value, 0));
+      }
+      break;
+    case DictRow::LineSpacing:
+      if (bookMode()) {
+        book_.dictLineSpacing = value < 0 ? bookInherit(option) : static_cast<uint8_t>(value);
+      } else {
+        SETTINGS.dictLineSpacingIdx = static_cast<uint8_t>(option);
+      }
+      break;
+    case DictRow::OtherFontSize:
+      if (bookMode()) {
+        book_.otherDictFontPointSize = value < 0 ? bookInherit(option) : sizeAt(value);
+      } else {
+        SETTINGS.otherDictFontPointSize = value < 0 ? 0 : sizeAt(value);
+      }
+      break;
+    case DictRow::OtherLineSpacing:
+      if (bookMode()) {
+        book_.otherDictLineSpacing = value < 0 ? bookInherit(option) : static_cast<uint8_t>(value);
+      } else {
+        SETTINGS.otherDictLineSpacingIdx = static_cast<uint8_t>(option);
+      }
+      break;
+    case DictRow::OtherCharSpacing:
+      if (bookMode()) {
+        book_.otherDictCharSpacing = value < 0 ? bookInherit(option) : static_cast<uint8_t>(value);
+      } else {
+        SETTINGS.otherDictCharSpacingIdx = static_cast<uint8_t>(option);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+void TextSettingsActivity::confirmDictRow(const int r) {
+  const auto row = static_cast<DictRow>(r);
+  switch (row) {
+    case DictRow::GlossBox:
+      if (bookMode()) {
+        book_.inlineGlossEnabled = book_.inlineGlossEnabled ? 0 : 1;
+      } else {
+        SETTINGS.dictInlineGlossEnabled = SETTINGS.dictInlineGlossEnabled ? 0 : 1;
+      }
+      persist();
+      requestUpdate();
+      return;
+    case DictRow::SelectButtons:
+      // Input only: nothing to re-lay out.
+      if (bookMode()) {
+        book_.swapWordSelectAxes = book_.swapWordSelectAxes ? 0 : 1;
+      } else {
+        SETTINGS.swapWordSelectAxes = SETTINGS.swapWordSelectAxes ? 0 : 1;
+      }
+      persist();
+      requestUpdate();
+      return;
+    case DictRow::FontFamily: {
+      static constexpr StrId kFamilies[] = {StrId::STR_NOTO_SANS, StrId::STR_SAME_AS_BOOK};
+      const int cur = SETTINGS.dictionaryFontFamily == CrossPointSettings::DICT_FONT_MATCH_READER ? 1 : 0;
+      optionPopup_.show(StrId::STR_TS_FONT_FAMILY, kFamilies, static_cast<int>(std::size(kFamilies)), cur,
+                        [this](int idx) {
+                          SETTINGS.dictionaryFontFamily =
+                              idx == 1 ? CrossPointSettings::DICT_FONT_MATCH_READER : CrossPointSettings::NOTOSANS;
+                          persist();
+                        });
+      requestUpdate();
+      return;
+    }
+    default: {
+      // Dictionary screens only: persisted, nothing on the page to re-lay out.
+      const int count = dictOptionCount(row);
+      std::vector<std::string> labels;
+      labels.reserve(count);
+      for (int i = 0; i < count; i++) labels.push_back(dictOptionLabel(row, i));
+      optionPopup_.show(DICT_ROW_NAME_IDS[r], labels, dictCurrent(row), [this, row](int idx) {
+        setDictOption(row, idx);
+        persist();
+      });
+      requestUpdate();
+      return;
+    }
+  }
+}
+
 // Only Focus Reading shows in the preview (bold prefixes); the other Style rows
-// have no distinct preview.
+// and every Dictionary row have no distinct preview.
 bool TextSettingsActivity::focusedRowHasNoPreview() const {
-  if (ringPos() == 0 || tab_ != Tab::Style) return false;
+  if (ringPos() == 0) return false;
+  if (tab_ == Tab::Dictionary) return true;
+  if (tab_ != Tab::Style) return false;
   const StyleRow row = static_cast<StyleRow>(styleRowAt(ringPos() - 1));
-  return row == StyleRow::Hyphenation || row == StyleRow::EmbeddedStyle || row == StyleRow::AntiAliasing ||
-         row == StyleRow::WordSelectButtons || row == StyleRow::InlineGloss || row == StyleRow::DictLineSpacing ||
-         row == StyleRow::DictFontSize || row == StyleRow::DictCharSpacing;
+  return row == StyleRow::Hyphenation || row == StyleRow::EmbeddedStyle || row == StyleRow::AntiAliasing;
 }
 
 void TextSettingsActivity::switchTab(int direction) {
@@ -1025,6 +1230,8 @@ int TextSettingsActivity::listCount() const {
       return layoutRowCount_;
     case Tab::Style:
       return styleRowCount_;
+    case Tab::Dictionary:
+      return dictRowCount_;
 
     default:
       return 0;

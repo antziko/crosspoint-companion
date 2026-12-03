@@ -9,6 +9,7 @@
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <SdDebugLog.h>
 #include <Serialization.h>
 #include <XmlParserUtils.h>
 #include <expat.h>
@@ -2122,6 +2123,8 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
   lastBuildUnstyledForHeap_ = false;
 
   const uint32_t buildStartMs = millis();
+  SdDebugLog::log("VSC", "BUILD-START spine=%d free=%u largest=%u", spineIndex, ESP.getFreeHeap(),
+                  static_cast<unsigned>(ESP.getMaxAllocHeap()));
   // Kept for the stale-retry decision at the end: how much headroom THIS build had to work with.
   lastBuildStartMaxAlloc_ = ESP.getMaxAllocHeap();
   LOG_INF("VSC", "streamParseAndLayout start spine=%d free=%u maxAlloc=%u", spineIndex, ESP.getFreeHeap(),
@@ -2507,6 +2510,10 @@ bool VerticalSection::finishBuild(const bool parseOk) {
   // transient merge buffer doesn't compete with layout's peak memory.
   RubyGlossary::merge(epub->getCachePath(), b.sink.rubyHarvest);
   LOG_INF("VSC", "streamParseAndLayout: %u ms", millis() - b.buildStartMs);
+  // To SD as well: vertical rebuilds after a settings change are only measurable from a device log.
+  SdDebugLog::log("VSC", "BUILD-DONE spine=%d pages=%u wall=%lu free=%u", spineIndex,
+                  static_cast<unsigned>(pageOffsets_.size()), static_cast<unsigned long>(millis() - b.buildStartMs),
+                  ESP.getFreeHeap());
   LOG_INF("VSC", "streamParseAndLayout end spine=%d pages=%zu free=%u", spineIndex, pageOffsets_.size(),
           ESP.getFreeHeap());
 

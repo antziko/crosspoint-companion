@@ -92,6 +92,7 @@ inline SettingInfo buildDictFontSizeSetting() {
   s.enumStringValues = std::move(labels);
   s.key = "dictionaryFontPointSize";
   s.category = StrId::STR_READER_DICTIONARY;
+  s.inTextSettings = true;  // edited on the device in Text Settings > Dictionary
 
   s.dyn = std::make_shared<SettingInfo::DynamicAccessors>();
   s.dyn->valueGetter = [sizes]() -> uint8_t {
@@ -502,15 +503,18 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
   // enumValues.size(), so dropping it would silently reset "Same as book".
   v.push_back(SettingInfo::Enum(StrId::STR_DICT_FONT_FAMILY, &CrossPointSettings::dictionaryFontFamily,
                                 {StrId::STR_NOTO_SANS, StrId::STR_SAME_AS_BOOK}, "dictionaryFontFamilyV2",
-                                StrId::STR_READER_DICTIONARY));
+                                StrId::STR_READER_DICTIONARY)
+                  .withTextSettings());
   // Placeholder carrying the persisted range; replaced by buildDictFontSizeSetting() below.
   v.push_back(SettingInfo::Value(StrId::STR_DICT_FONT_SIZE, &CrossPointSettings::dictionaryFontPointSize,
                                  {CrossPointSettings::DICT_FONT_POINT_MIN, CrossPointSettings::DICT_FONT_POINT_MAX, 1},
-                                 "dictionaryFontPointSize", StrId::STR_READER_DICTIONARY));
+                                 "dictionaryFontPointSize", StrId::STR_READER_DICTIONARY)
+                  .withTextSettings());
   v.push_back(SettingInfo::Enum(StrId::STR_DICT_CHAR_SPACING, &CrossPointSettings::dictCharacterSpacing,
                                 {StrId::STR_SPACING_MINUS_2, StrId::STR_SPACING_MINUS_1, StrId::STR_SPACING_ZERO,
                                  StrId::STR_SPACING_PLUS_1, StrId::STR_SPACING_PLUS_2},
-                                "dictCharacterSpacing", StrId::STR_READER_DICTIONARY));
+                                "dictCharacterSpacing", StrId::STR_READER_DICTIONARY)
+                  .withTextSettings());
   // "lineHeight": fromJson() maps the older named-step keys (lineSpacing, V2, V3).
   v.push_back(SettingInfo::Enum(StrId::STR_LINE_SPACING, &CrossPointSettings::lineSpacing,
                                 std::vector<StrId>(std::begin(LINE_SPACING_IDS), std::end(LINE_SPACING_IDS)),

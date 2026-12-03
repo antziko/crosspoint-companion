@@ -229,8 +229,6 @@ class EpubReaderActivity final : public Activity {
   int markTapY_ = 0;
   unsigned long markTapMs_ = 0;
   uint32_t markTapWordHash_ = 0;
-  // openWordSelect: look the pointed-at word up at once (DictionaryWordSelectActivity::setLookupOnEnter).
-  bool openWordSelectLookup_ = false;
   char pageActionWord_[40] = {};
   // A build step lent the framebuffer: it came back white while the panel still shows the
   // page. Until renderBook() redraws, nothing may be painted straight onto it. Set by the
@@ -278,7 +276,8 @@ class EpubReaderActivity final : public Activity {
   // (DictionaryWordSelectActivity::setGlossCursorMemory). RAM only: it matters for one page.
   int glossCursorWord_ = -1;
   // The gloss box ran off the page (+1 forward, -1 back): loop() turns it and reopens word select.
-  int8_t glossPageTurn_ = 0;
+  // Atomic: render() reads it on the render task to skip the stale repaint.
+  std::atomic<int8_t> glossPageTurn_{0};
   // A gloss page turn draws the new page without pushing it: word-select's first frame pushes it
   // together with the box, one refresh instead of two (deferPageToWordSelect).
   bool deferNextPageDisplay_ = false;
@@ -451,6 +450,12 @@ class EpubReaderActivity final : public Activity {
   void renderContents(std::unique_ptr<Page> page, int orientedMarginTop, int orientedMarginRight,
                       int orientedMarginBottom, int orientedMarginLeft);
   void renderStatusBar() const;
+  // renderStatusBar's per-chapter inputs, which live in the SD-backed book metadata: read once per
+  // spine item instead of on every paint (word select repaints the bar on each full frame).
+  mutable int statusBarSpine_ = -1;
+  mutable float statusBarChapterStart_ = 0.0f;  // the chapter's start, as a fraction of the book
+  mutable float statusBarChapterShare_ = 0.0f;  // its length, as a fraction of the book
+  mutable std::string statusBarChapterTitle_;
   // Hash of the current chapter's TOC title, recomputed only when the spine item changes.
   // Keys the page's looked-up words; see LookupMarks.
   uint32_t currentChapterHash();
@@ -767,6 +772,7 @@ class EpubReaderActivity final : public Activity {
   bool handleMarkDoubleTap();
   // The lookup mark under (x, y) on the current page, copied into `out`; false when none.
   bool lookupMarkAt(int x, int y, LookupMarks::Mark& out);
+  bool verticalLookupMarkAt(int x, int y, LookupMarks::Mark& out);  // EpubReaderVertical.cpp
   // The current page's images, in page order. With a point (screen coordinates), hitIndex is the
   // image under it that is big enough to view, else -1.
   bool collectPageImages(std::vector<ViewerImage>& out, int hitX, int hitY, int& hitIndex);

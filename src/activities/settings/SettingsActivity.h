@@ -36,6 +36,7 @@ enum class SettingAction {
   OpenSubCategory,
   OpenControlsGroup,  // Controls > one ControlsGroup; the row's nameId is the group's title
   TextSettings,       // LOCAL(feat-dictionary): #2605 Text Settings screen
+  DictTextSettings,   // Text Settings opened on its Dictionary tab
   DictNotes,          // LOCAL(feat-dictionary): the active dictionary's saved highlights
   Plugins,
   KeyboardLayouts,

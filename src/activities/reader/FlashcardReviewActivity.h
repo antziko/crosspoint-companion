@@ -186,7 +186,8 @@ class FlashcardReviewActivity final : public Activity {
   TapBarRect tapBarRect() const;
   // The hint-safe area of the frame being drawn, set at the top of render().
   TapBarRect contentArea_{};
-  void drawTapBar();
+  // filledIdx: the button drawn filled, as tap feedback (-1 = none, the resting look).
+  void drawTapBar(int filledIdx = -1);
   // True when a tap was consumed. handleStyleTap covers the overview's card-style pair,
   // which is drawn as two boxes already and only had Up/Down to switch it.
   bool handleTapBar();

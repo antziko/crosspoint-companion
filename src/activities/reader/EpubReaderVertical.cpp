@@ -206,6 +206,20 @@ void EpubReaderActivity::renderVerticalPageBody(const VerticalPage& vpage, const
   if (marks) drawVerticalMarks(vpage, marginLeft, marginTop);
 }
 
+bool EpubReaderActivity::verticalLookupMarkAt(const int x, const int y, LookupMarks::Mark& out) {
+  if (!verticalSection || verticalSection->pageCount <= 0) return false;
+  int marginTop, marginLeft;
+  readerTextOrigin(renderer, marginTop, marginLeft);
+  const int fontId = SETTINGS.getReaderFontId();
+  // getPage() hands out the section's single page slot, which the render task also reads.
+  RenderLock lock(*this);
+  const VerticalPage* vpage = verticalSection->getPage();
+  if (!vpage) return false;
+  return VerticalPageMarks::lookupMarkAt(renderer, *vpage, fontId, marginLeft, marginTop,
+                                         verticalCellPx(renderer, fontId), currentChapterHash(),
+                                         verticalSection->currentPage + 1, verticalSection->pageCount, x, y, out);
+}
+
 void EpubReaderActivity::drawVerticalMarks(const VerticalPage& vpage, const int marginLeft, const int marginTop) {
   quoteOnThisPaint_ = false;
   if (!verticalSection || verticalSection->pageCount <= 0) return;
@@ -689,6 +703,11 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
   if (!highlight) attachGlossCursorMemory(*wordSelect, currentPage, pageCount);
   wordSelect->setStartAtPageEdge(glossStartEdge_, glossPageSkip_);
   wordSelect->setPhraseStart(phrase);
+  // As on a horizontal page (openWordSelect): touch boards draw no hints over the bar's strip.
+  if (!highlight && mappedInput.hasTouch()) {
+    wordSelect->setStatusBarPainter(
+        {this, [](void* self) { static_cast<const EpubReaderActivity*>(self)->renderStatusBar(); }});
+  }
   if (phrase && pageActionHasMark_ && pageActionMark_.multiWord) wordSelect->setPhraseMark(pageActionMark_);
   if (wordScan) {
     wordSelect->setBookPath(epub->getPath());
