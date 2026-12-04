@@ -103,7 +103,9 @@ struct QuotePlacement {
   uint16_t start = 0;
   uint16_t end = 0;  // inclusive; UINT16_MAX = to the page end
 };
-void drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int marginLeft, int marginTop,
+// True when a quote was drawn on the page, however it was found (its saved place or its text):
+// the status bar's quote mark follows what the page shows.
+bool drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int marginLeft, int marginTop,
                  uint16_t spineIndex, float pageProgress, int pageCount, uint32_t chapterHash, int pageNumber,
                  int markPageCount, int bandTop = INT16_MIN, int bandBottom = INT16_MAX,
                  const QuotePlacement* placements = nullptr, size_t placementCount = 0);

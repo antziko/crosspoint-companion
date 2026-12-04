@@ -1,17 +1,45 @@
 #include "VerticalClipCells.h"
 
+#include <Epub/BookFontMap.h>
+#include <Epub/blocks/BookFontSizes.h>
 #include <GfxRenderer.h>
 #include <Kinsoku.h>
 
 #include <algorithm>
+#include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
 
-uint32_t countCodepoints(const std::string& text) {
+uint32_t countCodepoints(const std::string_view text) {
   return static_cast<uint32_t>(
       std::count_if(text.begin(), text.end(), [](const char c) { return (static_cast<uint8_t>(c) & 0xC0) != 0x80; }));
+}
+
+// A run is cut at 64 codepoints (VerticalLayout placeRotatedRun), so its text fits; a longer one
+// stays one cell.
+constexpr size_t kMaxSplitRunBytes = 160;
+
+// The font a sideways run is drawn with (VerticalTextBlock): its slot's family at the run's size
+// when that size is loaded, else the family at body size.
+int runDrawFont(const VerticalGlyph& g, const int fontId) {
+  const int slotFont = bookfonts::fontIdForSlot(g.fontSlot);
+  const int family = slotFont != 0 ? slotFont : fontId;
+  const int sized = BookFontSizes::loadedFontIdForScale8(family, g.scale8);
+  return sized != 0 ? sized : family;
+}
+
+// Advance of text[from, from + len) as drawTextRotated90CCW steps it (per-glyph snapped). Summing
+// a run's words and spaces this way matches the whole run's draw but for kerning at a space.
+int renderAdvanceOf(const GfxRenderer& renderer, const int font, const std::string& text, const size_t from,
+                    const size_t len, const EpdFontFamily::Style style) {
+  char buf[kMaxSplitRunBytes];
+  const size_t n = std::min(len, sizeof(buf) - 1);
+  memcpy(buf, text.data() + from, n);
+  buf[n] = '\0';
+  return renderer.getRenderAdvanceX(font, buf, style);
 }
 
 }  // namespace
@@ -75,7 +103,8 @@ void forEachVerticalClipCell(const GfxRenderer& renderer, const VerticalPage& pa
   bool hasPending = false;
   const auto emit = [&](const VerticalClipCell* next) {
     if (!hasPending) return true;
-    if (next && next->column == pending.column && next->y > pending.y) {
+    // A word of a sideways run already reaches half way into its spaces.
+    if (pending.runByteLen == 0 && next && next->column == pending.column && next->y > pending.y) {
       pending.height = static_cast<int16_t>(std::max<int>(pending.height, next->y - pending.y));
     }
     hasPending = false;
@@ -93,8 +122,9 @@ void forEachVerticalClipCell(const GfxRenderer& renderer, const VerticalPage& pa
       if (text.empty()) continue;
       codepoints = countCodepoints(text);
       if (g.renderKind == VerticalGlyph::RotatedRun) {
-        const int advance = renderer.getTextAdvanceX(fontId, text.c_str(), static_cast<EpdFontFamily::Style>(g.style));
-        height = std::max(glyphCell, glyphCell == cellPx ? advance : advance * glyphCell / std::max(1, cellPx));
+        const int font = runDrawFont(g, fontId);
+        height =
+            std::max(1, renderer.getRenderAdvanceX(font, text.c_str(), static_cast<EpdFontFamily::Style>(g.style)));
       }
     } else if (g.codepoint == 0) {
       continue;
@@ -105,6 +135,17 @@ void forEachVerticalClipCell(const GfxRenderer& renderer, const VerticalPage& pa
     cell.y = static_cast<int16_t>(verticalCellTop(page, i, cellPx) + marginTop);
     cell.width = static_cast<int16_t>(glyphCell);
     cell.height = static_cast<int16_t>(height);
+    if (g.renderKind == VerticalGlyph::RotatedRun) {
+      // Drawn with its baseline on the column's left edge, ascent to the right
+      // (GfxRenderer::drawTextRotated90CCW): the box spans descender to ascender.
+      const int font = runDrawFont(g, fontId);
+      const int ascender = renderer.getFontAscenderSize(font);
+      const int descender = std::max(0, renderer.getFontInkHeight(font) - ascender);
+      if (ascender > 0) {
+        cell.x = static_cast<int16_t>(cell.x - descender);
+        cell.width = static_cast<int16_t>(ascender + descender);
+      }
+    }
     cell.column = g.column;
     cell.row = g.row;
     cell.glyphIndex = static_cast<uint16_t>(std::min<size_t>(i, UINT16_MAX));
@@ -112,6 +153,57 @@ void forEachVerticalClipCell(const GfxRenderer& renderer, const VerticalPage& pa
     cell.endOffset = offset + codepoints;
     cell.paragraphStart = previousParagraph != UINT32_MAX && g.paragraphIndex != previousParagraph;
     previousParagraph = g.paragraphIndex;
+    const std::string* runText = g.renderKind == VerticalGlyph::RotatedRun ? &page.glyphTextStr(g) : nullptr;
+    if (runText && runText->find(' ') != std::string::npos && runText->size() < kMaxSplitRunBytes) {
+      // A sideways Latin run keeps its spaces: each word is its own cell, placed down the column
+      // where the draw puts it, so a word can be selected and looked up on its own.
+      const auto style = static_cast<EpdFontFamily::Style>(g.style);
+      const int font = runDrawFont(g, fontId);
+      const std::string& text = *runText;
+      const auto advanceOf = [&](const size_t from, const size_t len) {
+        return renderAdvanceOf(renderer, font, text, from, len, style);
+      };
+      int pen = 0;        // advance from the run's top to the next character
+      int gapBefore = 0;  // the spaces before this word
+      size_t b = 0;
+      while (b < text.size()) {
+        if (text[b] == ' ') {
+          size_t spaces = b;
+          while (spaces < text.size() && text[spaces] == ' ') spaces++;
+          gapBefore = advanceOf(b, spaces - b);
+          pen += gapBefore;
+          offset += spaces - b;
+          b = spaces;
+          continue;
+        }
+        size_t e = b;
+        while (e < text.size() && text[e] != ' ') e++;
+        size_t nextWord = e;
+        while (nextWord < text.size() && text[nextWord] == ' ') nextWord++;
+        const int start = pen;
+        const int end = pen + advanceOf(b, e - b);
+        // Half of each neighbouring gap, so a word's box sits evenly in its spaces and two words'
+        // boxes meet exactly, without overlapping (a range's inversions would cancel where they did).
+        const int padBefore = b > 0 ? gapBefore - gapBefore / 2 : 0;
+        const int padAfter = nextWord < text.size() ? advanceOf(e, nextWord - e) / 2 : 0;
+        const uint32_t wordCps = countCodepoints(std::string_view(text.data() + b, e - b));
+        VerticalClipCell part = cell;
+        part.y = static_cast<int16_t>(cell.y + start - padBefore);
+        part.height = static_cast<int16_t>(std::max(1, end - start + padBefore + padAfter));
+        part.runByteStart = static_cast<uint8_t>(b);
+        part.runByteLen = static_cast<uint8_t>(e - b);
+        part.startOffset = offset;
+        part.endOffset = offset + wordCps;
+        part.paragraphStart = cell.paragraphStart && b == 0;
+        offset += wordCps;
+        pen = end;
+        if (!emit(&part)) return;
+        pending = part;
+        hasPending = true;
+        b = e;
+      }
+      continue;
+    }
     offset += codepoints;
     if (!emit(&cell)) return;
     pending = cell;

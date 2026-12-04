@@ -508,6 +508,14 @@ bool ActivityManager::isReaderActivity() const {
          (currentActivity && currentActivity->isReaderActivity());
 }
 
+bool ActivityManager::canJumpHome() const {
+  if (!currentActivity) return false;
+  if (stackActivities.empty() && currentActivity->isHomeActivity()) return false;
+  if (currentActivity->preventAutoSleep()) return false;
+  return std::none_of(stackActivities.begin(), stackActivities.end(),
+                      [](const auto& activity) { return activity->preventAutoSleep(); });
+}
+
 void ActivityManager::syncCleanGapScrub() const {
   // The menu chrome burn-in it relieves was seen on the X4 only; on X3 and X4 Pro it would only
   // add flashes.

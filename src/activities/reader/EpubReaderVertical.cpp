@@ -186,7 +186,9 @@ void EpubReaderActivity::renderVerticalPageBody(const VerticalPage& vpage, const
   if (vpage.isImagePage()) {
     int iw = vpage.imageWidth;
     int ih = vpage.imageHeight;
-    ImageBlock::fitWithin(buildViewportWidth, buildViewportHeight, iw, ih);
+    // Only an image too wide to sit among the columns gets its own page, so it fills the page the
+    // way a large image fills the width on a horizontal page.
+    ImageBlock::fillWithin(buildViewportWidth, buildViewportHeight, iw, ih);
     ImageBlock block(vpage.imagePath, vpage.imageSrcPath, static_cast<int16_t>(iw), static_cast<int16_t>(ih));
     block.render(renderer, marginLeft + (buildViewportWidth - iw) / 2, marginTop + (buildViewportHeight - ih) / 2);
     return;
@@ -637,6 +639,7 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
   const int fontId = SETTINGS.getReaderFontId();
   std::vector<WordSelectNavigator::WordInfo> words;
   std::vector<WordSelectNavigator::Row> rows;
+  std::vector<uint8_t> columnWidths;
   std::string textPool;
   std::string nextPageFirstWord;
   std::string prevPageEnd;
@@ -665,7 +668,7 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
     // height and every cell comes out too narrow.
     cellPx = verticalCellPx(renderer, fontId);
     if (!buildVerticalWordTokens(renderer, *vpage, fontId, marginLeft, marginTop, cellPx, words, rows, textPool,
-                                 wordScan ? &scanCells : nullptr, punct.get(), &ruby)) {
+                                 wordScan ? &scanCells : nullptr, punct.get(), &ruby, &columnWidths)) {
       return;
     }
     if (wordScan) {
@@ -756,7 +759,8 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
   if (nextPageScan && wordScan)
     wordSelect->setNextPageScan(std::move(nextPageScan), static_cast<uint16_t>(currentPage + 1));
   wordSelect->setVerticalPage(std::move(words), std::move(rows), std::move(textPool), cellPx,
-                              {this, &EpubReaderActivity::paintVerticalPageThunk}, std::move(punct), std::move(ruby));
+                              {this, &EpubReaderActivity::paintVerticalPageThunk}, std::move(punct), std::move(ruby),
+                              std::move(columnWidths));
   wordSelect->setMarksReloader(this, &EpubReaderActivity::reloadLookupMarksThunk);
   if (!highlight) attachGlossCursorMemory(*wordSelect, currentPage, pageCount);
   wordSelect->setStartAtPageEdge(glossStartEdge_, glossPageSkip_);

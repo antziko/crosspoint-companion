@@ -92,9 +92,7 @@ void QuoteViewerActivity::loop() {
     return;
   }
 
-  int tapX = 0;
-  int tapY = 0;
-  const int tappedButton = mappedInput.wasScreenTapped(tapX, tapY) ? actionBar_.hitAt(renderer, tapX, tapY) : -1;
+  const int tappedButton = actionBar_.poll(renderer, mappedInput);
   if (tappedButton == 0 || tappedButton == 2) {
     const int count = static_cast<int>(quoteIndices_.size());
     currentPos_ = (currentPos_ + (tappedButton == 0 ? -1 : 1) + count) % count;

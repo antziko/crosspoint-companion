@@ -3,9 +3,11 @@
 #include <Epub/VerticalParsedText.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <Utf8.h>
 #include <esp_heap_caps.h>
 
 #include "VerticalClipCells.h"
+#include "WordSelectionScan.h"
 #include "util/PageTokenScan.h"
 #include "util/TextPool.h"
 
@@ -16,6 +18,10 @@ size_t cellText(const VerticalPage& page, const VerticalClipCell& cell, char (&b
   const VerticalGlyph& g = page.glyphs[cell.glyphIndex];
   if (g.renderKind == VerticalGlyph::RotatedRun || g.renderKind == VerticalGlyph::UprightRun) {
     const std::string& run = page.glyphTextStr(g);
+    if (cell.runByteLen > 0) {
+      out = run.c_str() + cell.runByteStart;
+      return cell.runByteLen;
+    }
     out = run.c_str();
     return run.size();
   }
@@ -43,6 +49,22 @@ size_t cellText(const VerticalPage& page, const VerticalClipCell& cell, char (&b
   buf[n] = '\0';
   out = buf;
   return n;
+}
+
+// The cells WordSelectionScan::initFromVerticalPage gives a glyph: a number run (upright or
+// sideways) one per character, any other sideways run and an inline image none, the rest one.
+uint16_t scanCellCount(const VerticalPage& page, const VerticalGlyph& g) {
+  if (VerticalParsedText::isImageMarker(g.codepoint)) return 0;
+  const bool run = g.renderKind == VerticalGlyph::RotatedRun || g.renderKind == VerticalGlyph::UprightRun;
+  if (!run) return 1;
+  const std::string& text = page.glyphTextStr(g);
+  const auto* p = reinterpret_cast<const unsigned char*>(text.c_str());
+  if (text.empty() || !WordSelectionScan::isDigitCp(utf8NextCodepoint(&p))) {
+    return g.renderKind == VerticalGlyph::RotatedRun ? 0 : 1;
+  }
+  uint16_t chars = 0;
+  for (const char c : text) chars += (static_cast<uint8_t>(c) & 0xC0) != 0x80;
+  return chars;
 }
 
 }  // namespace
@@ -99,6 +121,7 @@ struct BuildCtx {
   bool ok = true;
   PunctGaps* punct = nullptr;
   std::unique_ptr<RubyNotes>* ruby = nullptr;
+  std::vector<uint8_t>* columnWidths = nullptr;
 };
 
 }  // namespace
@@ -108,8 +131,9 @@ bool buildVerticalWordTokens(const GfxRenderer& renderer, const VerticalPage& pa
                              std::vector<WordSelectNavigator::WordInfo>& words,
                              std::vector<WordSelectNavigator::Row>& rows, std::string& textPool,
                              std::vector<CjkWordMerge::TokenGlyphs>* scanCells, PunctGaps* punct,
-                             std::unique_ptr<RubyNotes>* ruby) {
+                             std::unique_ptr<RubyNotes>* ruby, std::vector<uint8_t>* columnWidths) {
   if (punct) punct->clear();
+  if (columnWidths) columnWidths->clear();
   if (ruby && *ruby) (*ruby)->clear();
   words.clear();
   rows.clear();
@@ -156,10 +180,12 @@ bool buildVerticalWordTokens(const GfxRenderer& renderer, const VerticalPage& pa
     } else {
       uint16_t next = 0;
       for (size_t i = 0; i < page.glyphs.size(); i++) {
-        const VerticalGlyph& g = page.glyphs[i];
-        const bool skipped =
-            g.renderKind == VerticalGlyph::RotatedRun || VerticalParsedText::isImageMarker(g.codepoint);
-        scanIndex[i] = skipped ? CjkWordMerge::TokenGlyphs::kNoGlyph : next++;
+        const uint16_t cells = scanCellCount(page, page.glyphs[i]);
+        // A sideways number takes scan cells but its token gets none: it may be split into words.
+        scanIndex[i] = cells == 0 || page.glyphs[i].renderKind == VerticalGlyph::RotatedRun
+                           ? CjkWordMerge::TokenGlyphs::kNoGlyph
+                           : next;
+        next = static_cast<uint16_t>(next + cells);
       }
     }
   }
@@ -167,6 +193,7 @@ bool buildVerticalWordTokens(const GfxRenderer& renderer, const VerticalPage& pa
   BuildCtx build{&page, &words, &rows, &textPool, scanIndex.get(), scanCells};
   build.punct = punct;
   build.ruby = ruby;
+  build.columnWidths = columnWidths && reserveNoThrow(*columnWidths, count.rows) ? columnWidths : nullptr;
   forEachVerticalToken(
       renderer, page, fontId, marginLeft, marginTop, cellPx, &build,
       [](void* ctx, const VerticalToken& t) {
@@ -181,6 +208,11 @@ bool buildVerticalWordTokens(const GfxRenderer& renderer, const VerticalPage& pa
           // Row::yPos holds the column's x: a vertical row is a column.
           b->rows->push_back({cell.x, static_cast<int16_t>(b->words->size()), 0});
           b->lastColumn = cell.column;
+          if (b->columnWidths) b->columnWidths->push_back(0);
+        }
+        if (b->columnWidths) {
+          uint8_t& widest = b->columnWidths->back();
+          widest = static_cast<uint8_t>(std::max<int>(widest, std::min<int>(UINT8_MAX, cell.width)));
         }
         WordSelectNavigator::WordInfo w;
         w.textOffset = offset;
@@ -207,7 +239,9 @@ bool buildVerticalWordTokens(const GfxRenderer& renderer, const VerticalPage& pa
         if (b->scanCells) {
           CjkWordMerge::TokenGlyphs tg;
           tg.start = b->scanIndex[cell.glyphIndex];
-          tg.count = tg.start == CjkWordMerge::TokenGlyphs::kNoGlyph ? 0 : 1;
+          tg.count = tg.start == CjkWordMerge::TokenGlyphs::kNoGlyph
+                         ? 0
+                         : static_cast<uint8_t>(std::min<uint16_t>(UINT8_MAX, scanCellCount(*b->page, g)));
           b->scanCells->push_back(tg);
         }
         return true;
@@ -222,6 +256,7 @@ bool buildVerticalWordTokens(const GfxRenderer& renderer, const VerticalPage& pa
     rows.clear();
     textPool.clear();
     if (scanCells) scanCells->clear();
+    if (columnWidths) columnWidths->clear();
     return false;
   }
   return true;

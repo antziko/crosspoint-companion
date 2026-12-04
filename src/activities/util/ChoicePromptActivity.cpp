@@ -8,12 +8,14 @@
 #include "components/UITheme.h"
 
 ChoicePromptActivity::ChoicePromptActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string heading,
-                                           std::string body, std::string primaryLabel, std::string skipLabel)
+                                           std::string body, std::string primaryLabel, std::string skipLabel,
+                                           std::string extraLabel)
     : Activity("ChoicePrompt", renderer, mappedInput),
       heading(std::move(heading)),
       body(std::move(body)),
       primaryLabel(std::move(primaryLabel)),
-      skipLabel(std::move(skipLabel)) {}
+      skipLabel(std::move(skipLabel)),
+      extraLabel(std::move(extraLabel)) {}
 
 void ChoicePromptActivity::onEnter() {
   Activity::onEnter();
@@ -24,7 +26,7 @@ void ChoicePromptActivity::onEnter() {
 
   // Line budget = the hint-safe area minus top/bottom margins and the heading/body gap,
   // so the wrapped text cannot ride under the hints in any orientation.
-  actionBar_.layout(renderer, mappedInput.hasTouch(), fontId, 3);
+  actionBar_.layout(renderer, mappedInput.hasTouch(), fontId, extraLabel.empty() ? 3 : 4);
   const int available = safe.height - (margin * 2) - actionBar_.reservedHeight() - spacing;
   const int maxLines = std::max(1, available / lineHeight);
 
@@ -61,9 +63,10 @@ void ChoicePromptActivity::render(RenderLock&& lock) {
 
   const char* cancelLabel = I18N.get(StrId::STR_CANCEL);
   const char* skip = skipLabel.empty() ? I18N.get(StrId::STR_SKIP) : skipLabel.c_str();
-  const auto labels = mappedInput.mapLabels(cancelLabel, primaryLabel.c_str(), skip, primaryLabel.c_str());
+  const char* right = extraLabel.empty() ? primaryLabel.c_str() : extraLabel.c_str();
+  const auto labels = mappedInput.mapLabels(cancelLabel, primaryLabel.c_str(), skip, right);
   if (actionBar_.active()) {
-    const char* barLabels[] = {cancelLabel, skip, primaryLabel.c_str()};
+    const char* barLabels[] = {cancelLabel, skip, primaryLabel.c_str(), extraLabel.c_str()};
     actionBar_.draw(renderer, fontId, barLabels);
   }
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
@@ -88,22 +91,21 @@ void ChoicePromptActivity::loop() {
     cancel();
     return;
   }
-  int tapX = 0;
-  int tapY = 0;
-  if (mappedInput.wasScreenTapped(tapX, tapY)) {
-    switch (actionBar_.hitAt(renderer, tapX, tapY)) {
-      case 0:
-        cancel();
-        return;
-      case 1:
-        finishWith(ACTION_SKIP);
-        return;
-      case 2:
-        finishWith(ACTION_PRIMARY);
-        return;
-      default:
-        break;
-    }
+  switch (actionBar_.poll(renderer, mappedInput)) {
+    case 0:
+      cancel();
+      return;
+    case 1:
+      finishWith(ACTION_SKIP);
+      return;
+    case 2:
+      finishWith(ACTION_PRIMARY);
+      return;
+    case 3:
+      finishWith(ACTION_EXTRA);
+      return;
+    default:
+      break;
   }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
@@ -111,6 +113,10 @@ void ChoicePromptActivity::loop() {
     return;
   }
   if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) confirmArmed = true;
+  if (!extraLabel.empty() && mappedInput.wasReleased(MappedInputManager::Button::Right)) {
+    finishWith(ACTION_EXTRA);
+    return;
+  }
   if (mappedInput.wasReleased(MappedInputManager::Button::Right) ||
       (confirmArmed && mappedInput.wasReleased(MappedInputManager::Button::Confirm))) {
     finishWith(ACTION_PRIMARY);

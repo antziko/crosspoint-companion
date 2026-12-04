@@ -39,6 +39,7 @@ struct Result {
   uint16_t parts = 0;
   std::string title;
   std::string author;
+  std::string language;  // a Markdown file's front matter "language:"; empty when not given
 };
 
 // "p0001.xhtml" for part 1.

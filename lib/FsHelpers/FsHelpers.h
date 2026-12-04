@@ -73,6 +73,9 @@ inline bool hasTxtExtension(const String& fileName) {
 
 // Check for .md extension (case-insensitive)
 bool hasMarkdownExtension(std::string_view fileName);
+// <book>.translations.md: a book's saved page translations (PageTranslationStore). Readable as a
+// book, but never picked as the next one.
+bool isTranslationSidecar(std::string_view fileName);
 
 // .txt or .md: plain-text books converted into XHTML parts and read through Epub.
 bool hasTextBookExtension(std::string_view fileName);

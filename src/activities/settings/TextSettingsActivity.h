@@ -11,6 +11,7 @@
 #include "FontComparePane.h"
 #include "TextSettingsPreview.h"
 #include "activities/UiTabListActivity.h"
+#include "activities/reader/CjkBookPrefs.h"
 #include "components/OptionPopup.h"
 #include "components/themes/BaseTheme.h"
 
@@ -33,14 +34,16 @@
 // syncTabListViewport(); and navigation honours the pane's nav-lock.
 class TextSettingsActivity final : public UiTabListActivity {
  public:
-  enum class Tab : uint8_t { Family, Size, Layout, Style, Dictionary, Cards, Count };
+  enum class Tab : uint8_t { Family, Size, Layout, Style, Language, Dictionary, Cards, Count };
   // Where edits land. Settings edits the global defaults with every tab. The Book modes are
   // opened from the reader's Text panel and edit that book's override, written to
   // `bookCachePath`. BookFont shows only the font list; BookMore shows the Layout, Style and
   // Dictionary rows the Text panel does not already carry. Cards (flashcard style and review) is
   // global only, so only Settings mode shows it. Both modes list the same rows in the
   // same order; a book row offers "Global (value)" first.
-  enum class Mode : uint8_t { Settings, BookFont, BookMore };
+  // BookLang shows the Lang tab for one book: its language, other-language style and dictionary,
+  // kept in the book's cjk.bin.
+  enum class Mode : uint8_t { Settings, BookFont, BookMore, BookLang };
 
   TextSettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const SdCardFontRegistry* registry,
                        Tab initialTab = Tab::Family, Mode mode = Mode::Settings, std::string bookCachePath = "");
@@ -73,12 +76,16 @@ class TextSettingsActivity final : public UiTabListActivity {
     FontSize,
     LineSpacing,
     CharSpacing,
+    ParaSpacing,
     // Entries from the other-language dictionary of a zh/ja book (per book: zh/ja books only).
     OtherFontSize,
     OtherLineSpacing,
     OtherCharSpacing,
+    OtherParaSpacing,
     Count
   };
+  // Settings shows the defaults (Vertical..OtherLines); a book shows Language..OtherDict.
+  enum class LangRow { Language, Vertical, Furigana, OtherSize, OtherLines, OtherDict, Count };
   // Flashcard face style and review options, all global.
   enum class CardRow {
     FontSize,
@@ -117,6 +124,14 @@ class TextSettingsActivity final : public UiTabListActivity {
   void confirmStyleRow(int row);
   void confirmDictRow(int row);
   void confirmCardRow(int row);
+  void confirmLangRow(int row);
+  int langOptionCount(LangRow row) const;
+  std::string langOptionLabel(LangRow row, int option) const;
+  int langCurrent(LangRow row) const;
+  void setLangOption(LangRow row, int option);
+  // Saves the Lang tab: the book's cjk.bin in BookLang mode, else the global settings.
+  void persistLang();
+  int langRowAt(int index) const { return langRows_[index]; }
   // Applies the row at the given list index for the active tab (Confirm and tap share this).
   void activateRow(int row);
 
@@ -229,6 +244,9 @@ class TextSettingsActivity final : public UiTabListActivity {
   int styleRowCount_ = 0;
   std::array<uint8_t, static_cast<size_t>(DictRow::Count)> dictRows_{};
   int dictRowCount_ = 0;
+  std::array<uint8_t, static_cast<size_t>(LangRow::Count)> langRows_{};
+  int langRowCount_ = 0;
+  CjkBookPrefs langPrefs_;  // BookLang mode: the book's cjk.bin
   int currentSizeIndex_ = 0;
   // LOCAL(feat): Font tab Confirm = tap-commits / hold-pins (mirrors FontSelectionActivity).
   // confirmArmed_ also serves as the Confirm press-origin latch for every tab: this screen

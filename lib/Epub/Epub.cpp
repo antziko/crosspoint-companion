@@ -1555,6 +1555,24 @@ uint32_t sourceSizeOf(const std::string& path) {
 
 constexpr char SOURCE_SIZE_FILE[] = "/source.size";
 
+// Extracted images (img_*), and with thumbs the cover thumbnails. Names are collected first:
+// removing entries while the directory is being walked is not safe.
+void removeExtractedFiles(const std::string& cachePath, const bool thumbs) {
+  std::vector<std::string> extracted;
+  extracted.reserve(32);
+  {
+    HalFile dir = Storage.open(cachePath.c_str());
+    if (dir && dir.isDirectory()) {
+      for (HalFile entry = dir.openNextFile(); entry; entry = dir.openNextFile()) {
+        char name[96];
+        if (entry.isDirectory() || entry.getName(name, sizeof(name)) == 0) continue;
+        if (strncmp(name, "img_", 4) == 0 || (thumbs && strncmp(name, "thumb_", 6) == 0)) extracted.emplace_back(name);
+      }
+    }
+  }
+  for (const auto& name : extracted) Storage.remove((cachePath + "/" + name).c_str());
+}
+
 }  // namespace
 
 void Epub::dropCacheIfSourceChanged() const {
@@ -1591,21 +1609,7 @@ void Epub::dropCacheIfSourceChanged() const {
       const std::string path = cachePath + name;
       if (Storage.exists(path.c_str())) Storage.removeDir(path.c_str());
     }
-    // Extracted images and cover thumbnails. Names are collected first: removing entries while
-    // the directory is being walked is not safe.
-    std::vector<std::string> extracted;
-    extracted.reserve(32);
-    {
-      HalFile dir = Storage.open(cachePath.c_str());
-      if (dir && dir.isDirectory()) {
-        for (HalFile entry = dir.openNextFile(); entry; entry = dir.openNextFile()) {
-          char name[96];
-          if (entry.isDirectory() || entry.getName(name, sizeof(name)) == 0) continue;
-          if (strncmp(name, "img_", 4) == 0 || strncmp(name, "thumb_", 6) == 0) extracted.emplace_back(name);
-        }
-      }
-    }
-    for (const auto& name : extracted) Storage.remove((cachePath + "/" + name).c_str());
+    removeExtractedFiles(cachePath, true);
   }
 
   setupCacheDir();
@@ -1620,6 +1624,11 @@ void Epub::dropCacheIfSourceChanged() const {
 std::string Epub::textItemPath(const std::string& itemHref) const {
   if (textbook::isPartHref(itemHref)) return cachePath + TEXT_PARTS_DIR + "/" + itemHref;
   return "/" + FsHelpers::normalisePath(itemHref);
+}
+
+std::string Epub::getCoverItemHref() const {
+  if (!bookMetadataCache || !bookMetadataCache->isLoaded()) return {};
+  return bookMetadataCache->coreMetadata.coverItemHref;
 }
 
 std::string Epub::findCompanionCover() const {
@@ -1684,6 +1693,8 @@ bool Epub::buildTextBookCache() {
   Storage.removeDir((cachePath + TEXT_PARTS_DIR).c_str());
   Storage.removeDir((cachePath + "/sections").c_str());
   Storage.removeDir((cachePath + "/vsections").c_str());  // vertical layouts, same rules
+  Storage.removeDir((cachePath + "/html").c_str());       // the parts' copies the sections build from
+  removeExtractedFiles(cachePath, false);                 // named by part and position, which the edit moved
   Storage.mkdir((cachePath + TEXT_PARTS_DIR).c_str());
 
   auto sink = makeUniqueNoThrow<PartFileSink>(cachePath + TEXT_PARTS_DIR);
@@ -1712,6 +1723,7 @@ bool Epub::buildTextBookCache() {
   BookMetadataCache::BookMetadata metadata;
   metadata.title = utf8ComposeNfc(result.title);
   metadata.author = utf8ComposeNfc(result.author);
+  metadata.language = result.language;
   const std::string cover = findCompanionCover();
   if (!cover.empty()) metadata.coverItemHref = cover.substr(1);  // root-relative, like image hrefs
 

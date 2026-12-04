@@ -1,6 +1,7 @@
 #include "CrossPointSettings.h"
 
 #include <BoardConfig.h>
+#include <Epub/OtherLanguage.h>
 #include <I18n.h>
 #include <Logging.h>
 #include <SdDebugLog.h>
@@ -168,11 +169,17 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["otherDictFontPointSize"] = s.otherDictFontPointSize;
   doc["otherDictLineSpacingIdx"] = s.otherDictLineSpacingIdx;
   doc["otherDictCharSpacingIdx"] = s.otherDictCharSpacingIdx;
+  doc["dictParaSpacing"] = s.dictParaSpacing;
+  doc["otherDictParaSpacingIdx"] = s.otherDictParaSpacingIdx;
   doc["cardFontPointSize"] = s.cardFontPointSize;
   doc["cardLineSpacingIdx"] = s.cardLineSpacingIdx;
   doc["cardCharSpacingIdx"] = s.cardCharSpacingIdx;
   doc["cardOtherFontPointSize"] = s.cardOtherFontPointSize;
   doc["swapWordSelectAxes"] = s.swapWordSelectAxes;
+  doc["langVertical"] = s.langVertical;
+  doc["langFurigana"] = s.langFurigana;
+  doc["otherLangPercent"] = s.otherLangPercent;
+  doc["otherLangLineSpacingIdx"] = s.otherLangLineSpacingIdx;
 
   // Flashcard style + session scope — chosen on the review overview, not in SettingsList.
   doc["flashcardCardStyle"] = s.flashcardCardStyle;
@@ -387,12 +394,21 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
       clamp(doc["otherDictLineSpacingIdx"] | s.otherDictLineSpacingIdx, S::LINE_COMPRESSION_COUNT + 1, 0);
   s.otherDictCharSpacingIdx =
       clamp(doc["otherDictCharSpacingIdx"] | s.otherDictCharSpacingIdx, S::CHARACTER_SPACING_MAX + 2, 0);
+  s.dictParaSpacing = clamp(doc["dictParaSpacing"] | s.dictParaSpacing, S::DICT_PARA_SPACING_MAX + 1, 0);
+  s.otherDictParaSpacingIdx =
+      clamp(doc["otherDictParaSpacingIdx"] | s.otherDictParaSpacingIdx, S::DICT_PARA_SPACING_MAX + 2, 0);
   s.cardFontPointSize = clamp(doc["cardFontPointSize"] | s.cardFontPointSize, S::DICT_FONT_POINT_MAX + 1, 0);
   s.cardLineSpacingIdx = clamp(doc["cardLineSpacingIdx"] | s.cardLineSpacingIdx, S::LINE_COMPRESSION_COUNT + 1, 0);
   s.cardCharSpacingIdx = clamp(doc["cardCharSpacingIdx"] | s.cardCharSpacingIdx, S::CHARACTER_SPACING_MAX + 2, 0);
   s.cardOtherFontPointSize = clamp(doc["cardOtherFontPointSize"] | s.cardOtherFontPointSize, S::DICT_FONT_POINT_MAX + 1,
                                    S::CARD_OTHER_SAME_AS_BOOK);
   s.swapWordSelectAxes = clamp(doc["swapWordSelectAxes"] | s.swapWordSelectAxes, 2, 0);
+  s.langVertical = clamp(doc["langVertical"] | s.langVertical, S::LANG_VERTICAL_OFF + 1, S::LANG_VERTICAL_AUTO);
+  s.langFurigana = clamp(doc["langFurigana"] | s.langFurigana, 2, 1);
+  s.otherLangPercent = doc["otherLangPercent"] | s.otherLangPercent;
+  if (!OtherLanguage::isValidPercent(s.otherLangPercent)) s.otherLangPercent = 0;
+  s.otherLangLineSpacingIdx =
+      clamp(doc["otherLangLineSpacingIdx"] | s.otherLangLineSpacingIdx, S::LINE_COMPRESSION_COUNT + 1, 0);
 
   // Flashcard style + session scope — chosen on the review overview, not in SettingsList.
   s.flashcardCardStyle =
@@ -675,6 +691,24 @@ float CrossPointSettings::getDefinitionLineCompression(const bool otherDict) con
     }
   }
   return lineSpacingMultiplier(spacing);
+}
+
+uint8_t CrossPointSettings::getDefinitionParagraphQuarters(const bool otherDict) const {
+  uint8_t quarters = dictParaSpacing;
+  if (readerOverride.active && readerOverride.dictParaSpacing <= DICT_PARA_SPACING_MAX) {
+    quarters = readerOverride.dictParaSpacing;
+  }
+  if (otherDict) {
+    const uint8_t book =
+        readerOverride.active ? readerOverride.otherDictParaSpacing : ReaderOverride::OTHER_DICT_GLOBAL;
+    if (book <= DICT_PARA_SPACING_MAX) {
+      quarters = book;
+    } else if (book == ReaderOverride::OTHER_DICT_GLOBAL && otherDictParaSpacingIdx > 0 &&
+               otherDictParaSpacingIdx <= DICT_PARA_SPACING_MAX + 1) {
+      quarters = otherDictParaSpacingIdx - 1;
+    }
+  }
+  return std::min<uint8_t>(quarters, DICT_PARA_SPACING_MAX);
 }
 
 // static

@@ -71,6 +71,10 @@ class Epub {
   // Year from the OPF's dc:date, read without building the book cache; 0 when absent or unreadable.
   uint16_t readPublicationYear();
   bool isTextBook() const { return textBook; }
+  // Whether entries are read through the protected-content decryptor.
+  bool isProtected() const { return decryptor != nullptr; }
+  // The cover image's href in the book; empty when it names none or is not loaded.
+  std::string getCoverItemHref() const;
   // Throw the cached CSS rules away and parse the stylesheets out of the EPUB again. The
   // section caches go with them: their pagination was flowed against the old rules, so keeping
   // them would reproduce the old layout no matter how good the new stylesheet is.

@@ -154,6 +154,9 @@ class ActivityManager {
   // repaint differentially drop their stale state first.
   void notifyFramebufferInvalidated();
   bool isReaderActivity() const;
+  // Whether a direct jump to Home may replace the open screens: not already on Home alone, and
+  // none of them busy (a transfer, update or USB drive holds preventAutoSleep).
+  bool canJumpHome() const;
   // Turns GfxRenderer's clean-gap scrub on for X4 menus only (see CLEAN_GAP_SCRUB_MS). Run before
   // every render and once per main loop, so a screen change never paints under the old policy.
   void syncCleanGapScrub() const;

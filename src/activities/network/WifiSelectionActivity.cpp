@@ -102,7 +102,7 @@ void WifiSelectionActivity::onEnter() {
   Activity::onEnter();
 
   // Back / Retry for the failure screen; inert on button boards.
-  failedBar_.layout(renderer, mappedInput.hasTouch(), UI_10_FONT_ID, 2);
+  failedBar_.layout(renderer, mappedInput.hasTouch(), UI_10_FONT_ID, 1);  // Retry; Back is a swipe
 
   // Reclaim the 32KB inflate window (reserved at boot, main.cpp:419) before anything here
   // touches the radio. This is arithmetic, not tuning: the X3's free heap peaks at ~71KB
@@ -931,16 +931,14 @@ void WifiSelectionActivity::loop() {
 
   // Handle connection failed state
   if (state == WifiSelectionState::CONNECTION_FAILED) {
-    // 0 = Back, 1 = Retry. -1 when the tap missed the bar or the bar is inert.
-    int tapX = 0;
-    int tapY = 0;
-    const int tappedButton = mappedInput.wasScreenTapped(tapX, tapY) ? failedBar_.hitAt(renderer, tapX, tapY) : -1;
+    // The on-screen Retry answers as Confirm does; Back is a swipe.
+    const bool retryTapped = failedBar_.poll(renderer, mappedInput) == 0;
 
     // Retry re-attempts the SAME credential. attemptConnection() bypasses the
     // hasAttemptedAutoSsid() guard by design: that guard exists to stop the automatic
     // sweep looping, not to stop the user asking again. A retry is the whole point of
     // this screen when the saved network was simply out of range or slow to appear.
-    if (tappedButton == 1 || mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
+    if (retryTapped || mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
       if (!lowMemoryAbort) {
         attemptConnection();
         return;
@@ -948,8 +946,8 @@ void WifiSelectionActivity::loop() {
       // Out of heap, not out of signal — retrying cannot help. Fall through to leave.
     }
 
-    if (tappedButton == 0 || mappedInput.wasPressed(MappedInputManager::Button::Back) ||
-        (lowMemoryAbort && mappedInput.wasPressed(MappedInputManager::Button::Confirm))) {
+    if (mappedInput.wasPressed(MappedInputManager::Button::Back) ||
+        (lowMemoryAbort && (retryTapped || mappedInput.wasPressed(MappedInputManager::Button::Confirm)))) {
       // A low-heap abort is not the network's fault: leave rather than offer to
       // forget a credential that works, and hand the failure to the caller so
       // the sync/browse screen behind us can report it.
@@ -1366,7 +1364,7 @@ void WifiSelectionActivity::renderConnectionFailed(const Rect* screen, const The
   // Touch boards get no hint strip (BaseTheme::drawButtonHints early-returns), so draw
   // the same two actions as real on-screen buttons.
   if (failedBar_.active()) {
-    const char* barLabels[] = {tr(STR_BACK), tr(STR_RETRY)};
+    const char* barLabels[] = {tr(STR_RETRY)};
     failedBar_.draw(renderer, UI_10_FONT_ID, barLabels);
   }
 }

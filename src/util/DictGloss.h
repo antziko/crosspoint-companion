@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "DictLayout.h"
 #include "Dictionary.h"
@@ -126,6 +128,15 @@ bool kanjiWordHitIsInterjection(const char* token, const char* entry, size_t len
 // Other conditions name no class and always fit. Guards the kanji-label path above, where a
 // guessed form is otherwise accepted on any hit (はく -> はい "yes", はいた -> 入る).
 bool entryFitsCondition(const char* entry, size_t len, WordCondition cond);
+
+// A conjugated Japanese word ends in hiragana; a word without that tail has no other form.
+bool endsInHiragana(const std::string& word);
+
+// The Deinflector's dictionary forms of `word`, best first, the word itself left out, at most
+// `maxForms`. A する verb's noun follows its form (キスして -> キスする -> キス) with mustFit set:
+// JMdict lists the noun tagged +する, so its entry must pass entryFitsCondition(VS).
+void deinflectedForms(const std::string& word, std::vector<std::string>& forms, std::vector<WordCondition>& classes,
+                      std::vector<uint8_t>& mustFit, size_t maxForms = 6);
 
 // Probe `token` and read up to bufSize-1 bytes of its entry into buf, NUL-terminated.
 // Returns the byte count; 0 when the word is absent or the read failed. No stemming, no alt

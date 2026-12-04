@@ -5,6 +5,7 @@
 #include <algorithm>
 
 #include "activities/RenderLock.h"
+#include "activities/TapFeedback.h"
 #include "components/UITheme.h"
 
 // Bottom-anchored on-screen buttons for the prompt screens.
@@ -21,7 +22,7 @@
 // one they pass in.
 class TouchActionBar {
  public:
-  static constexpr int kMaxButtons = 3;
+  static constexpr int kMaxButtons = 4;
 
   // Reserve the strip. `enabled` is the caller's touch check; fontId sizes the boxes to
   // one line of that font. Call from onEnter(), before the text wrap budget is worked
@@ -50,32 +51,40 @@ class TouchActionBar {
   int reservedHeight() const { return count_ > 0 ? height_ + kMargin : 0; }
   bool active() const { return count_ > 0; }
 
-  // `labels` must hold at least the count passed to layout(). All buttons draw outlined; only
-  // a tap fills one. The label pointers are kept for the tap feedback in hitAt, so they must
-  // outlive the screen (I18N strings and members do).
+  // `labels` must hold at least the count passed to layout(). All buttons draw outlined; the one
+  // under a finger draws filled. The label pointers are kept for that feedback in poll(), so they
+  // must outlive the screen (I18N strings and members do).
   void draw(const GfxRenderer& renderer, const int fontId, const char* const* labels) const {
     for (int i = 0; i < count_; i++) lastLabels_[i] = labels[i];
     lastFontId_ = fontId;
     drawn_ = true;
-    drawButtons(renderer, fontId, labels, -1);
+    drawButtons(renderer, fontId, labels, press_.pressed());
   }
 
-  // Index of the button containing (x, y), or -1. The hit button is redrawn filled so the tap
-  // is seen to land before whatever it does. The action that follows repaints the screen.
-  // Not for screens showing a grayscale image: use hitIndex there.
-  int hitAt(const GfxRenderer& renderer, const int x, const int y) const {
-    const int i = hitIndex(x, y);
-    if (i >= 0 && drawn_) {
-      RenderLock lock;
-      drawButtons(renderer, lastFontId_, lastLabels_, i);
-      const Button& first = buttons_[0];
-      const Button& last = buttons_[count_ - 1];
-      renderer.displayWindowRegion(first.x, first.y, last.x + last.w - first.x, first.h);
+  // The button tapped this frame, or -1. Call every loop() frame the bar is shown: a button fills
+  // while a finger rests on it (ButtonPress) and the tap is reported when the finger lifts there.
+  // The action that follows repaints the screen. Not for screens showing a grayscale image: use
+  // hitIndex there.
+  int poll(const GfxRenderer& renderer, const MappedInputManager& input) const {
+    if (count_ == 0) return -1;
+    const ButtonPress::Result r = press_.poll(input, &hitThunk, this);
+    switch (r.event) {
+      case ButtonPress::Event::Pressed:
+        paint(renderer, r.index);
+        return -1;
+      case ButtonPress::Event::Released:
+        paint(renderer, -1);
+        return -1;
+      case ButtonPress::Event::Tapped:
+        if (!r.shownPressed) paint(renderer, r.index);
+        return r.index;
+      case ButtonPress::Event::None:
+        break;
     }
-    return i;
+    return -1;
   }
 
-  // As hitAt, without the feedback.
+  // The button containing (x, y), or -1, without any feedback.
   int hitIndex(const int x, const int y) const {
     for (int i = 0; i < count_; i++) {
       const Button& b = buttons_[i];
@@ -112,6 +121,19 @@ class TouchActionBar {
   }
 
  private:
+  static int hitThunk(const void* self, const int x, const int y) {
+    return static_cast<const TouchActionBar*>(self)->hitIndex(x, y);
+  }
+
+  void paint(const GfxRenderer& renderer, const int filled) const {
+    if (!drawn_) return;
+    RenderLock lock;
+    drawButtons(renderer, lastFontId_, lastLabels_, filled);
+    const Button& first = buttons_[0];
+    const Button& last = buttons_[count_ - 1];
+    renderer.displayWindowRegion(first.x, first.y, last.x + last.w - first.x, first.h);
+  }
+
   void drawButtons(const GfxRenderer& renderer, const int fontId, const char* const* labels,
                    const int primaryIndex) const {
     for (int i = 0; i < count_; i++) {
@@ -137,6 +159,7 @@ class TouchActionBar {
   mutable const char* lastLabels_[kMaxButtons] = {};
   mutable int lastFontId_ = 0;
   mutable bool drawn_ = false;
+  mutable ButtonPress press_;
   int count_ = 0;
   int height_ = 0;
 };

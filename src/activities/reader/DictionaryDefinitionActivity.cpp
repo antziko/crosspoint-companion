@@ -990,6 +990,11 @@ void DictionaryDefinitionActivity::loadPage(int page) {
   collectTargetPage_ = page;
   // The band's lines come first in the stream, so page 1 holds that many fewer text lines.
   collectLineCount_ = headBandLines_;
+  collectLineHeight_ = getLineHeight();
+  collectGapPx_ = collectLineHeight_ * SETTINGS.getDefinitionParagraphQuarters(otherDictStyle_) / 4;
+  collectBandPx_ = headBandLines_ * collectLineHeight_;
+  collectPage_ = 0;
+  collectUsedPx_ = collectBandPx_;
   rowOffsetPx_ = page == 0 ? headBandPx_ : 0;
   collectOom_ = false;
 
@@ -1014,7 +1019,7 @@ void DictionaryDefinitionActivity::loadPage(int page) {
     wrapPlain();
   }
 
-  totalPages = DictLayout::paginate(collectLineCount_, linesPerPage);
+  totalPages = collectPage_ + 1;
 
   LOG_DBG("DDA", "loadPage %d: wrap=%lums lines=%d pages=%d", page, millis() - t0, collectLineCount_, totalPages);
   if (collectOom_) {
@@ -1096,9 +1101,19 @@ void DictionaryDefinitionActivity::computeNoteSpans() {
 
 void DictionaryDefinitionActivity::collectLineSink(void* ctx, DictLayout::LayoutLine&& line) {
   auto* self = static_cast<DictionaryDefinitionActivity*>(ctx);
-  const int idx = self->collectLineCount_++;
-  const int start = self->collectTargetPage_ * self->linesPerPage;
-  if (idx < start || idx >= start + self->linesPerPage) return;  // not on this page — discard
+  self->collectLineCount_++;
+  // Fill by height: the page holds linesPerPage plain lines, less what paragraph gaps take. A gap
+  // never opens a page.
+  const int lh = self->collectLineHeight_;
+  int gap = line.paraStart && self->collectUsedPx_ > 0 ? self->collectGapPx_ : 0;
+  if (self->collectUsedPx_ + gap + lh > self->linesPerPage * lh) {
+    self->collectPage_++;
+    self->collectUsedPx_ = 0;
+    gap = 0;
+  }
+  const int top = self->collectUsedPx_ + gap - (self->collectPage_ == 0 ? self->collectBandPx_ : 0);
+  self->collectUsedPx_ += gap + lh;
+  if (self->collectPage_ != self->collectTargetPage_) return;  // not on this page — discard
 
   // Every allocation below is on the definition-open path, which the device logs show
   // running at a few KB of free heap (largest block down to ~2KB). Under -fno-exceptions a
@@ -1114,6 +1129,7 @@ void DictionaryDefinitionActivity::collectLineSink(void* ctx, DictLayout::Layout
   PooledLine pooled;
   pooled.indentLevel = line.indentLevel;
   pooled.isListItem = line.isListItem;
+  pooled.y = static_cast<int16_t>(top);
   if (!reserveNoThrow(pooled.segments, line.segments.size())) {
     self->collectOom_ = true;
     return;
@@ -1311,9 +1327,12 @@ void DictionaryDefinitionActivity::wrapPlain() {
   bool prevSrcExample = false;
 
   DictLayout::LineSink sink{this, &DictionaryDefinitionActivity::collectLineSink};
+  bool paraNext = false;  // the next line starts a source line (a paragraph)
   auto flushLine = [&]() {
     if (currentLineText.empty()) return;
     DictLayout::LayoutLine line;
+    line.paraStart = paraNext;
+    paraNext = false;
     ipaRuns.clear();
     // A failed split leaves partial runs, which would render the line with text missing —
     // drop the segments and let the truncation report stand instead.
@@ -1390,6 +1409,7 @@ void DictionaryDefinitionActivity::wrapPlain() {
     srcLine = SourceLine{};
     prevSrcBlank = false;
     prevSrcExample = false;
+    paraNext = false;
 
     while (remaining > 0) {
       uint32_t toRead = remaining < sizeof(chunk) ? remaining : static_cast<uint32_t>(sizeof(chunk));
@@ -1414,6 +1434,7 @@ void DictionaryDefinitionActivity::wrapPlain() {
           prevSrcExample = full && srcLine.leadSpace && lead >= 0x80 && srcLine.head != kArrow;
           prevSrcBlank = srcLine.bytes == 0;
           srcLine = SourceLine{};
+          paraNext = true;
         } else if (c == ' ') {
           if (!srcLine.started) srcLine.leadSpace = true;
           srcLine.started = true;
@@ -1577,10 +1598,9 @@ void DictionaryDefinitionActivity::extractWordsFromLayout() {
     }
   }
 
-  const int lineHeight = getLineHeight();  // cached for loop
   for (int i = 0; i < linesPerPage && i < static_cast<int>(layoutLines.size()); i++) {
     const PooledLine& line = layoutLines[i];
-    const int16_t lineY = static_cast<int16_t>(bodyStartY + rowOffsetPx_ + i * lineHeight);
+    const int16_t lineY = static_cast<int16_t>(bodyStartY + rowOffsetPx_ + line.y);
     int x = leftPadding + line.indentLevel * indentStep;
 
     if (line.isListItem) {
@@ -2480,80 +2500,70 @@ void DictionaryDefinitionActivity::loop() {
     return;
   }
 
-  // Touch page-turn (view mode): tap left third = previous page, the rest = next.
-  int tx = 0;
-  int ty = 0;
-  if (mappedInput.wasScreenTapped(tx, ty)) {
-    // Both footer controls are tested before the page-turn thirds below, which would
-    // otherwise swallow them: they sit bottom-left, inside the "previous page" third. These
-    // are the ONLY way either action is reachable on a board with no Confirm button to hold
-    // and no Right button to press (BoardConfig.h, XTEINK_X4_PRO).
-    //
-    // The Set chip is tested first because it is drawn to the right of the name and the two
-    // rectangles are padded generously enough to abut.
-    const auto hit = [&](int x, int y, int w, int h) {
-      return w > 0 && tx >= x && tx < x + w && ty >= y && ty < y + h;
-    };
-    // Each footer control flashes when tapped (flashTap), then repaints, so an action that changes
-    // nothing on screen cannot leave it inverted.
-    if (!controller.isActive() && hit(delChipX_, delChipY_, delChipW_, delChipH_)) {
-      flashBox(renderer, chipBox(delChipX_, delChipY_, delChipW_, delChipH_));
-      promptDeleteCard();  // the confirm dialog, and the return from it, repaint over the flash
+  // The footer controls: pressed while a finger rests on one, acted on when it lifts there.
+  // They are tested before the page-turn thirds below, which would otherwise swallow them: they
+  // sit bottom-left, inside the "previous page" third. These are the ONLY way the card actions
+  // are reachable on a board with no Confirm button to hold and no Right button to press
+  // (BoardConfig.h, XTEINK_X4_PRO).
+  const ButtonPress::Result press = footerPress_.poll(mappedInput, &DictionaryDefinitionActivity::footerHit, this);
+  if (press.event == ButtonPress::Event::Pressed || press.event == ButtonPress::Event::Released) {
+    if (press.previous >= 0) invertFooterControl(press.previous);
+    invertFooterControl(press.index);
+    if (press.event == ButtonPress::Event::Pressed) return;
+  }
+  if (press.event == ButtonPress::Event::Tapped) {
+    if (press.previous >= 0) invertFooterControl(press.previous);
+    if (!press.shownPressed) invertFooterControl(press.index);
+    // Each action repaints (or opens a screen that does), which puts the control back.
+    if (press.index == FOOTER_DEL) {
+      promptDeleteCard();
       return;
     }
-    if (!controller.isActive() && hit(setChipX_, setChipY_, setChipW_, setChipH_)) {
-      flashBox(renderer, chipBox(setChipX_, setChipY_, setChipW_, setChipH_));
+    if (press.index == FOOTER_SET) {
       setCardDictToActive();
       requestUpdate();
       return;
     }
-    if (!controller.isActive() && hit(addChipX_, addChipY_, addChipW_, addChipH_)) {
-      flashBox(renderer, chipBox(addChipX_, addChipY_, addChipW_, addChipH_));
+    if (press.index == FOOTER_ADD) {
       addCurrentCard();
       requestUpdate();
       return;
     }
-    if (tabsDrawn_ && !controller.isActive()) {
-      for (int i = 0; i < tabCount_; i++) {
-        if (!hit(tabX_[i], tabY_, tabW_[i], tabH_)) continue;
-        // The tapped tab fills and the active one empties, as the repaint will show them.
-        if (i != activeTab_) {
-          RenderLock lock;
-          const Box tapped = tabBox(tabX_[i], tabY_, tabW_[i], tabH_);
-          renderer.invertRect(tapped.x, tapped.y, tapped.w, tapped.h);
-          int left = tapped.x;
-          int right = tapped.x + tapped.w;
-          const int j = activeTab_;
-          if (j >= 0 && j < tabCount_ && j != i) {
-            const Box was = tabBox(tabX_[j], tabY_, tabW_[j], tabH_);
-            renderer.invertRect(was.x, was.y, was.w, was.h);
-            left = std::min(left, was.x);
-            right = std::max(right, was.x + was.w);
-          }
-          renderer.displayWindowRegion(left, tapped.y, right - left, tapped.h);
-        }
-        // Same synthetic-Confirm swallow as the name tap below.
-        if (selectTab(i)) {
-          dictSwitchReleaseConsumed_ = true;
-        } else {
-          requestUpdate();
-        }
-        return;
+    if (press.index >= FOOTER_TAB) {
+      const int i = press.index - FOOTER_TAB;
+      // The active tab empties as the tapped one fills, as the repaint will show them.
+      const int j = activeTab_;
+      if (i != j && j >= 0 && j < tabCount_) {
+        RenderLock lock;
+        const Box was = tabBox(tabX_[j], tabY_, tabW_[j], tabH_);
+        renderer.invertRect(was.x, was.y, was.w, was.h);
+        renderer.displayWindowRegion(was.x, was.y, was.w, was.h);
       }
-    }
-    if (!controller.isActive() && hit(dictLabelX_, dictLabelY_, dictLabelW_, dictLabelH_)) {
-      flashBox(renderer, chipBox(dictLabelX_, dictLabelY_, dictLabelW_, dictLabelH_));
-      if (!cycleDictionary()) {  // sole member of its group: consume the tap, do nothing
+      // Same synthetic-Confirm swallow as the name tap below.
+      if (selectTab(i)) {
+        dictSwitchReleaseConsumed_ = true;
+      } else {
         requestUpdate();
-        return;
       }
-      // Boards with touch.synthConfirm turn a tap into a Confirm as well. Swallow that one the
-      // same way the long-press gesture does, so the tap that cycles cannot also fall through
-      // and open word-select. Harmless where no synthetic Confirm follows: the latch clears on
-      // the first frame with none pending.
-      dictSwitchReleaseConsumed_ = true;
       return;
     }
+    // FOOTER_NAME
+    if (!cycleDictionary()) {  // sole member of its group: consume the tap, do nothing
+      requestUpdate();
+      return;
+    }
+    // Boards with touch.synthConfirm turn a tap into a Confirm as well. Swallow that one the
+    // same way the long-press gesture does, so the tap that cycles cannot also fall through
+    // and open word-select. Harmless where no synthetic Confirm follows: the latch clears on
+    // the first frame with none pending.
+    dictSwitchReleaseConsumed_ = true;
+    return;
+  }
+
+  // Touch page-turn (view mode): tap left third = previous page, the rest = next.
+  int tx = 0;
+  int ty = 0;
+  if (mappedInput.wasScreenTapped(tx, ty)) {
     // A Back swipe the panel lost after its first frames: paging back would wrap page 1 to the last.
     if (mappedInput.wasBackEdgeBrush(tx)) {
       SdDebugLog::log("DDA", "edge brush tap at (%d,%d) ignored", tx, ty);
@@ -2639,7 +2649,57 @@ bool DictionaryDefinitionActivity::turnPage(const bool forward) {
 // Render
 // ---------------------------------------------------------------------------
 
+int DictionaryDefinitionActivity::footerHit(const void* ctx, const int x, const int y) {
+  const auto* self = static_cast<const DictionaryDefinitionActivity*>(ctx);
+  const auto in = [&](const int bx, const int by, const int bw, const int bh) {
+    return bw > 0 && x >= bx && x < bx + bw && y >= by && y < by + bh;
+  };
+  if (self->controller.isActive()) return -1;
+  // The Set chip is tested before the name: it is drawn to its right, padded to abut it.
+  if (in(self->delChipX_, self->delChipY_, self->delChipW_, self->delChipH_)) return FOOTER_DEL;
+  if (in(self->setChipX_, self->setChipY_, self->setChipW_, self->setChipH_)) return FOOTER_SET;
+  if (in(self->addChipX_, self->addChipY_, self->addChipW_, self->addChipH_)) return FOOTER_ADD;
+  if (self->tabsDrawn_) {
+    for (int i = 0; i < self->tabCount_; i++) {
+      if (in(self->tabX_[i], self->tabY_, self->tabW_[i], self->tabH_)) return FOOTER_TAB + i;
+    }
+  }
+  if (in(self->dictLabelX_, self->dictLabelY_, self->dictLabelW_, self->dictLabelH_)) return FOOTER_NAME;
+  return -1;
+}
+
+void DictionaryDefinitionActivity::invertFooterControl(const int index) const {
+  if (index >= FOOTER_TAB) {
+    const int i = index - FOOTER_TAB;
+    if (i == activeTab_ || i < 0 || i >= tabCount_) return;
+    const Box b = tabBox(tabX_[i], tabY_, tabW_[i], tabH_);
+    RenderLock lock;
+    renderer.invertRect(b.x, b.y, b.w, b.h);
+    renderer.displayWindowRegion(b.x, b.y, b.w, b.h);
+    return;
+  }
+  Box b{};
+  switch (index) {
+    case FOOTER_DEL:
+      b = chipBox(delChipX_, delChipY_, delChipW_, delChipH_);
+      break;
+    case FOOTER_SET:
+      b = chipBox(setChipX_, setChipY_, setChipW_, setChipH_);
+      break;
+    case FOOTER_ADD:
+      b = chipBox(addChipX_, addChipY_, addChipW_, addChipH_);
+      break;
+    case FOOTER_NAME:
+      b = chipBox(dictLabelX_, dictLabelY_, dictLabelW_, dictLabelH_);
+      break;
+    default:
+      return;
+  }
+  flashBox(renderer, b);  // an inversion: a second call puts the chip back
+}
+
 void DictionaryDefinitionActivity::render(RenderLock&&) {
+  footerPress_.reset();  // every control is drawn released
   // The picker draws over the current framebuffer without clearing it, so the next paint has to
   // be a whole one to erase the dialog -- same treatment the controller's overlay gets below.
   if (dictPicker_ && dictPicker_->processRender(renderer, mappedInput)) {
@@ -2748,7 +2808,7 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
     int segIndex = 0;
     for (int i = 0; i < linesPerPage && i < static_cast<int>(layoutLines.size()); i++) {
       const PooledLine& line = layoutLines[i];
-      const int y = bodyStartY + rowOffsetPx_ + i * lineHeight;
+      const int y = bodyStartY + rowOffsetPx_ + line.y;
       int x = leftPadding + line.indentLevel * indentStep;
 
       if (line.isListItem) {
@@ -2806,10 +2866,11 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
     // too small to load a cold style's glyphs on demand — an italic notice would render as a row
     // of missing-glyph marks, which is worse than no notice at all.
     if (collectOom_) {
-      const int noticeRow = static_cast<int>(layoutLines.size());
-      if (noticeRow < linesPerPage - (currentPage == 0 ? headBandLines_ : 0)) {
-        renderer.drawText(defFontId_, leftPadding, bodyStartY + rowOffsetPx_ + noticeRow * lineHeight,
-                          tr(STR_ERROR_LOW_MEMORY), true, EpdFontFamily::REGULAR);
+      const int noticeY = layoutLines.empty() ? 0 : layoutLines.back().y + lineHeight;
+      const int roomPx = (linesPerPage - (currentPage == 0 ? headBandLines_ : 0)) * lineHeight;
+      if (noticeY + lineHeight <= roomPx) {
+        renderer.drawText(defFontId_, leftPadding, bodyStartY + rowOffsetPx_ + noticeY, tr(STR_ERROR_LOW_MEMORY), true,
+                          EpdFontFamily::REGULAR);
       }
     }
   };

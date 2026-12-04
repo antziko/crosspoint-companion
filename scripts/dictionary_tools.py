@@ -786,8 +786,11 @@ def _reorder_kana_entry(word: str, text: str, kanji_of: dict[tuple[str, str], st
     return out
 
 
-def pinyin_annotate(src: Path, cedict: Path, unihan_dir: Path, output: Path) -> None:
-    """Prefix each kanji headword's entry with the Mandarin reading of its kanji."""
+def kanji_pinyin_reader(cedict: Path, unihan_dir: Path):
+    """word -> "qīn1 zǐ3" (each kanji's most common Mandarin reading), or None when a kanji has none.
+
+    The missing-kanji tally is the function's ``missing`` attribute.
+    """
     mandarin, variants = _load_unihan(unihan_dir)
     cedict_chars = _load_cedict_chars(cedict)
 
@@ -809,6 +812,79 @@ def pinyin_annotate(src: Path, cedict: Path, unihan_dir: Path, output: Path) -> 
             return None
         tone = next((i + 1 for marks in _TONE_MARKS.values() for i, c in enumerate(marks) if c in py), 5)
         return py + str(tone)
+
+    missing: dict[str, int] = {}
+
+    def word_pinyin(word: str) -> str | None:
+        syllables: list[str] = []
+        for ch in word:
+            if not _is_kanji(ch):
+                continue
+            py = syllables[-1] if ch == "々" and syllables else char_pinyin(ch)
+            if py is None:
+                missing[ch] = missing.get(ch, 0) + 1
+                return None
+            syllables.append(py)
+        return " ".join(syllables) if syllables else None
+
+    word_pinyin.missing = missing
+    return word_pinyin
+
+
+def _prefix_pinyin(body: bytes, reading: str) -> bytes:
+    """"[qì4 chí2]" on line 1, beside JMdict's 【furigana】 when the entry opens on one."""
+    text = body.decode("utf-8", "replace")
+    # A variant spelling opens "= 気持\n【きもち】": its 【reading】 moves up beside the pinyin.
+    xref = re.match(r"(= [^\n]*)\n(【[^】\n]*】)", text)
+    if xref:
+        return (f"[{reading}] {xref.group(2)}\n{xref.group(1)}" + text[xref.end():]).encode()
+    sep = b" " if body.startswith("【".encode()) else b"\n"
+    return b"[" + reading.encode() + b"]" + sep + body
+
+
+def _write_stardict(output: Path, stem: str, ifo: dict, words_bodies) -> None:
+    out_dict = bytearray()
+    idx_parts: list[bytes] = []
+    for word, body in words_bodies:
+        idx_parts.append(word.encode() + b"\x00" + struct.pack(">II", len(out_dict), len(body)))
+        out_dict += body
+    output.mkdir(parents=True, exist_ok=True)
+    idx_bytes = b"".join(idx_parts)
+    (output / f"{stem}.dict").write_bytes(out_dict)
+    (output / f"{stem}.idx").write_bytes(idx_bytes)
+    ifo["idxfilesize"] = str(len(idx_bytes))
+    ifo.pop("version", None)
+    _write_ifo(output / f"{stem}.ifo", ifo)
+    idx_oft = _build_oft(idx_bytes, skip_bytes_after_null=8)
+    (output / f"{stem}.idx.oft").write_bytes(idx_oft)
+    (output / f"{stem}.idx.oft.cspt").write_bytes(_build_cspt(idx_bytes, idx_oft, skip_per_entry=8))
+
+
+def pinyin_prefix_only(src: Path, cedict: Path, unihan_dir: Path, output: Path) -> None:
+    """Pinyin on line 1 of each kanji headword, nothing else changed (names, notes)."""
+    word_pinyin = kanji_pinyin_reader(cedict, unihan_dir)
+    stem = _find_stem(src)
+    dict_data = (src / f"{stem}.dict").read_bytes()
+    entries = _parse_all_idx((src / f"{stem}.idx").read_bytes())
+    annotated = 0
+    out = []
+    for word, offset, size in entries:
+        body = dict_data[offset:offset + size]
+        reading = word_pinyin(word)
+        if reading is not None and not body.startswith(b"["):
+            body = _prefix_pinyin(body, reading)
+            annotated += 1
+        out.append((word, body))
+    _write_stardict(output, stem, _parse_ifo(src / f"{stem}.ifo"), out)
+    print(f"Pinyin on {annotated} of {len(entries)} headwords -> {output}")
+    if word_pinyin.missing:
+        top = sorted(word_pinyin.missing.items(), key=lambda kv: -kv[1])[:30]
+        print("  Unknown kanji: " + " ".join(f"{c}({n})" for c, n in top))
+
+
+def pinyin_annotate(src: Path, cedict: Path, unihan_dir: Path, output: Path) -> None:
+    """Prefix each kanji headword's entry with the Mandarin reading of its kanji."""
+    word_pinyin = kanji_pinyin_reader(cedict, unihan_dir)
 
     stem = _find_stem(src)
     dict_data = (src / f"{stem}.dict").read_bytes()
@@ -836,7 +912,6 @@ def pinyin_annotate(src: Path, cedict: Path, unihan_dir: Path, output: Path) -> 
     reordered = 0
     idx_parts: list[bytes] = []
     annotated = missing_words = hinted = 0
-    missing_chars: dict[str, int] = {}
     for word, offset, size in entries:
         body = dict_data[offset:offset + size]
         text = _fix_explanation(body.decode("utf-8", "replace"))
@@ -862,28 +937,10 @@ def pinyin_annotate(src: Path, cedict: Path, unihan_dir: Path, output: Path) -> 
                 reordered += 1
             text = new_text
         body = text.encode("utf-8")
-        syllables: list[str] = []
-        ok = False
-        for ch in word:
-            if not _is_kanji(ch):
-                continue
-            py = syllables[-1] if ch == "々" and syllables else char_pinyin(ch)
-            if py is None:
-                missing_chars[ch] = missing_chars.get(ch, 0) + 1
-                ok = False
-                break
-            syllables.append(py)
-            ok = True
-        if ok:
-            reading = " ".join(syllables)
-            # Same line as JMdict's 【furigana】 so the firmware reads both from line 1. A variant
-            # spelling opens "= 気持\n【きもち】": its 【reading】 moves up beside the pinyin.
-            xref = re.match(r"(= [^\n]*)\n(【[^】\n]*】)", text)
-            if xref:
-                body = (f"[{reading}] {xref.group(2)}\n{xref.group(1)}" + text[xref.end():]).encode()
-            else:
-                sep = b" " if body.startswith("【".encode()) else b"\n"
-                body = b"[" + reading.encode() + b"]" + sep + body
+        reading = word_pinyin(word)
+        if reading is not None:
+            # Same line as JMdict's 【furigana】 so the firmware reads both from line 1.
+            body = _prefix_pinyin(body, reading)
             annotated += 1
         elif any(_is_kanji(c) for c in word):
             missing_words += 1
@@ -908,8 +965,8 @@ def pinyin_annotate(src: Path, cedict: Path, unihan_dir: Path, output: Path) -> 
     print(f"Annotated {annotated} of {len(entries)} headwords -> {output}")
     print(f"  Kanji words without pinyin: {missing_words}; は-row romaji hints: {hinted}")
     print(f"  Kana headwords reordered/labelled: {reordered}")
-    if missing_chars:
-        top = sorted(missing_chars.items(), key=lambda kv: -kv[1])[:30]
+    if word_pinyin.missing:
+        top = sorted(word_pinyin.missing.items(), key=lambda kv: -kv[1])[:30]
         print("  Unknown kanji: " + " ".join(f"{c}({n})" for c, n in top))
 
 
@@ -1006,6 +1063,8 @@ def main() -> None:
     p_py.add_argument("folder", help="Source dictionary folder (e.g. jmdict-ja-en)")
     p_py.add_argument("--cedict", required=True, help="CC-CEDICT folder, fallback for kanji Unihan lacks")
     p_py.add_argument("--unihan", default="/usr/share/unicode", help="Folder holding Unihan_*.txt[.bz2]")
+    p_py.add_argument("--prefix-only", action="store_true",
+                      help="only add the pinyin (names, notes): no JMdict reordering, hints or ※")
     p_py.add_argument("--output", required=True, help="Output folder (keep the source folder name on the SD)")
 
     p_tn = sub.add_parser("tonenumbers", help="Rewrite first-line pinyin as [sān1 guó2] (CEDICT names, xhzd)")
@@ -1021,7 +1080,8 @@ def main() -> None:
     elif args.command == "merge":
         merge([Path(s) for s in args.sources], Path(args.output))
     elif args.command == "pinyin":
-        pinyin_annotate(Path(args.folder), Path(args.cedict), Path(args.unihan), Path(args.output))
+        annotate = pinyin_prefix_only if args.prefix_only else pinyin_annotate
+        annotate(Path(args.folder), Path(args.cedict), Path(args.unihan), Path(args.output))
     elif args.command == "tonenumbers":
         tone_numbers(Path(args.folder), Path(args.output))
 

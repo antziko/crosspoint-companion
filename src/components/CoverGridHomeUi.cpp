@@ -10,6 +10,7 @@
 
 #include "MappedInputManager.h"
 #include "UITheme.h"
+#include "components/TranslationBadge.h"
 #include "icons/blocks.h"
 #include "icons/book.h"
 #include "icons/folder.h"
@@ -319,6 +320,9 @@ bool CoverGridHomeUi::paintFramedCover(fui::DrawTarget& target, fui::Rect rect, 
   target.fill(fui::Rect{rect.right(), static_cast<int16_t>(rect.y + SHADOW_OFFSET), SHADOW_OFFSET, rect.height}, ink);
   target.fill(fui::Rect{static_cast<int16_t>(rect.x + SHADOW_OFFSET), rect.bottom(), rect.width, SHADOW_OFFSET}, ink);
   const bool drawn = index < coverPaths.size() && coverCache.paint(rect, index, coverPaths[index]);
+  if (books && index < books->size()) {
+    drawTranslationBadge(renderer, (*books)[index].path, rect.x, rect.y, rect.width, rect.height);
+  }
   target.stroke(rect, ink, 1, 0);
   return drawn;
 }

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "RecentBooksStore.h"
+#include "components/TranslationBadge.h"
 #include "components/UITheme.h"
 #include "components/icons/cover.h"
 #include "fontIds.h"
@@ -65,6 +66,10 @@ void Lyra3CoversTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, con
             }
             file.close();
           }
+        }
+        if (hasCover) {
+          drawTranslationBadge(renderer, recentBooks[i].path, tileX + hPaddingInSelection, tileY + hPaddingInSelection,
+                               tileWidth - 2 * hPaddingInSelection, Lyra3CoversMetrics::values.homeCoverHeight);
         }
         // Draw either way
         renderer.drawRect(tileX + hPaddingInSelection, tileY + hPaddingInSelection, tileWidth - 2 * hPaddingInSelection,

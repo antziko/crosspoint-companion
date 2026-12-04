@@ -589,8 +589,13 @@ static void maybeStartBackgroundNtpSync(const char* why) {
 }
 
 static bool openTranslationAfterRestart(std::string text) {
+  // The stash's first line carries where the translation is saved (none from an older build).
+  PageTranslationAnchor anchor;
+  PageTranslationAnchor::takeFromStash(text, anchor);
+  if (text.empty()) return false;
   auto translation = makeUniqueNoThrow<EpubReaderTranslationActivity>(renderer, mappedInputManager, std::move(text), "",
-                                                                      /*resumedAfterRestart=*/true);
+                                                                      /*resumedAfterRestart=*/true,
+                                                                      StrId::STR_TRANSLATE_PAGE, std::move(anchor));
   if (!translation) {
     LOG_ERR("MAIN", "OOM: EpubReaderTranslationActivity; resuming the reader");
     return false;
@@ -1569,6 +1574,18 @@ void loop() {
       activityManager.isReaderActivity()) {
     ReaderStatusBar::toggle();
     activityManager.requestUpdate();
+  }
+
+  // Short power press set to Go Home. A button board has no Confirm choice, so its list shows Go
+  // Home in Confirm's slot (SettingsList.h).
+#if FREEINK_CAP_TOUCH
+  constexpr uint8_t kShortPwrGoHome = CrossPointSettings::SHORT_PWRBTN::GO_HOME;
+#else
+  constexpr uint8_t kShortPwrGoHome = CrossPointSettings::SHORT_PWRBTN::PWR_CONFIRM;
+#endif
+  if (SETTINGS.shortPwrBtn == kShortPwrGoHome && mappedInputManager.wasPowerShortPress() &&
+      activityManager.canJumpHome()) {
+    activityManager.goHome();
   }
 
   // Refresh screen when power button is short-pressed with FORCE_REFRESH setting.

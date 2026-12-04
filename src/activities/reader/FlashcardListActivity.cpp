@@ -13,6 +13,7 @@
 #include "DictionaryDefinitionActivity.h"
 #include "MappedInputManager.h"
 #include "ReadingTimeHistory.h"  // readingHistoryDayIndex
+#include "activities/TouchActionBar.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/Dictionary.h"
@@ -396,7 +397,7 @@ void FlashcardListActivity::renderList() {
     renderer.drawCenteredText(UI_10_FONT_ID, midY, tr(STR_FLASHCARDS_EMPTY));
     const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-    drawTapBar();
+    drawTapBar(tapPress_.pressed());
     displayList();
     return;
   }
@@ -431,7 +432,7 @@ void FlashcardListActivity::renderList() {
     const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_SELECT), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   }
-  drawTapBar();
+  drawTapBar(tapPress_.pressed());
 
   displayList();
 }
@@ -477,7 +478,7 @@ void FlashcardListActivity::renderDetail() {
   const auto labels =
       mappedInput.mapLabels(tr(STR_BACK), tr(STR_FLASHCARD_FLIP), "", detailSpine >= 0 ? tr(STR_GO_TO_PAGE) : "");
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-  drawTapBar();
+  drawTapBar(tapPress_.pressed());
 
   displayList();
 }
@@ -491,9 +492,9 @@ int FlashcardListActivity::buildTapActions(Tap* actions, const char** labels) co
     labels[count] = label;
     ++count;
   };
-  // Hint-strip order. Select needs no button in the list: a tap on a row opens it.
+  // Hint-strip order. Select needs no button in the list: a tap on a row opens it, and Back is a
+  // swipe right.
   if (phase == Phase::Detail) {
-    add(Tap::Back, tr(STR_BACK));
     add(Tap::Flip, tr(STR_FLASHCARD_FLIP));
     if (detailSpine >= 0) add(Tap::GoToPage, tr(STR_GO_TO_PAGE));
     // Long-press Confirm on the list deletes; a finger has no Confirm to hold.
@@ -501,14 +502,14 @@ int FlashcardListActivity::buildTapActions(Tap* actions, const char** labels) co
   } else if (deleteConfirmMode) {
     add(Tap::Cancel, tr(STR_CANCEL));
     add(Tap::ConfirmDelete, tr(STR_DELETE));
-  } else {
-    add(Tap::Back, tr(STR_BACK));
   }
   return count;
 }
 
 int FlashcardListActivity::tapBarReserve() const {
-  if (!tapBar) return 0;
+  Tap actions[MAX_TAP_ACTIONS];
+  const char* labels[MAX_TAP_ACTIONS];
+  if (!tapBar || buildTapActions(actions, labels) == 0) return 0;
   return renderer.getLineHeight(UI_10_FONT_ID) + TAP_BUTTON_PADDING_Y * 2 +
          UITheme::getInstance().getMetrics().verticalSpacing;
 }
@@ -523,7 +524,7 @@ Rect FlashcardListActivity::tapBarRect() const {
   return Rect{safe.x + inset, y, safe.width - inset * 2, height};
 }
 
-void FlashcardListActivity::drawTapBar() {
+void FlashcardListActivity::drawTapBar(const int filledIdx) {
   Tap actions[MAX_TAP_ACTIONS];
   const char* labels[MAX_TAP_ACTIONS];
   const int count = buildTapActions(actions, labels);
@@ -531,20 +532,17 @@ void FlashcardListActivity::drawTapBar() {
   const Rect bar = tapBarRect();
   const int step = bar.width / count;
   const int width = step - TAP_BUTTON_GAP;
-  const int radius = UITheme::getInstance().getMetrics().controlRadius;
-  const int lineHeight = renderer.getLineHeight(UI_10_FONT_ID);
   for (int i = 0; i < count; ++i) {
-    const int x = bar.x + step * i;
-    renderer.fillRect(x, bar.y, width, bar.height, false);
-    if (radius > 0) {
-      renderer.drawRoundedRect(x, bar.y, width, bar.height, 1, radius, true);
-    } else {
-      renderer.drawRect(x, bar.y, width, bar.height);
-    }
-    const int textWidth = renderer.getTextWidth(UI_10_FONT_ID, labels[i]);
-    renderer.drawText(UI_10_FONT_ID, x + (width - textWidth) / 2, bar.y + (bar.height - lineHeight) / 2, labels[i],
-                      true);
+    TouchActionBar::drawButton(renderer, UI_10_FONT_ID, bar.x + step * i, bar.y, width, bar.height, labels[i],
+                               i == filledIdx);
   }
+}
+
+void FlashcardListActivity::paintTapBar(const int filledIdx) {
+  const Rect bar = tapBarRect();
+  RenderLock lock;
+  drawTapBar(filledIdx);
+  renderer.displayWindowRegion(bar.x, bar.y, bar.width, bar.height);
 }
 
 bool FlashcardListActivity::handleTapBar() {
@@ -553,15 +551,23 @@ bool FlashcardListActivity::handleTapBar() {
   const int count = buildTapActions(actions, labels);
   if (count <= 0) return false;
   const Rect bar = tapBarRect();
-  const int step = bar.width / count;
-  int column = 0;
-  // colWidth is the drawn width, not the step: a tap in the gap between two buttons does nothing.
-  if (mappedInput.colTouch(column, bar.x, step, count, bar.y, bar.y + bar.height, step - TAP_BUTTON_GAP) !=
-      MappedInputManager::RowTouch::Tap) {
-    return false;
+  // A touch in the gap between two buttons belongs to neither.
+  const ButtonRow row{bar.x, bar.y, bar.width, bar.height, count, TAP_BUTTON_GAP};
+  const ButtonPress::Result r = tapPress_.poll(mappedInput, &ButtonRow::hit, &row);
+  switch (r.event) {
+    case ButtonPress::Event::Pressed:
+      paintTapBar(r.index);
+      return true;
+    case ButtonPress::Event::Released:
+      paintTapBar(-1);
+      return false;
+    case ButtonPress::Event::None:
+      return false;
+    case ButtonPress::Event::Tapped:
+      break;
   }
-  if (column < 0 || column >= count) return false;
-  runTapAction(actions[column]);
+  if (!r.shownPressed) paintTapBar(r.index);
+  runTapAction(actions[r.index]);
   return true;
 }
 

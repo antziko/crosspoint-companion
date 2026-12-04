@@ -54,8 +54,15 @@ bool FileBrowserActivity::accepts(const char* name, bool isDir) const {
   if ((!SETTINGS.showHiddenFiles && name[0] == '.') || strcmp(name, "System Volume Information") == 0) {
     return false;
   }
-  if (isDir) return true;
   std::string_view fn{name};
+  // A book's saved translations keep their images and cover beside the Markdown
+  // ("<book>.translations/", "<book>.translations.jpg"); only the Markdown is listed.
+  if (isDir) return !FsHelpers::checkFileExtension(fn, ".translations");
+  if (const size_t dot = fn.rfind('.'); dot != std::string_view::npos && dot > 0 &&
+                                        FsHelpers::checkFileExtension(fn.substr(0, dot), ".translations") &&
+                                        !FsHelpers::isTranslationSidecar(fn)) {
+    return false;
+  }
   if (mode == Mode::PickFirmware) return FsHelpers::checkFileExtension(fn, ".bin");
   return FsHelpers::hasEpubExtension(fn) || FsHelpers::hasXtcExtension(fn) || FsHelpers::hasTxtExtension(fn) ||
          FsHelpers::hasMarkdownExtension(fn) || FsHelpers::hasBmpExtension(fn) || FsHelpers::hasPngExtension(fn);
@@ -913,6 +920,12 @@ std::string getFileName(std::string filename) {
       return "[" + filename + "]";
     }
     return filename;
+  }
+  // A book's saved translations ("<book>.translations.md") list as "(t) <book>", in the style
+  // of the "(x)" optimized-copy tag; the file name sorts them right after the book.
+  if (FsHelpers::isTranslationSidecar(filename)) {
+    static constexpr size_t SUFFIX = sizeof(".translations.md") - 1;
+    return std::string(tr(STR_TRANSLATION_TAG)) + " " + filename.substr(0, filename.size() - SUFFIX);
   }
   const auto pos = filename.rfind('.');
   return filename.substr(0, pos);  // pos==npos (no dot) -> whole name, which is correct

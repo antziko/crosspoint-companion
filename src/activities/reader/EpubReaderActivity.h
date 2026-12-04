@@ -28,6 +28,7 @@
 #include "util/IndexTerm.h"               // IndexTerm::kMaxEntry (pendingIndexTerm_)
 #include "util/LookupMarks.h"             // LookupMarks::Mark member (the held word's card anchor)
 #include "util/PageMarks.h"               // PageMarks::PageKey return type
+#include "util/PageTranslationStore.h"
 #include "util/WordSelectNavigator.h"
 
 class DictionaryWordSelectActivity;
@@ -333,9 +334,22 @@ class EpubReaderActivity final : public Activity {
   bool translatePending_ = false;
   // View Image was picked from the menu: opened from loop() once the menu is gone.
   bool viewImagePending_ = false;
-  // The translation panel for this page (names follow matcha-reader).
+  // The translation panel for this page (names follow matcha-reader). A saved translation of
+  // the page opens without the network unless xlatForceNetwork_ (Translate again) is set.
   void openTranslationPanel();
-  void openTranslationFor(std::string text, StrId title);
+  bool bookIsEnglish(const std::string& pageText) const;
+  void ensureTranslationCover() const;
+  void copyTranslationImages(PageTranslationAnchor& anchor) const;
+  void openTranslationFor(std::string text, StrId title, PageTranslationAnchor anchor = {});
+  void openSavedTranslation(std::string pageText, std::string translated, PageTranslationAnchor anchor, bool partial,
+                            SavedTranslationInfo info);
+  // The current page's visible-text range; b = 0 when the next page is not laid out yet.
+  bool currentPageTextRange(uint32_t& a, uint32_t& b) const;
+  PageTranslationAnchor translationAnchor(const std::string& pageText) const;
+  // The status bar's translation mark: 0 none, 1 part of the page, 2 all of it, 3 incomplete.
+  uint8_t translationCoverageForPage() const;
+  PageTranslationStore xlat_;
+  bool xlatForceNetwork_ = false;
   int glossCursorSpine_ = -1;
   int glossCursorPage_ = -1;
   int glossCursorPageCount_ = -1;

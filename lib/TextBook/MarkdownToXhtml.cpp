@@ -188,6 +188,8 @@ struct Shared {
   std::vector<RefDef> refs;
   std::string title;
   std::string author;
+  std::string language;
+  bool textSizeHeadings = false;  // front matter "heading-size: text": headings bold at text size
   uint8_t minHeadingLevel = 7;
 
   int partOf(const std::string_view id) const {
@@ -213,22 +215,33 @@ class Converter {
     out.reserve(OUT_FLUSH_BYTES + 512);
   }
 
+  static bool isCommentLine(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
+    return s.size() >= 7 && s.substr(0, 4) == "<!--" && s.substr(s.size() - 3) == "-->" &&
+           s.substr(4, s.size() - 7).find("--") == std::string_view::npos;
+  }
+
   void line(const std::string_view raw, const size_t bytes) {
     if (failed) return;
     if (frontMatter(raw)) return;
     expand(raw);
+    // A line holding only an HTML comment is not shown (outside code, where it is text).
+    if (leaf != Leaf::Fence && isCommentLine(expanded)) return;
     // Split before a top-level H1/H2 or once the part is big enough, but only where nothing
     // is open, so every part is well-formed on its own.
-    if (partOpen && partHasContent && stack.empty() && leaf == Leaf::None) {
+    if (partOpen && partHasContent && stack.empty() && leaf == Leaf::None && divDepth == 0) {
       const std::string_view r = std::string_view(expanded).substr(std::min<size_t>(countSpaces(expanded), 3));
       if (partBytes >= PART_SPLIT_BYTES || (atxLevel(r) >= 1 && atxLevel(r) <= 2)) closePart();
     }
     partBytes += static_cast<uint32_t>(bytes);
+    if (leaf != Leaf::Fence && divLine(expanded)) return;
     process(expanded);
   }
 
   bool finish() {
     closeContainersFrom(0);
+    closeDivs();
     resolveDangling(0);
     if (!partOpen && part == 0) ensurePart();
     if (partOpen) closePart();
@@ -293,7 +306,12 @@ class Converter {
   size_t pendingCodeBlanks = 0;
   size_t tableCols = 0;
   std::unordered_map<uint32_t, uint16_t> slugCounts;
-  uint8_t fmState = 0;  // 0 = first line not seen, 1 = inside front matter, 2 = done
+  uint8_t fmState = 0;   // 0 = first line not seen, 1 = inside front matter, 2 = done
+  uint8_t divDepth = 0;  // <div> lines open
+  // Inline tags open in the inline runs being converted (tryInlineTag), innermost last.
+  uint8_t inlineKinds[8] = {};
+  uint8_t inlineOpen = 0;
+  uint8_t inlineFloor = 0;  // how many were open when the innermost run started
 
   // ---- output ----
 
@@ -370,6 +388,8 @@ class Converter {
       }
       if (key == "title" && !value.empty()) sh.title = std::string(value);
       if ((key == "author" || key == "authors") && !value.empty()) sh.author = std::string(value);
+      if ((key == "language" || key == "lang") && !value.empty()) sh.language = std::string(value);
+      if (key == "heading-size" && value == "text") sh.textSizeHeadings = true;
     }
     return true;
   }
@@ -806,7 +826,7 @@ class Converter {
     std::string tag = "<h0 id=\"";
     tag[2] = static_cast<char>('0' + level);
     appendEscapedAttr(tag, slug);
-    tag += "\">";
+    tag += sh.textSizeHeadings ? "\" style=\"font-size:1em;font-weight:bold\">" : "\">";
     emit(tag);
     emitInline(text);
     tag = "</h0>\n";
@@ -878,6 +898,67 @@ class Converter {
       emit(cell);
     }
     emit("</tr>\n");
+  }
+
+  // ---- HTML block lines ----
+
+  // The value of attribute `name` in a tag, or empty.
+  static std::string_view attrValue(const std::string_view tag, const std::string_view name) {
+    size_t at = 0;
+    while ((at = tag.find(name, at)) != std::string_view::npos) {
+      const size_t eq = at + name.size();
+      if (at > 0 && tag[at - 1] == ' ' && eq + 1 < tag.size() && tag[eq] == '=' &&
+          (tag[eq + 1] == '"' || tag[eq + 1] == '\'')) {
+        const size_t close = tag.find(tag[eq + 1], eq + 2);
+        if (close == std::string_view::npos) return {};
+        return tag.substr(eq + 2, close - eq - 2);
+      }
+      at = eq;
+    }
+    return {};
+  }
+
+  // The lang and style of an opening tag, as attributes for the output.
+  static std::string keptAttrs(const std::string_view tag) {
+    std::string attrs;
+    for (const std::string_view name : {std::string_view("lang"), std::string_view("style")}) {
+      const std::string_view v = attrValue(tag, name);
+      if (v.empty()) continue;
+      attrs += ' ';
+      attrs.append(name);
+      attrs += "=\"";
+      appendEscapedAttr(attrs, v);
+      attrs += '"';
+    }
+    return attrs;
+  }
+
+  // A line holding only "<div ...>" or "</div>" opens or closes a block, keeping its lang and
+  // style (a bilingual text marks its languages and page breaks this way).
+  bool divLine(const std::string_view raw) {
+    const std::string_view t = trim(raw);
+    if (t == "</div>") {
+      if (divDepth == 0) return true;
+      closeContainersFrom(0);
+      resolveDangling(0);
+      emit("</div>\n");
+      divDepth--;
+      return true;
+    }
+    if (t.size() < 5 || t.substr(0, 4) != "<div" || (t[4] != '>' && t[4] != ' ') || t.back() != '>' ||
+        t.find('>') != t.size() - 1) {
+      return false;
+    }
+    if (divDepth >= MAX_DEPTH) return true;
+    closeContainersFrom(0);
+    resolveDangling(0);
+    emit("<div" + keptAttrs(t) + ">\n");
+    divDepth++;
+    return true;
+  }
+
+  void closeDivs() {
+    for (; divDepth > 0; divDepth--) emit("</div>\n");
   }
 
   // ---- inline ----
@@ -1172,7 +1253,56 @@ class Converter {
     return true;
   }
 
+  // Inline tags passed through: "<sup>" and "<b>", with a lang or style kept. An opening tag
+  // without its close later in the run, or a close with nothing of its kind open, is text.
+  static constexpr const char* INLINE_TAGS[] = {"sup", "b", "ruby", "rt", "rp"};
+  static constexpr uint8_t MAX_INLINE_OPEN = 8;
+
+  bool tryInlineTag(const std::string_view s, const size_t i, std::string& o, const bool plain, size_t& next) {
+    const std::string_view r = s.substr(i);
+    for (uint8_t kind = 0; kind < sizeof(INLINE_TAGS) / sizeof(INLINE_TAGS[0]); kind++) {
+      const std::string_view tag = INLINE_TAGS[kind];
+      const std::string close = "</" + std::string(tag) + ">";
+      if (r.substr(0, close.size()) == close) {
+        if (inlineOpen <= inlineFloor || inlineKinds[inlineOpen - 1] != kind) return false;
+        if (!plain) o += close;
+        inlineOpen--;
+        next = i + close.size();
+        return true;
+      }
+      if (r.size() < tag.size() + 2 || r[0] != '<' || r.substr(1, tag.size()) != tag ||
+          (r[tag.size() + 1] != '>' && r[tag.size() + 1] != ' ')) {
+        continue;
+      }
+      const size_t gt = r.find('>');
+      if (inlineOpen >= MAX_INLINE_OPEN || gt == std::string_view::npos ||
+          r.substr(0, gt).find('<', 1) != std::string_view::npos || r.find(close, gt) == std::string_view::npos) {
+        return false;
+      }
+      if (!plain) o += "<" + std::string(tag) + keptAttrs(r.substr(0, gt + 1)) + ">";
+      inlineKinds[inlineOpen++] = kind;
+      next = i + gt + 1;
+      return true;
+    }
+    return false;
+  }
+
   void inl(const std::string_view s, std::string& o, const bool plain) {
+    // A run closes the tags it opened and cannot close an enclosing run's.
+    const uint8_t outerFloor = inlineFloor;
+    inlineFloor = inlineOpen;
+    inlRun(s, o, plain);
+    for (; inlineOpen > inlineFloor; inlineOpen--) {
+      if (!plain) {
+        o += "</";
+        o += INLINE_TAGS[inlineKinds[inlineOpen - 1]];
+        o += '>';
+      }
+    }
+    inlineFloor = outerFloor;
+  }
+
+  void inlRun(const std::string_view s, std::string& o, const bool plain) {
     size_t i = 0;
     while (i < s.size()) {
       const char c = s[i];
@@ -1206,6 +1336,8 @@ class Converter {
       } else if (c == '!' && i + 1 < s.size() && s[i + 1] == '[' && tryLink(s, i + 1, o, plain, true, next)) {
         i = next;
       } else if (c == '[' && tryLink(s, i, o, plain, false, next)) {
+        i = next;
+      } else if (c == '<' && tryInlineTag(s, i, o, plain, next)) {
         i = next;
       } else if (c == '<' && tryAutolink(s, i, o, plain, next)) {
         i = next;
@@ -1268,6 +1400,7 @@ Result convertMarkdown(Source& src, Sink& sink, const std::string_view fallbackT
   result.parts = conv.parts();
   result.title = sh.title;
   result.author = sh.author;
+  result.language = sh.language;
   return result;
 }
 

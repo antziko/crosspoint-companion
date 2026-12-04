@@ -118,15 +118,11 @@ void ConfirmationActivity::loop() {
   }
 
   if (touchBar.active()) {
-    int tx = 0;
-    int ty = 0;
-    if (mappedInput.wasScreenTapped(tx, ty)) {
-      const int hit = touchBar.hitAt(renderer, tx, ty);
-      if (hit == 1) {
-        finishWith(false);
-      } else if (hit == 0) {
-        finishWith(true);
-      }
+    const int hit = touchBar.poll(renderer, mappedInput);
+    if (hit == 1) {
+      finishWith(false);
+    } else if (hit == 0) {
+      finishWith(true);
     }
   }
 }

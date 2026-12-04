@@ -257,7 +257,22 @@ void DictionaryWordSelectActivity::onEnter() {
     words = std::move(verticalWords_);
     rows = std::move(verticalRows_);
     textPool = std::move(verticalPool_);
-    navigator.setVertical(verticalCellPx_);
+    navigator.setVertical(verticalCellPx_, std::move(verticalColumnWidths_));
+    // Vertical glyphs carry no language, so the book's other language is told by script: with
+    // the gloss box on and a dictionary for it, steps pass over its words and a tap still reaches
+    // them, as over a horizontal other-language line.
+    skipCharCount_ = 0;
+    if (mode_ == Mode::Dictionary && SETTINGS.getReaderInlineGloss() && Dictionary::bookOtherDict()[0] != '\0') {
+      for (size_t i = 0; i < words.size(); i++) {
+        if (!Dictionary::isOtherLangWord(textPool.c_str() + words[i].lookupOffset)) continue;
+        const auto at = static_cast<int16_t>(i);
+        if (skipCharCount_ > 0 && skipChars_[skipCharCount_ - 1].hi == at) {
+          skipChars_[skipCharCount_ - 1].hi = static_cast<int16_t>(at + 1);
+        } else if (skipCharCount_ < WordSelectNavigator::kMaxSkipRanges) {
+          skipChars_[skipCharCount_++] = {at, static_cast<int16_t>(at + 1)};
+        }
+      }
+    }
   }
   const unsigned long tExtractStart = millis();
   if (verticalCellPx_ == 0) extractWords(words, rows, textPool);
@@ -3123,12 +3138,37 @@ size_t DictionaryWordSelectActivity::readGlossFallback(const std::string& token)
   if (start < 0) return 0;
   const unsigned long t0 = millis();
   const auto& entries = dictionaryRegistry.getEntries();
+  // A conjugated Japanese token (気が滅入ってきた) is also tried in its dictionary forms (気が滅入る),
+  // with the checks the definition page's sweep applies. Built once, on the first miss.
+  std::vector<std::string> forms;
+  std::vector<WordCondition> classes;
+  std::vector<uint8_t> mustFit;
+  bool formsBuilt = !DictGloss::endsInHiragana(token);
   const auto probe = [&](const uint32_t hash) -> size_t {
     if (hash == gloss_->bookDictHash || !openGlossAltDict(hash)) return 0;
-    return DictGloss::readEntry(gloss_->alt->ctx, gloss_->alt->dict, token.c_str(), gloss_->raw, sizeof(gloss_->raw));
+    const size_t got =
+        DictGloss::readEntry(gloss_->alt->ctx, gloss_->alt->dict, token.c_str(), gloss_->raw, sizeof(gloss_->raw));
+    if (got > 0) return got;
+    if (!formsBuilt) {
+      DictGloss::deinflectedForms(token, forms, classes, mustFit);
+      formsBuilt = true;
+    }
+    for (size_t i = 0; i < forms.size(); i++) {
+      const size_t n =
+          DictGloss::readEntry(gloss_->alt->ctx, gloss_->alt->dict, forms[i].c_str(), gloss_->raw, sizeof(gloss_->raw));
+      if (n == 0 || (mustFit[i] && !DictGloss::entryFitsCondition(gloss_->raw, n, classes[i])) ||
+          DictGloss::kanaTokenHitKanjiWord(forms[i].c_str(), gloss_->raw)) {
+        continue;
+      }
+      return n;
+    }
+    return 0;
   };
-  // The last dictionary that answered first: its files are still open, so it costs one probe.
-  if (gloss_->fallbackHash != 0) {
+  // The last dictionary that answered first: its files are still open, so it costs one probe. Not
+  // a names dictionary: after ハリー it would answer 親子 with name readings ahead of JMdict.
+  const int stickyIdx = gloss_->fallbackHash != 0 ? dictionaryRegistry.indexOfHash(gloss_->fallbackHash) : -1;
+  const bool stickyIsNames = stickyIdx >= 0 && entries[stickyIdx].name.find("names") != std::string::npos;
+  if (gloss_->fallbackHash != 0 && !stickyIsNames) {
     if (const size_t n = probe(gloss_->fallbackHash)) {
       gloss_->useAlt = true;
       return n;
@@ -3140,7 +3180,7 @@ size_t DictionaryWordSelectActivity::readGlossFallback(const std::string& token)
        idx = dictionaryRegistry.nextEntryIndexInGroup(idx)) {
     if (entries[idx].name.find("booknotes") == std::string::npos) continue;
     const uint32_t hash = DictionaryRegistry::nameHash(entries[idx].name.c_str());
-    if (hash == gloss_->fallbackHash) continue;  // tried above
+    if (hash == gloss_->fallbackHash && !stickyIsNames) continue;  // tried above
     if (const size_t n = probe(hash)) {
       gloss_->fallbackHash = hash;
       gloss_->useAlt = true;
@@ -3153,7 +3193,9 @@ size_t DictionaryWordSelectActivity::readGlossFallback(const std::string& token)
     idx = dictionaryRegistry.nextEntryIndexInGroup(idx);
     if (idx < 0 || idx == start) break;
     const uint32_t hash = DictionaryRegistry::nameHash(entries[idx].name.c_str());
-    if (hash == gloss_->fallbackHash || entries[idx].name.find("booknotes") != std::string::npos) continue;
+    if ((hash == gloss_->fallbackHash && !stickyIsNames) || entries[idx].name.find("booknotes") != std::string::npos) {
+      continue;
+    }
     tried++;
     if (const size_t n = probe(hash)) {
       gloss_->fallbackHash = hash;
@@ -3500,12 +3542,17 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
     // row 0, so a wrong split shows up as numbers that do not bracket "[...]" in row0.
     SdDebugLog::log(
         "DGL",
-        "peek '%s' alt=%d %s bytes=%u rows=%d bold=%u+%u probe=%lu warm=%lu fit=%lu cjk=%d/%d free=%u largest=%u "
-        "row0='%s'",
+        "peek '%s' alt=%d %s pin=%s read='%s' bytes=%u rows=%d bold=%u+%u probe=%lu warm=%lu fit=%lu cjk=%d/%d "
+        "free=%u largest=%u row0='%s'",
         token.c_str(), static_cast<int>(gloss_->useAlt), gloss_->result.found ? "hit" : "miss",
-        static_cast<unsigned>(n), gloss_->result.rowCount, static_cast<unsigned>(gloss_->result.boldStart[0]),
-        static_cast<unsigned>(gloss_->result.boldLen[0]), tProbe - t0, tWarm - tProbe, tFit - tWarm, cjkTokenCount_,
-        selectableTokenCount_, static_cast<unsigned>(ESP.getFreeHeap()),
+        gloss_->bandCount > 0                          ? (gloss_->readingInCell ? "band" : "band-noread")
+        : gloss_->cellInk > 0 && gloss_->readingInCell ? "cell"
+        : gloss_->cellInk > 0                          ? "cell-noread"
+                                                       : "none",
+        gloss_->cellReading, static_cast<unsigned>(n), gloss_->result.rowCount,
+        static_cast<unsigned>(gloss_->result.boldStart[0]), static_cast<unsigned>(gloss_->result.boldLen[0]),
+        tProbe - t0, tWarm - tProbe, tFit - tWarm, cjkTokenCount_, selectableTokenCount_,
+        static_cast<unsigned>(ESP.getFreeHeap()),
         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)),
         gloss_->result.rowCount > 0 ? gloss_->result.rows[0] : "");
 #endif

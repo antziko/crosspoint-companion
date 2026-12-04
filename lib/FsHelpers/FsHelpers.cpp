@@ -181,6 +181,7 @@ bool hasXtcExtension(std::string_view fileName) {
 bool hasTxtExtension(std::string_view fileName) { return checkFileExtension(fileName, ".txt"); }
 
 bool hasMarkdownExtension(std::string_view fileName) { return checkFileExtension(fileName, ".md"); }
+bool isTranslationSidecar(std::string_view fileName) { return checkFileExtension(fileName, ".translations.md"); }
 
 bool hasTextBookExtension(std::string_view fileName) {
   return hasTxtExtension(fileName) || hasMarkdownExtension(fileName);

@@ -150,7 +150,18 @@ def load_dictionary_tools():
     return module
 
 
-def build_notes_dict(list_paths, dictionaries_dir):
+def notes_pinyin_reader(tools, dictionaries_dir, cedict, unihan):
+    """The gloss box draws pinyin over a kanji word only from "[pinyin]" on the entry's first line."""
+    if cedict is None:
+        found = sorted(p for p in Path(dictionaries_dir).glob("st-mdbg-cc-cedict*") if p.is_dir())
+        cedict = found[0] if found else None
+    if cedict is None or not Path(unihan).exists():
+        print("no CC-CEDICT folder or Unihan data: notes built without pinyin (see --cedict/--unihan)")
+        return None
+    return tools.kanji_pinyin_reader(Path(cedict), Path(unihan))
+
+
+def build_notes_dict(list_paths, dictionaries_dir, cedict=None, unihan="/usr/share/unicode"):
     entries = collections.defaultdict(list)
     for path in list_paths:
         title = book_title(path)
@@ -164,10 +175,17 @@ def build_notes_dict(list_paths, dictionaries_dir):
     out = Path(dictionaries_dir) / NOTES_DICT
     out.mkdir(parents=True, exist_ok=True)
     words = sorted(entries, key=lambda w: (w.lower(), w))  # dictionary_tools.merge order
+    word_pinyin = notes_pinyin_reader(tools, dictionaries_dir, cedict, unihan)
     dict_bytes = bytearray()
     idx_bytes = bytearray()
+    with_pinyin = 0
     for w in words:
-        body = "\n".join(entries[w]).encode("utf-8")
+        body = "\n".join(entries[w])
+        reading = word_pinyin(w) if word_pinyin else None
+        if reading:
+            body = f"[{reading}]\n{body}"
+            with_pinyin += 1
+        body = body.encode("utf-8")
         idx_bytes += w.encode("utf-8") + b"\0" + len(dict_bytes).to_bytes(4, "big") + len(body).to_bytes(4, "big")
         dict_bytes += body
     idx_bytes = bytes(idx_bytes)
@@ -183,7 +201,7 @@ def build_notes_dict(list_paths, dictionaries_dir):
     oft = tools._build_oft(idx_bytes, skip_bytes_after_null=8)
     (out / f"{NOTES_DICT}.idx.oft").write_bytes(oft)
     (out / f"{NOTES_DICT}.idx.oft.cspt").write_bytes(tools._build_cspt(idx_bytes, oft, skip_per_entry=8))
-    print(f"{out}: {len(words)} words from {len(list_paths)} list(s)")
+    print(f"{out}: {len(words)} words ({with_pinyin} with pinyin) from {len(list_paths)} list(s)")
 
 
 def main():
@@ -195,6 +213,9 @@ def main():
                     help=f"mark words none of these StarDict dictionaries has with '{NO_DICT}'")
     ap.add_argument("--notes-dict", type=Path, metavar="DIR",
                     help=f"build DIR/{NOTES_DICT} from the notes in the books' lists (lists are not regenerated)")
+    ap.add_argument("--cedict", type=Path, help="CC-CEDICT folder for the notes' pinyin "
+                    "(default: st-mdbg-cc-cedict* inside the --notes-dict folder)")
+    ap.add_argument("--unihan", type=Path, default=Path("/usr/share/unicode"), help="folder holding Unihan_*.txt[.bz2]")
     args = ap.parse_args()
 
     books = []
@@ -206,7 +227,7 @@ def main():
 
     if args.notes_dict:
         lists = [b if b.suffix == ".katakana" else list_path_for(b) for b in books]
-        build_notes_dict([p for p in lists if p.exists()], args.notes_dict)
+        build_notes_dict([p for p in lists if p.exists()], args.notes_dict, args.cedict, args.unihan)
         return
 
     if args.out and len(books) != 1:

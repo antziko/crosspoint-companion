@@ -47,6 +47,8 @@ class ImageBlock final : public Block {
   // Scale w x h down (never up) to fit inside availW x availH, preserving aspect ratio and
   // clamping to >= 1. Used by the vertical reader's image-page fit.
   static void fitWithin(int availW, int availH, int& w, int& h);
+  // Scale w x h up or down to the largest size inside availW x availH, preserving aspect ratio.
+  static void fillWithin(int availW, int availH, int& w, int& h);
   // Whether an image shown at w x h fills the page: it reaches (nearly) the full width or height.
   static bool fillsPage(int w, int h, int pageW, int pageH) {
     return w > 0 && h > 0 && (w * 10 >= pageW * 9 || h * 10 >= pageH * 9);

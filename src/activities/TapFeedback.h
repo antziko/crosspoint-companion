@@ -2,6 +2,7 @@
 
 #include <GfxRenderer.h>
 
+#include "MappedInputManager.h"
 #include "activities/RenderLock.h"
 
 // Shows that a tap on an on-screen button landed: inverts the button's rect and refreshes just
@@ -15,3 +16,83 @@ inline void flashTap(const GfxRenderer& renderer, const int x, const int y, cons
   renderer.invertRect(x, y, w, h);
   renderer.displayWindowRegion(x, y, w, h);
 }
+
+// The standard touch behaviour of an on-screen button: drawn pressed while a finger rests on
+// it, acted on when the finger lifts there, released without acting when it slides off or the
+// contact becomes a swipe. A tap too quick to register a press is still acted on; the caller
+// shows it pressed first (Result::shownPressed is false then).
+//
+// The caller paints: poll() only says what changed. Call it every loop() frame the buttons are
+// on screen, so a release is seen. reset() when a repaint has drawn every button released.
+class ButtonPress {
+ public:
+  enum class Event : uint8_t { None, Pressed, Released, Tapped };
+  struct Result {
+    Event event = Event::None;
+    int index = -1;             // the button pressed, released or tapped
+    int previous = -1;          // Pressed/Tapped: the button that was shown pressed before, if another
+    bool shownPressed = false;  // Tapped: the button is already drawn pressed
+  };
+  // The button at a logical point, or -1.
+  using HitFn = int (*)(const void* ctx, int x, int y);
+
+  Result poll(const MappedInputManager& input, const HitFn hit, const void* ctx) {
+    Result r;
+    int x = 0;
+    int y = 0;
+    if (input.wasScreenTouchDown(x, y)) {
+      const int i = hit(ctx, x, y);
+      if (i >= 0) {
+        if (i == pressed_) return r;  // Down repeats every held frame
+        r.event = Event::Pressed;
+        r.index = i;
+        r.previous = pressed_;
+        pressed_ = i;
+        return r;
+      }
+    } else if (input.wasScreenTapped(x, y)) {
+      const int i = hit(ctx, x, y);
+      if (i >= 0) {
+        r.event = Event::Tapped;
+        r.index = i;
+        r.shownPressed = i == pressed_;
+        r.previous = i == pressed_ ? -1 : pressed_;
+        pressed_ = -1;
+        return r;
+      }
+    }
+    if (pressed_ >= 0) {
+      r.event = Event::Released;
+      r.index = pressed_;
+      pressed_ = -1;
+    }
+    return r;
+  }
+
+  int pressed() const { return pressed_; }
+  void reset() { pressed_ = -1; }
+
+ private:
+  int pressed_ = -1;
+};
+
+// A row of `count` equal buttons across [x, x + w), `gap` px between them, for ButtonPress. A
+// touch in a gap belongs to neither button.
+struct ButtonRow {
+  int x = 0;
+  int y = 0;
+  int w = 0;
+  int h = 0;
+  int count = 0;
+  int gap = 0;
+
+  static int hit(const void* self, const int px, const int py) {
+    const auto* row = static_cast<const ButtonRow*>(self);
+    if (row->count <= 0 || py < row->y || py >= row->y + row->h || px < row->x) return -1;
+    const int step = row->w / row->count;
+    if (step <= 0) return -1;
+    const int i = (px - row->x) / step;
+    if (i >= row->count || (px - row->x) % step >= step - row->gap) return -1;
+    return i;
+  }
+};

@@ -10,16 +10,19 @@
 //   Back / back swipe / [Cancel]   -> ActivityResult::isCancelled = true -> do nothing
 //   Left / [Skip]                  -> MenuResult{ACTION_SKIP}            -> do X only
 //   Right or Confirm / [primary]   -> MenuResult{ACTION_PRIMARY}         -> extra step, then X
+//   Right / [extra] (only with an extraLabel) -> MenuResult{ACTION_EXTRA}; Right then no longer
+//   doubles Confirm.
 // Bracketed answers are the on-screen boxes on touch boards. Plain yes/no questions
 // use ConfirmationActivity instead.
 class ChoicePromptActivity final : public Activity {
  public:
   static constexpr int ACTION_SKIP = 0;
   static constexpr int ACTION_PRIMARY = 1;
+  static constexpr int ACTION_EXTRA = 2;
 
-  // An empty skipLabel shows "Skip".
+  // An empty skipLabel shows "Skip"; an empty extraLabel offers no extra answer.
   ChoicePromptActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string heading, std::string body,
-                       std::string primaryLabel, std::string skipLabel = "");
+                       std::string primaryLabel, std::string skipLabel = "", std::string extraLabel = "");
 
   void onEnter() override;
   void loop() override;
@@ -33,6 +36,7 @@ class ChoicePromptActivity final : public Activity {
   std::string body;
   std::string primaryLabel;
   std::string skipLabel;
+  std::string extraLabel;
 
   static constexpr int margin = 20;
   static constexpr int spacing = 30;

@@ -185,7 +185,7 @@ namespace {
 // v108: A middle dot (U+00B7, U+2027) beside a CJK character is no break opportunity.
 // v109: Lines of a Japanese book with furigana on all reserve the ruby band (BlockStyle bit 2).
 // v110: A paragraph's first line carries BlockStyle::paragraphStart (bit 4 of the same byte).
-constexpr uint8_t SECTION_FILE_VERSION = 111;
+constexpr uint8_t SECTION_FILE_VERSION = 112;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects
@@ -206,7 +206,7 @@ constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xFE - (SECTION_FILE_VERSION - 
 constexpr uint32_t HEADER_SIZE = sizeof(uint8_t) + sizeof(int) + sizeof(float) + sizeof(bool) + sizeof(uint8_t) +
                                  sizeof(uint16_t) + sizeof(uint16_t) + sizeof(uint16_t) + sizeof(bool) + sizeof(bool) +
                                  sizeof(uint8_t) + sizeof(bool) + sizeof(int8_t) + sizeof(uint8_t) + sizeof(uint8_t) +
-                                 sizeof(uint8_t) + sizeof(bool) + sizeof(uint8_t) + sizeof(uint16_t) +
+                                 sizeof(uint8_t) + sizeof(bool) + sizeof(uint8_t) + sizeof(uint16_t) + sizeof(float) +
                                  BookFontSizes::MAX_VECTOR_SIZES + sizeof(uint32_t) + sizeof(uint32_t) +
                                  sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
 // The reader-font sizes the section's lines use sit right before the page count, patched at commit.
@@ -262,8 +262,9 @@ void Section::writeSectionFileHeader(const ReaderRenderSpec& spec) {
                          sizeof(spec.embeddedStyle) + sizeof(spec.imageRendering) + sizeof(spec.focusReadingEnabled) +
                          sizeof(spec.characterSpacing) + sizeof(spec.wordSpacingPercent) + sizeof(spec.imageBleed) +
                          sizeof(spec.paragraphIndent) + sizeof(spec.furiganaEnabled) + sizeof(spec.otherLangPercent) +
-                         sizeof(spec.bookLanguage) + BookFontSizes::MAX_VECTOR_SIZES + sizeof(uint32_t) +
-                         sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t),
+                         sizeof(spec.bookLanguage) + sizeof(spec.otherLangLineCompression) +
+                         BookFontSizes::MAX_VECTOR_SIZES + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) +
+                         sizeof(uint32_t) + sizeof(uint32_t),
       "Header size mismatch");
   // Written as the incomplete sentinel; finalizeBuild() patches it to
   // SECTION_FILE_VERSION as the last step, committing the file.
@@ -285,6 +286,7 @@ void Section::writeSectionFileHeader(const ReaderRenderSpec& spec) {
   serialization::writePod(file, spec.furiganaEnabled);
   serialization::writePod(file, spec.otherLangPercent);
   serialization::writePod(file, spec.bookLanguage);
+  serialization::writePod(file, spec.otherLangLineCompression);
   for (int i = 0; i < BookFontSizes::MAX_VECTOR_SIZES; ++i) {
     serialization::writePod(file, static_cast<uint8_t>(0));  // font sizes used (patched at commit)
   }
@@ -331,6 +333,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     bool fileFuriganaEnabled;
     uint8_t fileOtherLangPercent;
     uint16_t fileBookLanguage;
+    float fileOtherLangLineCompression;
     serialization::readPod(file, fileFontId);
     serialization::readPod(file, fileLineCompression);
     serialization::readPod(file, fileParagraphSpacing);
@@ -348,6 +351,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     serialization::readPod(file, fileFuriganaEnabled);
     serialization::readPod(file, fileOtherLangPercent);
     serialization::readPod(file, fileBookLanguage);
+    serialization::readPod(file, fileOtherLangLineCompression);
     for (uint8_t& pt : fontPts_) serialization::readPod(file, pt);
 
     if (spec.fontId != fileFontId || spec.lineCompression != fileLineCompression ||
@@ -358,7 +362,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
         spec.characterSpacing != fileCharacterSpacing || spec.wordSpacingPercent != fileWordSpacingPercent ||
         spec.imageBleed != fileImageBleed || spec.paragraphIndent != fileParagraphIndent ||
         spec.furiganaEnabled != fileFuriganaEnabled || spec.otherLangPercent != fileOtherLangPercent ||
-        spec.bookLanguage != fileBookLanguage) {
+        spec.bookLanguage != fileBookLanguage || spec.otherLangLineCompression != fileOtherLangLineCompression) {
       file.close();
       LOG_ERR("SCT", "Deserialization failed: Parameters do not match");
       clearCache();
@@ -715,6 +719,7 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   ctx->parser->setImageBleed(spec.imageBleed);
   ctx->parser->setFuriganaEnabled(spec.furiganaEnabled);
   ctx->parser->setOtherLanguageSize(spec.otherLangPercent, spec.bookLanguage);
+  ctx->parser->setOtherLanguageLineCompression(spec.otherLangLineCompression);
   SdDebugLog::log("SCT", "other-lang spine=%d pct=%u bookLang=%u lang='%s' vector=%d readerPt=%u reserved=%u sizes=%d",
                   spineIndex, spec.otherLangPercent, spec.bookLanguage, epub->getLanguage().c_str(),
                   BookFontSizes::vectorActive(spec.fontId) ? 1 : 0, BookFontSizes::vectorReaderPt(),

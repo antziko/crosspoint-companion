@@ -592,7 +592,7 @@ void FlashcardReviewActivity::render(RenderLock&&) {
       renderSummary(contentTop, contentBottom, contentArea_.width);
       break;
   }
-  drawTapBar();
+  drawTapBar(tapPress_.pressed());
   displayList();
 }
 
@@ -677,31 +677,40 @@ void FlashcardReviewActivity::drawTapBar(const int filledIdx) {
   }
 }
 
+void FlashcardReviewActivity::paintTapBar(const int filledIdx) {
+  const TapBarRect bar = tapBarRect();
+  RenderLock lock;
+  drawTapBar(filledIdx);
+  renderer.displayWindowRegion(bar.x, bar.y, bar.width, bar.height);
+}
+
 bool FlashcardReviewActivity::handleTapBar() {
   Tap actions[MAX_TAP_ACTIONS];
   const char* labels[MAX_TAP_ACTIONS];
   const int count = buildTapActions(actions, labels);
   if (count <= 0) return false;
   const TapBarRect bar = tapBarRect();
-  const int step = bar.width / count;
-  int column = 0;
-  // colWidth is the drawn width, not the step: the gap between two buttons belongs to
-  // neither, so a tap that lands in it does nothing rather than grading a card.
-  if (mappedInput.colTouch(column, bar.x, step, count, bar.y, bar.y + bar.height, step - TAP_BUTTON_GAP) !=
-      MappedInputManager::RowTouch::Tap) {
-    return false;
+  // The gap between two buttons belongs to neither, so a tap there does nothing rather than
+  // grading a card.
+  const ButtonRow row{bar.x, bar.y, bar.width, bar.height, count, TAP_BUTTON_GAP};
+  const ButtonPress::Result r = tapPress_.poll(mappedInput, &ButtonRow::hit, &row);
+  switch (r.event) {
+    case ButtonPress::Event::Pressed:
+      paintTapBar(r.index);
+      return true;
+    case ButtonPress::Event::Released:
+      paintTapBar(-1);
+      return false;
+    case ButtonPress::Event::None:
+      return false;
+    case ButtonPress::Event::Tapped:
+      break;
   }
-  if (column < 0 || column >= count) return false;
-  {
-    // Tap feedback: the hit button filled before the action runs; the action's repaint clears it.
-    RenderLock lock;
-    drawTapBar(column);
-    renderer.displayWindowRegion(bar.x, bar.y, bar.width, bar.height);
-  }
+  if (!r.shownPressed) paintTapBar(r.index);
   const size_t cursorBefore = cursor;
-  runTapAction(actions[column]);
+  runTapAction(actions[r.index]);
   // Prev/Next at the session's ends change nothing and paint nothing: repaint to clear the fill.
-  if ((actions[column] == Tap::Prev || actions[column] == Tap::Next) && cursor == cursorBefore) requestUpdate();
+  if ((actions[r.index] == Tap::Prev || actions[r.index] == Tap::Next) && cursor == cursorBefore) requestUpdate();
   return true;
 }
 

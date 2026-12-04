@@ -27,6 +27,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/ClockSyncPolicy.h"
+#include "util/PageTranslationFormat.h"
 #include "util/TranslationTarget.h"
 
 // crosspoint: every log line of this screen also goes to the SD debug log; a device in the field
@@ -99,22 +100,26 @@ constexpr int TRANSLATION_FONT_ID = UI_12_FONT_ID;
 // crosspoint: air between lines of the translation; solid UI_12 reads cramped in the panel.
 constexpr int TRANSLATION_LINE_SPACING_PERCENT = 135;
 
-// crosspoint: the translation fills the screen: text above a divider, and the model, cost and
-// page counter below it.
-constexpr int PAGE_MARGIN = 16;
+// crosspoint: the translation fills the screen: text above a divider, and two footer rows below
+// it: the status and page counter, then the model and what the reply cost.
 constexpr int FOOTER_GAP = 8;
+constexpr int FOOTER_FONT_ID = UI_10_FONT_ID;
+constexpr int FOOTER_ROWS = 2;
 
 struct PageLayout {
   Rect body;
   int footerY;
 };
 
-PageLayout pageLayout(const GfxRenderer& renderer) {
+// `barHeight`: what an on-screen button bar takes from the bottom.
+PageLayout pageLayout(const GfxRenderer& renderer, const int barHeight) {
   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
   PageLayout layout;
-  layout.footerY = safe.y + safe.height - FOOTER_GAP - renderer.getLineHeight(SMALL_FONT_ID);
-  const int top = safe.y + PAGE_MARGIN;
-  layout.body = Rect(safe.x + PAGE_MARGIN, top, std::max(0, safe.width - 2 * PAGE_MARGIN),
+  layout.footerY = safe.y + safe.height - barHeight - FOOTER_GAP - FOOTER_ROWS * renderer.getLineHeight(FOOTER_FONT_ID);
+  // Side edges follow the Screen Margin setting, like the book page.
+  const int margin = UITheme::getInstance().getMetrics().contentSidePadding;
+  const int top = safe.y + margin;
+  layout.body = Rect(safe.x + margin, top, std::max(0, safe.width - 2 * margin),
                      std::max(0, layout.footerY - 2 * FOOTER_GAP - top));
   return layout;
 }
@@ -123,11 +128,16 @@ PageLayout pageLayout(const GfxRenderer& renderer) {
 
 EpubReaderTranslationActivity::EpubReaderTranslationActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                                              std::string sourceText, std::string preTranslatedText,
-                                                             const bool resumedAfterRestart, const StrId title)
+                                                             const bool resumedAfterRestart, const StrId title,
+                                                             PageTranslationAnchor anchor, const bool savedPartial,
+                                                             const SavedTranslationInfo savedInfo)
     : Activity("Translation", renderer, mappedInput),
       sourceText(std::move(sourceText)),
       resumedAfterRestart(resumedAfterRestart),
-      title(title) {
+      title(title),
+      anchor(std::move(anchor)),
+      savedPartial(savedPartial),
+      savedInfo(savedInfo) {
   if (!preTranslatedText.empty()) {
     translatedText = std::move(preTranslatedText);
     hasPreTranslation = true;
@@ -141,9 +151,13 @@ bool EpubReaderTranslationActivity::stashAndRestart() {
     LOG_ERR("XLAT", "Could not write translation stash; showing low-memory error instead");
     return false;
   }
-  const size_t written = stash.write(reinterpret_cast<const uint8_t*>(sourceText.data()), sourceText.size());
+  // crosspoint: the anchor rides in the first line so the translation is still saved.
+  std::string anchorLine;
+  if (anchor.valid()) anchorLine = anchor.toStashLine() + "\n";
+  const size_t written = stash.write(reinterpret_cast<const uint8_t*>(anchorLine.data()), anchorLine.size()) +
+                         stash.write(reinterpret_cast<const uint8_t*>(sourceText.data()), sourceText.size());
   stash.close();
-  if (written != sourceText.size()) {
+  if (written != anchorLine.size() + sourceText.size()) {
     LOG_ERR("XLAT", "Short write on translation stash (%u/%u); showing low-memory error instead",
             static_cast<unsigned>(written), static_cast<unsigned>(sourceText.size()));
     Storage.remove(translateStashPath().c_str());
@@ -155,10 +169,11 @@ bool EpubReaderTranslationActivity::stashAndRestart() {
 }
 
 void EpubReaderTranslationActivity::onEnter() {
+  actionBar_.layout(renderer, mappedInput.hasTouch(), UI_10_FONT_ID, 1);  // crosspoint
   Activity::onEnter();
 
   if (hasPreTranslation) {
-    const auto body = pageLayout(renderer).body;  // crosspoint
+    const auto body = pageLayout(renderer, barReserve(showingSaved())).body;  // crosspoint
     textPages.setLineSpacingPercent(TRANSLATION_LINE_SPACING_PERCENT);
     textPages.layout(renderer, TRANSLATION_FONT_ID, translatedText, body.width, body.height);
     requestUpdate();
@@ -388,13 +403,18 @@ bool EpubReaderTranslationActivity::callGeminiApi(const std::string& apiKey, con
   auto parts = part["parts"].to<JsonArray>();
   auto textPart = parts.add<JsonObject>();
   // crosspoint: numbered, close-to-literal sentences. A fluent translation of a published book
-  // reproduces its published English edition, which Gemini withholds as RECITATION.
+  // reproduces its published English edition, which Gemini withholds as RECITATION. The source
+  // comes numbered, so the saved original and its translation share the numbers.
   std::string prompt = "Translate the following text to ";
   prompt += translation::targetLanguageName(SETTINGS.translationTarget);
   prompt +=
-      " sentence by sentence. Number each sentence and start it on a new line. Keep each close and literal to "
-      "the original wording, but easy to read. Return only the translation, no commentary.\n\n";
-  prompt += sourceText;
+      " sentence by sentence. Each sentence starts with its number in brackets, like [1]. Translate each one on "
+      "a line of its own that starts with the number and a period, like \"1. \", without the brackets. Keep every "
+      "number, once "
+      "and in order; do not merge, split or skip sentences. Keep each close and literal to the original "
+      "wording, but easy to read. Return only the translation, no commentary.\n\n";
+  // Furigana stay in the saved original only; the translator reads the plain text.
+  prompt += page_translation::numberSentences(page_translation::stripRuby(sourceText), "[", "]");
   textPart["text"] = prompt;
 
   auto config = reqDoc["generationConfig"].to<JsonObject>();
@@ -443,7 +463,26 @@ bool EpubReaderTranslationActivity::callGeminiApi(const std::string& apiKey, con
     return false;
   }
 
-  const char* text = respDoc["candidates"][0]["content"]["parts"][0]["text"];
+  // crosspoint: what was asked and why the reply ended, to tell a short source from a short reply.
+  {
+    unsigned codepoints = 0;
+    unsigned lines = sourceText.empty() ? 0 : 1;
+    for (const char ch : sourceText) {
+      if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) codepoints++;
+      if (ch == '\n') lines++;
+    }
+    LOG_INF("XLAT", "Source %u bytes, %u chars, %u lines; finish=%s parts=%u out=%u thoughts=%u",
+            static_cast<unsigned>(sourceText.size()), codepoints, lines, respDoc["candidates"][0]["finishReason"] | "?",
+            static_cast<unsigned>(respDoc["candidates"][0]["content"]["parts"].size()),
+            static_cast<unsigned>(respDoc["usageMetadata"]["candidatesTokenCount"] | 0u),
+            static_cast<unsigned>(respDoc["usageMetadata"]["thoughtsTokenCount"] | 0u));
+  }
+  // crosspoint: a reply can arrive split over several parts; the translation is all of them.
+  std::string joined;
+  for (JsonVariantConst part : respDoc["candidates"][0]["content"]["parts"].as<JsonArrayConst>()) {
+    if (const char* piece = part["text"]) joined += piece;
+  }
+  const char* text = joined.empty() ? nullptr : joined.c_str();
   if (!text) {
     // crosspoint: name why the reply came back empty instead of a bare "failed".
     const char* finish = respDoc["candidates"][0]["finishReason"] | "?";
@@ -461,7 +500,9 @@ bool EpubReaderTranslationActivity::callGeminiApi(const std::string& apiKey, con
     return false;
   }
 
-  translatedText = text;
+  translatedText = std::move(joined);
+  const char* finishReason = respDoc["candidates"][0]["finishReason"] | "";
+  cutOff = finishReason[0] != '\0' && strcmp(finishReason, "STOP") != 0;
   errorMessage.clear();  // crosspoint: a failed first model left its message here
   // crosspoint: usage for the panel footer.
   promptTokens = respDoc["usageMetadata"]["promptTokenCount"] | 0u;
@@ -516,7 +557,25 @@ void EpubReaderTranslationActivity::onWifiComplete(bool success) {
           errorMessage.c_str(), static_cast<unsigned>(translatedText.size()));  // crosspoint
   if (translated) {
     RenderLock lock(*this);
-    const auto body = pageLayout(renderer).body;  // crosspoint
+    // crosspoint: a cut-off reply, or one missing any sentence number, is
+    // saved marked incomplete so the reader shows it needs translating again.
+    translatedText = page_translation::normalizeNumbering(translatedText);
+    sourceSentences = page_translation::countSourceSentences(page_translation::stripRuby(sourceText));
+    const unsigned missing = page_translation::missingNumbers(translatedText, sourceSentences);
+    translatedSentences = sourceSentences - missing;
+    incomplete = cutOff || missing > 0;
+    LOG_INF("XLAT", "Sentences %u/%u cutOff=%d incomplete=%d", translatedSentences, sourceSentences, cutOff ? 1 : 0,
+            incomplete ? 1 : 0);
+    anchor.range.incomplete = incomplete;
+    const time_t now = time(nullptr);
+    anchor.savedAt = now > 1700000000 ? static_cast<uint32_t>(now) : 0;  // 0: the clock was never set
+    anchor.model = modelVersion;
+    anchor.numbered = true;
+    // crosspoint: saved before it is shown; Back leaves through a restart.
+    if (anchor.valid() && !PageTranslationStore::save(anchor, sourceText, translatedText)) {
+      LOG_ERR("XLAT", "Translation not saved");
+    }
+    const auto body = pageLayout(renderer, barReserve(incomplete)).body;  // crosspoint: room for Retry
     textPages.setLineSpacingPercent(TRANSLATION_LINE_SPACING_PERCENT);
     textPages.layout(renderer, TRANSLATION_FONT_ID, translatedText, body.width, body.height);
     currentPage = 0;
@@ -532,6 +591,10 @@ bool EpubReaderTranslationActivity::canRetry() const {
   return !hasPreTranslation && WiFi.getMode() != WIFI_MODE_NULL && errorMessage != tr(STR_TRANSLATION_NO_API_KEY);
 }
 
+bool EpubReaderTranslationActivity::canRetryIncomplete() const {
+  return state == SHOWING_RESULT && incomplete && !hasPreTranslation && WiFi.getMode() != WIFI_MODE_NULL;
+}
+
 void EpubReaderTranslationActivity::retry() {
   LOG_DBG("XLAT", "Retry after '%s'", errorMessage.c_str());
   {
@@ -543,6 +606,27 @@ void EpubReaderTranslationActivity::retry() {
   } else {
     WiFi.disconnect(false);
     if (!startQuickConnect()) startWifiSelection();
+  }
+}
+
+const char* EpubReaderTranslationActivity::confirmLabel() const {
+  if ((state == ERROR && canRetry()) || canRetryIncomplete()) return tr(STR_RETRY);
+  if (showingSaved()) return tr(STR_XLAT_TRANSLATE_AGAIN);
+  return "";
+}
+
+void EpubReaderTranslationActivity::confirmAction() {
+  if ((state == ERROR && canRetry()) || canRetryIncomplete()) {
+    retry();
+    return;
+  }
+  if (showingSaved()) {
+    // The reader translates it again, freeing the chapter first.
+    LOG_DBG("XLAT", "Translate again requested");
+    ActivityResult result;
+    result.isCancelled = false;
+    setResult(std::move(result));
+    finish();
   }
 }
 
@@ -572,9 +656,20 @@ void EpubReaderTranslationActivity::loop() {
     return;
   }
 
-  if (state == ERROR && canRetry() && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    retry();  // crosspoint
+  // crosspoint: Confirm retries an error or an incomplete reply, or translates a saved page again.
+  if (confirmLabel()[0] != '\0' && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    confirmAction();
     return;
+  }
+  // crosspoint: the on-screen buttons; a tap on them is theirs alone.
+  if (barShown_) {
+    if (actionBar_.poll(renderer, mappedInput) == 0) {
+      confirmAction();
+      return;
+    }
+    int bx = 0;
+    int by = 0;
+    if (mappedInput.wasScreenTapped(bx, by) && actionBar_.hitIndex(bx, by) >= 0) return;
   }
 
   // crosspoint: a tap in the middle third closes the page; the sides turn it as the reader does.
@@ -604,43 +699,69 @@ void EpubReaderTranslationActivity::loop() {
 
 void EpubReaderTranslationActivity::render(RenderLock&&) {
   LOG_DBG("XLAT", "Render state=%d pages=%d page=%d", static_cast<int>(state), textPages.pageCount(),
-          currentPage);    // crosspoint
-  renderer.clearScreen();  // crosspoint: a full page, not a panel over the reader's page
-  const PageLayout page = pageLayout(renderer);
+          currentPage);                  // crosspoint
+  renderer.clearScreen();                // crosspoint: a full page, not a panel over the reader's page
+  const char* confirm = confirmLabel();  // crosspoint
+  const PageLayout page = pageLayout(renderer, barReserve(confirm[0] != '\0'));
 
   char counter[16] = "";
   if (state == SHOWING_RESULT && textPages.pageCount() > 1) {
     snprintf(counter, sizeof(counter), "%d/%d", currentPage + 1, textPages.pageCount());
   }
-  // crosspoint: the footer names the model and what the reply cost, e.g.
-  // "gemini-3.8-flash | 1189 tok | ~$0.0031".
-  char footer[80];
-  snprintf(footer, sizeof(footer), "%s", hasPreTranslation ? "" : "Gemini");
+  // crosspoint: footer row 1 is the status ("Saved 2026-12-03 23:48 · Incomplete", "Complete
+  // 6/6"), row 2 the model and the reply's cost ("gemini-3.8-flash · 1189 tok · ~$0.0031").
+  char status[64] = "";
+  char details[80] = "";
+  if (showingSaved()) {
+    char when[24] = "";
+    if (savedInfo.savedAt != 0) {
+      const time_t t = static_cast<time_t>(savedInfo.savedAt);
+      tm local{};
+      localtime_r(&t, &local);
+      strftime(when, sizeof(when), " %Y-%m-%d %H:%M", &local);
+    }
+    const char* note = savedInfo.incomplete ? tr(STR_XLAT_INCOMPLETE) : savedPartial ? tr(STR_XLAT_PART_OF_PAGE) : "";
+    snprintf(status, sizeof(status), "%s%s%s%s", tr(STR_XLAT_SAVED), when, note[0] ? " · " : "", note);
+    snprintf(details, sizeof(details), "%s", savedInfo.model);
+  } else if (!hasPreTranslation) {
+    snprintf(details, sizeof(details), "Gemini");
+  }
+  if (state == SHOWING_RESULT && !hasPreTranslation && sourceSentences > 0) {
+    snprintf(status, sizeof(status), "%s %u/%u", incomplete ? tr(STR_XLAT_INCOMPLETE) : tr(STR_XLAT_COMPLETE),
+             translatedSentences, sourceSentences);
+  } else if (state == SHOWING_RESULT && !hasPreTranslation && incomplete) {
+    snprintf(status, sizeof(status), "%s", tr(STR_XLAT_INCOMPLETE));
+  }
   if (state == SHOWING_RESULT && modelVersion[0] != '\0') {
     const GeminiModel& priced = GEMINI_MODELS[modelIndex];
     const unsigned tokens = static_cast<unsigned>(promptTokens + outputTokens);
     if (priced.priceIn == 0) {
-      snprintf(footer, sizeof(footer), "%s | %u tok", modelVersion, tokens);
+      snprintf(details, sizeof(details), "%s · %u tok", modelVersion, tokens);
     } else {
       const uint64_t millicents = (static_cast<uint64_t>(promptTokens) * priced.priceIn +
                                    static_cast<uint64_t>(outputTokens) * priced.priceOut) /
                                   1000000;  // 1 millicent = $0.00001
-      snprintf(footer, sizeof(footer), "%s | %u tok | ~$%u.%05u", modelVersion, tokens,
+      snprintf(details, sizeof(details), "%s · %u tok · ~$%u.%05u", modelVersion, tokens,
                static_cast<unsigned>(millicents / 100000), static_cast<unsigned>(millicents % 100000));
     }
   }
   const int left = page.body.x;
   const int right = page.body.x + page.body.width;
+  const int rowHeight = renderer.getLineHeight(FOOTER_FONT_ID);
   renderer.drawLine(left, page.footerY - FOOTER_GAP, right, page.footerY - FOOTER_GAP, 1, true);
-  int footerWidth = page.body.width;
+  int statusWidth = page.body.width;
   if (counter[0] != '\0') {
-    const int counterWidth = renderer.getTextWidth(SMALL_FONT_ID, counter);
-    renderer.drawText(SMALL_FONT_ID, right - counterWidth, page.footerY, counter);
-    footerWidth -= counterWidth + FOOTER_GAP;
+    const int counterWidth = renderer.getTextWidth(FOOTER_FONT_ID, counter);
+    renderer.drawText(FOOTER_FONT_ID, right - counterWidth, page.footerY, counter);
+    statusWidth -= counterWidth + FOOTER_GAP;
   }
-  if (footer[0] != '\0' && footerWidth > 0) {
-    renderer.drawText(SMALL_FONT_ID, left, page.footerY,
-                      renderer.truncatedText(SMALL_FONT_ID, footer, footerWidth).c_str());
+  if (status[0] != '\0' && statusWidth > 0) {
+    renderer.drawText(FOOTER_FONT_ID, left, page.footerY,
+                      renderer.truncatedText(FOOTER_FONT_ID, status, statusWidth).c_str());
+  }
+  if (details[0] != '\0') {
+    renderer.drawText(FOOTER_FONT_ID, left, page.footerY + rowHeight,
+                      renderer.truncatedText(FOOTER_FONT_ID, details, page.body.width).c_str());
   }
 
   if (state == SHOWING_RESULT) {
@@ -661,9 +782,12 @@ void EpubReaderTranslationActivity::render(RenderLock&&) {
   }
 
   const bool paged = state == SHOWING_RESULT;
-  const char* confirmLabel = state == ERROR && canRetry() ? tr(STR_RETRY) : "";  // crosspoint
-  const auto labels = mappedInput.mapLabels(tr(STR_BACK), confirmLabel, paged && currentPage > 0 ? "<" : "",
+  const auto labels = mappedInput.mapLabels(tr(STR_BACK), confirm, paged && currentPage > 0 ? "<" : "",
                                             paged && currentPage + 1 < textPages.pageCount() ? ">" : "");
+  // crosspoint: touch boards get the Confirm action as an on-screen button.
+  barLabels_[0] = confirm;
+  barShown_ = confirm[0] != '\0' && actionBar_.active();
+  if (barShown_) actionBar_.draw(renderer, UI_10_FONT_ID, barLabels_);
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   renderer.displayBuffer();
 }

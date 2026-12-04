@@ -28,10 +28,13 @@
 #include "RecentBooksStore.h"
 #include "SilentRestart.h"
 #include "activities/reader/GlobalReadingStats.h"
+#include "activities/util/ChoicePromptActivity.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/BookDelete.h"
 #include "util/BookOpenPopup.h"
+#include "util/PageTranslationStore.h"
 
 namespace {
 // Hold threshold for the long-press "remove from recents" action (matches RecentBooksActivity).
@@ -987,12 +990,29 @@ void HomeActivity::onSelectBook(const std::string& path) {
   activityManager.goToReader(path);
 }
 
+// "Translation" when the book has saved page translations beside it (none for the file itself).
+// The hold prompt's extra answer: open the book's translation, or a translation's book.
+static std::string companionLabel(const std::string& path) {
+  if (PageTranslationStore::companionPath(path).empty()) return {};
+  if (FsHelpers::isTranslationSidecar(path)) return tr(STR_OPEN_ORIGINAL);
+  return tr(STR_OPEN_TRANSLATION);
+}
+
+// Cancel / Delete from device / Remove from recents. Removing is the main (Confirm) answer, so a
+// stray press never deletes; deleting also drops the book's cache and its recent entry.
 void HomeActivity::promptRemoveRecentBook(const std::string& path, const std::string& title) {
   auto handler = [this, path](const ActivityResult& res) {
-    if (res.isCancelled) {
+    const auto* choice = std::get_if<MenuResult>(&res.data);
+    if (res.isCancelled || !choice) {
       return;
     }
-    if (!RECENT_BOOKS.removeByPath(path)) {
+    if (choice->action == ChoicePromptActivity::ACTION_EXTRA) {
+      onSelectBook(PageTranslationStore::companionPath(path));
+      return;
+    }
+    if (choice->action == ChoicePromptActivity::ACTION_SKIP) {
+      if (!deleteBookFromDevice(path)) return;
+    } else if (!RECENT_BOOKS.removeByPath(path)) {
       return;
     }
     // Refresh the recents list and drop the cached cover so the home tile redraws.
@@ -1013,8 +1033,9 @@ void HomeActivity::promptRemoveRecentBook(const std::string& path, const std::st
     requestUpdate(true);
   };
 
-  startActivityForResultNoThrow<ConfirmationActivity>(std::move(handler), renderer, mappedInput,
-                                                      tr(STR_REMOVE_FROM_RECENTS), title);
+  startActivityForResultNoThrow<ChoicePromptActivity>(std::move(handler), renderer, mappedInput, title,
+                                                      tr(STR_RECENT_BOOK_PROMPT), tr(STR_REMOVE_FROM_RECENTS_SHORT),
+                                                      tr(STR_DELETE_FROM_DEVICE), companionLabel(path));
 }
 
 void HomeActivity::onFileBrowserOpen() { activityManager.goToFileBrowser(); }

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "../Activity.h"
+#include "activities/TapFeedback.h"
 #include "components/OptionPopup.h"
 #include "fontIds.h"  // IPA_FONT_ID, used by ipaFontId() below
 #include "util/DictLayout.h"
@@ -204,6 +205,7 @@ class DictionaryDefinitionActivity final : public Activity {
     std::vector<PooledSegment> segments;
     uint8_t indentLevel = 0;
     bool isListItem = false;
+    int16_t y = 0;  // top, below the page's first row (paragraph gaps make it more than index x height)
   };
 
   // layoutLines holds ONLY the current page's lines (Stage 2a streaming). render
@@ -233,6 +235,12 @@ class DictionaryDefinitionActivity final : public Activity {
   // collectTargetPage_'s lines into layoutLines, counting all lines produced.
   int collectTargetPage_ = 0;
   int collectLineCount_ = 0;
+  // Pages are filled by height: a line goes on the page it fits on, after its paragraph gap.
+  int collectPage_ = 0;
+  int collectUsedPx_ = 0;
+  int collectBandPx_ = 0;  // budget the head band takes on page 1
+  int collectLineHeight_ = 0;
+  int collectGapPx_ = 0;
   // Set when a line could not be pooled for lack of heap. The wrap always runs to completion
   // regardless (collectLineCount_ still counts every line produced, so pagination stays
   // correct); this only records that the resident page is short some lines, so the render is
@@ -466,4 +474,17 @@ class DictionaryDefinitionActivity final : public Activity {
   // a back-navigation is pending. Same shape as revertDictSwitchIfPending() above.
   void restoreChainBackIfPending();
   int getLineHeight() const;
+
+  // The footer controls under a finger, shown pressed (inverted) until it lifts: 0-3 the Delete,
+  // Set and Add chips and the dictionary name, FOOTER_TAB + i the tabs. A repaint draws them all
+  // released, so render() resets it.
+  static constexpr int FOOTER_DEL = 0;
+  static constexpr int FOOTER_SET = 1;
+  static constexpr int FOOTER_ADD = 2;
+  static constexpr int FOOTER_NAME = 3;
+  static constexpr int FOOTER_TAB = 16;
+  ButtonPress footerPress_;
+  static int footerHit(const void* self, int x, int y);
+  // Toggles the control's inverted (pressed) look; the active tab, already filled, is left alone.
+  void invertFooterControl(int index) const;
 };

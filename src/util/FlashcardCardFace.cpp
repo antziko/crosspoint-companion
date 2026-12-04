@@ -188,7 +188,12 @@ TextStyle makeTextStyle(const GfxRenderer& renderer, const int fontId, const int
   const int natural = renderer.getLineHeight(fontId);
   // Below the lowest ink: Latin descenders, and CJK glyphs, which sit lower than the baseline.
   int descent = 0;
+  const auto& fonts = renderer.getFontMap();
+  const auto family = fonts.find(fontId);
   for (const uint32_t cp : {uint32_t{'g'}, uint32_t{0x4E2D}, uint32_t{0x308B}}) {  // g 中 る
+    // Only what the font carries: a probe of a missing one measures the replacement box and
+    // files it as a missing glyph.
+    if (family == fonts.end() || !family->second.hasCodepoint(cp)) continue;
     int left = 0, width = 0, inkTop = 0, inkH = 0;
     if (renderer.getGlyphMetrics(fontId, cp, EpdFontFamily::REGULAR, &left, &width, &inkTop, &inkH) && inkH > 0) {
       descent = std::max(descent, inkH - inkTop);

@@ -5,6 +5,7 @@
 
 #include "../Activity.h"
 #include "CrossPointSettings.h"
+#include "activities/TapFeedback.h"
 #include "util/DictionaryLookupController.h"
 #include "util/FlashcardDeck.h"
 
@@ -188,6 +189,9 @@ class FlashcardReviewActivity final : public Activity {
   TapBarRect contentArea_{};
   // filledIdx: the button drawn filled, as tap feedback (-1 = none, the resting look).
   void drawTapBar(int filledIdx = -1);
+  // The on-screen button under a finger still down, drawn filled until it lifts.
+  ButtonPress tapPress_;
+  void paintTapBar(int filledIdx);  // redraws just the bar, `filledIdx` filled
   // True when a tap was consumed. handleStyleTap covers the overview's card-style pair,
   // which is drawn as two boxes already and only had Up/Down to switch it.
   bool handleTapBar();

@@ -16,7 +16,8 @@ inline constexpr StrId ACTION_LABELS[] = {StrId::STR_HOME_SHORTCUT,
                                           StrId::STR_DICTIONARY,
                                           StrId::STR_HOLD_CONFIRM_READER_MENU,
                                           StrId::STR_TOGGLE_FRONTLIGHT,
-                                          StrId::STR_TOGGLE_STATUS_BAR};
+                                          StrId::STR_TOGGLE_STATUS_BAR,
+                                          StrId::STR_TRANSLATE_PAGE};
 static_assert(sizeof(ACTION_LABELS) / sizeof(ACTION_LABELS[0]) == static_cast<unsigned>(HomeButtonAction::Count));
 inline constexpr StrId GESTURE_LABELS[] = {StrId::STR_HOME_BUTTON_TAP, StrId::STR_HOME_BUTTON_DOUBLE_TAP,
                                            StrId::STR_HOME_BUTTON_LONG_PRESS};

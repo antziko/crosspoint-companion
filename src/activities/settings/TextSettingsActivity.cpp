@@ -28,23 +28,28 @@ namespace fui = freeink::ui;
 
 namespace {
 // Tab labels for Font | Size | Layout | Style | Dictionary | Cards.
-constexpr StrId TAB_NAME_IDS[] = {
-    StrId::STR_FONT,        StrId::STR_SIZE, StrId::STR_LAYOUT, StrId::STR_STYLE, StrId::STR_READER_DICTIONARY,
-    StrId::STR_TS_TAB_CARDS};
+constexpr StrId TAB_NAME_IDS[] = {StrId::STR_FONT,        StrId::STR_SIZE,        StrId::STR_LAYOUT,
+                                  StrId::STR_STYLE,       StrId::STR_TS_TAB_LANG, StrId::STR_READER_DICTIONARY,
+                                  StrId::STR_TS_TAB_CARDS};
 
 constexpr StrId LAYOUT_ROW_NAME_IDS[] = {
-    StrId::STR_LINE_SPACING,     StrId::STR_WORD_SPACING, StrId::STR_CHARACTER_SPACING, StrId::STR_TS_PARA_SPACING,
-    StrId::STR_PARAGRAPH_INDENT, StrId::STR_ALIGNMENT,    StrId::STR_SCREEN_MARGIN};
-constexpr StrId STYLE_ROW_NAME_IDS[] = {StrId::STR_FOCUS_READING, StrId::STR_HYPHENATION, StrId::STR_EMBEDDED_STYLE,
+    StrId::STR_LINE_SPACING, StrId::STR_WORD_SPACING, StrId::STR_TS_LETTER_SPACING, StrId::STR_TS_PARA_SPACING,
+    StrId::STR_TS_INDENT,    StrId::STR_ALIGNMENT,    StrId::STR_TS_MARGIN};
+constexpr StrId STYLE_ROW_NAME_IDS[] = {StrId::STR_FOCUS_READING, StrId::STR_TS_HYPHENS, StrId::STR_TS_BOOK_STYLE,
                                         StrId::STR_TS_ANTI_ALIASING, StrId::STR_TS_TEXT_WEIGHT};
 constexpr StrId DICT_ROW_NAME_IDS[] = {
-    StrId::STR_TS_GLOSS_BOX,       StrId::STR_TS_SELECT_BUTTONS,     StrId::STR_TS_FONT_FAMILY,
-    StrId::STR_TS_FONT_SIZE,       StrId::STR_LINE_SPACING,          StrId::STR_CHARACTER_SPACING,
-    StrId::STR_TS_OTHER_FONT_SIZE, StrId::STR_TS_OTHER_LINE_SPACING, StrId::STR_TS_OTHER_CHAR_SPACING};
+    StrId::STR_TS_GLOSS_BOX,          StrId::STR_TS_SELECT_BUTTONS,    StrId::STR_TS_FONT_FAMILY,
+    StrId::STR_TS_FONT_SIZE,          StrId::STR_LINE_SPACING,         StrId::STR_TS_LETTER_SPACING,
+    StrId::STR_TS_PARA_SPACING,       StrId::STR_TS_OTHER_FONT_SIZE,   StrId::STR_TS_OTHER_LINE_SPACING,
+    StrId::STR_TS_OTHER_CHAR_SPACING, StrId::STR_TS_OTHER_PARA_SPACING};
 constexpr StrId CARD_ROW_NAME_IDS[] = {
-    StrId::STR_TS_FONT_SIZE,       StrId::STR_LINE_SPACING,    StrId::STR_CHARACTER_SPACING,
-    StrId::STR_TS_OTHER_FONT_SIZE, StrId::STR_TS_CARD_TYPE,    StrId::STR_TS_REVIEW_ORDER,
-    StrId::STR_FC_INLINE_INTERVAL, StrId::STR_FC_INLINE_CARDS, StrId::STR_TS_RECOUNT};
+    StrId::STR_TS_FONT_SIZE,       StrId::STR_LINE_SPACING,  StrId::STR_TS_LETTER_SPACING,
+    StrId::STR_TS_OTHER_FONT_SIZE, StrId::STR_TS_CARD_TYPE,  StrId::STR_TS_REVIEW_ORDER,
+    StrId::STR_TS_REVIEW_EVERY,    StrId::STR_TS_CARDS_EACH, StrId::STR_TS_RECOUNT};
+
+constexpr StrId LANG_ROW_NAME_IDS[] = {StrId::STR_TS_LANGUAGE,   StrId::STR_TS_VERTICAL,    StrId::STR_TS_FURIGANA,
+                                       StrId::STR_TS_OTHER_SIZE, StrId::STR_TS_OTHER_LINES, StrId::STR_TS_OTHER_DICT};
+constexpr StrId LANG_VERTICAL_IDS[] = {StrId::STR_BOOK_LANG_AUTO, StrId::STR_STATE_ON, StrId::STR_STATE_OFF};
 
 // LOCAL(feat): Hold Confirm this long on a Font-tab row to pin/unpin (vs a tap = commit).
 constexpr unsigned long kPinHoldMs = 700;
@@ -76,10 +81,10 @@ constexpr StrId WORD_SPACING_IDS[] = {StrId::STR_SPACING_50_PERCENT,  StrId::STR
                                       StrId::STR_SPACING_100_PERCENT, StrId::STR_SPACING_125_PERCENT,
                                       StrId::STR_SPACING_150_PERCENT, StrId::STR_SPACING_175_PERCENT,
                                       StrId::STR_SPACING_200_PERCENT};
-// Indices map straight onto the stored 0..4 value, which getReaderCharacterSpacing() offsets to -2..+2 px.
-constexpr StrId CHARACTER_SPACING_IDS[] = {StrId::STR_SPACING_MINUS_2, StrId::STR_SPACING_MINUS_1,
-                                           StrId::STR_SPACING_ZERO, StrId::STR_SPACING_PLUS_1,
-                                           StrId::STR_SPACING_PLUS_2};
+// Indices map straight onto the stored 0..7 value, which getReaderCharacterSpacing() offsets to -2..+5 px.
+constexpr StrId CHARACTER_SPACING_IDS[] = {
+    StrId::STR_SPACING_MINUS_2, StrId::STR_SPACING_MINUS_1, StrId::STR_SPACING_ZERO,   StrId::STR_SPACING_PLUS_1,
+    StrId::STR_SPACING_PLUS_2,  StrId::STR_SPACING_PLUS_3,  StrId::STR_SPACING_PLUS_4, StrId::STR_SPACING_PLUS_5};
 static_assert(std::size(CHARACTER_SPACING_IDS) == CrossPointSettings::CHARACTER_SPACING_MAX + 1,
               "CHARACTER_SPACING_IDS must cover every stored tracking value");
 
@@ -119,6 +124,9 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
     case Mode::BookFont:
       addTab(Tab::Family);
       break;
+    case Mode::BookLang:
+      addTab(Tab::Language);
+      break;
     case Mode::BookMore:
       addTab(Tab::Layout);
       addTab(Tab::Style);
@@ -150,6 +158,16 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
     if (bookMode() && !cjkBook && r >= static_cast<int>(DictRow::OtherFontSize)) continue;
     dictRows_[dictRowCount_++] = static_cast<uint8_t>(r);
   }
+  // Vertical and Furigana are per-book checkboxes on the Text panel; Language and the
+  // dictionary are per-book only.
+  for (int r = 0; r < static_cast<int>(LangRow::Count); r++) {
+    const auto row = static_cast<LangRow>(r);
+    const bool show = mode_ == Mode::BookLang ? row == LangRow::Language || row == LangRow::OtherSize ||
+                                                    row == LangRow::OtherLines || (row == LangRow::OtherDict && cjkBook)
+                                              : row != LangRow::Language && row != LangRow::OtherDict;
+    if (show) langRows_[langRowCount_++] = static_cast<uint8_t>(r);
+  }
+  if (mode_ == Mode::BookLang) langPrefs_.load(bookCachePath_);
   if (tabIndex(tab_) < 0) tab_ = visibleTabs_[0];
 
   if (bookMode()) {
@@ -249,6 +267,8 @@ void TextSettingsActivity::rebuildRowItems() {
   static_assert(std::size(CARD_ROW_NAME_IDS) == static_cast<size_t>(CardRow::Count),
                 "CARD_ROW_NAME_IDS must name every Cards row");
   static_assert(std::size(TAB_NAME_IDS) == static_cast<size_t>(Tab::Count), "TAB_NAME_IDS must name every tab");
+  static_assert(std::size(LANG_ROW_NAME_IDS) == static_cast<size_t>(LangRow::Count),
+                "LANG_ROW_NAME_IDS must name every Lang row");
 
   if (onFamilyTab()) {
     rowValues_.clear();
@@ -277,6 +297,9 @@ void TextSettingsActivity::rebuildRowItems() {
         break;
       case Tab::Cards:
         item.label = I18N.get(CARD_ROW_NAME_IDS[i]);
+        break;
+      case Tab::Language:
+        item.label = I18N.get(LANG_ROW_NAME_IDS[langRowAt(i)]);
         break;
       default:
         break;
@@ -567,6 +590,15 @@ void TextSettingsActivity::buildScreen(UiScreen& screen) {
         rowValues_[i] = cardOptionLabel(row, cardCurrent(row));
         break;
       }
+      case Tab::Language: {
+        const auto row = static_cast<LangRow>(langRowAt(i));
+        if (row == LangRow::Furigana) {
+          rowValues_[i].clear();
+        } else {
+          rowValues_[i] = langOptionLabel(row, langCurrent(row));
+        }
+        break;
+      }
       default:
         break;
     }
@@ -574,6 +606,9 @@ void TextSettingsActivity::buildScreen(UiScreen& screen) {
     rowItems_[i].toggle = false;  // rowItems_ slots are reused across tabs
     if (tab_ == Tab::Style && styleRowIsToggle(styleRowAt(i))) {
       GUI.setCheckboxRow(rowItems_[i], styleRowChecked(styleRowAt(i)));
+    }
+    if (tab_ == Tab::Language && langRowAt(i) == static_cast<int>(LangRow::Furigana)) {
+      GUI.setCheckboxRow(rowItems_[i], SETTINGS.langFurigana != 0);
     }
     if (tab_ == Tab::Dictionary && dictRowAt(i) == static_cast<int>(DictRow::GlossBox)) {
       GUI.setCheckboxRow(rowItems_[i], bookMode() ? book_.inlineGlossEnabled : SETTINGS.dictInlineGlossEnabled);
@@ -614,6 +649,8 @@ const char* TextSettingsActivity::confirmLabelText() const {
       const auto row = static_cast<DictRow>(dictRowAt(ringPos() - 1));
       return row == DictRow::GlossBox || row == DictRow::SelectButtons ? tr(STR_TOGGLE) : tr(STR_SELECT);
     }
+    case Tab::Language:
+      return langRowAt(ringPos() - 1) == static_cast<int>(LangRow::Furigana) ? tr(STR_TOGGLE) : tr(STR_SELECT);
     default:
       return tr(STR_SELECT);
   }
@@ -621,7 +658,9 @@ const char* TextSettingsActivity::confirmLabelText() const {
 
 void TextSettingsActivity::drawChrome() {
   GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer),
-                 mode_ == Mode::BookFont ? tr(STR_FONT) : tr(STR_TEXT_SETTINGS));
+                 mode_ == Mode::BookFont   ? tr(STR_FONT)
+                 : mode_ == Mode::BookLang ? tr(STR_TS_LANGUAGE)
+                                           : tr(STR_TEXT_SETTINGS));
 
   if (onFamilyTab()) {
     // LOCAL(feat): the Font tab shows the two-pane live compare (committed vs highlighted)
@@ -749,6 +788,9 @@ void TextSettingsActivity::activateRow(int row) {
     case Tab::Cards:
       confirmCardRow(row);
       break;
+    case Tab::Language:
+      confirmLangRow(langRowAt(row));
+      break;
     default:
       break;
   }
@@ -776,7 +818,7 @@ void TextSettingsActivity::confirmLayoutRow(int row) {
       requestUpdate();
       break;
     case LayoutRow::ParaIndent:
-      optionPopup_.show(StrId::STR_PARAGRAPH_INDENT, PARA_INDENT_IDS, static_cast<int>(std::size(PARA_INDENT_IDS)),
+      optionPopup_.show(StrId::STR_TS_INDENT, PARA_INDENT_IDS, static_cast<int>(std::size(PARA_INDENT_IDS)),
                         *f_.paragraphIndent, [this](int idx) {
                           *f_.paragraphIndent = static_cast<uint8_t>(idx);
                           persist();  // persist immediately (#2806)
@@ -811,7 +853,7 @@ void TextSettingsActivity::confirmLayoutRow(int row) {
       break;
     }
     case LayoutRow::CharacterSpacing:
-      optionPopup_.show(StrId::STR_CHARACTER_SPACING, CHARACTER_SPACING_IDS,
+      optionPopup_.show(StrId::STR_TS_LETTER_SPACING, CHARACTER_SPACING_IDS,
                         static_cast<int>(std::size(CHARACTER_SPACING_IDS)), *f_.characterSpacing, [this](int idx) {
                           *f_.characterSpacing = static_cast<uint8_t>(idx);
                           persist();  // persist immediately (#2806)
@@ -825,7 +867,7 @@ void TextSettingsActivity::confirmLayoutRow(int row) {
         options.push_back(std::to_string(CrossPointSettings::screenMarginOption(i)));
       }
       const int cur = CrossPointSettings::screenMarginIndex(*f_.screenMargin);
-      optionPopup_.show(StrId::STR_SCREEN_MARGIN, options, cur, [this](int idx) {
+      optionPopup_.show(StrId::STR_TS_MARGIN, options, cur, [this](int idx) {
         *f_.screenMargin = CrossPointSettings::screenMarginOption(idx);
         persist();  // persist immediately (#2806)
       });
@@ -961,17 +1003,27 @@ using RO = CrossPointSettings::ReaderOverride;
 constexpr uint8_t kCharCount = CrossPointSettings::CHARACTER_SPACING_MAX + 1;
 constexpr uint8_t kLineCount = CrossPointSettings::LINE_COMPRESSION_COUNT;
 
-enum class DictKind : uint8_t { Size, Line, Char };
+enum class DictKind : uint8_t { Size, Line, Char, Para };
+
+// Paragraph gap levels, in quarter lines.
+constexpr StrId DICT_PARA_SPACING_IDS[] = {StrId::STR_STATE_OFF, StrId::STR_SMALL, StrId::STR_NORMAL, StrId::STR_LARGE,
+                                           StrId::STR_X_LARGE};
+static_assert(std::size(DICT_PARA_SPACING_IDS) == CrossPointSettings::DICT_PARA_SPACING_MAX + 1,
+              "a label per dictionary paragraph spacing level");
+constexpr int kParaCount = static_cast<int>(std::size(DICT_PARA_SPACING_IDS));
 
 // By DictRow value (a private enum; dictPrefix() asserts the numbers).
 DictKind dictKindOf(const int row) {
   switch (row) {
     case 3:  // FontSize
-    case 6:  // OtherFontSize
+    case 7:  // OtherFontSize
       return DictKind::Size;
     case 4:  // LineSpacing
-    case 7:  // OtherLineSpacing
+    case 8:  // OtherLineSpacing
       return DictKind::Line;
+    case 6:   // ParaSpacing
+    case 10:  // OtherParaSpacing
+      return DictKind::Para;
     default:
       return DictKind::Char;
   }
@@ -1004,6 +1056,8 @@ std::string dictValueLabel(const DictKind kind, const int value) {
     }
     case DictKind::Line:
       return I18N.get(DICT_LINE_SPACING_IDS[std::clamp<int>(value, 0, kLineCount - 1) + 1]);
+    case DictKind::Para:
+      return I18N.get(DICT_PARA_SPACING_IDS[std::clamp<int>(value, 0, kParaCount - 1)]);
     default:
       return I18N.get(CHARACTER_SPACING_IDS[std::clamp<int>(value, 0, kCharCount - 1)]);
   }
@@ -1015,13 +1069,16 @@ int dictValueCount(const DictKind kind) {
     dictSizes(count);
     return static_cast<int>(count);
   }
+  if (kind == DictKind::Para) return kParaCount;
   return kind == DictKind::Line ? kLineCount : kCharCount;
 }
 }  // namespace
 
 int TextSettingsActivity::dictPrefix(const DictRow row) const {
   static_assert(static_cast<int>(DictRow::FontSize) == 3 && static_cast<int>(DictRow::LineSpacing) == 4 &&
-                    static_cast<int>(DictRow::OtherFontSize) == 6 && static_cast<int>(DictRow::OtherLineSpacing) == 7,
+                    static_cast<int>(DictRow::ParaSpacing) == 6 && static_cast<int>(DictRow::OtherFontSize) == 7 &&
+                    static_cast<int>(DictRow::OtherLineSpacing) == 8 &&
+                    static_cast<int>(DictRow::OtherParaSpacing) == 10,
                 "dictKindOf() numbers the DictRow values");
   static_assert(RO::OTHER_DICT_GLOBAL == RO::DICT_LINE_SPACING_GLOBAL &&
                     RO::OTHER_DICT_SAME_AS_MAIN == RO::DICT_LINE_SPACING_SAME_AS_TEXT,
@@ -1070,6 +1127,15 @@ int TextSettingsActivity::dictCurrent(const DictRow row) const {
         return bookOption(book_.otherDictCharSpacing, std::min<int>(book_.otherDictCharSpacing, kCharCount - 1));
       }
       return std::min<int>(SETTINGS.otherDictCharSpacingIdx, kCharCount);
+    case DictRow::ParaSpacing: {
+      const uint8_t v = bookMode() ? book_.dictParaSpacing : SETTINGS.dictParaSpacing;
+      return v >= kParaCount ? 0 : p + v;
+    }
+    case DictRow::OtherParaSpacing:
+      if (bookMode()) {
+        return bookOption(book_.otherDictParaSpacing, std::min<int>(book_.otherDictParaSpacing, kParaCount - 1));
+      }
+      return std::min<int>(SETTINGS.otherDictParaSpacingIdx, kParaCount);
     default:
       return 0;
   }
@@ -1096,6 +1162,12 @@ std::string TextSettingsActivity::globalDictValueText(const DictRow row) const {
       return SETTINGS.otherDictCharSpacingIdx == 0
                  ? std::string(tr(STR_SAME_AS_MAIN))
                  : dictValueLabel(DictKind::Char, SETTINGS.otherDictCharSpacingIdx - 1);
+    case DictRow::ParaSpacing:
+      return dictValueLabel(DictKind::Para, SETTINGS.dictParaSpacing);
+    case DictRow::OtherParaSpacing:
+      return SETTINGS.otherDictParaSpacingIdx == 0
+                 ? std::string(tr(STR_SAME_AS_MAIN))
+                 : dictValueLabel(DictKind::Para, SETTINGS.otherDictParaSpacingIdx - 1);
     default:
       return "";
   }
@@ -1161,6 +1233,20 @@ void TextSettingsActivity::setDictOption(const DictRow row, const int option) {
         book_.otherDictCharSpacing = value < 0 ? bookInherit(option) : static_cast<uint8_t>(value);
       } else {
         SETTINGS.otherDictCharSpacingIdx = static_cast<uint8_t>(option);
+      }
+      break;
+    case DictRow::ParaSpacing:
+      if (bookMode()) {
+        book_.dictParaSpacing = value < 0 ? RO::DICT_PARA_SPACING_GLOBAL : static_cast<uint8_t>(value);
+      } else {
+        SETTINGS.dictParaSpacing = static_cast<uint8_t>(std::max(value, 0));
+      }
+      break;
+    case DictRow::OtherParaSpacing:
+      if (bookMode()) {
+        book_.otherDictParaSpacing = value < 0 ? bookInherit(option) : static_cast<uint8_t>(value);
+      } else {
+        SETTINGS.otherDictParaSpacingIdx = static_cast<uint8_t>(option);
       }
       break;
     default:
@@ -1392,7 +1478,7 @@ void TextSettingsActivity::confirmCardRow(const int r) {
 // and every Dictionary row have no distinct preview.
 bool TextSettingsActivity::focusedRowHasNoPreview() const {
   if (ringPos() == 0) return false;
-  if (tab_ == Tab::Dictionary || tab_ == Tab::Cards) return true;
+  if (tab_ == Tab::Dictionary || tab_ == Tab::Cards || tab_ == Tab::Language) return true;
   if (tab_ != Tab::Style) return false;
   const StyleRow row = static_cast<StyleRow>(styleRowAt(ringPos() - 1));
   return row == StyleRow::Hyphenation || row == StyleRow::EmbeddedStyle || row == StyleRow::AntiAliasing;
@@ -1423,8 +1509,191 @@ int TextSettingsActivity::listCount() const {
       return dictRowCount_;
     case Tab::Cards:
       return static_cast<int>(CardRow::Count);
+    case Tab::Language:
+      return langRowCount_;
 
     default:
       return 0;
   }
+}
+
+// --- Lang tab ---
+// Settings mode edits the globals; BookLang edits the book's cjk.bin, whose rows offer
+// "Global (x)" first (option 0) and then the same values.
+
+int TextSettingsActivity::langOptionCount(const LangRow row) const {
+  const int prefix = mode_ == Mode::BookLang ? 1 : 0;
+  switch (row) {
+    case LangRow::Language:
+      return cjk::LANGUAGE_CHOICE_COUNT;
+    case LangRow::Vertical:
+      return static_cast<int>(std::size(LANG_VERTICAL_IDS));
+    case LangRow::Furigana:
+      return 2;
+    case LangRow::OtherSize:
+      return prefix + OtherLanguage::COUNT;
+    case LangRow::OtherLines:
+      return prefix + CrossPointSettings::LINE_COMPRESSION_COUNT + 1;
+    case LangRow::OtherDict: {
+      int n = 1;  // None
+      for (const auto& entry : dictionaryRegistry.getEntries()) {
+        if (entry.lang == DictLang::Other && n < OptionPopup::MAX_OPTIONS) n++;
+      }
+      return n;
+    }
+    default:
+      return 0;
+  }
+}
+
+std::string TextSettingsActivity::langOptionLabel(const LangRow row, int option) const {
+  const bool book = mode_ == Mode::BookLang;
+  if (book && (row == LangRow::OtherSize || row == LangRow::OtherLines)) {
+    if (option == 0) {
+      char buf[64];
+      const std::string global =
+          row == LangRow::OtherSize ? I18N.get(OTHER_LANG_SIZE_IDS[otherLangSizeIndex(SETTINGS.otherLangPercent)])
+                                    : I18N.get(DICT_LINE_SPACING_IDS[SETTINGS.otherLangLineSpacingIdx %
+                                                                     (CrossPointSettings::LINE_COMPRESSION_COUNT + 1)]);
+      snprintf(buf, sizeof(buf), tr(STR_GLOBAL_VALUE_FMT), global.c_str());
+      return buf;
+    }
+    option--;
+  }
+  switch (row) {
+    case LangRow::Language:
+      return I18N.get(BOOK_LANGUAGE_IDS[option % cjk::LANGUAGE_CHOICE_COUNT]);
+    case LangRow::Vertical:
+      return I18N.get(LANG_VERTICAL_IDS[option % std::size(LANG_VERTICAL_IDS)]);
+    case LangRow::Furigana:
+      return option ? tr(STR_STATE_ON) : tr(STR_STATE_OFF);
+    case LangRow::OtherSize:
+      return I18N.get(OTHER_LANG_SIZE_IDS[option % OtherLanguage::COUNT]);
+    case LangRow::OtherLines:
+      return I18N.get(DICT_LINE_SPACING_IDS[option % (CrossPointSettings::LINE_COMPRESSION_COUNT + 1)]);
+    case LangRow::OtherDict: {
+      if (option == 0) return tr(STR_DICT_NONE);
+      int n = 1;
+      for (const auto& entry : dictionaryRegistry.getEntries()) {
+        if (entry.lang != DictLang::Other) continue;
+        if (n == option) return entry.name;
+        n++;
+      }
+      return tr(STR_DICT_NONE);
+    }
+    default:
+      return "";
+  }
+}
+
+int TextSettingsActivity::langCurrent(const LangRow row) const {
+  const bool book = mode_ == Mode::BookLang;
+  switch (row) {
+    case LangRow::Language:
+      return langPrefs_.languageOverride % cjk::LANGUAGE_CHOICE_COUNT;
+    case LangRow::Vertical:
+      return SETTINGS.langVertical % std::size(LANG_VERTICAL_IDS);
+    case LangRow::Furigana:
+      return SETTINGS.langFurigana ? 1 : 0;
+    case LangRow::OtherSize:
+      if (book) {
+        return langPrefs_.otherLangPercent == CjkBookPrefs::GLOBAL
+                   ? 0
+                   : 1 + otherLangSizeIndex(langPrefs_.otherLangPercent);
+      }
+      return otherLangSizeIndex(SETTINGS.otherLangPercent);
+    case LangRow::OtherLines:
+      if (book)
+        return langPrefs_.otherLangLineSpacing == CjkBookPrefs::GLOBAL ? 0 : 1 + langPrefs_.otherLangLineSpacing;
+      return SETTINGS.otherLangLineSpacingIdx;
+    case LangRow::OtherDict: {
+      const char* current = Dictionary::bookOtherDict();
+      if (current[0] == '\0') return 0;
+      int n = 1;
+      for (const auto& entry : dictionaryRegistry.getEntries()) {
+        if (entry.lang != DictLang::Other) continue;
+        if (n >= OptionPopup::MAX_OPTIONS) break;
+        if (entry.basePath == current) return n;
+        n++;
+      }
+      return 0;
+    }
+    default:
+      return 0;
+  }
+}
+
+void TextSettingsActivity::setLangOption(const LangRow row, const int option) {
+  const bool book = mode_ == Mode::BookLang;
+  switch (row) {
+    case LangRow::Language:
+      if (option >= 0 && option < cjk::LANGUAGE_CHOICE_COUNT)
+        langPrefs_.languageOverride = static_cast<uint8_t>(option);
+      break;
+    case LangRow::Vertical:
+      SETTINGS.langVertical = static_cast<uint8_t>(option);
+      break;
+    case LangRow::Furigana:
+      SETTINGS.langFurigana = option ? 1 : 0;
+      break;
+    case LangRow::OtherSize:
+      if (book) {
+        langPrefs_.otherLangPercent = option == 0 ? CjkBookPrefs::GLOBAL : OtherLanguage::PERCENTS[option - 1];
+      } else {
+        SETTINGS.otherLangPercent = OtherLanguage::PERCENTS[option];
+      }
+      break;
+    case LangRow::OtherLines:
+      if (book) {
+        langPrefs_.otherLangLineSpacing = option == 0 ? CjkBookPrefs::GLOBAL : static_cast<uint8_t>(option - 1);
+      } else {
+        SETTINGS.otherLangLineSpacingIdx = static_cast<uint8_t>(option);
+      }
+      break;
+    case LangRow::OtherDict: {
+      const char* path = "";
+      int n = 1;
+      for (const auto& entry : dictionaryRegistry.getEntries()) {
+        if (entry.lang != DictLang::Other) continue;
+        if (n == option) {
+          path = entry.basePath.c_str();
+          break;
+        }
+        n++;
+      }
+      // Its own file (otherdict.bin), live at once.
+      Dictionary::saveBookOtherDictPath(bookCachePath_.c_str(), path);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void TextSettingsActivity::persistLang() {
+  if (mode_ == Mode::BookLang) {
+    langPrefs_.save(bookCachePath_);
+  } else {
+    SETTINGS.saveToFile();
+  }
+}
+
+void TextSettingsActivity::confirmLangRow(const int r) {
+  const auto row = static_cast<LangRow>(r);
+  if (row == LangRow::Furigana) {
+    setLangOption(row, langCurrent(row) ? 0 : 1);
+    persistLang();
+    requestUpdate();
+    return;
+  }
+  const int count = langOptionCount(row);
+  std::vector<std::string> labels;
+  labels.reserve(count);
+  for (int i = 0; i < count; i++) labels.push_back(langOptionLabel(row, i));
+  optionPopup_.show(LANG_ROW_NAME_IDS[r], labels, langCurrent(row), [this, row](int idx) {
+    if (idx == langCurrent(row)) return;
+    setLangOption(row, idx);
+    if (row != LangRow::OtherDict) persistLang();
+  });
+  requestUpdate();
 }

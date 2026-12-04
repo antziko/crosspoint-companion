@@ -206,7 +206,8 @@ inline constexpr PersistedU8 kPersistedSettings[] = {
 #if FREEINK_CAP_TOUCH
     persisted::enumerated("shortPwrBtn", &CrossPointSettings::shortPwrBtn, CrossPointSettings::SHORT_PWRBTN_COUNT - 1),
 #else
-    persisted::enumerated("shortPwrBtn", &CrossPointSettings::shortPwrBtn, CrossPointSettings::SHORT_PWRBTN::FOOTNOTES),
+    persisted::enumerated("shortPwrBtn", &CrossPointSettings::shortPwrBtn,
+                          CrossPointSettings::SHORT_PWRBTN::PWR_CONFIRM),  // Go Home on these boards
 #endif
     // Legacy key, widened from a toggle to a 3-value enum: a stored 0/1 still
     // means Off/Tap, so old files migrate without a conversion step.

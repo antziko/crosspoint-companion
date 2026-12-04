@@ -1245,8 +1245,8 @@ void ChapterHtmlSlimParser::finishTableRow() {
   const auto heightOf = [this, lineHeight](TextBlock& line) {
     reserveRubyBand(line);
     const int lineFont = line.blockFontId(fontId);
-    const int height =
-        renderer.getLineHeight(lineFont, lineCompression) + line.getRubyShift(renderer.getFontAscenderSize(lineFont));
+    const int height = renderer.getLineHeight(lineFont, lineCompressionFor(line)) +
+                       line.getRubyShift(renderer.getFontAscenderSize(lineFont));
     return static_cast<int16_t>(height > 0 ? height : lineHeight);
   };
   const auto offsetOf = [&](const size_t c, const size_t i) {
@@ -3223,8 +3223,8 @@ void ChapterHtmlSlimParser::reserveRubyBand(TextBlock& line) const {
 void ChapterHtmlSlimParser::addLineToPage(std::shared_ptr<TextBlock> line, const uint32_t visibleOffset) {
   reserveRubyBand(*line);
   const int lineFont = line->blockFontId(fontId);
-  const int lineHeight =
-      renderer.getLineHeight(lineFont, lineCompression) + line->getRubyShift(renderer.getFontAscenderSize(lineFont));
+  const int lineHeight = renderer.getLineHeight(lineFont, lineCompressionFor(*line)) +
+                         line->getRubyShift(renderer.getFontAscenderSize(lineFont));
 
   if (!currentPage) {
     currentPage.reset(new (std::nothrow) Page());
@@ -3313,7 +3313,7 @@ void ChapterHtmlSlimParser::addLineToPage(std::shared_ptr<TextBlock> line, const
     return;
   }
   const int rubyShift = line->getRubyShift(renderer.getFontAscenderSize(lineFont));
-  const int baseLineHeight = renderer.getLineHeight(lineFont, lineCompression);
+  const int baseLineHeight = renderer.getLineHeight(lineFont, lineCompressionFor(*line));
   for (const auto& link : line->takeLinkSpans()) {
     if (!currentPage->addLink(link.href, static_cast<int16_t>(xOffset + link.x),
                               static_cast<int16_t>(currentPageNextY + rubyShift - link.topLift), link.width,
@@ -3613,7 +3613,7 @@ void ChapterHtmlSlimParser::notePageGap() {
   if (last.getTag() != TAG_PageLine) return;
   const TextBlock& prev = *static_cast<const PageLine&>(last).getBlock();
   const int prevFont = prev.blockFontId(fontId);
-  const int bottom = last.yPos + renderer.getLineHeight(prevFont, lineCompression) +
+  const int bottom = last.yPos + renderer.getLineHeight(prevFont, lineCompressionFor(prev)) +
                      prev.getRubyShift(renderer.getFontAscenderSize(prevFont));
   const int gap = currentPageNextY - bottom;
   if (gap < MIN_ADJUSTABLE_GAP) return;

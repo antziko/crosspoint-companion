@@ -47,6 +47,8 @@ inline Loader loader;
 // The other-language size: the last free slot is kept for it, so a book's own CSS sizes (met
 // first, in headings) cannot leave the user's setting without a face. 0 = none.
 inline uint8_t priorityPt = 0;
+// priorityPt's scale as a vertical glyph stores it (eighths, VerticalGlyph::scale8); 0 = none.
+inline uint8_t priorityScale8 = 0;
 // Sizes that failed to load since the table was installed: not tried again for every paragraph.
 inline uint8_t failedPts[MAX_VECTOR_SIZES + 2] = {};
 inline uint8_t failedCount = 0;
@@ -60,6 +62,7 @@ inline void installVector(const int readerFontId, const uint8_t readerPt, const 
   detail::vectorPt = readerPt;
   detail::loader = loader;
   detail::priorityPt = 0;
+  detail::priorityScale8 = 0;
   detail::failedCount = 0;
 }
 
@@ -126,6 +129,7 @@ inline uint8_t vectorTargetPt(const uint8_t readerPt, const float scale) {
 inline void reserveOtherLanguage(const int sectionFontId, const float scale) {
   if (!vectorActive(sectionFontId)) return;
   detail::priorityPt = scale > 0.0f ? vectorTargetPt(detail::vectorPt, scale) : 0;
+  detail::priorityScale8 = detail::priorityPt != 0 ? static_cast<uint8_t>(std::lround(scale * 8.0f)) : 0;
   if (detail::priorityPt != 0) ensure(detail::priorityPt);
 }
 
@@ -149,6 +153,21 @@ inline uint8_t layoutPt(const int sectionFontId, const float scale, const bool f
     }
   }
   return best;
+}
+
+// The font already loaded at `scale8` eighths of `sectionFontId`, or 0 for none. Lookup only:
+// vertical text draws its other-language runs with it (reserveOtherLanguage loads that size).
+inline int loadedFontIdForScale8(const int sectionFontId, const int scale8) {
+  if (scale8 == 0 || scale8 == 8) return 0;
+  // Vertical glyphs keep their size in eighths, so 60% is stored as 5/8: that is the reserved
+  // other-language size, not a 62.5% size nothing loaded.
+  if (vectorActive(sectionFontId) && detail::priorityPt != 0 && scale8 == detail::priorityScale8) {
+    if (const int id = fontIdForPt(sectionFontId, detail::priorityPt)) return id;
+  }
+  const float scale = static_cast<float>(scale8) / 8.0f;
+  const uint8_t pt = vectorActive(sectionFontId) ? vectorTargetPt(detail::vectorPt, scale)
+                                                 : BuiltinFontSizes::variantPt(sectionFontId, scale);
+  return fontIdForPt(sectionFontId, pt);
 }
 
 // Word select keeps a line's size as a small index: 0 = the section font, i = the i-th size.

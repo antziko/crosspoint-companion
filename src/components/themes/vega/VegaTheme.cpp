@@ -19,6 +19,7 @@
 #include "activities/reader/BookReadingStats.h"
 #include "activities/reader/EpubReaderUtils.h"
 #include "activities/reader/ReadingTimeHistory.h"
+#include "components/TranslationBadge.h"
 #include "components/UITheme.h"
 #include "components/icons/blocks.h"
 #include "components/icons/book.h"
@@ -502,6 +503,7 @@ void VegaTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
   // every later frame and nothing here has to redraw them.
   if (!coverRendered) {
     drawCoverTile(renderer, hero.coverBmpPath, coverH, 0, 0, coverX, coverY, coverW, coverH);
+    drawTranslationBadge(renderer, hero.path, coverX, coverY, coverW, coverH);
     cachedHeroDetails = loadHeroDetails(hero);
 
     for (int i = 0; i < nextCount; i++) {
@@ -511,6 +513,7 @@ void VegaTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
       cachedNextHasCover[i] =
           drawCoverTile(renderer, next.coverBmpPath, coverH, nextThumbWidthFor(renderer), nextThumbH, thumbX, nextRowY,
                         nextThumbW, nextThumbH, next.title.empty() ? next.path : next.title);
+      drawTranslationBadge(renderer, next.path, thumbX, nextRowY, nextThumbW, nextThumbH);
     }
 
     drawHeroText();

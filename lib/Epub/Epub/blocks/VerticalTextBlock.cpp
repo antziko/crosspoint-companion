@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "../BookFontMap.h"
+#include "BookFontSizes.h"
 #include "GfxRenderer.h"
 #include "ImageBlock.h"
 #include "Kinsoku.h"
@@ -145,14 +146,19 @@ int drawGlyphs(GfxRenderer& renderer, const VerticalPage& page, int fontId, int 
       dy = cellTop + sized.baselineInCell - sized.ascender;
     }
 
+    // At another size, the font loaded at it (as the layout measured it); the renderer has no
+    // scaled glyph path, so without one the body size is drawn.
+    const int loadedFont = BookFontSizes::loadedFontIdForScale8(gFont, g.scale8);
+    const int drawFont = loadedFont != 0 ? loadedFont : gFont;
+
     if (g.renderKind == VerticalGlyph::RotatedRun) {
-      renderer.drawTextRotated90CCWScaled(gFont, dx, dy, page.glyphText(g), sized.scale, black,
+      renderer.drawTextRotated90CCWScaled(drawFont, dx, dy, page.glyphText(g), sized.scale, black,
                                           static_cast<EpdFontFamily::Style>(g.style));
       continue;
     }
 
     if (g.renderKind == VerticalGlyph::UprightRun) {
-      renderer.drawTextScaled(gFont, dx, dy, page.glyphText(g), sized.scale, black,
+      renderer.drawTextScaled(drawFont, dx, dy, page.glyphText(g), sized.scale, black,
                               static_cast<EpdFontFamily::Style>(g.style));
       continue;
     }
@@ -165,7 +171,7 @@ int drawGlyphs(GfxRenderer& renderer, const VerticalPage& page, int fontId, int 
       // second-half placement lands on the line head. The layout flags which brackets those are (it knows
       // where columns start, indents included) and removes the same half em from the rest of the column.
       if (g.lineHeadFlush) dy -= sized.cellPx / 2;
-      renderer.drawCharVerticalRotatedInCell(gFont, dx, dy, sized.cellPx, g.codepoint, shiftType, black,
+      renderer.drawCharVerticalRotatedInCell(drawFont, dx, dy, sized.cellPx, g.codepoint, shiftType, black,
                                              static_cast<EpdFontFamily::Style>(g.style), nullptr, nullptr, sized.scale);
       continue;
     }
@@ -185,14 +191,17 @@ int drawGlyphs(GfxRenderer& renderer, const VerticalPage& page, int fontId, int 
     int uprightDy = dy;
     {
       GlyphInk ink;
-      if (measureGlyphInk(renderer, gFont, g.codepoint, g.style, &ink) && ink.height > 0 && ink.height < ink.top) {
+      if (measureGlyphInk(renderer, drawFont, g.codepoint, g.style, &ink) && ink.height > 0 && ink.height < ink.top) {
         // Thin glyph (一): ink sits near the middle of the em-box, not the top, so centre its
         // ink in the cell instead of using the common baseline. Same space conversion as
         // uprightTopFor: derive the cell's top, then hand drawText a TOP (it adds the ascender).
-        uprightDy = cellTop + sized.cellPx / 2 + sized.at(ink.top) - sized.at(ink.height) / 2 - sized.ascender;
+        // A loaded font's ink is already at the size.
+        const int inkTop = loadedFont != 0 ? ink.top : sized.at(ink.top);
+        const int inkHeight = loadedFont != 0 ? ink.height : sized.at(ink.height);
+        uprightDy = cellTop + sized.cellPx / 2 + inkTop - inkHeight / 2 - sized.ascender;
       }
     }
-    renderer.drawTextScaled(gFont, dx, uprightDy, utf8Char.c_str(), sized.scale, black,
+    renderer.drawTextScaled(drawFont, dx, uprightDy, utf8Char.c_str(), sized.scale, black,
                             static_cast<EpdFontFamily::Style>(g.style));
 
     if (g.emphasis) {

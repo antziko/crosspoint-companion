@@ -509,6 +509,8 @@ void EpubReaderActivity::onEnter() {
       bookOverride.otherDictFontPointSize = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
       bookOverride.otherDictLineSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
       bookOverride.otherDictCharSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
+      bookOverride.dictParaSpacing = CrossPointSettings::ReaderOverride::DICT_PARA_SPACING_GLOBAL;
+      bookOverride.otherDictParaSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
       static_assert(sizeof(bookOverride.sdFontFamilyName) == sizeof(SETTINGS.sdFontFamilyName),
                     "sdFontFamilyName size mismatch");
       strncpy(bookOverride.sdFontFamilyName, SETTINGS.sdFontFamilyName, sizeof(bookOverride.sdFontFamilyName) - 1);
@@ -578,6 +580,10 @@ void EpubReaderActivity::onEnter() {
 
   loadLinkStack();
   BOOKMARKS.loadForBook(epub->getPath(), epub->getTitle(), epub->getAuthor(), "epub");
+  // A translations file from an earlier format is rewritten in the current one first.
+  PageTranslationStore::upgrade(epub->getPath(), epub->getCachePath(), epub->getTitle(), epub->getAuthor(),
+                                effectiveLanguage_.empty() ? epub->getLanguage() : effectiveLanguage_);
+  xlat_.load(epub->getPath(), epub->getCachePath());
   // Place anything a sync pulled from a KOReader peer before the first page is drawn.
   // Such a mark arrives carrying that peer's own estimate of where it is, which is not a
   // page fraction of this pagination, so until it is placed it opens on the wrong page
@@ -1755,6 +1761,7 @@ void EpubReaderActivity::loop() {
       case HomeButtonAction::Sync:
       case HomeButtonAction::Dictionary:
       case HomeButtonAction::ReaderMenu:
+      case HomeButtonAction::Translation:
         if (hasPage() && runReaderAction(action)) return;
         break;
       default:
@@ -2286,6 +2293,10 @@ bool EpubReaderActivity::runReaderAction(const HomeButtonAction action) {
       return true;
     case HomeButtonAction::ReaderMenu:
       openReaderMenu();
+      return true;
+    case HomeButtonAction::Translation:
+      // The saved translation, or a new one; loop() opens it once this input is handled.
+      translatePending_ = true;
       return true;
     case HomeButtonAction::Refresh:
       // Exactly the power button's Refresh Screen action, honouring Settings > Display >
@@ -5240,10 +5251,14 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
       q.start = curPage == s.startPage ? s.startIndex : 0;
       q.end = curPage == s.endPage ? s.endIndex : UINT16_MAX;
     }
-    PageMarks::drawForPage(renderer, *page, SETTINGS.getReaderFontId(), orientedMarginLeft, orientedMarginTop,
-                           key.spineIndex, key.pageProgress, key.pageCount, key.chapterHash, key.pageNumber,
-                           key.markPageCount, INT16_MIN, INT16_MAX, placements, placementCount);
+    // A quote found by its text (one saved before a re-flow) counts too: the status bar's quote
+    // mark follows what is drawn.
+    const bool drewQuote =
+        PageMarks::drawForPage(renderer, *page, SETTINGS.getReaderFontId(), orientedMarginLeft, orientedMarginTop,
+                               key.spineIndex, key.pageProgress, key.pageCount, key.chapterHash, key.pageNumber,
+                               key.markPageCount, INT16_MIN, INT16_MAX, placements, placementCount);
     if (SETTINGS.quoteHighlightStyle != CrossPointSettings::QUOTE_STYLE_OFF) {
+      quoteOnThisPaint_ = drewQuote;
       for (size_t i = 0; i < placementCount; i++) quoteOnThisPaint_ |= placements[i].onThisPage;
     }
     // Bookmark marks sit in the left margin, clear of the text and inside the viewable area. The
@@ -5434,15 +5449,16 @@ void EpubReaderActivity::renderStatusBar() const {
   // Split by type so a page can show both the bookmark tab and the quote glyph.
   const int pointIndex = hasSection ? markIndexOnCurrentPage(false) : -1;
   const bool pointBookmarked = pointIndex >= 0;
-  const bool quoted = hasSection && markIndexOnCurrentPage(true) >= 0;
+  const bool quoted = hasSection && (quoteOnThisPaint_ || markIndexOnCurrentPage(true) >= 0);
   const bool returnMark = pointBookmarked && BOOKMARKS.getBookmarks()[pointIndex].returnMark;
+  const uint8_t translated = hasSection ? translationCoverageForPage() : 0;
   // pageCountEstimated = the section is still building, so the page total is a smoothed estimate
   // (drawStatusBar prefixes it with "~"). Matches upstream's building indicator.
   // After following a link a way back exists (Back, the Home key, or a tap on this band).
   GUI.drawStatusBar(renderer, bookProgress, currentPage, pageCount, title, 0, textYOffset, true, pointBookmarked,
                     returnMark, quoted,
                     (section && section->isBuilding()) || (verticalSection && verticalSection->isBuilding()), 0, 0,
-                    footnoteDepth > 0 || cardBackIndex_ >= 0 ? tr(STR_BACK) : nullptr);
+                    footnoteDepth > 0 || cardBackIndex_ >= 0 ? tr(STR_BACK) : nullptr, translated);
 }
 
 // ---------------------------------------------------------------------------
@@ -5460,35 +5476,18 @@ enum TextRowId : uint8_t {
   kTextRowFocus,
   kTextRowVertical,
   kTextRowFurigana,
-  kTextRowBookLanguage,
-  kTextRowOtherLangSize,
-  kTextRowOtherLangDict,
+  kTextRowLang,
   kTextRowMore,
 };
 // Every book: its type first, then how it is set. More opens a screen, so it stays last.
-constexpr TextRowId kLatinTextRows[] = {kTextRowFont,  kTextRowSize,         kTextRowSpacing,       kTextRowAlign,
-                                        kTextRowFocus, kTextRowBookLanguage, kTextRowOtherLangSize, kTextRowMore};
+constexpr TextRowId kLatinTextRows[] = {kTextRowFont,  kTextRowSize, kTextRowSpacing, kTextRowAlign,
+                                        kTextRowFocus, kTextRowLang, kTextRowMore};
 // Japanese/Chinese: the layout choices right after spacing; alignment only for horizontal
 // text, and no Focus Reading (it bolds the head of Latin words).
-constexpr TextRowId kCjkTextRows[] = {kTextRowFont,          kTextRowSize,  kTextRowSpacing,      kTextRowVertical,
-                                      kTextRowFurigana,      kTextRowAlign, kTextRowBookLanguage, kTextRowOtherLangSize,
-                                      kTextRowOtherLangDict, kTextRowMore};
+constexpr TextRowId kCjkTextRows[] = {kTextRowFont,     kTextRowSize,  kTextRowSpacing, kTextRowVertical,
+                                      kTextRowFurigana, kTextRowAlign, kTextRowLang,    kTextRowMore};
 constexpr StrId kAlignIds[] = {StrId::STR_JUSTIFY, StrId::STR_ALIGN_LEFT, StrId::STR_CENTER, StrId::STR_ALIGN_RIGHT,
                                StrId::STR_BOOK_S_STYLE};
-constexpr StrId kBookLanguageIds[] = {StrId::STR_BOOK_LANG_AUTO, StrId::STR_BOOK_LANG_JA, StrId::STR_BOOK_LANG_ZH_HANS,
-                                      StrId::STR_BOOK_LANG_ZH_HANT, StrId::STR_BOOK_LANG_YUE};
-static_assert(std::size(kBookLanguageIds) == cjk::LANGUAGE_CHOICE_COUNT, "book language labels");
-// Other-language size labels, parallel to OtherLanguage::PERCENTS.
-constexpr StrId kOtherLangSizeIds[] = {StrId::STR_BOOK_S_STYLE, StrId::STR_PERCENT_50, StrId::STR_PERCENT_60,
-                                       StrId::STR_PERCENT_70,   StrId::STR_PERCENT_80, StrId::STR_PERCENT_90,
-                                       StrId::STR_PERCENT_110,  StrId::STR_PERCENT_120};
-static_assert(std::size(kOtherLangSizeIds) == OtherLanguage::COUNT, "other-language size labels");
-int otherLangSizeIndex(const uint8_t percent) {
-  for (int i = 0; i < OtherLanguage::COUNT; ++i) {
-    if (OtherLanguage::PERCENTS[i] == percent) return i;
-  }
-  return 0;
-}
 static_assert(std::size(kAlignIds) == CrossPointSettings::PARAGRAPH_ALIGNMENT_COUNT, "alignment labels");
 }  // namespace
 
@@ -5552,12 +5551,8 @@ std::string EpubReaderActivity::textRowName(const int row) const {
       return tr(STR_VERTICAL_TEXT_LABEL);
     case kTextRowFurigana:
       return isChineseBook() ? tr(STR_PINYIN_LABEL) : tr(STR_FURIGANA_LABEL);
-    case kTextRowBookLanguage:
-      return tr(STR_BOOK_LANGUAGE);
-    case kTextRowOtherLangSize:
-      return tr(STR_OTHER_LANG_SIZE);
-    case kTextRowOtherLangDict:
-      return tr(STR_OTHER_LANG_DICT);
+    case kTextRowLang:
+      return tr(STR_TS_LANGUAGE);
     case kTextRowMore:
       return tr(STR_MORE_TEXT_SETTINGS);
     default:
@@ -5580,14 +5575,8 @@ std::string EpubReaderActivity::textRowValue(const int row) const {
       return I18N.get(LINE_SPACING_IDS[ov.lineSpacing % CrossPointSettings::LINE_COMPRESSION_COUNT]);
     case kTextRowAlign:
       return I18N.get(kAlignIds[ov.paragraphAlignment % CrossPointSettings::PARAGRAPH_ALIGNMENT_COUNT]);
-    case kTextRowBookLanguage:
-      return I18N.get(kBookLanguageIds[cjkPrefs.languageOverride % cjk::LANGUAGE_CHOICE_COUNT]);
-    case kTextRowOtherLangSize:
-      return I18N.get(kOtherLangSizeIds[otherLangSizeIndex(cjkPrefs.otherLangPercent)]);
-    case kTextRowOtherLangDict: {
-      const char* other = Dictionary::bookOtherDict();
-      return other[0] != '\0' ? DictUtils::dictDisplayName(other) : std::string(tr(STR_DICT_NONE));
-    }
+    case kTextRowLang:
+      return I18N.get(BOOK_LANGUAGE_IDS[cjkPrefs.languageOverride % cjk::LANGUAGE_CHOICE_COUNT]);
     default:  // Vertical Text, Furigana and Focus Reading draw a checkbox instead
       return "";
   }
@@ -5644,6 +5633,8 @@ void EpubReaderActivity::syncBookOverrideFromGlobals() {
   ov.otherDictFontPointSize = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
   ov.otherDictLineSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
   ov.otherDictCharSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
+  ov.dictParaSpacing = CrossPointSettings::ReaderOverride::DICT_PARA_SPACING_GLOBAL;
+  ov.otherDictParaSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
   static_assert(sizeof(ov.sdFontFamilyName) == sizeof(SETTINGS.sdFontFamilyName), "sdFontFamilyName size mismatch");
   strncpy(ov.sdFontFamilyName, SETTINGS.sdFontFamilyName, sizeof(ov.sdFontFamilyName) - 1);
   ov.sdFontFamilyName[sizeof(ov.sdFontFamilyName) - 1] = '\0';
@@ -5693,48 +5684,6 @@ void EpubReaderActivity::showTextRowPopup(const int rowId) {
                           applyTextSettingLive();
                         });
       break;
-    case kTextRowBookLanguage:
-      overlayPopup.show(StrId::STR_BOOK_LANGUAGE, kBookLanguageIds, static_cast<int>(std::size(kBookLanguageIds)),
-                        cjkPrefs.languageOverride % cjk::LANGUAGE_CHOICE_COUNT, [this](int idx) {
-                          if (idx < 0 || idx >= cjk::LANGUAGE_CHOICE_COUNT || idx == cjkPrefs.languageOverride) return;
-                          cjkPrefs.languageOverride = static_cast<uint8_t>(idx);
-                          applyCjkPrefsChange(/*languageChanged=*/true);
-                        });
-      break;
-    case kTextRowOtherLangSize:
-      overlayPopup.show(StrId::STR_OTHER_LANG_SIZE, kOtherLangSizeIds, static_cast<int>(std::size(kOtherLangSizeIds)),
-                        otherLangSizeIndex(cjkPrefs.otherLangPercent), [this](int idx) {
-                          if (idx < 0 || idx >= OtherLanguage::COUNT) return;
-                          const uint8_t percent = OtherLanguage::PERCENTS[idx];
-                          if (percent == cjkPrefs.otherLangPercent) return;
-                          cjkPrefs.otherLangPercent = percent;
-                          applyCjkPrefsChange(/*languageChanged=*/false);
-                        });
-      break;
-    case kTextRowOtherLangDict: {
-      // None, then the Latin-script (English/other) dictionaries: the words this applies to.
-      std::vector<std::string> labels;
-      std::vector<std::string> paths;
-      labels.reserve(OptionPopup::MAX_OPTIONS);
-      paths.reserve(OptionPopup::MAX_OPTIONS);
-      labels.emplace_back(tr(STR_DICT_NONE));
-      paths.emplace_back();
-      const std::string current = Dictionary::bookOtherDict();
-      int curIdx = 0;
-      for (const auto& entry : dictionaryRegistry.getEntries()) {
-        if (entry.lang != DictLang::Other) continue;
-        if (static_cast<int>(labels.size()) >= OptionPopup::MAX_OPTIONS) break;
-        if (entry.basePath == current) curIdx = static_cast<int>(labels.size());
-        labels.push_back(entry.name);
-        paths.push_back(entry.basePath);
-      }
-      overlayPopup.show(StrId::STR_OTHER_LANG_DICT, labels, curIdx, [this, paths](int idx) {
-        if (idx < 0 || idx >= static_cast<int>(paths.size()) || !epub) return;
-        Dictionary::saveBookOtherDictPath(epub->getCachePath().c_str(), paths[idx].c_str());
-        requestUpdate();
-      });
-      break;
-    }
     default:
       return;
   }
@@ -6069,7 +6018,34 @@ void EpubReaderActivity::handleOverlayInput() {
     if (panelIndex < 0 || panelIndex >= count) return;
     if (overlay == Overlay::Text) {
       const int rowId = textRowId(panelIndex);
-      if (rowId == kTextRowFont || rowId == kTextRowMore) {
+      if (rowId == kTextRowLang) {
+        // The book's language, other-language size/spacing and dictionary (cjk.bin, otherdict.bin).
+        const int returnRow = panelIndex;
+        const CjkBookPrefs before = cjkPrefs;
+        overlay = Overlay::None;
+        overlayPopup.dismiss();
+        discardOverlayPage();
+        startActivityForResultNoThrow<TextSettingsActivity>(
+            [this, returnRow, before](const ActivityResult&) {
+              overlay = Overlay::Text;
+              panelIndex = returnRow;
+              if (toolbarUi) toolbarUi->begin();
+              CjkBookPrefs after = before;
+              if (epub) {
+                after.load(epub->getCachePath());
+                // The sniff result is the reader's; the screen only edits the user's choices.
+                after.detectedLanguage = before.detectedLanguage;
+              }
+              if (after != before) {
+                cjkPrefs = after;
+                applyCjkPrefsChange(after.languageOverride != before.languageOverride);
+              } else {
+                requestUpdate();
+              }
+            },
+            renderer, mappedInput, &sdFontSystem.registry(), TextSettingsActivity::Tab::Language,
+            TextSettingsActivity::Mode::BookLang, epub->getCachePath());
+      } else if (rowId == kTextRowFont || rowId == kTextRowMore) {
         // Font opens only the font list (a popup cannot scroll a long one); More opens the
         // Layout/Style rows the panel does not carry. Both edit THIS book's override, so the
         // page and both screens always agree on what the book uses.
@@ -7029,20 +7005,303 @@ CrossPointPosition EpubReaderActivity::getCurrentPosition() const {
   return localPos;
 }
 
-void EpubReaderActivity::openTranslationPanel() {
-  std::string pageText;
+bool EpubReaderActivity::currentPageTextRange(uint32_t& a, uint32_t& b) const {
+  b = 0;
   if (verticalSection) {
-    RenderLock lock(*this);
-    if (const VerticalPage* vpage = verticalSection->getPage(verticalSection->currentPage)) {
-      pageText = PageTextExtractor::fromVerticalPage(*vpage);
+    const int page = verticalSection->currentPage;
+    const auto start = verticalSection->getVisibleTextOffsetForPage(page);
+    if (!start) return false;
+    a = *start;
+    if (const auto next = verticalSection->getVisibleTextOffsetForPage(page + 1); next && *next > a) {
+      b = *next;
+    } else if (!verticalSection->isBuilding() && page + 1 >= static_cast<int>(verticalSection->pageCount)) {
+      b = page_translation::END_OF_CHAPTER;
     }
-  } else if (section) {
-    pageText = section->getTextFromSectionFile();
+    return true;
   }
-  if (!pageText.empty()) openTranslationFor(std::move(pageText), StrId::STR_TRANSLATE_PAGE);
+  if (section && section->currentPage >= 0) {
+    const auto page = static_cast<uint16_t>(section->currentPage);
+    const auto start = section->getVisibleTextOffsetForPage(page);
+    if (!start) return false;
+    a = *start;
+    if (const auto next = section->getVisibleTextOffsetForPage(page + 1); next && *next > a) {
+      b = *next;
+    } else if (!section->isBuilding() && !section->isPartial() && page + 1 >= section->pageCount) {
+      b = page_translation::END_OF_CHAPTER;
+    }
+    return true;
+  }
+  return false;
 }
 
-void EpubReaderActivity::openTranslationFor(std::string text, const StrId title) {
+PageTranslationAnchor EpubReaderActivity::translationAnchor(const std::string& pageText) const {
+  PageTranslationAnchor anchor;
+  uint32_t a = 0;
+  uint32_t b = 0;
+  if (!epub || currentSpineIndex < 0 || !currentPageTextRange(a, b)) return anchor;
+  if (b == 0) {
+    // The next page is not laid out yet: the page's own length stands in for its end.
+    uint32_t codepoints = 0;
+    for (const char c : pageText) {
+      if ((static_cast<unsigned char>(c) & 0xC0) != 0x80 && c != '\n') codepoints++;
+    }
+    b = a + std::max<uint32_t>(codepoints, 1);
+  }
+  anchor.range = {static_cast<uint16_t>(currentSpineIndex), a, b};
+  const int page = verticalSection ? verticalSection->currentPage : section->currentPage;
+  const int count = verticalSection ? verticalSection->pageCount : section->pageCount;
+  anchor.page = static_cast<uint16_t>(page + 1);
+  anchor.pageCount = static_cast<uint16_t>(count);
+  anchor.vertical = verticalSection != nullptr;
+  if (statusBarSpine_ == currentSpineIndex) {
+    anchor.chapter = statusBarChapterTitle_;
+    // From the text position, so it reads the same in any layout: the chapter's text length is
+    // its last page's start plus an average page.
+    float chapterProg = count > 0 ? static_cast<float>(page) / static_cast<float>(count) : 0.0f;
+    if (count > 1) {
+      const std::optional<uint32_t> last = verticalSection ? verticalSection->getVisibleTextOffsetForPage(count - 1)
+                                                           : section->getVisibleTextOffsetForPage(count - 1);
+      if (last && *last > 0) {
+        const float length = static_cast<float>(*last) + static_cast<float>(*last) / static_cast<float>(count - 1);
+        chapterProg = std::min(static_cast<float>(a) / length, 1.0f);
+      }
+    }
+    anchor.percent = static_cast<uint8_t>(
+        std::clamp((statusBarChapterStart_ + chapterProg * statusBarChapterShare_) * 100.0f, 0.0f, 100.0f));
+  } else {
+    const int tocIndex = epub->getTocIndexForSpineIndex(currentSpineIndex);
+    anchor.chapter = tocIndex != -1 ? epub->getTocItem(tocIndex).title : std::string(tr(STR_UNNAMED));
+  }
+  anchor.bookPath = epub->getPath();
+  anchor.cachePath = epub->getCachePath();
+  anchor.bookTitle = epub->getTitle();
+  anchor.bookAuthor = epub->getAuthor();
+  anchor.language = effectiveLanguage_;
+  return anchor;
+}
+
+uint8_t EpubReaderActivity::translationCoverageForPage() const {
+  if (xlat_.empty() || currentSpineIndex < 0) return 0;
+  uint32_t a = 0;
+  uint32_t b = 0;
+  if (!currentPageTextRange(a, b)) return 0;
+  if (b == 0) b = a + 1;  // only the page's start is known
+  const auto spine = static_cast<uint16_t>(currentSpineIndex);
+  const auto cover = xlat_.coverage(spine, a, b);
+  if (cover == page_translation::Coverage::None) return 0;
+  if (xlat_.anyIncomplete(spine, a, b)) return 3;
+  return static_cast<uint8_t>(cover);
+}
+
+void EpubReaderActivity::openTranslationPanel() {
+  const bool forceNetwork = xlatForceNetwork_;
+  xlatForceNetwork_ = false;
+  std::string pageText;
+  PageTranslationAnchor anchor;
+  {
+    RenderLock lock(*this);
+    // The page's images go with a saved translation: their book hrefs, until
+    // copyTranslationImages() copies them beside the Markdown.
+    // A chapter's picture often sits on a page that is never translated (its title page): the
+    // pages before this one back to the chapter start, or to a page already saved, bring theirs.
+    std::vector<std::string> imageHrefs;
+    const auto verticalImages = [](const VerticalPage& vpage, std::vector<std::string>& out) {
+      if (!vpage.imageSrcPath.empty()) out.push_back(vpage.imageSrcPath);
+      for (const VerticalGlyph& g : vpage.glyphs) {
+        if (!VerticalParsedText::isImageMarker(g.codepoint)) continue;
+        const std::string& info = vpage.glyphTextStr(g);  // "path\tsrc\twidth\theight"
+        const size_t t1 = info.find('\t');
+        const size_t t2 = t1 == std::string::npos ? t1 : info.find('\t', t1 + 1);
+        if (t2 != std::string::npos && t2 > t1 + 1) out.push_back(info.substr(t1 + 1, t2 - t1 - 1));
+      }
+    };
+    const auto flowImages = [](const Page& page, std::vector<std::string>& out) {
+      for (const auto& element : page.elements) {
+        if (element->getTag() != TAG_PageImage) continue;
+        const std::string& href = static_cast<const PageImage&>(*element).getImageBlock().getSrcPath();
+        if (!href.empty()) out.push_back(href);
+      }
+    };
+    constexpr int MAX_IMAGE_PAGES_BEFORE = 20;
+    std::vector<std::string> before;
+    // A page some saved translation already covers: its images went with that one.
+    const auto pageSaved = [this](const int page) {
+      const auto start = verticalSection ? verticalSection->getVisibleTextOffsetForPage(page)
+                                         : section->getVisibleTextOffsetForPage(page);
+      const auto end = verticalSection ? verticalSection->getVisibleTextOffsetForPage(page + 1)
+                                       : section->getVisibleTextOffsetForPage(page + 1);
+      if (!start || currentSpineIndex < 0) return false;
+      const uint32_t b = end && *end > *start ? *end : *start + 1;
+      return xlat_.coverage(static_cast<uint16_t>(currentSpineIndex), *start, b) != page_translation::Coverage::None;
+    };
+    if (verticalSection) {
+      const int current = verticalSection->currentPage;
+      if (const VerticalPage* vpage = verticalSection->getPage(current)) {
+        pageText = PageTextExtractor::forTranslation(*vpage, /*ruby=*/true);
+        verticalImages(*vpage, imageHrefs);
+      }
+      // getPage() keeps one page: the current page is read first, then the ones before it.
+      for (int i = current - 1; !pageText.empty() && i >= 0 && i >= current - MAX_IMAGE_PAGES_BEFORE; i--) {
+        if (pageSaved(i)) break;
+        const VerticalPage* prev = verticalSection->getPage(i);
+        if (!prev) break;
+        std::vector<std::string> found;
+        verticalImages(*prev, found);
+        before.insert(before.begin(), found.begin(), found.end());
+      }
+    } else if (section) {
+      const int current = section->currentPage;
+      if (const auto page = section->loadPage(current)) {
+        pageText = PageTextExtractor::forTranslation(*page, /*ruby=*/true);
+        flowImages(*page, imageHrefs);
+      }
+      for (int i = current - 1; !pageText.empty() && i >= 0 && i >= current - MAX_IMAGE_PAGES_BEFORE; i--) {
+        if (pageSaved(i)) break;
+        const auto prev = section->loadPage(i);
+        if (!prev) break;
+        std::vector<std::string> found;
+        flowImages(*prev, found);
+        before.insert(before.begin(), found.begin(), found.end());
+      }
+    }
+    if (!before.empty()) imageHrefs.insert(imageHrefs.begin(), before.begin(), before.end());
+    if (!pageText.empty()) {
+      anchor = translationAnchor(page_translation::stripRuby(pageText));
+      anchor.images = std::move(imageHrefs);
+    }
+  }
+  if (pageText.empty()) return;
+  // Translation is always to English: an English book (or, with no language named, a page of
+  // plain ASCII text) has nothing to translate.
+  if (bookIsEnglish(page_translation::stripRuby(pageText))) {
+    LOG_INF("XLAT", "Book is in English (lang='%s'); not translating", effectiveLanguage_.c_str());
+    showMarkNotice(tr(STR_XLAT_ALREADY_ENGLISH));
+    requestUpdate();  // the page comes back once the notice has been read
+    return;
+  }
+
+  if (!forceNetwork && anchor.valid()) {
+    const auto& r = anchor.range;
+    const auto cover = xlat_.coverage(r.spine, r.a, r.b);
+    if (cover != page_translation::Coverage::None) {
+      std::string original;
+      std::string translated;
+      bool read = false;
+      SavedTranslationInfo info;
+      {
+        RenderLock lock(*this);
+        read = PageTranslationStore::readOverlapping(anchor.bookPath, r.spine, r.a, r.b, original, translated, info);
+      }
+      // The text check catches offsets that moved under a saved entry (a parser change).
+      if (read &&
+          page_translation::textMatches(page_translation::stripRuby(original), page_translation::stripRuby(pageText))) {
+        openSavedTranslation(std::move(pageText), std::move(translated), std::move(anchor),
+                             cover == page_translation::Coverage::Partial, info);
+        return;
+      }
+      LOG_INF("XLAT", "Saved translation does not match this page (read=%d); translating", read ? 1 : 0);
+    }
+  }
+  openTranslationFor(std::move(pageText), StrId::STR_TRANSLATE_PAGE, std::move(anchor));
+}
+
+void EpubReaderActivity::openSavedTranslation(std::string pageText, std::string translated,
+                                              PageTranslationAnchor anchor, const bool partial,
+                                              SavedTranslationInfo info) {
+  // No network: the chapter stays laid out, so Back returns straight to the page.
+  auto translation = makeUniqueNoThrow<EpubReaderTranslationActivity>(
+      renderer, mappedInput, std::move(pageText), std::move(translated), /*resumedAfterRestart=*/false,
+      StrId::STR_TRANSLATE_PAGE, std::move(anchor), partial, info);
+  if (!translation) {
+    LOG_ERR("XLAT", "OOM: EpubReaderTranslationActivity (saved)");
+    requestUpdate();
+    return;
+  }
+  startActivityForResult(std::move(translation), [this](const ActivityResult& result) {
+    if (!result.isCancelled) {
+      // Translate again, straight from the saved view: the network translation is pushed before
+      // the reader repaints, so the page does not flash up in between.
+      xlatForceNetwork_ = true;
+      openTranslationPanel();
+      return;
+    }
+    requestUpdate();
+  });
+}
+
+bool EpubReaderActivity::bookIsEnglish(const std::string& pageText) const {
+  if (!effectiveLanguage_.empty()) return OtherLanguage::code(effectiveLanguage_.c_str()) == OtherLanguage::code("en");
+  // No language named: English when nothing past ASCII shows but typographic punctuation (’ “ —).
+  size_t i = 0;
+  while (i < pageText.size()) {
+    const uint32_t cp = page_translation::detail::nextCodepoint(pageText, i);
+    if (cp >= 0x80 && !(cp >= 0x2000 && cp <= 0x206F) && cp != 0xA0) return false;
+  }
+  return true;
+}
+
+void EpubReaderActivity::ensureTranslationCover() const {
+  // The translations file's companion cover ("<book>.translations.jpg"), copied once from the
+  // book, so the library shows it with the book's cover.
+  if (!epub || epub->isTextBook() || epub->isProtected()) return;
+  const std::string md = PageTranslationStore::mdPathFor(epub->getPath());
+  if (md.size() <= 3) return;
+  const std::string stem = md.substr(0, md.size() - 3);
+  static constexpr const char* EXTENSIONS[] = {".jpg", ".jpeg", ".png", ".bmp"};
+  for (const char* ext : EXTENSIONS) {
+    if (Storage.exists((stem + ext).c_str())) return;
+  }
+  const std::string href = epub->getCoverItemHref();
+  const size_t dot = href.find_last_of('.');
+  if (href.empty() || dot == std::string::npos) return;
+  std::string ext = href.substr(dot);
+  for (char& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+  if (std::find_if(std::begin(EXTENSIONS), std::end(EXTENSIONS), [&](const char* e) { return ext == e; }) ==
+      std::end(EXTENSIONS)) {
+    return;
+  }
+  if (!epub->extractItemToFile(href, stem + ext)) LOG_ERR("XLAT", "Could not copy the cover for %s", md.c_str());
+}
+
+void EpubReaderActivity::copyTranslationImages(PageTranslationAnchor& anchor) const {
+  // Into "<book>.translations/" beside the Markdown, named by chapter and file name so pages
+  // sharing an image share the copy; anchor.images turns from book hrefs into paths relative to
+  // the Markdown.
+  std::vector<std::string> hrefs = std::move(anchor.images);
+  anchor.images.clear();
+  LOG_INF("XLAT", "Page images: %u", static_cast<unsigned>(hrefs.size()));
+  SdDebugLog::log("XLAT", "page images=%u spine=%u", static_cast<unsigned>(hrefs.size()),
+                  static_cast<unsigned>(anchor.range.spine));
+  if (hrefs.empty() || !epub || epub->isProtected()) return;
+  const std::string md = PageTranslationStore::mdPathFor(epub->getPath());
+  const size_t slash = md.find_last_of('/');
+  if (md.size() <= 3 || slash == std::string::npos) return;
+  const std::string folderName = md.substr(slash + 1, md.size() - 3 - slash - 1);  // "<book>.translations"
+  const std::string folder = md.substr(0, slash + 1) + folderName;
+  if (!Storage.ensureDirectoryExists(folder.c_str())) {
+    LOG_ERR("XLAT", "Could not create %s", folder.c_str());
+    return;
+  }
+  anchor.images.reserve(hrefs.size());
+  for (const std::string& href : hrefs) {
+    std::string name = href.substr(href.find_last_of('/') + 1);
+    for (char& c : name) {
+      if (c == '|' || c == '<' || c == '>' || c == ' ' || c == '\t') c = '_';
+    }
+    char prefix[12];
+    snprintf(prefix, sizeof(prefix), "s%u-", static_cast<unsigned>(anchor.range.spine));
+    name.insert(0, prefix);
+    const std::string dest = folder + "/" + name;
+    if (!Storage.exists(dest.c_str()) && !epub->extractItemToFile(href, dest)) {
+      LOG_ERR("XLAT", "Could not copy image %s", href.c_str());
+      continue;
+    }
+    anchor.images.push_back(folderName + "/" + name);
+    SdDebugLog::log("XLAT", "image %s -> %s", href.c_str(), dest.c_str());
+  }
+}
+
+void EpubReaderActivity::openTranslationFor(std::string text, const StrId title, PageTranslationAnchor anchor) {
   // The text is all Translation needs: the laid-out chapter is dead weight while WiFi and TLS
   // run. nextPageNumber is synced first so render() reopens the same page on return.
   {
@@ -7056,9 +7315,15 @@ void EpubReaderActivity::openTranslationFor(std::string text, const StrId title)
     }
     if (hasPage()) nextPageNumber = pageIndex();
     resetSections();
+    if (anchor.valid()) {
+      ensureTranslationCover();
+      copyTranslationImages(anchor);
+    } else {
+      anchor.images.clear();
+    }
   }
-  auto translation = makeUniqueNoThrow<EpubReaderTranslationActivity>(renderer, mappedInput, std::move(text), "",
-                                                                      /*resumedAfterRestart=*/false, title);
+  auto translation = makeUniqueNoThrow<EpubReaderTranslationActivity>(
+      renderer, mappedInput, std::move(text), "", /*resumedAfterRestart=*/false, title, std::move(anchor));
   if (!translation) {
     LOG_ERR("XLAT", "OOM: EpubReaderTranslationActivity");
     requestUpdate();

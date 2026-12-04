@@ -43,7 +43,8 @@ namespace {
 // v20: appended otherDictFontPointSize, otherDictLineSpacing, otherDictCharSpacing; older files use
 //      the globals. dictLineSpacing 0xFF now means the global dictionary spacing, whose default is
 //      the text's spacing (what 0xFF meant before), and 0xFE is an explicit "same as text".
-constexpr uint8_t READER_SETTINGS_FILE_VERSION = 20;
+// v21: appended dictParaSpacing, otherDictParaSpacing; older files use the globals.
+constexpr uint8_t READER_SETTINGS_FILE_VERSION = 21;
 constexpr size_t LEGACY_SD_FONT_FAMILY_NAME_SIZE = 32;
 // Oldest layout load() still understands; everything from here up is read field by field.
 constexpr uint8_t READER_SETTINGS_MIN_READABLE_VERSION = 5;
@@ -187,6 +188,19 @@ bool load(const std::string& cachePath, CrossPointSettings::ReaderOverride& out)
       out.otherDictCharSpacing = RO::OTHER_DICT_GLOBAL;
     }
   }
+  out.dictParaSpacing = RO::DICT_PARA_SPACING_GLOBAL;
+  out.otherDictParaSpacing = RO::OTHER_DICT_GLOBAL;
+  if (version >= 21) {
+    serialization::readPod(f, out.dictParaSpacing);
+    serialization::readPod(f, out.otherDictParaSpacing);
+    if (out.dictParaSpacing > CrossPointSettings::DICT_PARA_SPACING_MAX) {
+      out.dictParaSpacing = RO::DICT_PARA_SPACING_GLOBAL;
+    }
+    if (out.otherDictParaSpacing > CrossPointSettings::DICT_PARA_SPACING_MAX &&
+        out.otherDictParaSpacing != RO::OTHER_DICT_SAME_AS_MAIN) {
+      out.otherDictParaSpacing = RO::OTHER_DICT_GLOBAL;
+    }
+  }
   if (version < 16) {
     if (out.fontFamily == 0 && out.sdFontFamilyName[0] == '\0') {
       strncpy(out.sdFontFamilyName, "NotoSerif", sizeof(out.sdFontFamilyName) - 1);
@@ -230,6 +244,8 @@ bool write(const std::string& cachePath, const CrossPointSettings::ReaderOverrid
   serialization::writePod(f, ov.otherDictFontPointSize);
   serialization::writePod(f, ov.otherDictLineSpacing);
   serialization::writePod(f, ov.otherDictCharSpacing);
+  serialization::writePod(f, ov.dictParaSpacing);
+  serialization::writePod(f, ov.otherDictParaSpacing);
   return true;
 }
 

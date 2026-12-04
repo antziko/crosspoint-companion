@@ -11,16 +11,20 @@
 #include <Memory.h>
 #include <SdDebugLog.h>
 #include <Serialization.h>
+#include <Utf8.h>
 #include <XmlParserUtils.h>
 #include <expat.h>
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <string>
 
 #include "BookFontMap.h"
+#include "Epub/OtherLanguage.h"
 #include "Epub/RubyGlossary.h"
 #include "Epub/VerticalBatch.h"
+#include "Epub/blocks/BookFontSizes.h"
 #include "Epub/blocks/ImageBlock.h"
 #include "Epub/converters/ImageDecoderFactory.h"
 #include "Epub/converters/ImageDimsProbe.h"
@@ -145,7 +149,13 @@ namespace {
 // v165: verticalRubyGapPx narrowed to a tenth of the em.
 // v166: verticalRubyGapPx is a sixteenth of the em, held inside the column gap; the gap grows
 // only where it is narrower than the ruby plus that gap.
-constexpr uint8_t VSECTION_FILE_VERSION = 166;
+// v167: the other-language size and break-before: page; the header records the size and language.
+// v168: no format change. A Latin run at the other-language size is measured with the font loaded at
+// that size, as it is now drawn; it was drawn at body size over cells laid out for the smaller one.
+// v169: no format change. Without a font at the other-language size, its runs keep the body size.
+// v170: no format change. A Latin run cut at its length cap ends at a space, not mid-word.
+// v171: no format change. A list item starts with its number (circled up to 50) or bullet.
+constexpr uint8_t VSECTION_FILE_VERSION = 177;
 // Top bit of an anchor's stored offset: no text lies between the anchor and the next image. An
 // image page adds no visible characters, so it shares its start offset with the text page after
 // it; this is what tells the two apart.
@@ -228,6 +238,17 @@ struct TextExtractor {
   IndentLevel indentLevels[MAX_INDENT_LEVELS] = {};
   int indentCount = 0;
   uint8_t currentIndent() const { return indentCount > 0 ? indentLevels[indentCount - 1].quarters : 0; }
+  // The <ol>/<ul> open now, innermost last: an <li> starts with its number or bullet, as in the
+  // horizontal layout.
+  struct ListLevel {
+    int depth;
+    bool ordered;
+    bool noMarker;  // list-style none in its own style
+    int counter;
+  };
+  static constexpr int MAX_LIST_LEVELS = 8;
+  ListLevel lists[MAX_LIST_LEVELS] = {};
+  int listCount = 0;
   int boxOpenedAtDepth = -1;
   // Whether the open styled block has had any text yet. Until it has, styled elements nested in it
   // (EBPAJ wraps a rule in indent divs: start-1em > k-solid-top > start-1em) merge into it.
@@ -333,11 +354,29 @@ struct TextExtractor {
   int fontScaleCount = 0;
   float currentFontScale() const { return fontScaleCount > 0 ? fontScales[fontScaleCount - 1] : 1.0f; }
   void closeFontScaleAt(int depth) {
-    if (fontScaleCount > 0 && fontScaleOpenedAt[fontScaleCount - 1] - 1 == depth) {
+    // An element may open two: its CSS size and its other-language size.
+    while (fontScaleCount > 0 && fontScaleOpenedAt[fontScaleCount - 1] - 1 == depth) {
       flushCurrentText();
       fontScaleCount--;
     }
+    while (langCount > 0 && langOpenedAt[langCount - 1] - 1 == depth) {
+      if (markOtherLang && langOther[langCount - 1] != (langCount > 1 && langOther[langCount - 2])) flushCurrentText();
+      langCount--;
+    }
   }
+  // The other-language size (ReaderRenderSpec::otherLangPercent, 0 = off) and the book's language
+  // (OtherLanguage::code). An element whose lang names another language is sized at that share
+  // of its container, once per run of that language, as the horizontal parser does.
+  uint8_t otherLangPercent = 0;
+  uint16_t bookLanguage = 0;
+  bool langOther[MAX_STYLE_STACK] = {};
+  int langOpenedAt[MAX_STYLE_STACK] = {};
+  int langCount = 0;
+  bool currentLangOther() const { return langCount > 0 && langOther[langCount - 1]; }
+  // Other Lines is set: other-language runs are marked so their columns take its gap.
+  bool markOtherLang = false;
+  // A block with break-before: page; the next run starts a page.
+  bool pendingPageBreak = false;
   // CSS font-family, nested like font-size: the bookfonts slot each element selects.
   uint8_t fontSlots[MAX_STYLE_STACK] = {};
   int fontSlotOpenedAt[MAX_STYLE_STACK] = {};
@@ -483,7 +522,10 @@ struct TextExtractor {
     }
     run.indentQuarters = currentIndent();
     run.scale8 = currentScale8();
+    run.otherLang = markOtherLang && currentLangOther();
     run.fontSlot = currentFontSlot();
+    run.pageBreakBefore = pendingPageBreak;
+    pendingPageBreak = false;
     currentRuns.push_back(std::move(run));
   }
 
@@ -831,6 +873,46 @@ struct TextExtractor {
         self->fontScaleOpenedAt[self->fontScaleCount] = self->elementDepth;
         self->fontScaleCount++;
       }
+      // lang / xml:lang: a run in another language than the book's takes the other-language size.
+      const char* lang = nullptr;
+      const char* style = nullptr;
+      for (int i = 0; atts[i]; i += 2) {
+        if (strcmp(atts[i], "lang") == 0)
+          lang = atts[i + 1];
+        else if (!lang && strcmp(atts[i], "xml:lang") == 0)
+          lang = atts[i + 1];
+        else if (strcmp(atts[i], "style") == 0)
+          style = atts[i + 1];
+      }
+      const uint16_t langCode = OtherLanguage::code(lang);
+      if (langCode != 0 && self->bookLanguage != 0 && !self->inRt && !self->inRp && self->langCount < MAX_STYLE_STACK) {
+        const bool other = langCode != self->bookLanguage;
+        if (other != self->currentLangOther() && self->markOtherLang) self->flushCurrentText();
+        if (other != self->currentLangOther() && self->otherLangPercent != 0 &&
+            self->fontScaleCount < MAX_STYLE_STACK) {
+          const float share = static_cast<float>(self->otherLangPercent) / 100.0f;
+          self->flushCurrentText();
+          self->fontScales[self->fontScaleCount] =
+              other ? self->currentFontScale() * share : self->currentFontScale() / share;
+          self->fontScaleOpenedAt[self->fontScaleCount] = self->elementDepth;
+          self->fontScaleCount++;
+        }
+        self->langOther[self->langCount] = other;
+        self->langOpenedAt[self->langCount] = self->elementDepth;
+        self->langCount++;
+      }
+      // break-before: page / page-break-before: always in the element's own style.
+      if (style && isBlockTag(name)) {
+        std::string compact;
+        for (const char* c = style; *c; c++) {
+          if (*c != ' ' && *c != '\t') compact += static_cast<char>(tolower(static_cast<unsigned char>(*c)));
+        }
+        if (compact.find("break-before:page") != std::string::npos ||
+            compact.find("page-break-before:always") != std::string::npos) {
+          self->flushParagraph();
+          self->pendingPageBreak = true;
+        }
+      }
       if (!self->inRt && !self->inRp && self->fontSlotCount < MAX_STYLE_STACK) {
         const uint8_t slot = self->resolveFontSlot(name, atts);
         if (slot != 0) {
@@ -840,6 +922,54 @@ struct TextExtractor {
           self->fontSlotCount++;
         }
       }
+    }
+    if (strcasecmp(name, "ol") == 0 || strcasecmp(name, "ul") == 0) {
+      if (self->listCount < MAX_LIST_LEVELS) {
+        ListLevel level{self->elementDepth, strcasecmp(name, "ol") == 0, false, 0};
+        for (int i = 0; atts[i]; i += 2) {
+          if (strcmp(atts[i], "start") == 0) {
+            level.counter = atoi(atts[i + 1]) - 1;
+          } else if (strcmp(atts[i], "style") == 0) {
+            std::string compact;
+            for (const char* c = atts[i + 1]; *c; c++) {
+              if (*c != ' ' && *c != '\t') compact += static_cast<char>(tolower(static_cast<unsigned char>(*c)));
+            }
+            level.noMarker = compact.find("list-style-type:none") != std::string::npos ||
+                             compact.find("list-style:none") != std::string::npos;
+          }
+        }
+        self->lists[self->listCount++] = level;
+      }
+    } else if (strcasecmp(name, "li") == 0 && self->listCount > 0 && !self->lists[self->listCount - 1].noMarker &&
+               !self->inRuby) {
+      // The marker is a run of its own at the item's start offset: it takes no source position.
+      ListLevel& level = self->lists[self->listCount - 1];
+      self->flushCurrentText();
+      self->beginTextRunIfEmpty();
+      if (level.ordered && self->currentLangOther()) {
+        // In other-language text: a bold "N." at that text's size, sideways with the words. A
+        // circled number there is upright, too small to read at a reduced Other Size.
+        char marker[16];
+        snprintf(marker, sizeof(marker), "%d. ", ++level.counter);
+        self->currentText += marker;
+        self->pushRun(RubyRun{
+            self->currentText, {}, static_cast<uint8_t>(self->currentStyle() | 1), false, self->currentTextOffset});
+        self->currentText.clear();
+      } else if (level.ordered) {
+        // Circled up to 50, upright in the column like the bilingual book's sentence marks.
+        const int n = ++level.counter;
+        if (n >= 1 && n <= 50) {
+          const uint32_t cp = n <= 20 ? 0x2460 + (n - 1) : n <= 35 ? 0x3251 + (n - 21) : 0x32B1 + (n - 36);
+          utf8AppendCodepoint(cp, self->currentText);
+        } else {
+          char marker[16];
+          snprintf(marker, sizeof(marker), "%d. ", n);
+          self->currentText += marker;
+        }
+      } else {
+        self->currentText += "\xe3\x83\xbb";  // ・
+      }
+      self->flushCurrentText();
     }
     if (isBoldTag(name) || hasClass(atts, "bold")) {
       if (self->boldStack.canOpen()) {
@@ -1015,6 +1145,7 @@ struct TextExtractor {
       self->flushCurrentText();
       self->emphasisStack.close();
     }
+    if (self->listCount > 0 && self->lists[self->listCount - 1].depth - 1 == self->elementDepth) self->listCount--;
     if (isBlockTag(name)) {
       if (self->indentCount > 0 && self->indentLevels[self->indentCount - 1].depth - 1 == self->elementDepth) {
         self->flushCurrentText();
@@ -1993,15 +2124,18 @@ struct LayoutPageSink final : ParagraphSink {
 // field instead of failing -- adding the furigana flag without updating it wrote pageCount over the
 // flag, and a chapter whose page count happened to equal the flag passed the parameter check and
 // then read its page table from a shifted offset ("empty chapter").
-constexpr size_t HEADER_PAGECOUNT_OFFSET = sizeof(uint8_t)      // version
-                                           + sizeof(int)        // fontId
-                                           + sizeof(uint16_t)   // viewportWidth
-                                           + sizeof(uint16_t)   // viewportHeight
-                                           + sizeof(uint8_t)    // lineSpacing
-                                           + sizeof(uint8_t)    // furiganaFlag
-                                           + sizeof(int8_t)     // characterSpacing
-                                           + sizeof(uint16_t)   // rightMarginPx
-                                           + sizeof(uint32_t);  // bookFontsSignature
+constexpr size_t HEADER_PAGECOUNT_OFFSET = sizeof(uint8_t)     // version
+                                           + sizeof(int)       // fontId
+                                           + sizeof(uint16_t)  // viewportWidth
+                                           + sizeof(uint16_t)  // viewportHeight
+                                           + sizeof(uint8_t)   // lineSpacing
+                                           + sizeof(uint8_t)   // furiganaFlag
+                                           + sizeof(int8_t)    // characterSpacing
+                                           + sizeof(uint16_t)  // rightMarginPx
+                                           + sizeof(uint32_t)  // bookFontsSignature
+                                           + sizeof(uint8_t)   // otherLangPercent
+                                           + sizeof(uint16_t)  // bookLanguage
+                                           + sizeof(uint8_t);  // otherLangLineSpacing
 
 }  // namespace
 
@@ -2220,6 +2354,9 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
   serialization::writePod(b.out, spec.characterSpacing);
   serialization::writePod(b.out, spec.rightMarginPx);
   serialization::writePod(b.out, spec.bookFontsSignature);
+  serialization::writePod(b.out, spec.otherLangPercent);
+  serialization::writePod(b.out, spec.bookLanguage);
+  serialization::writePod(b.out, spec.otherLangLineSpacing);
   const uint16_t pageCountPlaceholder = 0;
   const uint32_t indexOffsetPlaceholder = 0;
   serialization::writePod(b.out, pageCountPlaceholder);
@@ -2241,6 +2378,20 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
   const int spacingGapPx = std::max(2, emPx * gapQuarterEms / 4);
   const int rubyBandPx = (emPx + 1) / 2 + verticalRubyGapPx(emPx);
   b.layout.setColumnGapPx(furiganaEnabled ? std::max(spacingGapPx, rubyBandPx) : spacingGapPx);
+  // Other Lines: the gap after a column of only other-language text, in eighths of the body em,
+  // finer than the three book levels it brackets (+10% = 1/4, +30% = 1/2, +60% = 3/4 em). A
+  // following column's furigana keeps its room.
+  // One per LINE_COMPRESSION level (0% .. +75%).
+  static constexpr uint8_t kOtherGapEighths[] = {1, 2, 3, 4, 5, 6, 8};
+  const uint8_t otherSpacing = spec.otherLangLineSpacing;
+  b.layout.setOtherColumnGap(
+      otherSpacing != 0 && otherSpacing <= std::size(kOtherGapEighths) ? kOtherGapEighths[otherSpacing - 1] : 0,
+      furiganaEnabled ? rubyBandPx : 2);
+  SdDebugLog::log("VSC", "spec otherLines=%u otherPct=%u em=%d gap=%d rubyMin=%d bookLang=%u furi=%d lineLvl=%u",
+                  otherSpacing, static_cast<unsigned>(spec.otherLangPercent), emPx,
+                  furiganaEnabled ? std::max(spacingGapPx, rubyBandPx) : spacingGapPx, furiganaEnabled ? rubyBandPx : 2,
+                  static_cast<unsigned>(spec.bookLanguage), furiganaEnabled ? 1 : 0,
+                  static_cast<unsigned>(spec.lineSpacingLevel));
   b.layout.setCharacterSpacingPx(spec.characterSpacing);
   b.layout.setRubyShown(furiganaEnabled);
   // The first column's ruby sits in the right margin (JLREQ Fig 2.37): its gap plus half an em.
@@ -2309,6 +2460,25 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
   b.extractor.sink = &b.sink;
   b.extractor.rubyHarvest = &b.sink.rubyHarvest;
   b.extractor.blockStyles = &b.blockStyles;
+  b.extractor.otherLangPercent = b.spec.otherLangPercent;
+  b.extractor.markOtherLang = b.spec.otherLangLineSpacing != 0 && b.spec.bookLanguage != 0;
+  b.extractor.bookLanguage = b.spec.bookLanguage;
+  // A vector reader font loads the other-language size up front, so its runs draw at it.
+  BookFontSizes::reserveOtherLanguage(b.spec.fontId, b.spec.otherLangPercent != 0 && b.spec.bookLanguage != 0
+                                                         ? b.spec.otherLangPercent / 100.0f
+                                                         : 0.0f);
+  // Glyphs are only ever drawn at a size some font has: with none at the other-language size (an
+  // SD bitmap reader font has one size), the runs keep the body size rather than shrinking their
+  // cells under full-size glyphs.
+  if (b.extractor.otherLangPercent != 0) {
+    const int32_t tag = fontScaleTagForScale(b.extractor.otherLangPercent / 100.0f);
+    const int scale8 = tag == 0 ? 8 : -tag / 32;
+    if (scale8 != 8 && BookFontSizes::loadedFontIdForScale8(b.spec.fontId, scale8) == 0) {
+      SdDebugLog::log("VSC", "other-lang %u%% has no font at that size; kept at body size",
+                      static_cast<unsigned>(b.extractor.otherLangPercent));
+      b.extractor.otherLangPercent = 0;
+    }
+  }
   buildAnchors_.clear();
   b.extractor.anchors = &buildAnchors_;
   // This spine's TOC targets (a handful: one per TOC entry pointing into the file).
@@ -2511,9 +2681,11 @@ bool VerticalSection::finishBuild(const bool parseOk) {
   RubyGlossary::merge(epub->getCachePath(), b.sink.rubyHarvest);
   LOG_INF("VSC", "streamParseAndLayout: %u ms", millis() - b.buildStartMs);
   // To SD as well: vertical rebuilds after a settings change are only measurable from a device log.
-  SdDebugLog::log("VSC", "BUILD-DONE spine=%d pages=%u wall=%lu free=%u", spineIndex,
-                  static_cast<unsigned>(pageOffsets_.size()), static_cast<unsigned long>(millis() - b.buildStartMs),
-                  ESP.getFreeHeap());
+  SdDebugLog::log("VSC", "BUILD-DONE spine=%d pages=%u wall=%lu free=%u cols=%lu other=%lu mixed=%lu marked=%d",
+                  spineIndex, static_cast<unsigned>(pageOffsets_.size()),
+                  static_cast<unsigned long>(millis() - b.buildStartMs), ESP.getFreeHeap(),
+                  static_cast<unsigned long>(b.layout.statCols_), static_cast<unsigned long>(b.layout.statOtherCols_),
+                  static_cast<unsigned long>(b.layout.statMixedCols_), b.extractor.markOtherLang ? 1 : 0);
   LOG_INF("VSC", "streamParseAndLayout end spine=%d pages=%zu free=%u", spineIndex, pageOffsets_.size(),
           ESP.getFreeHeap());
 
@@ -2650,11 +2822,18 @@ bool VerticalSection::loadSectionFile(const ReaderRenderSpec& spec, const bool r
   serialization::readPod(file, cachedRightMargin);
   uint32_t cachedBookFonts;
   serialization::readPod(file, cachedBookFonts);
+  uint8_t cachedOtherLangPercent = 0;
+  serialization::readPod(file, cachedOtherLangPercent);
+  uint16_t cachedBookLanguage = 0;
+  serialization::readPod(file, cachedBookLanguage);
+  uint8_t cachedOtherLangLineSpacing = 0;
+  serialization::readPod(file, cachedOtherLangLineSpacing);
 
   if (cachedFontId != fontId || cachedWidth != viewportWidth || cachedHeight != viewportHeight ||
       cachedLineSpacing != lineSpacing || cachedFurigana != (furiganaEnabled ? 1 : 0) ||
       cachedCharacterSpacing != spec.characterSpacing || cachedRightMargin != spec.rightMarginPx ||
-      cachedBookFonts != spec.bookFontsSignature) {
+      cachedBookFonts != spec.bookFontsSignature || cachedOtherLangPercent != spec.otherLangPercent ||
+      cachedBookLanguage != spec.bookLanguage || cachedOtherLangLineSpacing != spec.otherLangLineSpacing) {
     file.close();
     LOG_DBG("VSC", "Parameter mismatch, clearing cache");
     clearCache();
@@ -2702,6 +2881,10 @@ bool VerticalSection::loadSectionFile(const ReaderRenderSpec& spec, const bool r
   anchorTableOffset_ = indexOffset + static_cast<uint32_t>(cachedPageCount) * sizeof(uint32_t);
   LOG_DBG("VSC", "Opened cache: %u vertical pages (index only, %u bytes resident)", pageCount,
           static_cast<unsigned>(pageOffsets_.size() * sizeof(uint32_t)));
+  // The cached pages were laid out at the other-language size: load its font again, as a build
+  // does, or the runs draw at full size in their smaller cells (a layout switch releases it).
+  BookFontSizes::reserveOtherLanguage(
+      spec.fontId, spec.otherLangPercent != 0 && spec.bookLanguage != 0 ? spec.otherLangPercent / 100.0f : 0.0f);
   return true;
 }
 

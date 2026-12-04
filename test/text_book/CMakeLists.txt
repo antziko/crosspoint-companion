@@ -11,6 +11,7 @@ add_executable(TextBookTest
 target_include_directories(TextBookTest PRIVATE
   ${REPO_ROOT}/lib/TextBook
   ${REPO_ROOT}/lib/expat
+  ${REPO_ROOT}/src
 )
 
 # Match the firmware's expat configuration, so "well-formed here" means "parses on device".

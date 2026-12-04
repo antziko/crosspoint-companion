@@ -267,7 +267,8 @@ int WordSelectNavigator::wordIndexAtPoint(const int x, const int y, const int li
     if (isTapSkippedAt(i)) continue;
     const WordInfo& w = words[i];
     if (vertical_) {
-      if (x >= w.screenX - slop && x < w.screenX + columnWidth_ + slop && y >= w.screenY && y < w.screenY + w.width) {
+      if (x >= w.screenX - slop && x < w.screenX + columnWidthOf(w) + slop && y >= w.screenY &&
+          y < w.screenY + w.width) {
         return i;
       }
       continue;
@@ -289,7 +290,7 @@ int WordSelectNavigator::wordIndexAtPoint(const int x, const int y, const int li
     if (isSkippedAt(i)) continue;
     const WordInfo& w = words[i];
     if (y < w.screenY || y >= w.screenY + w.width) continue;
-    const int dx = x < w.screenX ? w.screenX - x : x - (w.screenX + columnWidth_ - 1);
+    const int dx = x < w.screenX ? w.screenX - x : x - (w.screenX + columnWidthOf(w) - 1);
     if (dx > 0 && dx < bestDx) {
       best = i;
       bestDx = dx;
@@ -1046,7 +1047,7 @@ WordSelectNavigator::Rect WordSelectNavigator::boundsForWord(int wordIndex, int 
   if (vertical_) {
     // Flush along the column: neighbouring boxes must not overlap, or a range's inversions
     // would cancel where they meet. A pixel of slack across it.
-    return Rect{static_cast<int>(w->screenX) - 1, static_cast<int>(w->screenY), columnWidth_ + 2,
+    return Rect{static_cast<int>(w->screenX) - 1, static_cast<int>(w->screenY), columnWidthOf(*w) + 2,
                 static_cast<int>(w->width)};
   }
   if (inInvertBand(wordIndex)) {

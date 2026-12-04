@@ -544,6 +544,21 @@ std::unique_ptr<ImageBlock> ImageBlock::deserialize(HalFile& file) {
   return std::unique_ptr<ImageBlock>(new (std::nothrow) ImageBlock(path, src, w, h));
 }
 
+void ImageBlock::fillWithin(const int availW, const int availH, int& w, int& h) {
+  if (w > 0 && h > 0) {
+    // Integer cross-multiplication: whichever side reaches its edge first sets the size.
+    if (static_cast<int64_t>(availW) * h <= static_cast<int64_t>(availH) * w) {
+      h = static_cast<int>((static_cast<int64_t>(h) * availW + w / 2) / w);
+      w = availW;
+    } else {
+      w = static_cast<int>((static_cast<int64_t>(w) * availH + h / 2) / h);
+      h = availH;
+    }
+  }
+  if (w < 1) w = 1;
+  if (h < 1) h = 1;
+}
+
 void ImageBlock::fitWithin(const int availW, const int availH, int& w, int& h) {
   if (w > availW || h > availH) {
     const float sx = static_cast<float>(availW) / w;

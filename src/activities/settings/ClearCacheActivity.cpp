@@ -297,9 +297,8 @@ void ClearCacheActivity::loop() {
   }
 
   // A tap on the on-screen boxes answers the two states that ask a question.
-  int tapX = 0;
-  int tapY = 0;
-  const int tappedButton = mappedInput.wasScreenTapped(tapX, tapY) ? actionBar_.hitAt(renderer, tapX, tapY) : -1;
+  // Only the states that draw the bar: a finger elsewhere must not paint it over another screen.
+  const int tappedButton = state == WARNING || state == PREVIEW ? actionBar_.poll(renderer, mappedInput) : -1;
 
   if (state == WARNING) {
     if (tappedButton == 0) {

@@ -37,9 +37,11 @@ void forEachVerticalToken(const GfxRenderer& renderer, const VerticalPage& page,
 // `scanCells`, when given, receives each token's cell in a WordSelectionScan built from the same
 // page (initFromVerticalPage numbering); a rotated Latin run, which the scan skips, gets none.
 // `ruby`, when given, receives the page's furigana (allocated on the first reading found).
+// `columnWidths`, when given, receives each Row's widest cell: text at Other Size is drawn in a
+// narrower cell than the body's. Left empty when the heap cannot hold it.
 // Returns false, leaving the outputs empty, when the heap cannot hold the list.
 bool buildVerticalWordTokens(const GfxRenderer& renderer, const VerticalPage& page, int fontId, int marginLeft,
                              int marginTop, int cellPx, std::vector<WordSelectNavigator::WordInfo>& words,
                              std::vector<WordSelectNavigator::Row>& rows, std::string& textPool,
                              std::vector<CjkWordMerge::TokenGlyphs>* scanCells = nullptr, PunctGaps* punct = nullptr,
-                             std::unique_ptr<RubyNotes>* ruby = nullptr);
+                             std::unique_ptr<RubyNotes>* ruby = nullptr, std::vector<uint8_t>* columnWidths = nullptr);

@@ -239,9 +239,12 @@ class WordSelectNavigator {
   // A vertical (tategaki) page: each Row is a column, rows run right to left, and a word's
   // `width` is its extent DOWN the column; every column is columnWidth wide. Highlights invert
   // the box rather than redraw the text, which a column cannot be drawn through. Call before load().
-  void setVertical(int columnWidth) {
+  // `columnWidths`, one per Row when given, narrows a column whose text is set smaller than the
+  // body (Other Size): its box then covers the text, not the body's whole cell.
+  void setVertical(int columnWidth, std::vector<uint8_t> columnWidths = {}) {
     vertical_ = columnWidth > 0;
     columnWidth_ = columnWidth;
+    columnWidths_ = std::move(columnWidths);
   }
   bool isVertical() const { return vertical_; }
   // Words [first, first + count) are characters drawn enlarged (the definition page's CJK headword
@@ -493,6 +496,12 @@ class WordSelectNavigator {
   }
   bool vertical_ = false;
   int columnWidth_ = 0;
+  std::vector<uint8_t> columnWidths_;
+  int columnWidthOf(const WordInfo& w) const {
+    return w.row >= 0 && static_cast<size_t>(w.row) < columnWidths_.size() && columnWidths_[w.row] > 0
+               ? columnWidths_[w.row]
+               : columnWidth_;
+  }
   int bandFirst_ = -1;
   int bandCount_ = 0;
   int bandHeight_ = 0;

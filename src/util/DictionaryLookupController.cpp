@@ -599,11 +599,20 @@ DictLocation DictionaryLookupController::sweepOtherLang(Dictionary::LookupCtx& c
   return primary;
 }
 
-// Try the exact word in each OTHER dictionary of the active one's category before giving up.
+namespace {
+using DictGloss::endsInHiragana;
+void dictionaryForms(const std::string& word, std::vector<std::string>& out, std::vector<WordCondition>& classes,
+                     std::vector<uint8_t>& mustFit);
+bool formFitsEntry(const DictLocation& loc, WordCondition cond);
+bool exactHitIsWeak(const DictLocation& loc, const std::string& word);
+}  // namespace
+
+// Try the word in each OTHER dictionary of the active one's category before giving up.
 // Category is the language group (DictionaryRegistry::langForName): a Chinese dictionary only ever
-// falls back to another Chinese one. Exact match only — stems, alt forms and suggestions
-// stay with the active dictionary, which keeps every hop on this task (cancellable, with the
-// toast already on glass) and never multiplies the user-blocking alt-form prompt.
+// falls back to another Chinese one. The exact word, then a conjugated Japanese word's dictionary
+// forms (気が滅入ってきた -> 気が滅入る); stems, alt forms and suggestions stay with the active
+// dictionary, which keeps every hop on this task (cancellable, with the toast already on glass) and
+// never multiplies the user-blocking alt-form prompt.
 DictLocation DictionaryLookupController::sweepGroup(Dictionary::LookupCtx& ctx, const std::string& activeBase,
                                                     const DictLocation& primary, const DictLookupCallbacks& cbs) {
   if (!SETTINGS.dictFallbackGroup) return primary;
@@ -623,6 +632,11 @@ DictLocation DictionaryLookupController::sweepGroup(Dictionary::LookupCtx& ctx, 
 
   const auto& entries = dictionaryRegistry.getEntries();
   const uint32_t sweepStartMs = millis();
+  // Built once for the whole sweep; empty for a word with no conjugated tail.
+  std::vector<std::string> forms;
+  std::vector<WordCondition> classes;
+  std::vector<uint8_t> mustFit;
+  if (endsInHiragana(lookupWord)) dictionaryForms(lookupWord, forms, classes, mustFit);
   int idx = startIdx;
   int hops = 0;
   int skipped = 0;
@@ -632,14 +646,28 @@ DictLocation DictionaryLookupController::sweepGroup(Dictionary::LookupCtx& ctx, 
     if (idx < 0 || idx == startIdx) break;  // sole member of its group, or wrapped back to the start
     hops++;
     DictLocation loc;
-    if (!probeFallback(ctx, idx, cbs, skipped, loc)) continue;
+    const int skippedBefore = skipped;
+    const char* form = nullptr;
+    if (!probeFallback(ctx, idx, cbs, skipped, loc)) {
+      // An exact miss leaves this dictionary open in ctx; a skipped one is not open.
+      if (skipped != skippedBefore || !ctx.hasPageIndex) continue;
+      for (size_t i = 0; i < forms.size() && !form; i++) {
+        if (cbs.shouldCancel && cbs.shouldCancel(cbs.ctx)) return primary;
+        loc = Dictionary::locateIn(ctx, forms[i], cbs, /*collectAll=*/true);
+        if (!loc.found || (mustFit[i] && !formFitsEntry(loc, classes[i])) || exactHitIsWeak(loc, forms[i])) continue;
+        form = forms[i].c_str();
+      }
+      if (!form) continue;
+      stemWord_ = form;
+    }
     fallbackDictPath_ = entries[idx].basePath;
     fallbackHops_ = hops;
     // To SD as well as serial: which dictionary answered, and whether it stayed in the right
     // group, is only diagnosable from a device session — same reason the long-press logs here.
-    SdDebugLog::log("DICT", "fallback: %s(lang=%d) -> %s(lang=%d) after %d, %lums", entries[startIdx].name.c_str(),
-                    static_cast<int>(entries[startIdx].lang), entries[idx].name.c_str(),
-                    static_cast<int>(entries[idx].lang), hops, static_cast<unsigned long>(millis() - sweepStartMs));
+    SdDebugLog::log("DICT", "fallback: %s(lang=%d) -> %s(lang=%d) after %d, %lums form=%s",
+                    entries[startIdx].name.c_str(), static_cast<int>(entries[startIdx].lang), entries[idx].name.c_str(),
+                    static_cast<int>(entries[idx].lang), hops, static_cast<unsigned long>(millis() - sweepStartMs),
+                    form ? form : "-");
     return loc;
   }
   // The sweep is the expensive half of a missed lookup and until now said nothing when it
@@ -650,12 +678,6 @@ DictLocation DictionaryLookupController::sweepGroup(Dictionary::LookupCtx& ctx, 
 }
 
 namespace {
-
-// Conjugation lives in a word's kana tail; a word without one has no other form to try.
-bool endsInHiragana(const std::string& word) {
-  const uint32_t cp = utf8LastCodepoint(word);
-  return cp >= 0x3041 && cp <= 0x309F;
-}
 
 // Dictionary forms of a conjugated word, best first. With a converted dictionary in
 // /dictionaries/<language> (DictIndex) this is the one form matcha-reader's lookup settles on,
@@ -676,27 +698,7 @@ void dictionaryForms(const std::string& word, std::vector<std::string>& out, std
     DictIndex::releaseCaches();
     return;
   }
-  constexpr size_t kMaxProbes = 6;
-  out.reserve(kMaxProbes + 1);
-  classes.reserve(kMaxProbes + 1);
-  mustFit.reserve(kMaxProbes + 1);
-  static constexpr char kSuru[] = "\xE3\x81\x99\xE3\x82\x8B";  // する
-  for (auto& c : Deinflector::deinflect(word)) {
-    if (c.text == word) continue;
-    const bool suruForm =
-        c.condition == WordCondition::VS && c.text.size() > 6 && c.text.compare(c.text.size() - 6, 6, kSuru) == 0;
-    std::string noun = suruForm ? c.text.substr(0, c.text.size() - 6) : std::string();
-    out.push_back(std::move(c.text));
-    classes.push_back(c.condition);
-    mustFit.push_back(0);
-    // A する noun (キスして -> キスする -> キス): JMdict lists the noun, tagged +する.
-    if (suruForm && out.size() < kMaxProbes) {
-      out.push_back(std::move(noun));
-      classes.push_back(WordCondition::VS);
-      mustFit.push_back(1);
-    }
-    if (out.size() >= kMaxProbes) break;
-  }
+  DictGloss::deinflectedForms(word, out, classes, mustFit);
 }
 
 // Whether the entry at `loc` carries the conjugation tag for `cond` (DictGloss::entryFitsCondition),

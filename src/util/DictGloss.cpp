@@ -342,6 +342,34 @@ bool kanjiWordHitIsInterjection(const char* token, const char* entry, const size
   return false;
 }
 
+bool endsInHiragana(const std::string& word) {
+  const uint32_t cp = utf8LastCodepoint(word);
+  return cp >= 0x3041 && cp <= 0x309F;
+}
+
+void deinflectedForms(const std::string& word, std::vector<std::string>& forms, std::vector<WordCondition>& classes,
+                      std::vector<uint8_t>& mustFit, const size_t maxForms) {
+  forms.reserve(maxForms + 1);
+  classes.reserve(maxForms + 1);
+  mustFit.reserve(maxForms + 1);
+  static constexpr char kSuru[] = "\xE3\x81\x99\xE3\x82\x8B";  // する
+  for (auto& c : Deinflector::deinflect(word)) {
+    if (c.text == word) continue;
+    const bool suruForm =
+        c.condition == WordCondition::VS && c.text.size() > 6 && c.text.compare(c.text.size() - 6, 6, kSuru) == 0;
+    std::string noun = suruForm ? c.text.substr(0, c.text.size() - 6) : std::string();
+    forms.push_back(std::move(c.text));
+    classes.push_back(c.condition);
+    mustFit.push_back(0);
+    if (suruForm && forms.size() < maxForms) {
+      forms.push_back(std::move(noun));
+      classes.push_back(WordCondition::VS);
+      mustFit.push_back(1);
+    }
+    if (forms.size() >= maxForms) break;
+  }
+}
+
 bool entryFitsCondition(const char* entry, const size_t len, const WordCondition cond) {
   if (entry == nullptr) return false;
   const std::string_view text(entry, len);

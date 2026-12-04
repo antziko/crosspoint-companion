@@ -212,6 +212,7 @@ void Wrapper::onSpan(const StyledSpan& span) {
   if (span.newlineBefore) {
     flushLine();
     startLine(span.indentLevel, span.isListItem);
+    currentLine_.paraStart = true;
   }
 
   const int spanWidth = getMixedWidth(span.text, style);

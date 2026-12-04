@@ -249,7 +249,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     PAGE_TURN = 2,
     FORCE_REFRESH = 3,
     FOOTNOTES = 4,
-    PWR_CONFIRM = 5,
+    PWR_CONFIRM = 5,  // touch boards; a button board offers Go Home in this slot instead
+    GO_HOME = 6,      // touch boards
     SHORT_PWRBTN_COUNT
   };
 
@@ -447,6 +448,11 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     uint8_t otherDictFontPointSize = OTHER_DICT_GLOBAL;  // point size
     uint8_t otherDictLineSpacing = OTHER_DICT_GLOBAL;    // LINE_COMPRESSION index
     uint8_t otherDictCharSpacing = OTHER_DICT_GLOBAL;    // CHARACTER_SPACING_OFFSET-based
+    // Gap before each definition paragraph, in quarter lines (0..DICT_PARA_SPACING_MAX), or
+    // DICT_PARA_SPACING_GLOBAL; the other-language one also takes OTHER_DICT_SAME_AS_MAIN.
+    static constexpr uint8_t DICT_PARA_SPACING_GLOBAL = 0xFF;
+    uint8_t dictParaSpacing = DICT_PARA_SPACING_GLOBAL;
+    uint8_t otherDictParaSpacing = OTHER_DICT_GLOBAL;
   };
 
   // Night mode: inverted output polarity for the whole UI, resolved once per render
@@ -617,9 +623,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   static constexpr uint8_t WORD_SPACING_STEP = 25;
   uint8_t wordSpacing = 100;
   // Reader letter tracking. Stored unsigned so it persists like every other setting;
-  // 0..4 maps to -2..+2 px through getCharacterSpacing().
+  // 0..7 maps to -2..+5 px through getCharacterSpacing().
   static constexpr uint8_t CHARACTER_SPACING_OFFSET = 2;
-  static constexpr uint8_t CHARACTER_SPACING_MAX = 4;
+  static constexpr uint8_t CHARACTER_SPACING_MAX = 7;
   uint8_t characterSpacing = CHARACTER_SPACING_OFFSET;
   // Character spacing of the definition page and gloss box, same encoding as characterSpacing.
   uint8_t dictCharacterSpacing = CHARACTER_SPACING_OFFSET;
@@ -631,6 +637,11 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t otherDictFontPointSize = 0;
   uint8_t otherDictLineSpacingIdx = 0;
   uint8_t otherDictCharSpacingIdx = 0;
+  // Definition paragraph gap in quarter lines, 0..DICT_PARA_SPACING_MAX. The other-language one
+  // is index+1 like otherDictLineSpacingIdx (0 = same as the main dictionary).
+  static constexpr uint8_t DICT_PARA_SPACING_MAX = 4;
+  uint8_t dictParaSpacing = 0;
+  uint8_t otherDictParaSpacingIdx = 0;
   // Flashcard face style (Text Settings > Cards), global only. 0 = same as the main dictionary
   // style; otherwise a point size, and line/character spacing index+1 like dictLineSpacingIdx.
   uint8_t cardFontPointSize = 0;
@@ -644,6 +655,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t cardOtherFontPointSize = CARD_OTHER_SAME_AS_BOOK;
   // Global default of ReaderOverride::swapWordSelectAxes, copied into a book on first open.
   uint8_t swapWordSelectAxes = 0;
+  // Text Settings > Lang: the defaults a book follows until its Text panel sets its own (cjk.bin).
+  enum LANG_VERTICAL : uint8_t { LANG_VERTICAL_AUTO = 0, LANG_VERTICAL_ON = 1, LANG_VERTICAL_OFF = 2 };
+  uint8_t langVertical = LANG_VERTICAL_AUTO;
+  uint8_t langFurigana = 1;
+  uint8_t otherLangPercent = 0;         // OtherLanguage::PERCENTS; 0 = the book's CSS
+  uint8_t otherLangLineSpacingIdx = 0;  // 0 = as the text, else LINE_COMPRESSION index + 1
   // Stroke thickness of TTF/OTF reader fonts. Stored unsigned; 0..6 maps to -3..+3 steps
   // (0 = the design weight) through getReaderTextWeight().
   static constexpr uint8_t TEXT_WEIGHT_OFFSET = 3;
@@ -900,6 +917,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // resolver cannot load anything itself — see getDefinitionFontId()).
   uint8_t getDefinitionPointSize(bool otherDict = false) const;
   float getDefinitionLineCompression(bool otherDict = false) const;
+  // Gap before a definition paragraph, in quarter lines.
+  uint8_t getDefinitionParagraphQuarters(bool otherDict = false) const;
   // Flashcard face style: the Cards values, falling back to the main dictionary style.
   uint8_t getCardPointSize() const;
   float getCardLineCompression() const;
@@ -936,9 +955,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t getReaderParagraphSpacing() const;
   uint8_t getReaderParagraphIndent() const;
   uint8_t getReaderWordSpacing() const;
-  // Stored 0..4 as signed -2..+2 px of tracking.
+  // Stored 0..7 as signed -2..+5 px of tracking.
   int8_t getReaderCharacterSpacing() const;
-  // Extra px between glyphs on the definition page and gloss box (-2..+2): the book's
+  // Extra px between glyphs on the definition page and gloss box (-2..+5): the book's
   // dictCharacterSpacing when set, else dictCharacterSpacing.
   int8_t getDefinitionCharacterSpacing(bool otherDict = false) const;
   int8_t getReaderTextWeight() const;
@@ -969,10 +988,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // In-memory per-book override. Never persisted to settings.json.
   ReaderOverride readerOverride;
 
+ public:
   // Shared computation helpers used by both global and override code paths.
   static float lineSpacingMultiplier(uint8_t lineSpacing);
 
- public:
   // Pure helper: built-in family + size enum -> fontId. Public so the font
   // picker can resolve a preview fontId without mutating the active setting.
   static int computeBuiltinFontId(uint8_t family, uint8_t size);

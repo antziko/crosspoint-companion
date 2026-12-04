@@ -12,6 +12,7 @@
 #include "RecentBooksStore.h"
 #include "components/HeaderBackTapTarget.h"
 #include "components/ListCursor.h"
+#include "components/TranslationBadge.h"
 #include "components/UITheme.h"
 #include "components/icons/cover.h"
 #include "fontIds.h"
@@ -142,6 +143,8 @@ void RoundedRaffTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, con
             drawCoverThumbFill(renderer, bitmap,
                                Rect{tileX + (tileWidth - coverWidth) / 2, imgY, coverWidth,
                                     RoundedRaffMetrics::values.homeCoverHeight});
+            drawTranslationBadge(renderer, book.path, tileX + (tileWidth - coverWidth) / 2, imgY, coverWidth,
+                                 RoundedRaffMetrics::values.homeCoverHeight);
             renderer.maskRoundedRectOutsideCorners(tileX + (tileWidth - coverWidth) / 2, imgY, coverWidth,
                                                    RoundedRaffMetrics::values.homeCoverHeight, kCoverRadius,
                                                    Color::LightGray);

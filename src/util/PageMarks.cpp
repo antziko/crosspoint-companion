@@ -572,11 +572,11 @@ void drawBookmarkSpan(const GfxRenderer& renderer, const Page& page, const int s
   if (hasLength && endsHere && endRow >= 0) renderer.fillRect(barX, endRow, width, endHeight, true);
 }
 
-void drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int marginLeft, int marginTop,
+bool drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int marginLeft, int marginTop,
                  uint16_t spineIndex, float pageProgress, int pageCount, uint32_t chapterHash, int pageNumber,
                  const int markPageCount, const int bandTop, const int bandBottom, const QuotePlacement* placements,
                  const size_t placementCount) {
-  if (pageCount <= 0) return;
+  if (pageCount <= 0) return false;
   // markStyle, not style: the per-word EpdFontFamily::Style below would shadow it.
   const uint8_t markStyle = SETTINGS.quoteHighlightStyle;
 
@@ -653,7 +653,7 @@ void drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int 
         LookupMarks::getInstance().collectForPage(chapterHash, pageNumber, markPageCount, lookups, kMaxLookupsPerPage));
   }
 
-  if (rangeCount == 0 && lookupCount == 0) return;  // the common case: nothing walked, nothing measured
+  if (rangeCount == 0 && lookupCount == 0) return false;  // the common case: nothing walked, nothing measured
 
   // A line the book sized apart (a heading) has its own font, so its own height and ascender.
   const auto heightOf = [&](const PageLine* l) {
@@ -676,11 +676,13 @@ void drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int 
     }
   };
 
+  bool drewQuote = false;
   const auto flush = [&](Range& r) {
     if (!r.runOpen) return;
     const int width = r.runX1 - r.runX0;
     const int h = heightOf(r.runLine);
     if (width > 0) {
+      drewQuote = true;
       if (markStyle == CrossPointSettings::QUOTE_STYLE_UNDERLINE) {
         underlineSpan(r.runX0, width, r.runY, h);
       } else {
@@ -848,6 +850,7 @@ void drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int 
   }
 
   for (size_t i = 0; i < rangeCount; i++) flush(ranges[i]);
+  return drewQuote;
 }
 
 bool invertWordAtPoint(const GfxRenderer& renderer, const Page& page, const int sectionFontId, const int marginLeft,

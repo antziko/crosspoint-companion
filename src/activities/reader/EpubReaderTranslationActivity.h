@@ -5,8 +5,10 @@
 #include <string>
 
 #include "activities/Activity.h"
+#include "activities/TouchActionBar.h"
 #include "components/PanelTextPages.h"
 #include "util/ButtonNavigator.h"
+#include "util/PageTranslationStore.h"
 
 // crosspoint: the page's translation on a full screen of its own; the connection, progress and any
 // error are shown there too. A saved network is joined without leaving it; only picking a network
@@ -23,7 +25,8 @@ class EpubReaderTranslationActivity final : public Activity {
   // restart-looping.
   explicit EpubReaderTranslationActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string sourceText,
                                          std::string preTranslatedText = "", bool resumedAfterRestart = false,
-                                         StrId title = StrId::STR_TRANSLATE_PAGE);
+                                         StrId title = StrId::STR_TRANSLATE_PAGE, PageTranslationAnchor anchor = {},
+                                         bool savedPartial = false, SavedTranslationInfo savedInfo = {});
 
   void onEnter() override;
   void onExit() override;
@@ -47,6 +50,26 @@ class EpubReaderTranslationActivity final : public Activity {
   bool hasPreTranslation = false;
   bool resumedAfterRestart = false;
   StrId title;  // panel heading: the page, or a selection
+  // crosspoint: where the translation is saved (invalid: not saved). With a pre-translation it
+  // is a saved one being shown; Confirm then asks the reader to translate the page again.
+  PageTranslationAnchor anchor;
+  bool savedPartial = false;       // the saved entries cover only part of the page
+  SavedTranslationInfo savedInfo;  // when, by what, and whether a saved entry was incomplete
+  // crosspoint: whether the reply is the whole page. cutOff: Gemini stopped for another reason
+  // than finishing; the counts compare the source's sentences with the reply's numbering.
+  bool cutOff = false;
+  bool incomplete = false;
+  unsigned sourceSentences = 0;
+  unsigned translatedSentences = 0;
+  bool showingSaved() const { return hasPreTranslation && anchor.valid(); }
+  // crosspoint: on touch boards, which draw no button hints, the Confirm action (Retry /
+  // Translate) as an on-screen button, shown only when there is one. Back is a swipe.
+  TouchActionBar actionBar_;
+  bool barShown_ = false;
+  const char* barLabels_[1] = {};
+  int barReserve(bool wanted) const { return wanted ? actionBar_.reservedHeight() : 0; }
+  const char* confirmLabel() const;
+  void confirmAction();
 
   // Write sourceText to TRANSLATE_STASH_PATH and silent-restart into a fresh-heap
   // translation (see SilentRestart.h). Returns false if the stash could not be
@@ -77,6 +100,7 @@ class EpubReaderTranslationActivity final : public Activity {
   // crosspoint: Confirm on an error screen asks again. Only once the network was brought up: a
   // low-memory or missing-key error would fail the same way.
   bool canRetry() const;
+  bool canRetryIncomplete() const;  // a shown reply was incomplete
   void retry();
 
   void onWifiComplete(bool success);

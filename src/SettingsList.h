@@ -512,7 +512,8 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
                   .withTextSettings());
   v.push_back(SettingInfo::Enum(StrId::STR_DICT_CHAR_SPACING, &CrossPointSettings::dictCharacterSpacing,
                                 {StrId::STR_SPACING_MINUS_2, StrId::STR_SPACING_MINUS_1, StrId::STR_SPACING_ZERO,
-                                 StrId::STR_SPACING_PLUS_1, StrId::STR_SPACING_PLUS_2},
+                                 StrId::STR_SPACING_PLUS_1, StrId::STR_SPACING_PLUS_2, StrId::STR_SPACING_PLUS_3,
+                                 StrId::STR_SPACING_PLUS_4, StrId::STR_SPACING_PLUS_5},
                                 "dictCharacterSpacing", StrId::STR_READER_DICTIONARY)
                   .withTextSettings());
   // "lineHeight": fromJson() maps the older named-step keys (lineSpacing, V2, V3).
@@ -530,10 +531,11 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
                                   CrossPointSettings::WORD_SPACING_STEP},
                                  "wordSpacing", StrId::STR_CAT_READER)
                   .withTextSettings());
-  // Stored 0..4, displayed -2..+2 px: an Enum row, so the picker labels carry the sign.
+  // Stored 0..7, displayed -2..+5 px: an Enum row, so the picker labels carry the sign.
   v.push_back(SettingInfo::Enum(StrId::STR_CHARACTER_SPACING, &CrossPointSettings::characterSpacing,
                                 {StrId::STR_SPACING_MINUS_2, StrId::STR_SPACING_MINUS_1, StrId::STR_SPACING_ZERO,
-                                 StrId::STR_SPACING_PLUS_1, StrId::STR_SPACING_PLUS_2},
+                                 StrId::STR_SPACING_PLUS_1, StrId::STR_SPACING_PLUS_2, StrId::STR_SPACING_PLUS_3,
+                                 StrId::STR_SPACING_PLUS_4, StrId::STR_SPACING_PLUS_5},
                                 "characterSpacing", StrId::STR_CAT_READER)
                   .withTextSettings());
 #ifdef BOARD_HAS_PSRAM  // CROSSPOINT_VECTOR_FONTS: only TTF/OTF fonts can change weight
@@ -735,13 +737,13 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
 #if FREEINK_CAP_TOUCH
   v.push_back(SettingInfo::Enum(StrId::STR_SHORT_PWR_BTN, &CrossPointSettings::shortPwrBtn,
                                 {StrId::STR_IGNORE, StrId::STR_SLEEP, StrId::STR_PAGE_TURN, StrId::STR_FORCE_REFRESH,
-                                 StrId::STR_FOOTNOTES, StrId::STR_CONFIRM},
+                                 StrId::STR_FOOTNOTES, StrId::STR_CONFIRM, StrId::STR_GO_HOME_BUTTON},
                                 "shortPwrBtn", StrId::STR_CAT_CONTROLS));
 #else
-  v.push_back(SettingInfo::Enum(
-      StrId::STR_SHORT_PWR_BTN, &CrossPointSettings::shortPwrBtn,
-      {StrId::STR_IGNORE, StrId::STR_SLEEP, StrId::STR_PAGE_TURN, StrId::STR_FORCE_REFRESH, StrId::STR_FOOTNOTES},
-      "shortPwrBtn", StrId::STR_CAT_CONTROLS));
+  v.push_back(SettingInfo::Enum(StrId::STR_SHORT_PWR_BTN, &CrossPointSettings::shortPwrBtn,
+                                {StrId::STR_IGNORE, StrId::STR_SLEEP, StrId::STR_PAGE_TURN, StrId::STR_FORCE_REFRESH,
+                                 StrId::STR_FOOTNOTES, StrId::STR_GO_HOME_BUTTON},
+                                "shortPwrBtn", StrId::STR_CAT_CONTROLS));
 #endif
   // Erased below on Home-key boards, whose key has its own double tap.
   v.push_back(SettingInfo::Enum(

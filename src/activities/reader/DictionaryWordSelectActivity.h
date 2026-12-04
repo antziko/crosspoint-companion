@@ -76,8 +76,10 @@ class DictionaryWordSelectActivity final : public Activity {
   };
   void setVerticalPage(std::vector<WordSelectNavigator::WordInfo> words, std::vector<WordSelectNavigator::Row> rows,
                        std::string textPool, const int cellPx, const PagePainter painter,
-                       std::unique_ptr<PunctGaps> punct = nullptr, std::unique_ptr<RubyNotes> ruby = nullptr) {
+                       std::unique_ptr<PunctGaps> punct = nullptr, std::unique_ptr<RubyNotes> ruby = nullptr,
+                       std::vector<uint8_t> columnWidths = {}) {
     verticalWords_ = std::move(words);
+    verticalColumnWidths_ = std::move(columnWidths);
     punct_ = std::move(punct);
     ruby_ = std::move(ruby);
     verticalRows_ = std::move(rows);
@@ -175,6 +177,7 @@ class DictionaryWordSelectActivity final : public Activity {
   // Vertical page (see setVerticalPage); verticalCellPx_ > 0 marks one.
   std::vector<WordSelectNavigator::WordInfo> verticalWords_;
   std::vector<WordSelectNavigator::Row> verticalRows_;
+  std::vector<uint8_t> verticalColumnWidths_;  // per Row; empty = every column verticalCellPx_ wide
   std::string verticalPool_;
   int verticalCellPx_ = 0;
   PagePainter painter_;

@@ -20,6 +20,7 @@
 #include "RecentBooksStore.h"
 #include "components/HeaderBackTapTarget.h"
 #include "components/ListCursor.h"
+#include "components/TranslationBadge.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
 #include "components/UIThemeTokens.h"
@@ -1036,6 +1037,7 @@ void BaseTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
           // The card matches the cover aspect except when width-capped; fill
           // the card 1:1 and crop the overflow rather than rescale the dither.
           drawCoverThumbFill(renderer, bitmap, Rect{bookX, bookY, bookWidth, bookHeight});
+          drawTranslationBadge(renderer, recentBooks[0].path, bookX, bookY, bookWidth, bookHeight);
 
           // Draw border around the card
           renderer.drawRect(bookX, bookY, bookWidth, bookHeight);
@@ -1304,7 +1306,7 @@ void BaseTheme::drawStatusBar(GfxRenderer& renderer, const float bookProgress, c
                               const int pageCount, std::string title, const int paddingBottom, const int textYOffset,
                               const bool fillMargin, const bool isPageBookmarked, const bool isReturnMark,
                               const bool isPageQuoted, const bool pageCountEstimated, const int insetLeft,
-                              const int insetRight, const char* backLabel) const {
+                              const int insetRight, const char* backLabel, const uint8_t translatedMark) const {
   // The UI fonts carry no ™; spelled out, a product name in a chapter title still reads.
   for (size_t at = title.find("\xE2\x84\xA2"); at != std::string::npos; at = title.find("\xE2\x84\xA2", at)) {
     title.replace(at, 3, "TM");
@@ -1418,11 +1420,17 @@ void BaseTheme::drawStatusBar(GfxRenderer& renderer, const float bookProgress, c
   }
   const int bmPart = isPageBookmarked ? (bmIconW + bmIconGap) : 0;
   const int quotePart = isPageQuoted ? (quoteIconW + bmIconGap) : 0;
-  const int bmTotalWidth = bmPart + quotePart;  // reserved width for battery/title layout
+  // A saved translation of the page: a disc for the whole page, a half disc for part of it, a ring
+  // for an incomplete one. Shapes, not text: two letters blur at this size.
+  static constexpr int xlatRadius = 6;
+  const int xlatPart = translatedMark != 0 ? (2 * xlatRadius + 1 + bmIconGap) : 0;
+  const int bmTotalWidth = bmPart + quotePart + xlatPart;  // reserved width for battery/title layout
+  // Every indicator is centred on the battery icon's middle (drawBatteryLeft draws it 6 px down).
+  const int iconCy = textY + 6 + metrics.batteryHeight / 2;
 
   if (isPageBookmarked) {
     const int bmX = leftClusterX;
-    const int bmY = textY + (metrics.batteryHeight - bmIconH) / 2 + 5;
+    const int bmY = iconCy - bmIconH / 2;
     if (isReturnMark) {
       // Auto "return here" mark: hollow tab so it reads differently from a normal (solid)
       // bookmark at a glance. Outline the tab, then carve the V-notch — white out the
@@ -1443,12 +1451,36 @@ void BaseTheme::drawStatusBar(GfxRenderer& renderer, const float bookProgress, c
   if (isPageQuoted) {
     // Two short "66"-style quote ticks, drawn after the bookmark tab when present.
     const int qX = leftClusterX + bmPart;
-    const int qY = textY + (metrics.batteryHeight - bmIconH) / 2 + 5;
     static constexpr int tickW = 3, tickH = 6, tickGap = 3, tailDrop = 3;
+    const int qY = iconCy - (tickH + tailDrop) / 2;
     renderer.fillRect(qX, qY, tickW, tickH, true);
     renderer.fillRect(qX + tickW + tickGap, qY, tickW, tickH, true);
     renderer.drawLine(qX + tickW - 1, qY + tickH, qX, qY + tickH + tailDrop, true);
     renderer.drawLine(qX + tickW + tickGap + tickW - 1, qY + tickH, qX + tickW + tickGap, qY + tickH + tailDrop, true);
+  }
+
+  if (translatedMark != 0) {
+    const int cx = leftClusterX + bmPart + quotePart + xlatRadius;
+    const int cy = iconCy;
+    constexpr int ring = 2;
+    const int inner = xlatRadius - ring;
+    // Half-width of a disc's row dy rows from its centre.
+    const auto halfWidth = [](const int r, const int dy) {
+      const float rr = static_cast<float>(r) + 0.5f;
+      const float w2 = rr * rr - static_cast<float>(dy * dy);
+      return w2 > 0 ? static_cast<int>(std::sqrt(w2)) : -1;
+    };
+    for (int dy = -xlatRadius; dy <= xlatRadius; dy++) {
+      const int outerW = halfWidth(xlatRadius, dy);
+      if (outerW < 0) continue;
+      renderer.drawLine(cx - outerW, cy + dy, cx + outerW, cy + dy, true);
+      if (translatedMark == 2) continue;  // whole page: solid
+      const int innerW = std::abs(dy) <= inner ? halfWidth(inner, dy) : -1;
+      if (innerW < 0) continue;
+      // Part of the page keeps its left half filled; incomplete is an empty ring.
+      const int whiteFrom = translatedMark == 1 ? cx + 1 : cx - innerW;
+      if (whiteFrom <= cx + innerW) renderer.drawLine(whiteFrom, cy + dy, cx + innerW, cy + dy, false);
+    }
   }
 
   // Draw Battery

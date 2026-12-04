@@ -29,6 +29,7 @@ struct LayoutLine {
   std::vector<LayoutSegment> segments;
   uint8_t indentLevel = 0;
   bool isListItem = false;
+  bool paraStart = false;  // first line of a paragraph (the paragraph gap goes above it)
 };
 
 // Width measurement injection. fn returns the pixel width of `text` rendered at

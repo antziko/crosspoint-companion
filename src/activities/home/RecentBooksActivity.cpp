@@ -20,12 +20,15 @@
 #include "OpdsServerStore.h"
 #include "RecentBooksStore.h"
 #include "activities/reader/ReaderUtils.h"
-#include "activities/util/ConfirmationActivity.h"
+#include "activities/util/ChoicePromptActivity.h"
 #include "components/ListCursor.h"
+#include "components/TranslationBadge.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
 #include "components/UiAppHelpers.h"
+#include "util/BookDelete.h"
 #include "util/LoanExpiry.h"
+#include "util/PageTranslationStore.h"
 #include "util/RecentBooksLine.h"
 #include "util/StringUtils.h"
 
@@ -871,13 +874,30 @@ bool RecentBooksActivity::handleCustomInput() {
   return true;
 }
 
+// "Translation" when the book has saved page translations beside it (none for the file itself).
+// The hold prompt's extra answer: open the book's translation, or a translation's book.
+static std::string companionLabel(const std::string& path) {
+  if (PageTranslationStore::companionPath(path).empty()) return {};
+  if (FsHelpers::isTranslationSidecar(path)) return tr(STR_OPEN_ORIGINAL);
+  return tr(STR_OPEN_TRANSLATION);
+}
+
+// Cancel / Delete from device / Remove from recents, as on Home. Removing is the main (Confirm)
+// answer, so a stray press never deletes.
 void RecentBooksActivity::promptRemoveBook(const std::string& path, const std::string& title) {
   auto handler = [this, path](const ActivityResult& res) {
-    if (res.isCancelled) {
+    const auto* choice = std::get_if<MenuResult>(&res.data);
+    if (res.isCancelled || !choice) {
       LOG_DBG("RBA", "Remove from recents cancelled");
       return;
     }
-    if (RECENT_BOOKS.removeByPath(path)) {
+    if (choice->action == ChoicePromptActivity::ACTION_EXTRA) {
+      onSelectBook(PageTranslationStore::companionPath(path));
+      return;
+    }
+    const bool removed = choice->action == ChoicePromptActivity::ACTION_SKIP ? deleteBookFromDevice(path)
+                                                                             : RECENT_BOOKS.removeByPath(path);
+    if (removed) {
       LOG_DBG("RBA", "Removed from recents: %s", path.c_str());
       {
         // Result handlers run with the render lock released (ActivityManager
@@ -899,8 +919,9 @@ void RecentBooksActivity::promptRemoveBook(const std::string& path, const std::s
     }
   };
 
-  startActivityForResultNoThrow<ConfirmationActivity>(std::move(handler), renderer, mappedInput,
-                                                      tr(STR_REMOVE_FROM_RECENTS), title);
+  startActivityForResultNoThrow<ChoicePromptActivity>(std::move(handler), renderer, mappedInput, title,
+                                                      tr(STR_RECENT_BOOK_PROMPT), tr(STR_REMOVE_FROM_RECENTS_SHORT),
+                                                      tr(STR_DELETE_FROM_DEVICE), companionLabel(path));
 }
 
 // Mirrors HomeActivity::loadRecentCovers. Runs from the render tail, on the
@@ -1033,6 +1054,7 @@ bool RecentBooksActivity::shelfCoverPainter(fui::DrawTarget&, const fui::Rect re
         int drawX = rect.x;
         if (bitmap.getWidth() < rect.width) drawX = rect.x + (rect.width - bitmap.getWidth()) / 2;
         renderer.drawBitmap(bitmap, drawX, rect.y, rect.width, rect.height, cropX, cropY);
+        drawTranslationBadge(renderer, book->path, rect.x, rect.y, rect.width, rect.height);
         return true;
       }
     }

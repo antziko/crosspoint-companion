@@ -94,6 +94,12 @@ class ChapterHtmlSlimParser {
   uint8_t otherLangPercent = 0;
   // The book's primary language subtag, packed by OtherLanguage::code(); 0 = unknown.
   uint16_t bookLanguage = 0;
+  float otherLangLineCompression = 0.0f;
+  // The line spacing a laid-out line advances by: its own when it is in the other language.
+  float lineCompressionFor(const TextBlock& line) const {
+    return otherLangLineCompression > 0.0f && line.getBlockStyle().otherLang ? otherLangLineCompression
+                                                                             : lineCompression;
+  }
   // Sizes of the reader font the laid-out lines use (BlockStyle::fontPt), for the section header.
   uint8_t usedPts[BookFontSizes::MAX_VECTOR_SIZES] = {};
   uint8_t usedPtCount = 0;
@@ -509,6 +515,8 @@ class ChapterHtmlSlimParser {
     // Its face is loaded first, ahead of the sizes the book's CSS asks for.
     BookFontSizes::reserveOtherLanguage(fontId, percent != 0 && bookLanguageCode != 0 ? percent / 100.0f : 0.0f);
   }
+  // Other-language lines' line spacing multiplier; 0 = the text's.
+  void setOtherLanguageLineCompression(const float compression) { otherLangLineCompression = compression; }
   // The reader-font sizes the lines laid out so far use; 0-terminated when fewer than the max.
   const uint8_t* usedFontPts() const { return usedPts; }
   bool parseAndBuildPages();

@@ -13,6 +13,7 @@
 #include "Kinsoku.h"
 #include "VerticalLayoutSupport.h"
 #include "VerticalParsedText.h"
+#include "blocks/BookFontSizes.h"
 
 namespace {
 
@@ -71,6 +72,11 @@ bool isInseparableMark(const uint32_t cp) { return cp == 0x2026 || cp == 0x2025 
 // -width characters and stand upright in tategaki, one per cell, exactly like kanji. Gathering them
 // into a rotated run laid １９３８年 on its side across four cells.
 bool isAsciiDigit(const uint32_t cp) { return cp >= '0' && cp <= '9'; }
+// ①..⑳, ⓪, ❶..➓, ㉑..㉟, ㊱..㊿: a sentence number that may lead a sideways Latin run.
+bool isCircledNumber(const uint32_t cp) {
+  return (cp >= 0x2460 && cp <= 0x2473) || cp == 0x24EA || (cp >= 0x2776 && cp <= 0x2793) ||
+         (cp >= 0x3251 && cp <= 0x325F) || (cp >= 0x32B1 && cp <= 0x32BF);
+}
 
 // Units and symbols written after a number (JLREQ cl-18 postfixed abbreviations, and the squared
 // unit signs ㎏ ㍉): never split from it (3.1.10).
@@ -337,7 +343,10 @@ struct VerticalParsedText::LayoutCursor {
     constexpr size_t LINEAR_GROWTH_STEP = 16;  // elements; keeps a stalled page's retries cheap
     if (growForOnePush(glyphs, MARGINS, LINEAR_GROWTH_STEP)) {
       g.scale8 = static_cast<uint8_t>(scale8);
-      if (&pg == &page) noteWidth(g.column, geom.cellPx);
+      if (&pg == &page) {
+        noteWidth(g.column, geom.cellPx);
+        noteKind(g.column, otherLang && !isImageMarker(g.codepoint));
+      }
       glyphs.push_back(g);
       return true;
     }
@@ -786,11 +795,19 @@ struct VerticalParsedText::LayoutCursor {
       // Only the columns this page used hold widths.
       const size_t usedColumns = std::min<size_t>(static_cast<size_t>(column) + 1, MAX_PAGE_COLUMNS);
       o.prevPageColWidened_ = o.pendingColWidened_;
+      o.statCols_ += usedColumns;
+      for (size_t c = 0; c < usedColumns; c++) {
+        if (o.pendingColKind_[c] == COL_OTHER) o.statOtherCols_++;
+        if (o.pendingColKind_[c] == COL_MIXED) o.statMixedCols_++;
+      }
       if (o.pendingColWidened_) {
         std::copy(o.pendingColW_, o.pendingColW_ + usedColumns, o.prevPageColW_);
         std::fill(o.prevPageColW_ + usedColumns, std::end(o.prevPageColW_), 0);
+        std::copy(o.pendingColKind_, o.pendingColKind_ + usedColumns, o.prevPageColKind_);
+        std::fill(o.prevPageColKind_ + usedColumns, std::end(o.prevPageColKind_), 0);
       }
       std::fill(o.pendingColW_, o.pendingColW_ + usedColumns, 0);
+      std::fill(o.pendingColKind_, o.pendingColKind_ + usedColumns, 0);
       o.pendingColWidened_ = false;
       widthBeforeCol = UINT16_MAX;
       page = std::move(o.recycledPage_);
@@ -1069,6 +1086,21 @@ struct VerticalParsedText::LayoutCursor {
   int widthOf(const uint16_t col) const {
     return col < MAX_PAGE_COLUMNS && o.pendingColW_[col] != 0 ? o.pendingColW_[col] : base.cellPx;
   }
+  // The text being placed is other-language text marked for Other Lines.
+  bool otherLang = false;
+  void noteKind(const uint16_t col, const bool other) {
+    if (col >= MAX_PAGE_COLUMNS || o.otherColGapEighths_ == 0) return;
+    const uint8_t was = o.pendingColKind_[col];
+    const uint8_t now = was == VerticalParsedText::COL_EMPTY
+                            ? (other ? VerticalParsedText::COL_OTHER : VerticalParsedText::COL_MIXED)
+                            : (was == VerticalParsedText::COL_OTHER && other ? VerticalParsedText::COL_OTHER
+                                                                             : VerticalParsedText::COL_MIXED);
+    if (now == was) return;
+    o.pendingColKind_[col] = now;
+    o.pendingColWidened_ = true;
+    // The gap before this column depends on what it holds.
+    if (col <= widthBeforeCol) widthBeforeCol = UINT16_MAX;
+  }
   void noteWidth(const uint16_t col, const int px) {
     if (col >= MAX_PAGE_COLUMNS || px <= o.pendingColW_[col]) return;
     o.pendingColW_[col] = static_cast<uint16_t>(px);
@@ -1082,7 +1114,7 @@ struct VerticalParsedText::LayoutCursor {
   int widthBefore(const uint16_t col) const {
     if (col != widthBeforeCol) {
       int used = 0;
-      for (uint16_t c = 0; c < col; c++) used += widthOf(c) + o.columnGapPx_;
+      for (uint16_t c = 0; c < col; c++) used += widthOf(c) + o.gapAfterPx(o.pendingColKind_, c);
       widthBeforeCol = col;
       widthBeforePx = used;
     }
@@ -1108,6 +1140,11 @@ struct VerticalParsedText::LayoutCursor {
   size_t nextBoxStartIdx = 0;
   size_t nextBoxEndIdx = 0;
   size_t suppressKinsokuUntilIdx = 0;  // watchdog escape hatch: place plainly up to here
+  // A sideways run cut at the length cap goes on in the same column one word space after its ink,
+  // as a run split at a column's end does, not at the next cell ("gone|on", "sitting|   in").
+  size_t capContinueIdx = SIZE_MAX;  // the cut run's next letter
+  uint16_t capContinueColumn = 0;
+  int capContinueY = -1;
 
   // Ends the current column; a new page opens when this one has no column left.
   void breakColumn() {
@@ -1286,8 +1323,25 @@ struct VerticalParsedText::LayoutCursor {
     size_t digitEnd = idx;
     while (digitEnd < limit && isAsciiDigit(o.stream_[digitEnd].codepoint)) digitEnd++;
     const uint32_t after = digitEnd < limit ? o.stream_[digitEnd].codepoint : 0;
-    const bool numberInWord = digitEnd < limit && o.stream_[digitEnd].paragraphIndex == pc.paragraphIndex &&
-                              ((after >= 'A' && after <= 'Z') || (after >= 'a' && after <= 'z') || after == '%');
+    const auto latinAt = [&](const size_t i) {
+      if (i >= limit || o.stream_[i].paragraphIndex != pc.paragraphIndex) return false;
+      const uint32_t c = o.stream_[i].codepoint;
+      return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    };
+    // "3. Most of..." numbers a Latin sentence: sideways with it, not upright before it.
+    // An opening quote or bracket may stand between ("4. \"When I...").
+    const auto latinOrQuotedAt = [&](size_t i) {
+      if (i < limit) {
+        const uint32_t c = o.stream_[i].codepoint;
+        if (c == '"' || c == '\'' || c == '(' || c == 0x201C || c == 0x2018) i++;
+      }
+      return latinAt(i);
+    };
+    const bool numbersLatin = after == '.' && digitEnd + 1 < limit && o.stream_[digitEnd + 1].codepoint == ' ' &&
+                              latinOrQuotedAt(digitEnd + 2);
+    const bool numberInWord =
+        numbersLatin || latinAt(digitEnd) ||
+        (digitEnd < limit && o.stream_[digitEnd].paragraphIndex == pc.paragraphIndex && after == '%');
     if (numberInWord) return false;
     const size_t digitCount = digitEnd - idx;
 
@@ -1348,17 +1402,53 @@ struct VerticalParsedText::LayoutCursor {
 
   // An embedded Latin word or phrase (with any numbers in it), set sideways as one block and split
   // at spaces where it does not fit the column.
+  // A circled number followed (after at most one space) by a Latin letter numbers that sentence:
+  // it turns with it, so it reads the same way as the words it leads.
+  // Returns the letter's stream index, or 0 when `idx` is not such a number.
+  size_t circledNumberLatinAt(const size_t idx, const size_t limit) const {
+    if (!isCircledNumber(o.stream_[idx].codepoint)) return 0;
+    size_t j = idx + 1;
+    if (j < limit && o.stream_[j].codepoint == ' ') j++;
+    if (j >= limit || o.stream_[j].paragraphIndex != o.stream_[idx].paragraphIndex) return 0;
+    const uint32_t next = o.stream_[j].codepoint;
+    return next != ' ' && Kinsoku::isRotatedRunCharacter(next) ? j : 0;
+  }
+  bool circledNumberLeadsLatin(const size_t idx, const size_t limit) const {
+    return circledNumberLatinAt(idx, limit) != 0;
+  }
+
   bool placeRotatedRun(size_t& idx, const size_t limit) {
     const PendingChar& pc = o.stream_[idx];
-    if (!Kinsoku::isRotatedRunCharacter(pc.codepoint) && !isAsciiDigit(pc.codepoint)) return false;
+    const bool circledLead = circledNumberLeadsLatin(idx, limit);
+    if (!circledLead && !Kinsoku::isRotatedRunCharacter(pc.codepoint) && !isAsciiDigit(pc.codepoint)) return false;
     size_t runEnd = idx;
     std::string runUtf8;
+    // End of the run's last whole word, for a run cut at the length cap.
+    size_t wordEnd = idx;
+    size_t wordEndBytes = 0;
+    bool cutAtCap = false;
     while (runEnd < limit &&
-           (Kinsoku::isRotatedRunCharacter(o.stream_[runEnd].codepoint) || isAsciiDigit(o.stream_[runEnd].codepoint)) &&
-           o.stream_[runEnd].paragraphIndex == pc.paragraphIndex && o.stream_[runEnd].fontSlot == pc.fontSlot) {
-      utf8AppendCodepoint(o.stream_[runEnd].codepoint, runUtf8);
+           ((circledLead && runEnd == idx) || Kinsoku::isRotatedRunCharacter(o.stream_[runEnd].codepoint) ||
+            isAsciiDigit(o.stream_[runEnd].codepoint)) &&
+           o.stream_[runEnd].paragraphIndex == pc.paragraphIndex && o.stream_[runEnd].fontSlot == pc.fontSlot &&
+           o.stream_[runEnd].scale8 == pc.scale8 && o.stream_[runEnd].otherLang == pc.otherLang &&
+           (o.stream_[runEnd].style & 3) == (pc.style & 3)) {
+      const uint32_t cp = o.stream_[runEnd].codepoint;
+      utf8AppendCodepoint(cp, runUtf8);
       runEnd++;
-      if (runEnd - idx > 64) break;
+      if (cp == ' ') {
+        wordEnd = runEnd;
+        wordEndBytes = runUtf8.size();
+      }
+      if (runEnd - idx > 64) {
+        cutAtCap = true;
+        // Cut at the last space, so a long sentence never splits a word ("as i" / "f no one").
+        if (runEnd < limit && o.stream_[runEnd].codepoint != ' ' && wordEnd > idx) {
+          runEnd = wordEnd;
+          runUtf8.resize(wordEndBytes);
+        }
+        break;
+      }
     }
 
     // A run that reaches the END of a non-final batch is not this batch's to place: the rest of
@@ -1384,7 +1474,12 @@ struct VerticalParsedText::LayoutCursor {
     // Measure with the run's ACTUAL style (drawn with g.style; bold is wider than an unstyled
     // measurement, which under-reserved rows and overprinted the next glyph).
     const auto runStyle = static_cast<EpdFontFamily::Style>(pc.style);
-    face.ensureSdCardFontReady(o.fontOf(pc.fontSlot), runUtf8.c_str(), static_cast<uint8_t>(1u << (pc.style & 3)));
+    // A run at another size (the other-language size) is measured, and drawn, with the font loaded
+    // at that size when there is one; otherwise with the body font scaled.
+    const int sizedFont = BookFontSizes::loadedFontIdForScale8(o.fontOf(pc.fontSlot), scale8);
+    const int runFont = sizedFont != 0 ? sizedFont : o.fontOf(pc.fontSlot);
+    const ScaledFace runFace = sizedFont != 0 ? ScaledFace{&o.renderer_, 8} : face;
+    runFace.ensureSdCardFontReady(runFont, runUtf8.c_str(), static_cast<uint8_t>(1u << (pc.style & 3)));
     // JP sources separate embedded Latin from kana with ASCII spaces (それは Germinal や). Drawn
     // verbatim, the leading space pushes the first letter deep into the run's first cell and the
     // trailing space inflates the reserved rows -- the word floats low with a dead cell after it
@@ -1400,15 +1495,23 @@ struct VerticalParsedText::LayoutCursor {
       return true;
     }
     const auto inkOf = [&](const std::string& s) {
-      return runInkWidth(face, o.fontOf(pc.fontSlot), s,
-                         face.getRenderAdvanceX(o.fontOf(pc.fontSlot), s.c_str(), runStyle), runStyle);
+      return runInkWidth(runFace, runFont, s, runFace.getRenderAdvanceX(runFont, s.c_str(), runStyle), runStyle);
     };
 
     // Where the NEXT chunk of this run continues, when a split leaves it in the same column: one
     // word space after the previous chunk's ink, not the next cell boundary -- rounding a word gap
     // up to a whole cell is what made "au thority" read as two words.
-    const int wordSpacePx = face.getRenderAdvanceX(o.fontOf(pc.fontSlot), " ", runStyle);
+    const int wordSpacePx = runFace.getRenderAdvanceX(runFont, " ", runStyle);
     int continueY = -1;
+    {
+      size_t letter = idx;
+      while (letter < limit && o.stream_[letter].codepoint == ' ') letter++;
+      if (letter == capContinueIdx && capContinueColumn == column && !page.glyphs.empty() &&
+          page.glyphs.back().column == column) {
+        continueY = capContinueY;
+      }
+      capContinueIdx = SIZE_MAX;
+    }
 
     while (!remaining.empty()) {
       const int startY = continueY >= 0 ? continueY : rotatedRunStartY(column, rowY);
@@ -1420,8 +1523,17 @@ struct VerticalParsedText::LayoutCursor {
         pushRotatedRun(pc, startY, remaining);
         const uint16_t runColumn = column;
         advanceRows(remRows);
-        takeUpRunSlack(startY, inkOf(remaining), row, runColumn, nextInkOffset,
-                       latinTrailSpacePx(runEnd, pc.paragraphIndex));
+        if (cutAtCap && rowsLeft() > 0) {
+          // No slack taken up: the rest continues from this ink, on the same slide.
+          size_t letter = runEnd;
+          while (letter < limit && o.stream_[letter].codepoint == ' ') letter++;
+          capContinueIdx = letter;
+          capContinueColumn = runColumn;
+          capContinueY = startY + inkOf(remaining) + wordSpacePx;
+        } else {
+          takeUpRunSlack(startY, inkOf(remaining), row, runColumn, nextInkOffset,
+                         latinTrailSpacePx(runEnd, pc.paragraphIndex));
+        }
         if (rowsLeft() <= 0) nextColumn();
         break;
       }
@@ -1766,7 +1878,9 @@ struct VerticalParsedText::LayoutCursor {
       g.fontSlot = pc.fontSlot;
       g.byteOffset = pc.byteOffset;
       g.scale8 = static_cast<uint8_t>(scale8);
-      if (o.prevPageColWidened_) g.x = static_cast<uint16_t>(std::max(0, g.x + o.columnXDelta(o.prevPageColW_, g)));
+      if (o.prevPageColWidened_) {
+        g.x = static_cast<uint16_t>(std::max(0, g.x + o.columnXDelta(o.prevPageColW_, o.prevPageColKind_, g)));
+      }
       lastCellTop = nextTop;
       pushGlyph(prevPage, g, o.rubyOf(pc));
       idx++;
@@ -2091,7 +2205,19 @@ std::vector<VerticalPage> VerticalParsedText::layoutPages(void* ctx, PageReadyCa
     // Each step below is entered only when its case applies: almost every character is plain text,
     // and the checks cost less than the calls they guard.
     const PendingChar& pc = stream_[idx];
+    // break-before: page closes a page that holds anything; a page still empty already is one.
+    if (pc.pageBreakBefore && !page.glyphs.empty()) {
+      cur.forcePageBreak = true;
+      cur.finalizePageIfNeeded();
+      cur.setRow(cur.columnStartRow(false));
+    }
     if (pc.scale8 != cur.scale8 && !(pc.scale8 == 0 && cur.scale8 == 8)) cur.useScale(pc.scale8);
+    cur.otherLang = pc.otherLang;
+    // A sentence number leading other-language words belongs to their column for Other Lines.
+    if (!pc.otherLang && isCircledNumber(pc.codepoint)) {
+      const size_t latin = cur.circledNumberLatinAt(idx, cur.boundaryLimit());
+      cur.otherLang = latin != 0 && stream_[latin].otherLang;
+    }
     if (cur.geom.cellPx > geom.cellPx) cur.makeRoomForWidth();
     if (cur.nextBoxEndIdx < boxEndsBeforeIndex_.size() && idx == boxEndsBeforeIndex_[cur.nextBoxEndIdx]) {
       cur.closeBlocksAt(idx);
@@ -2112,7 +2238,8 @@ std::vector<VerticalPage> VerticalParsedText::layoutPages(void* ctx, PageReadyCa
         (pc.style & CONT) == 0 && (pc.rubyLen > 0 || (idx + 1 < limit && (stream_[idx + 1].style & CONT) != 0));
     if ((isImageMarker(cp) && cur.placeInlineImage(idx)) || (isBangOrQuestion(cp) && cur.placeBangPair(idx, limit)) ||
         (isAsciiDigit(cp) && cur.placeNumber(idx, limit)) ||
-        ((isAsciiDigit(cp) || Kinsoku::isRotatedRunCharacter(cp)) && cur.placeRotatedRun(idx, limit)) ||
+        ((isAsciiDigit(cp) || Kinsoku::isRotatedRunCharacter(cp) || isCircledNumber(cp)) &&
+         cur.placeRotatedRun(idx, limit)) ||
         (rubyHead && cur.placeRubyGroup(idx, limit))) {
       continue;
     }
@@ -2165,8 +2292,9 @@ void VerticalParsedText::appendBoxRectToPage(VerticalPage& p, const uint16_t sta
   const int textBottom =
       static_cast<int>(boxGeomRowsInBox_) * boxGeomRowPitchPx_ - (boxGeomRowPitchPx_ - boxGeomCellPx_);
   const int padBottom = std::max(pad, static_cast<int>(viewportHeight_) - textBottom);
-  const int right = columnLeftPx(pendingColW_, startCol) + columnWidthPx(pendingColW_, startCol) + padX;
-  const int left = columnLeftPx(pendingColW_, endCol) - padX;
+  const int right =
+      columnLeftPx(pendingColW_, pendingColKind_, startCol) + columnWidthPx(pendingColW_, startCol) + padX;
+  const int left = columnLeftPx(pendingColW_, pendingColKind_, endCol) - padX;
   VerticalBoxRect r;
   r.x = static_cast<int16_t>(left);
   r.y = static_cast<int16_t>(-padTop);
@@ -2267,18 +2395,28 @@ bool VerticalParsedText::finalizePendingPage(VerticalPage& out) {
   return true;
 }
 
+int VerticalParsedText::gapAfterPx(const uint8_t (&kinds)[MAX_PAGE_COLUMNS], const uint16_t col) const {
+  const int gap = boxGeomColumnAdvancePx_ - boxGeomCellPx_;
+  if (otherColGapEighths_ == 0 || col >= MAX_PAGE_COLUMNS || kinds[col] != COL_OTHER) return gap;
+  const int other = std::max(2, boxGeomCellPx_ * otherColGapEighths_ / 8);
+  // A following column that is not other-language text may draw furigana on its right, here.
+  const bool nextOther = col + 1 < MAX_PAGE_COLUMNS && kinds[col + 1] == COL_OTHER;
+  return nextOther ? other : std::max(other, otherColMinGapPx_);
+}
+
 int VerticalParsedText::columnWidthPx(const uint16_t (&widths)[MAX_PAGE_COLUMNS], const uint16_t col) const {
   return col < MAX_PAGE_COLUMNS && widths[col] != 0 ? widths[col] : boxGeomCellPx_;
 }
 
-int VerticalParsedText::columnLeftPx(const uint16_t (&widths)[MAX_PAGE_COLUMNS], const uint16_t col) const {
-  const int gap = boxGeomColumnAdvancePx_ - boxGeomCellPx_;
+int VerticalParsedText::columnLeftPx(const uint16_t (&widths)[MAX_PAGE_COLUMNS],
+                                     const uint8_t (&kinds)[MAX_PAGE_COLUMNS], const uint16_t col) const {
   int right = boxGeomUsableWidthPx_;
-  for (uint16_t c = 0; c < col; c++) right -= columnWidthPx(widths, c) + gap;
+  for (uint16_t c = 0; c < col; c++) right -= columnWidthPx(widths, c) + gapAfterPx(kinds, c);
   return right - columnWidthPx(widths, col);
 }
 
-int VerticalParsedText::columnXDelta(const uint16_t (&widths)[MAX_PAGE_COLUMNS], const VerticalGlyph& g) const {
+int VerticalParsedText::columnXDelta(const uint16_t (&widths)[MAX_PAGE_COLUMNS],
+                                     const uint8_t (&kinds)[MAX_PAGE_COLUMNS], const VerticalGlyph& g) const {
   const int width = columnWidthPx(widths, g.column);
   const int provisionalLeft =
       boxGeomUsableWidthPx_ - boxGeomCellPx_ - static_cast<int>(g.column) * boxGeomColumnAdvancePx_;
@@ -2287,16 +2425,18 @@ int VerticalParsedText::columnXDelta(const uint16_t (&widths)[MAX_PAGE_COLUMNS],
   const int cell = isImageMarker(g.codepoint) || scale8 == 8
                        ? boxGeomCellPx_
                        : static_cast<int>(std::lround(boxGeomCellPx_ * scale8 / 8.0));
-  return columnLeftPx(widths, g.column) + (width - cell) / 2 - provisionalLeft;
+  return columnLeftPx(widths, kinds, g.column) + (width - cell) / 2 - provisionalLeft;
 }
 
 void VerticalParsedText::clearColumnWidths() {
   std::fill(std::begin(pendingColW_), std::end(pendingColW_), 0);
+  std::fill(std::begin(pendingColKind_), std::end(pendingColKind_), 0);
   pendingColWidened_ = false;
 }
 
 void VerticalParsedText::resolveColumnX(VerticalPage& p) const {
   // Every column one body em wide: the glyphs are already where they belong.
   if (!pendingColWidened_) return;
-  for (auto& g : p.glyphs) g.x = static_cast<uint16_t>(std::max(0, g.x + columnXDelta(pendingColW_, g)));
+  for (auto& g : p.glyphs)
+    g.x = static_cast<uint16_t>(std::max(0, g.x + columnXDelta(pendingColW_, pendingColKind_, g)));
 }

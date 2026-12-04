@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "TextBook.h"
+#include "util/PageTranslationFormat.h"
 
 namespace {
 
@@ -174,6 +175,83 @@ TEST(TextBookMd, SetextHeadingVersusThematicBreak) {
   EXPECT_EQ(mdBody("* * *\n"), "<hr/>\n");
 }
 
+TEST(TextBookMd, CommentLinesAreHidden) {
+  EXPECT_EQ(mdBody("## Ch 1\n<!-- xl v=1 s=5 a=0 b=10 lang=en -->\n\n> orig\n\nEnglish\n"),
+            "<h2 id=\"ch-1\">Ch 1</h2>\n<blockquote>\n<p>orig</p>\n</blockquote>\n<p>English</p>\n");
+  // Inside a fence it is code; mid-line it stays text.
+  EXPECT_EQ(mdBody("```\n<!-- c -->\n```\n"), "<div style=\"margin-left:1em;text-indent:0\">&lt;!-- c --&gt;</div>\n");
+  EXPECT_EQ(mdBody("a <!-- c --> b\n"), "<p>a &lt;!-- c --&gt; b</p>\n");
+}
+
+TEST(TextBookMd, DivLinesKeepLangAndStyle) {
+  EXPECT_EQ(
+      mdBody(
+          "<div lang=\"zh\" style=\"break-before:page\">\n\n原文\n\n<div lang=\"en\">\n\n*info*\n\n</div>\n</div>\n"),
+      "<div lang=\"zh\" style=\"break-before:page\">\n<p>原文</p>\n<div lang=\"en\">\n<p><i>info</i></p>\n</div>\n"
+      "</div>\n");
+  // Other attributes are dropped; a list inside closes with its div; an unclosed div closes at the end.
+  EXPECT_EQ(mdBody("<div lang=\"en\" onclick=\"x\">\n1. one\n2. two\n</div>\n<div>\ntail\n"),
+            "<div lang=\"en\">\n<ol>\n<li>one</li>\n<li>two</li>\n</ol>\n</div>\n<div>\n<p>tail</p>\n</div>\n");
+  // A stray close and a div mid-paragraph are left alone.
+  EXPECT_EQ(mdBody("</div>\na <div> b\n"), "<p>a &lt;div&gt; b</p>\n");
+}
+
+TEST(TextBookMd, BoldTagPassesThrough) {
+  EXPECT_EQ(mdBody("<b lang=\"en\">[1]</b>他走。\n"), "<p><b lang=\"en\">[1]</b>他走。</p>\n");
+  EXPECT_EQ(mdBody("<b><sup>1</sup></b>x\n"), "<p><b><sup>1</sup></b>x</p>\n");
+  EXPECT_EQ(mdBody("a</b> <b>c\n"), "<p>a&lt;/b&gt; &lt;b&gt;c</p>\n");
+}
+
+TEST(TextBookMd, SupPassesThrough) {
+  EXPECT_EQ(mdBody("<sup lang=\"en\">1</sup>他走。<sup>2</sup>雨。\n"),
+            "<p><sup lang=\"en\">1</sup>他走。<sup>2</sup>雨。</p>\n");
+  // Unmatched tags are text.
+  EXPECT_EQ(mdBody("a <sup>b\n"), "<p>a &lt;sup&gt;b</p>\n");
+  EXPECT_EQ(mdBody("a</sup> b\n"), "<p>a&lt;/sup&gt; b</p>\n");
+}
+
+TEST(TextBookMd, HeadingsAtTextSizeOnlyWhenAsked) {
+  EXPECT_EQ(mdBody("## A\n"), "<h2 id=\"a\">A</h2>\n");
+  EXPECT_EQ(mdBody("---\nheading-size: text\n---\n## A\n"),
+            "<h2 id=\"a\" style=\"font-size:1em;font-weight:bold\">A</h2>\n");
+}
+
+TEST(TextBookMd, FrontMatterLanguage) {
+  auto c = md("---\ntitle: \"三体\"\nlanguage: zh\n---\n\n# 三体\n");
+  EXPECT_EQ(c.result.title, "三体");
+  EXPECT_EQ(c.result.language, "zh");
+}
+
+TEST(TextBookMd, SavedTranslationsReadAsABilingualBook) {
+  page_translation::EntryData d;
+  d.range = {5, 0, 100, false};
+  d.chapter = "第一章";
+  d.percent = 3;
+  d.numbered = true;
+  d.original = "他走进房间。窗外下着雨。";
+  d.translated = "1. He walked into the room.\n2. It was raining.";
+  std::string file = page_translation::renderPreamble("三体", "刘慈欣", "zh");
+  file += page_translation::renderEntry(d, true, "zh");
+  d.range = {5, 100, 200, false};
+  file += page_translation::renderEntry(d, false, "zh");
+  d.range = {6, 0, 50, false};
+  d.chapter = "第二章";
+  file += page_translation::renderEntry(d, true, "zh");
+  auto c = md(file);
+  EXPECT_EQ(c.result.language, "zh");
+  EXPECT_EQ(c.result.title, "三体 (Translation)");
+  std::string body;
+  for (const auto& part : c.sink.parts) body += bodyOf(part);
+  // The chapter heading opens the entry's page (inside its page break).
+  EXPECT_NE(body.find("<div lang=\"zh\" style=\"break-before:page\">\n<h2"), std::string::npos) << body;
+  EXPECT_NE(body.find("<div lang=\"zh\" style=\"break-before:page\">"), std::string::npos);
+  EXPECT_NE(body.find("<sup><b>②</b></sup>窗外下着雨。"), std::string::npos) << body;
+  EXPECT_NE(body.find("<div lang=\"en\" style=\"break-before:page\">\n<ol>"), std::string::npos);
+  EXPECT_EQ(body.find("xl v=1"), std::string::npos);  // the hidden header stays hidden
+  // Headings are bold at the text size, still headings (and contents entries).
+  EXPECT_NE(body.find("<h2 id=\"第一章\" style=\"font-size:1em;font-weight:bold\">"), std::string::npos) << body;
+}
+
 TEST(TextBookMd, ParagraphLinesJoinAndHardBreaks) {
   EXPECT_EQ(mdBody("one\ntwo  \nthree\\\nfour\n"), "<p>one two<br/>three<br/>four</p>\n");
 }
@@ -318,3 +396,10 @@ TEST(TextBookMd, EmptyDocumentGetsOnePart) {
 }
 
 }  // namespace
+
+TEST(TextBookMd, PassesFurigana) {
+  auto c = md("<ruby>漢字<rt>かんじ</rt></ruby>を読む。\n");
+  std::string body;
+  for (const auto& part : c.sink.parts) body += part;
+  EXPECT_NE(body.find("<ruby>漢字<rt>かんじ</rt></ruby>を読む。"), std::string::npos) << body;
+}

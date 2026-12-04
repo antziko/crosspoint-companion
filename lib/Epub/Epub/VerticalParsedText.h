@@ -273,7 +273,9 @@ class VerticalParsedText {
     uint8_t indentQuarters = 0;
     // CSS font-size in eighths of the body size; see VerticalGlyph::scale8.
     uint8_t scale8 = 8;
-    uint8_t fontSlot = 0;  // see VerticalGlyph::fontSlot
+    bool otherLang = false;        // in another language than the book's, with Other Lines set
+    uint8_t fontSlot = 0;          // see VerticalGlyph::fontSlot
+    bool pageBreakBefore = false;  // its block asked for a new page (break-before: page)
   };
 
   // continuesPreviousParagraph: pass true when this call carries the NEXT CHUNK of a paragraph
@@ -435,6 +437,16 @@ class VerticalParsedText {
   // Horizontal distance between two column origins, for sizing an inline image in columns.
   int columnAdvancePx() const;
   void setColumnGapPx(int gapPx) { columnGapPx_ = gapPx; }
+  // Other Lines: the gap after a column holding only other-language text, in `eighths` of the body
+  // em (0 = the column gap). `minGapPx` is what a following column's furigana needs on its right.
+  // Diagnostic: columns laid out on full pages, and those holding only / some other-language text.
+  uint32_t statCols_ = 0;
+  uint32_t statOtherCols_ = 0;
+  uint32_t statMixedCols_ = 0;
+  void setOtherColumnGap(int eighths, int minGapPx) {
+    otherColGapEighths_ = eighths;
+    otherColMinGapPx_ = minGapPx;
+  }
   // The reader's Character Spacing setting, in px: added to the one-em step between characters
   // down a column (字間). 0 is solid setting (ベタ組み).
   void setCharacterSpacingPx(int spacingPx) { characterSpacingPx_ = spacingPx; }
@@ -455,14 +467,18 @@ class VerticalParsedText {
   uint16_t viewportWidth_;
   uint16_t viewportHeight_;
   int columnGapPx_ = 0;
+  int otherColGapEighths_ = 0;
+  int otherColMinGapPx_ = 2;
   int characterSpacingPx_ = 0;
   int rightPaddingPx_ = 0;
   bool rubyShown_ = false;
 
   struct PendingChar {
     uint32_t codepoint;
-    uint32_t paragraphIndex : 30;
-    uint32_t fontSlot : 2;  // see VerticalGlyph::fontSlot
+    uint32_t paragraphIndex : 28;
+    uint32_t otherLang : 1;        // RubyRun::otherLang
+    uint32_t fontSlot : 2;         // see VerticalGlyph::fontSlot
+    uint32_t pageBreakBefore : 1;  // CSS break-before: page -- this character starts a page
     uint32_t byteOffset;
     uint8_t style;
     uint8_t emphasis : 1;
@@ -480,6 +496,20 @@ class VerticalParsedText {
     uint32_t rubyOffset = 0;
   };
   static_assert(sizeof(PendingChar) == 24, "stream_ reserves 512 of these for the whole build");
+  // By field name: a bitfield added to PendingChar must not shift what positional braces fill.
+  static PendingChar makePendingChar(const uint32_t codepoint, const uint32_t paragraphIndex, const uint8_t fontSlot,
+                                     const uint32_t byteOffset, const uint8_t style, const bool emphasis,
+                                     const uint8_t indentQuarters) {
+    PendingChar pc{};
+    pc.codepoint = codepoint;
+    pc.paragraphIndex = paragraphIndex;
+    pc.fontSlot = fontSlot;
+    pc.byteOffset = byteOffset;
+    pc.style = style;
+    pc.emphasis = emphasis;
+    pc.indentQuarters = indentQuarters;
+    return pc;
+  }
   // Ruby text of the characters in stream_; cleared with it. carriedRubyPool_ holds the ruby of
   // carriedRunTail_ across the reset between batches.
   std::string rubyPool_;
@@ -560,10 +590,21 @@ class VerticalParsedText {
   uint8_t spreadLastScale_[MAX_PAGE_COLUMNS] = {};
   int16_t spreadPx_[MAX_PAGE_COLUMNS] = {};
   bool prevPageColWidened_ = false;
+  // What each column holds, for Other Lines: COL_EMPTY, COL_OTHER (only other-language text) or
+  // COL_MIXED. The gap after (left of) a COL_OTHER column is the Other Lines gap.
+  static constexpr uint8_t COL_EMPTY = 0;
+  static constexpr uint8_t COL_OTHER = 1;
+  static constexpr uint8_t COL_MIXED = 2;
+  mutable uint8_t pendingColKind_[MAX_PAGE_COLUMNS] = {};
+  uint8_t prevPageColKind_[MAX_PAGE_COLUMNS] = {};
+  // The gap left of column `col`.
+  int gapAfterPx(const uint8_t (&kinds)[MAX_PAGE_COLUMNS], uint16_t col) const;
   int columnWidthPx(const uint16_t (&widths)[MAX_PAGE_COLUMNS], uint16_t col) const;
-  int columnLeftPx(const uint16_t (&widths)[MAX_PAGE_COLUMNS], uint16_t col) const;
+  int columnLeftPx(const uint16_t (&widths)[MAX_PAGE_COLUMNS], const uint8_t (&kinds)[MAX_PAGE_COLUMNS],
+                   uint16_t col) const;
   // How far a glyph placed against the one-em grid moves once its column's real width is known.
-  int columnXDelta(const uint16_t (&widths)[MAX_PAGE_COLUMNS], const VerticalGlyph& g) const;
+  int columnXDelta(const uint16_t (&widths)[MAX_PAGE_COLUMNS], const uint8_t (&kinds)[MAX_PAGE_COLUMNS],
+                   const VerticalGlyph& g) const;
   // Moves every glyph of a finished page to its column's real place.
   void resolveColumnX(VerticalPage& p) const;
   void clearColumnWidths();

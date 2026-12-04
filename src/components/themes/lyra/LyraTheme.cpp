@@ -13,6 +13,7 @@
 
 #include "RecentBooksStore.h"
 #include "components/ListCursor.h"
+#include "components/TranslationBadge.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
 #include "components/icons/blocks.h"
@@ -506,6 +507,8 @@ void LyraTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
             drawCoverThumbFill(renderer, bitmap,
                                Rect{tileX + hPaddingInSelection, tileY + hPaddingInSelection, coverWidth,
                                     LyraMetrics::values.homeCoverHeight});
+            drawTranslationBadge(renderer, book.path, tileX + hPaddingInSelection, tileY + hPaddingInSelection,
+                                 coverWidth, LyraMetrics::values.homeCoverHeight);
           } else {
             hasCover = false;
           }

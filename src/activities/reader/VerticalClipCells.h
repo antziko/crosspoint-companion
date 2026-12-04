@@ -22,6 +22,9 @@ struct VerticalClipCell {
   uint32_t startOffset = 0;  // [start, end)
   uint32_t endOffset = 0;
   bool paragraphStart = false;
+  // A word of a sideways Latin run: its bytes within the run's text. 0 length = the whole glyph.
+  uint8_t runByteStart = 0;
+  uint8_t runByteLen = 0;
 };
 
 // Where a glyph's cell is, margins not applied. Small kana and half-em punctuation are drawn

@@ -3,6 +3,7 @@ add_executable(DictGlossTest
   ${REPO_ROOT}/src/util/DictGloss.cpp
   ${REPO_ROOT}/src/util/DictLayout.cpp
   ${REPO_ROOT}/src/util/Dictionary.cpp
+  ${REPO_ROOT}/lib/Dict/Deinflector.cpp
   ${REPO_ROOT}/lib/Utf8/Utf8.cpp
 )
 

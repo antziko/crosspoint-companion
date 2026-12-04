@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -797,4 +798,35 @@ TEST(DictGlossBookNotes, CapitalisedReadingWithoutDigitsIsATag) {
 TEST(DictGlossBookNotes, NumberedNamesReadingNeedsLowercase) {
   EXPECT_TRUE(DictGloss::findReading(compact("[hā1 lì4 · bō1 tè4]\n• Harry Potter").c_str()).found);
   EXPECT_FALSE(DictGloss::findReading(compact("[Hā1 lì4 · Bō1 tè4]\n• Harry Potter").c_str()).found);
+}
+
+// A conjugated phrase reaches its dictionary form within the probe cap (the sibling sweep and the
+// gloss fallback both rely on it: 気が滅入ってきた was "not found" while JMdict lists 気が滅入る).
+TEST(DictGlossForms, PhraseReachesDictionaryForm) {
+  std::vector<std::string> forms;
+  std::vector<WordCondition> classes;
+  std::vector<uint8_t> mustFit;
+  DictGloss::deinflectedForms("気が滅入ってきた", forms, classes, mustFit);
+  EXPECT_LE(forms.size(), 6u);
+  EXPECT_NE(std::find(forms.begin(), forms.end(), "気が滅入る"), forms.end());
+  for (const auto& f : forms) EXPECT_NE(f, "気が滅入ってきた");
+}
+
+// A する verb's noun follows it and must carry the +する tag.
+TEST(DictGlossForms, SuruNounMustFit) {
+  std::vector<std::string> forms;
+  std::vector<WordCondition> classes;
+  std::vector<uint8_t> mustFit;
+  DictGloss::deinflectedForms("キスして", forms, classes, mustFit);
+  const auto it = std::find(forms.begin(), forms.end(), "キス");
+  ASSERT_NE(it, forms.end());
+  const size_t i = static_cast<size_t>(it - forms.begin());
+  EXPECT_EQ(mustFit[i], 1);
+  EXPECT_EQ(classes[i], WordCondition::VS);
+}
+
+TEST(DictGlossForms, HiraganaTail) {
+  EXPECT_TRUE(DictGloss::endsInHiragana("気が滅入ってきた"));
+  EXPECT_FALSE(DictGloss::endsInHiragana("親子"));
+  EXPECT_FALSE(DictGloss::endsInHiragana(""));
 }

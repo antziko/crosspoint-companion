@@ -1,5 +1,7 @@
 #include "PageTextExtractor.h"
 
+#include <Utf8.h>
+
 #include "Page.h"
 #include "VerticalParsedText.h"
 
@@ -80,6 +82,97 @@ std::string PageTextExtractor::fromHorizontalPage(const Page& page) {
       if (!text.empty()) text += " ";
       text += block->wordText(i);
     }
+  }
+  return text;
+}
+
+std::string PageTextExtractor::forTranslation(const VerticalPage& page, const bool ruby) {
+  std::string text;
+  text.reserve(page.glyphs.size() * 3);
+  uint32_t prevParagraph = UINT32_MAX;
+  // An open ruby group: its base is in `text`, its reading collects here until the group ends.
+  bool inGroup = false;
+  std::string reading;
+  const auto closeGroup = [&] {
+    if (!inGroup) return;
+    text += "<rt>";
+    text += reading;
+    text += "</rt></ruby>";
+    inGroup = false;
+    reading.clear();
+  };
+  for (const auto& g : page.glyphs) {
+    if (g.paragraphIndex != prevParagraph) {
+      closeGroup();
+      if (prevParagraph != UINT32_MAX) text.push_back('\n');
+      prevParagraph = g.paragraphIndex;
+    }
+    if (g.renderKind == VerticalGlyph::RotatedRun || g.renderKind == VerticalGlyph::UprightRun) {
+      closeGroup();
+      text += page.glyphTextStr(g);
+      continue;
+    }
+    if (g.codepoint == 0 || VerticalParsedText::isImageMarker(g.codepoint)) continue;
+    if (ruby) {
+      // A reading starts a group on its glyph; RUBY_CONTINUE glyphs carry on the group before.
+      const bool follower = (g.style & EpdFontFamily::RUBY_CONTINUE) != 0;
+      const std::string& annotation = page.glyphTextStr(g);
+      if (!follower) closeGroup();
+      if (!follower && !annotation.empty()) {
+        text += "<ruby>";
+        inGroup = true;
+      }
+      if (inGroup) reading += annotation;
+    }
+    // Kinsoku::verticalFormOf turns curly quotes into the corner forms U+FE41-FE44.
+    uint32_t cp = g.codepoint;
+    switch (cp) {
+      case 0xFE41:
+        cp = 0x201C;
+        break;
+      case 0xFE42:
+        cp = 0x201D;
+        break;
+      case 0xFE43:
+        cp = 0x2018;
+        break;
+      case 0xFE44:
+        cp = 0x2019;
+        break;
+      default:
+        break;
+    }
+    encodeUtf8(cp, text);
+  }
+  closeGroup();
+  return text;
+}
+
+std::string PageTextExtractor::forTranslation(const Page& page, const bool ruby) {
+  std::string text;
+  for (const auto& el : page.elements) {
+    if (el->getTag() != TAG_PageLine) continue;
+    const auto& block = static_cast<const PageLine&>(*el).getBlock();
+    if (!block) continue;
+    if (block->isParagraphStart() && !text.empty()) text.push_back('\n');
+    const auto& rubies = block->getRubyTexts();
+    // The group's reading sits on its first word; RUBY_CONTINUE words belong to the same base.
+    const std::string* reading = nullptr;
+    for (uint16_t i = 0; i < block->wordCount(); i++) {
+      const char* word = block->wordText(i);
+      const bool follower = (block->wordStyle(i) & EpdFontFamily::RUBY_CONTINUE) != 0;
+      if (reading && !follower) {
+        text += "<rt>" + *reading + "</rt></ruby>";
+        reading = nullptr;
+      }
+      if (!text.empty() && text.back() != '\n' && text.back() != '>' && utf8NeedsSpaceBetween(text, word)) text += ' ';
+      if (ruby && !follower && i < rubies.size() && !rubies[i].empty()) {
+        text += "<ruby>";
+        reading = &rubies[i];
+      }
+      text += word;
+    }
+    if (reading) text += "<rt>" + *reading + "</rt></ruby>";
   }
   return text;
 }

@@ -88,10 +88,8 @@ void HighlightActionActivity::loop() {
     finish();
     return;
   }
-  int tapX = 0;
-  int tapY = 0;
-  if (mappedInput.wasScreenTapped(tapX, tapY)) {
-    const int hit = actionBar_.hitAt(renderer, tapX, tapY);
+  {
+    const int hit = actionBar_.poll(renderer, mappedInput);
     if (hit == 0) {
       finishWith(ACTION_DELETE);
       return;

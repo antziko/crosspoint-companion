@@ -7,6 +7,7 @@
 #include <Epub/Page.h>
 #include <Epub/blocks/ImageBlock.h>
 #include <FontCacheManager.h>
+#include <FsHelpers.h>
 #include <HalMemory.h>
 #include <HalStorage.h>
 #include <Logging.h>
@@ -50,6 +51,9 @@ class SniffSink : public Print {
 void EpubReaderActivity::loadLanguageChoice() {
   if (!epub) return;
   cjkPrefs.load(epub->getCachePath());
+  // Saved translations read page by page in horizontal layout (vertical has no page breaks or
+  // other-language size); vertical stays a choice.
+  if (cjkPrefs.verticalOverride < 0 && FsHelpers::isTranslationSidecar(epub->getPath())) cjkPrefs.verticalOverride = 0;
 }
 
 void EpubReaderActivity::refreshBookScript() {
@@ -70,6 +74,8 @@ void EpubReaderActivity::refreshBookScript() {
   Dictionary::setBookOtherDict(dictLang != DictLang::Other && epub
                                    ? Dictionary::readBookOtherDictPath(epub->getCachePath().c_str()).c_str()
                                    : "");
+  SdDebugLog::log("LANG", "tag=%s override=%u sniffed=%u read-as=%s", epub ? epub->getLanguage().c_str() : "",
+                  cjkPrefs.languageOverride, cjkPrefs.detectedLanguage, effectiveLanguage_.c_str());
   SdDebugLog::log("DICT", "book lang=%u default=%s book=%s other=%s", static_cast<unsigned>(dictLang),
                   Dictionary::bookLangDefault(),
                   epub ? Dictionary::readDictPath(epub->getCachePath().c_str()).c_str() : "",
@@ -161,7 +167,9 @@ void EpubReaderActivity::sniffLanguageIfNeeded() {
 ReaderRenderSpec EpubReaderActivity::readerSpec(const uint16_t viewportWidth, const uint16_t viewportHeight) const {
   ReaderRenderSpec spec = SETTINGS.readerRenderSpec(viewportWidth, viewportHeight);
   spec.furiganaEnabled = useFurigana();
-  spec.otherLangPercent = cjkPrefs.otherLangPercent;
+  spec.otherLangPercent = cjkPrefs.effectiveOtherLangPercent();
+  spec.otherLangLineCompression = cjkPrefs.otherLangLineCompression();
+  spec.otherLangLineSpacing = cjkPrefs.effectiveOtherLangLineSpacing();
   // Judged against the language the book is read as (Book Language override included).
   spec.bookLanguage = OtherLanguage::code(effectiveLanguage_.c_str());
   return spec;

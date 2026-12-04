@@ -52,6 +52,10 @@ struct ReaderRenderSpec {
   // primary language it is judged against (OtherLanguage::code). Set by the reader.
   uint8_t otherLangPercent = 0;
   uint16_t bookLanguage = 0;
+  // Line spacing multiplier of other-language lines (horizontal only); 0 = the text's.
+  float otherLangLineCompression = 0.0f;
+  // The same setting for vertical columns: 0 = the text's gap, else a LINE_COMPRESSION index + 1.
+  uint8_t otherLangLineSpacing = 0;
   // Vertical text only (VerticalSection's cache keys on them; the horizontal Section ignores them).
   // Column-gap step 0 tight .. 2 wide, mapped from the Line Spacing setting.
   uint8_t lineSpacingLevel = 1;
