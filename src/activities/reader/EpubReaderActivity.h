@@ -339,6 +339,8 @@ class EpubReaderActivity final : public Activity {
   void openTranslationPanel();
   bool bookIsEnglish(const std::string& pageText) const;
   void ensureTranslationCover() const;
+  // The images of a picture-only spine item just before this chapter, added in front of `out`.
+  void previousPictureImages(std::vector<std::string>& out) const;
   void copyTranslationImages(PageTranslationAnchor& anchor) const;
   void openTranslationFor(std::string text, StrId title, PageTranslationAnchor anchor = {});
   void openSavedTranslation(std::string pageText, std::string translated, PageTranslationAnchor anchor, bool partial,

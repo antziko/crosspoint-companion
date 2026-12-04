@@ -155,7 +155,9 @@ namespace {
 // v169: no format change. Without a font at the other-language size, its runs keep the body size.
 // v170: no format change. A Latin run cut at its length cap ends at a space, not mid-word.
 // v171: no format change. A list item starts with its number (circled up to 50) or bullet.
-constexpr uint8_t VSECTION_FILE_VERSION = 177;
+// v178: no format change. A run over 170 characters, sliced for the layout batch, keeps its size,
+// language and font on every slice.
+constexpr uint8_t VSECTION_FILE_VERSION = 178;
 // Top bit of an anchor's stored offset: no text lies between the anchor and the next image. An
 // image page adds no visible characters, so it shares its start offset with the text page after
 // it; this is what tells the two apart.
@@ -1714,11 +1716,10 @@ struct LayoutPageSink final : ParagraphSink {
             }
             end++;
           }
-          RubyRun slice;
+          RubyRun slice = run;  // every attribute; baseText was moved out above
           slice.baseText = base.substr(pos, end - pos);
-          slice.style = run.style;
-          slice.emphasis = run.emphasis;
           slice.visibleTextOffset = run.visibleTextOffset + cpConsumed;
+          if (pos != 0) slice.pageBreakBefore = false;  // the break goes before the run's first character
           cpConsumed += static_cast<uint32_t>(chars);
           pushRun(std::move(slice));
           pos = end;

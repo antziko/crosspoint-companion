@@ -376,7 +376,7 @@ inline std::string renderEntry(const EntryData& d, const bool chapterHeading, co
   }
   if (!d.images.empty()) s += "</div>\n\n";
   s += "</div>\n\n<div lang=\"en\" style=\"break-before:page\">\n\n";
-  const std::string translated = separateMergedLines(normalizeNumbering(d.translated));
+  const std::string translated = listNumbering(normalizeNumbering(d.translated));
   size_t tEnd = translated.size();
   while (tEnd > 0 && (translated[tEnd - 1] == '\n' || translated[tEnd - 1] == '\r' || translated[tEnd - 1] == ' ')) {
     tEnd--;

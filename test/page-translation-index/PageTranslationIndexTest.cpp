@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "util/PageTranslationIndex.h"
+#include "util/PictureOnlyPage.h"
 
 using namespace page_translation;
 
@@ -130,13 +131,17 @@ TEST(PageTranslationIndex, MergedSentencesCoverTheirRange) {
             "2-3. a\n4-5. b\n6-7. c");
 }
 
-TEST(PageTranslationIndex, MergedLineStandsAlone) {
-  EXPECT_EQ(separateMergedLines("1. a\n2-3. b\n4. c"), "1. a\n\n2-3. b\n\n4. c");
-  EXPECT_EQ(separateMergedLines("1-2. a\n3. c"), "1-2. a\n\n3. c");
-  EXPECT_EQ(separateMergedLines("1. a\n2-3. b"), "1. a\n\n2-3. b");
-  // Read back and separated again, it keeps one blank line.
-  EXPECT_EQ(separateMergedLines("1. a\n\n2-3. b\n\n4. c"), "1. a\n\n2-3. b\n\n4. c");
-  EXPECT_EQ(separateMergedLines("1. a\n2. b"), "1. a\n2. b");
+TEST(PageTranslationIndex, ListNumberingKeepsSentenceNumbers) {
+  // A merged line is item 2; the list after it restarts at 4 with the other delimiter.
+  EXPECT_EQ(listNumbering("1. a\n2-3. b\n4. c\n5. d"), "1. a\n2. b\n\n4) c\n5) d");
+  EXPECT_EQ(listNumbering("1-2. a\n3. b\n4. c\n5. d\n6-7. e"), "1. a\n\n3) b\n4) c\n5) d\n6) e");
+  // A real gap restarts the same way, so no line takes another sentence's number.
+  EXPECT_EQ(listNumbering("1. a\n2. b\n4. c"), "1. a\n2. b\n\n4) c");
+  // Unchanged when nothing jumps; idempotent when read back.
+  EXPECT_EQ(listNumbering("1. a\n2. b"), "1. a\n2. b");
+  const std::string once = listNumbering("1-2. a\n3. b\n5. c");
+  EXPECT_EQ(once, "1. a\n\n3) b\n\n5. c");
+  EXPECT_EQ(listNumbering(once), once);
 }
 
 TEST(PageTranslationIndex, JsonArrayReply) {
@@ -189,6 +194,25 @@ TEST(PageTranslationIndex, RelabelRejectsBadLabels) {
   EXPECT_FALSE(relabelLines(text, {"1", "two"}, 3));  // not a number
   EXPECT_FALSE(relabelLines(text, {"1", "2-1"}, 3));  // empty range
   EXPECT_EQ(text, original);
+}
+
+TEST(PageTranslationIndex, PictureOnlyPageImages) {
+  const std::string svg =
+      "<html><head><title>A long book title that is not body text at all, really quite long indeed</title></head>"
+      "<body><div><svg><image width=\"600\" xlink:href=\"../Images/chap1.jpg\"/></svg></div></body></html>";
+  const auto refs = page_translation::pictureOnlyImages(svg);
+  ASSERT_EQ(refs.size(), 1u);
+  EXPECT_EQ(refs[0], "../Images/chap1.jpg");
+  // A short title beside the picture still counts as a picture page.
+  const auto titled = page_translation::pictureOnlyImages(
+      "<body><h1>\xE7\xAC\xAC\xE4\xB8\x80\xE7\xAB\xA0&nbsp;</h1><p><img src='a.png'/></p></body>");
+  ASSERT_EQ(titled.size(), 1u);
+  EXPECT_EQ(titled[0], "a.png");
+  // A chapter that ends with a picture keeps it.
+  std::string chapter = "<body>";
+  for (int i = 0; i < 20; i++) chapter += "<p>Some sentence of the chapter.</p>";
+  chapter += "<img src=\"end.jpg\"/></body>";
+  EXPECT_TRUE(page_translation::pictureOnlyImages(chapter).empty());
 }
 
 TEST(PageTranslationIndex, HeaderCarriesTimeAndModel) {

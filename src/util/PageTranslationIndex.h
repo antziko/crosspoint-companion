@@ -471,36 +471,40 @@ inline std::string numberedLines(const std::vector<std::string>& sentences) {
   return out;
 }
 
-inline bool isBlankLine(const std::string_view line) {
-  return line.find_first_not_of(" \t\r") == std::string_view::npos;
-}
-
-// A merged "N-M." line on a paragraph of its own. Markdown would fold it into the list item above
-// and number the items after it from there; as a paragraph it shows its own numbers, and the list
-// after it restarts at its first item's number.
-inline std::string separateMergedLines(const std::string_view text) {
+// The translation as a Markdown ordered list that keeps every line's sentence number, on the
+// device and in any CommonMark viewer. A merged "N-M." line becomes item N; where the numbering
+// then jumps (after a merge or a gap), a blank line and the other delimiter ("." <-> ")") start a
+// new list at the written number, since one list numbers its items 1, 2, 3 from its first.
+// Idempotent, so a saved entry read back and written again keeps its shape.
+inline std::string listNumbering(const std::string_view text) {
   std::string out;
   out.reserve(text.size() + 16);
+  unsigned expected = 0;  // the number the current list gives its next item; 0 before the first
+  char delimiter = '.';
   size_t pos = 0;
   while (pos < text.size()) {
     size_t nl = text.find('\n', pos);
     if (nl == std::string_view::npos) nl = text.size();
     unsigned n = 0;
-    unsigned last = 0;
     size_t end = 0;
-    const bool merged = detail::lineNumber(text.substr(0, nl), pos, n, end, &last) && last != n;
-    const auto blankLine = [&] {
-      if (!out.empty() && out.back() == '\n' && (out.size() < 2 || out[out.size() - 2] != '\n')) out += '\n';
-    };
-    const bool empty = isBlankLine(text.substr(pos, nl - pos));
-    if (empty && out.size() >= 2 && out[out.size() - 1] == '\n' && out[out.size() - 2] == '\n') {
-      pos = nl + 1;  // already one blank line here: a saved entry read back keeps its shape
-      continue;
+    if (detail::lineNumber(text.substr(0, nl), pos, n, end)) {
+      if (expected != 0 && n != expected) {
+        delimiter = delimiter == '.' ? ')' : '.';
+        if (!out.empty() && !(out.size() >= 2 && out[out.size() - 1] == '\n' && out[out.size() - 2] == '\n')) {
+          out += '\n';
+        }
+      }
+      size_t textStart = end;
+      while (textStart < nl && text[textStart] == ' ') textStart++;
+      char num[16];
+      snprintf(num, sizeof(num), "%u%c ", n, delimiter);
+      out += num;
+      out.append(text, textStart, nl - textStart);
+      expected = n + 1;  // what the list shows next, whatever this line covered
+    } else {
+      out.append(text, pos, nl - pos);
     }
-    if (merged) blankLine();
-    out.append(text, pos, nl - pos);
     if (nl < text.size()) out += '\n';
-    if (merged && nl < text.size()) blankLine();
     pos = nl + 1;
   }
   return out;

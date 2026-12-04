@@ -92,6 +92,7 @@
 #include "util/LookupMarks.h"
 #include "util/MissingGlyphReport.h"
 #include "util/PageMarks.h"
+#include "util/PictureOnlyPage.h"
 #include "util/PluginEvents.h"
 #include "util/PluginLocations.h"
 #include "util/QuoteSpan.h"
@@ -7124,6 +7125,7 @@ void EpubReaderActivity::openTranslationPanel() {
     };
     constexpr int MAX_IMAGE_PAGES_BEFORE = 20;
     std::vector<std::string> before;
+    bool reachedChapterStart = false;
     // A page some saved translation already covers: its images went with that one.
     const auto pageSaved = [this](const int page) {
       const auto start = verticalSection ? verticalSection->getVisibleTextOffsetForPage(page)
@@ -7141,7 +7143,8 @@ void EpubReaderActivity::openTranslationPanel() {
         verticalImages(*vpage, imageHrefs);
       }
       // getPage() keeps one page: the current page is read first, then the ones before it.
-      for (int i = current - 1; !pageText.empty() && i >= 0 && i >= current - MAX_IMAGE_PAGES_BEFORE; i--) {
+      int i = current - 1;
+      for (; !pageText.empty() && i >= 0 && i >= current - MAX_IMAGE_PAGES_BEFORE; i--) {
         if (pageSaved(i)) break;
         const VerticalPage* prev = verticalSection->getPage(i);
         if (!prev) break;
@@ -7149,13 +7152,15 @@ void EpubReaderActivity::openTranslationPanel() {
         verticalImages(*prev, found);
         before.insert(before.begin(), found.begin(), found.end());
       }
+      reachedChapterStart = i < 0;
     } else if (section) {
       const int current = section->currentPage;
       if (const auto page = section->loadPage(current)) {
         pageText = PageTextExtractor::forTranslation(*page, /*ruby=*/true);
         flowImages(*page, imageHrefs);
       }
-      for (int i = current - 1; !pageText.empty() && i >= 0 && i >= current - MAX_IMAGE_PAGES_BEFORE; i--) {
+      int i = current - 1;
+      for (; !pageText.empty() && i >= 0 && i >= current - MAX_IMAGE_PAGES_BEFORE; i--) {
         if (pageSaved(i)) break;
         const auto prev = section->loadPage(i);
         if (!prev) break;
@@ -7163,7 +7168,10 @@ void EpubReaderActivity::openTranslationPanel() {
         flowImages(*prev, found);
         before.insert(before.begin(), found.begin(), found.end());
       }
+      reachedChapterStart = i < 0;
     }
+    // Back at the chapter's first page: a picture page filed just before it is this chapter's.
+    if (reachedChapterStart && !pageText.empty()) previousPictureImages(before);
     if (!before.empty()) imageHrefs.insert(imageHrefs.begin(), before.begin(), before.end());
     if (!pageText.empty()) {
       anchor = translationAnchor(page_translation::stripRuby(pageText));
@@ -7238,6 +7246,35 @@ bool EpubReaderActivity::bookIsEnglish(const std::string& pageText) const {
     if (cp >= 0x80 && !(cp >= 0x2000 && cp <= 0x206F) && cp != 0xA0) return false;
   }
   return true;
+}
+
+void EpubReaderActivity::previousPictureImages(std::vector<std::string>& out) const {
+  if (!epub || currentSpineIndex <= 0) return;
+  const int prev = currentSpineIndex - 1;
+  const auto entry = epub->getSpineItem(prev);
+  const uint32_t start = prev > 0 ? epub->getSpineItem(prev - 1).cumulativeSize : 0;
+  // A picture page is a few hundred bytes of markup; anything bigger is a chapter of its own.
+  constexpr uint32_t MAX_PICTURE_PAGE_BYTES = 8192;
+  if (entry.href.empty() || entry.cumulativeSize < start || entry.cumulativeSize - start > MAX_PICTURE_PAGE_BYTES) {
+    return;
+  }
+  size_t size = 0;
+  uint8_t* raw = epub->readItemContentsToBytes(entry.href, &size, /*trailingNullByte=*/false);
+  if (!raw) return;
+  const auto refs = page_translation::pictureOnlyImages(std::string_view(reinterpret_cast<const char*>(raw), size));
+  free(raw);  // readItemContentsToBytes hands over a malloc'd buffer
+  const size_t slash = entry.href.find_last_of('/');
+  const std::string base = slash == std::string::npos ? "" : entry.href.substr(0, slash + 1);
+  std::vector<std::string> found;
+  found.reserve(refs.size());
+  for (const std::string& ref : refs) {
+    if (!FsHelpers::hasJpgExtension(ref) && !FsHelpers::hasPngExtension(ref) && !FsHelpers::hasGifExtension(ref)) {
+      continue;
+    }
+    found.push_back(FsHelpers::normalisePath(FsHelpers::decodeUriEscapes(base + ref)));
+  }
+  SdDebugLog::log("XLAT", "picture page spine=%d images=%u", prev, static_cast<unsigned>(found.size()));
+  out.insert(out.begin(), found.begin(), found.end());
 }
 
 void EpubReaderActivity::ensureTranslationCover() const {
