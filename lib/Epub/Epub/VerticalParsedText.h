@@ -439,10 +439,6 @@ class VerticalParsedText {
   void setColumnGapPx(int gapPx) { columnGapPx_ = gapPx; }
   // Other Lines: the gap after a column holding only other-language text, in `eighths` of the body
   // em (0 = the column gap). `minGapPx` is what a following column's furigana needs on its right.
-  // Diagnostic: columns laid out on full pages, and those holding only / some other-language text.
-  uint32_t statCols_ = 0;
-  uint32_t statOtherCols_ = 0;
-  uint32_t statMixedCols_ = 0;
   void setOtherColumnGap(int eighths, int minGapPx) {
     otherColGapEighths_ = eighths;
     otherColMinGapPx_ = minGapPx;

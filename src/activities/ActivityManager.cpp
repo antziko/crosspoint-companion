@@ -517,9 +517,9 @@ bool ActivityManager::canJumpHome() const {
 }
 
 void ActivityManager::syncCleanGapScrub() const {
-  // The menu chrome burn-in it relieves was seen on the X4 only; on X3 and X4 Pro it would only
-  // add flashes.
-  static const bool boardWants = gpio.deviceIsX4() && !BoardConfig::isX4Pro();
+  // The menu chrome burn-in it relieves was seen on the X4 only; elsewhere it would only add
+  // flashes. Not deviceIsX4(): every S3 board reports X4 there (X4 Pro, EEGO A4).
+  static const bool boardWants = BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4;
   renderer.setCleanGapScrub(boardWants && !isInReaderContext());
 }
 

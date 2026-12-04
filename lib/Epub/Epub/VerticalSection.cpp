@@ -2387,11 +2387,6 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
   b.layout.setOtherColumnGap(
       otherSpacing != 0 && otherSpacing <= std::size(kOtherGapEighths) ? kOtherGapEighths[otherSpacing - 1] : 0,
       furiganaEnabled ? rubyBandPx : 2);
-  SdDebugLog::log("VSC", "spec otherLines=%u otherPct=%u em=%d gap=%d rubyMin=%d bookLang=%u furi=%d lineLvl=%u",
-                  otherSpacing, static_cast<unsigned>(spec.otherLangPercent), emPx,
-                  furiganaEnabled ? std::max(spacingGapPx, rubyBandPx) : spacingGapPx, furiganaEnabled ? rubyBandPx : 2,
-                  static_cast<unsigned>(spec.bookLanguage), furiganaEnabled ? 1 : 0,
-                  static_cast<unsigned>(spec.lineSpacingLevel));
   b.layout.setCharacterSpacingPx(spec.characterSpacing);
   b.layout.setRubyShown(furiganaEnabled);
   // The first column's ruby sits in the right margin (JLREQ Fig 2.37): its gap plus half an em.
@@ -2681,11 +2676,9 @@ bool VerticalSection::finishBuild(const bool parseOk) {
   RubyGlossary::merge(epub->getCachePath(), b.sink.rubyHarvest);
   LOG_INF("VSC", "streamParseAndLayout: %u ms", millis() - b.buildStartMs);
   // To SD as well: vertical rebuilds after a settings change are only measurable from a device log.
-  SdDebugLog::log("VSC", "BUILD-DONE spine=%d pages=%u wall=%lu free=%u cols=%lu other=%lu mixed=%lu marked=%d",
-                  spineIndex, static_cast<unsigned>(pageOffsets_.size()),
-                  static_cast<unsigned long>(millis() - b.buildStartMs), ESP.getFreeHeap(),
-                  static_cast<unsigned long>(b.layout.statCols_), static_cast<unsigned long>(b.layout.statOtherCols_),
-                  static_cast<unsigned long>(b.layout.statMixedCols_), b.extractor.markOtherLang ? 1 : 0);
+  SdDebugLog::log("VSC", "BUILD-DONE spine=%d pages=%u wall=%lu free=%u", spineIndex,
+                  static_cast<unsigned>(pageOffsets_.size()), static_cast<unsigned long>(millis() - b.buildStartMs),
+                  ESP.getFreeHeap());
   LOG_INF("VSC", "streamParseAndLayout end spine=%d pages=%zu free=%u", spineIndex, pageOffsets_.size(),
           ESP.getFreeHeap());
 

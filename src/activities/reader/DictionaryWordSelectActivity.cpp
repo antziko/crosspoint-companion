@@ -2871,7 +2871,7 @@ void DictionaryWordSelectActivity::initGloss() {
 
   // On a C3 board the box leaves the page scan too little heap for every dictionary's caches;
   // without them a scan is slower but never starves (see DictIndex::setLowMemory).
-  if (!BoardConfig::isX4Pro()) DictIndex::setLowMemory(true);
+  if (FREEINK_MCU_C3) DictIndex::setLowMemory(true);
 
   // The miss label is constant, so warm it once here instead of on the first miss — where it
   // would land in the middle of a frame the user is waiting on.

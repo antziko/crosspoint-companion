@@ -15,6 +15,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include "CrossPointSettings.h"
 #include "HapticFeedback.h"
@@ -351,9 +353,8 @@ static std::string translationHttpError(const int httpCode) {
   return msg;
 }
 
-bool EpubReaderTranslationActivity::callGeminiApi(const std::string& apiKey, const char* model) {
-  if (!model) model = GEMINI_MODEL;  // crosspoint: model chain
-  lastHttpCode = 0;
+int EpubReaderTranslationActivity::postGemini(const std::string& apiKey, const char* model, const std::string& body,
+                                              std::string& response) {
   std::string url = "https://generativelanguage.googleapis.com/v1beta/models/";
   url += model;
   url += ":generateContent?key=";
@@ -364,6 +365,106 @@ bool EpubReaderTranslationActivity::callGeminiApi(const std::string& apiKey, con
   // ran out of contiguous heap and aborted.
   // crosspoint: + usage, and why a reply ended (MAX_TOKENS, SAFETY) when it carries no text.
   url += "&$fields=candidates.content.parts.text,candidates.finishReason,usageMetadata,modelVersion";
+
+  freeink::SecureHttpClient http;
+  http.setInsecure();                  // same as KOReaderSync: the wolfSSL transport has no CA bundle wired up
+  http.setTimeout(GEMINI_TIMEOUT_MS);  // crosspoint
+  if (!http.begin(url)) {
+    LOG_ERR("XLAT", "Failed to open connection");
+    return 0;
+  }
+  http.addHeader("Content-Type", "application/json");
+  const int httpCode = http.POST(body);
+  response = http.getString();
+  http.end();
+  return httpCode;
+}
+
+bool EpubReaderTranslationActivity::alignSentences(const std::string& apiKey, const char* model, const unsigned total) {
+  const size_t lineCount = page_translation::numberedLineTexts(translatedText).size();
+  if (lineCount == 0 || lineCount >= total) return false;
+  if (auto* fcm = renderer.getFontCacheManager()) fcm->releaseAllFontMemory();
+  if (ESP.getMaxAllocHeap() < MIN_HEAP_FOR_TLS || ESP.getFreeHeap() < MIN_FREE_FOR_TLS) {
+    LOG_INF("XLAT", "Align skipped: low heap");
+    return false;
+  }
+
+  // The reply is labels only, never book text, so it is not withheld as recitation.
+  std::string prompt = "Source sentences, numbered in brackets:\n";
+  prompt += page_translation::numberSentences(page_translation::stripRuby(sourceText), "[", "]");
+  prompt += "\n\nTheir translation, line by line:\n";
+  {
+    unsigned k = 0;
+    for (const auto line : page_translation::numberedLineTexts(translatedText)) {
+      char tag[16];
+      snprintf(tag, sizeof(tag), "L%u: ", ++k);
+      prompt += tag;
+      prompt.append(line);
+      prompt += '\n';
+    }
+  }
+  char ask[192];
+  snprintf(ask, sizeof(ask),
+           "\nThe translation has %u lines for %u source sentences: some lines translate consecutive source "
+           "sentences together. For each line, in order, give",
+           static_cast<unsigned>(lineCount), total);
+  prompt += ask;
+  prompt +=
+      " the source sentence numbers it translates: one number like \"3\", or the first and last like \"6-7\". "
+      "Match by meaning, not position: a short source sentence (an aside, an exclamation, a phrase) usually belongs "
+      "to the line whose meaning contains it. Every source sentence belongs to exactly one line. Return a JSON "
+      "array with one string per line.";
+
+  JsonDocument reqDoc;
+  reqDoc["contents"].to<JsonArray>().add<JsonObject>()["parts"].to<JsonArray>().add<JsonObject>()["text"] = prompt;
+  prompt.clear();
+  prompt.shrink_to_fit();
+  auto config = reqDoc["generationConfig"].to<JsonObject>();
+  // Matching by meaning needs some reasoning; the labels themselves are a few tokens.
+  config["maxOutputTokens"] = 1024;
+  config["thinkingConfig"].to<JsonObject>()["thinkingLevel"] = "low";
+  config["responseMimeType"] = "application/json";
+  auto schema = config["responseSchema"].to<JsonObject>();
+  schema["type"] = "ARRAY";
+  schema["items"].to<JsonObject>()["type"] = "STRING";
+  schema["minItems"] = lineCount;
+  schema["maxItems"] = lineCount;
+  std::string body;
+  serializeJson(reqDoc, body);
+  reqDoc.clear();
+
+  std::string response;
+  const int httpCode = postGemini(apiKey, model, body, response);
+  body.clear();
+  body.shrink_to_fit();
+  if (httpCode != 200) {
+    LOG_INF("XLAT", "Align failed: HTTP %d", httpCode);
+    return false;
+  }
+  JsonDocument respDoc;
+  if (deserializeJson(respDoc, response)) return false;
+  std::string joined;
+  for (JsonVariantConst part : respDoc["candidates"][0]["content"]["parts"].as<JsonArrayConst>()) {
+    if (const char* piece = part["text"]) joined += piece;
+  }
+  promptTokens += respDoc["usageMetadata"]["promptTokenCount"] | 0u;
+  outputTokens +=
+      (respDoc["usageMetadata"]["candidatesTokenCount"] | 0u) + (respDoc["usageMetadata"]["thoughtsTokenCount"] | 0u);
+  std::vector<std::string> labels;
+  labels.reserve(lineCount);
+  const bool ok = page_translation::jsonStringArray(joined, labels) &&
+                  page_translation::relabelLines(translatedText, labels, total);
+  LOG_INF("XLAT", "Align %s: %s (finish=%s out=%u thoughts=%u)", ok ? "applied" : "rejected", joined.c_str(),
+          respDoc["candidates"][0]["finishReason"] | "?",
+          static_cast<unsigned>(respDoc["usageMetadata"]["candidatesTokenCount"] | 0u),
+          static_cast<unsigned>(respDoc["usageMetadata"]["thoughtsTokenCount"] | 0u));
+  return ok;
+}
+
+bool EpubReaderTranslationActivity::callGeminiApi(const std::string& apiKey, const char* model) {
+  if (!model) model = GEMINI_MODEL;  // crosspoint: model chain
+  lastHttpCode = 0;
+  retryAsLines = false;
 
   // TLS/HTTP client init needs one large *contiguous* buffer (record buffers, X.509 parsing,
   // etc.), so the gate must check the largest allocatable block, not total free heap -- on a
@@ -405,14 +506,30 @@ bool EpubReaderTranslationActivity::callGeminiApi(const std::string& apiKey, con
   // crosspoint: numbered, close-to-literal sentences. A fluent translation of a published book
   // reproduces its published English edition, which Gemini withholds as RECITATION. The source
   // comes numbered, so the saved original and its translation share the numbers.
+  // A JSON array with exactly one string per numbered sentence: a well-known book is otherwise
+  // rendered from its published translation, sentences merged where that edition merged them, and
+  // the numbers no longer meet the original's.
+  const unsigned sentenceCount =
+      schemaRejected ? 0 : page_translation::countSourceSentences(page_translation::stripRuby(sourceText));
   std::string prompt = "Translate the following text to ";
   prompt += translation::targetLanguageName(SETTINGS.translationTarget);
-  prompt +=
-      " sentence by sentence. Each sentence starts with its number in brackets, like [1]. Translate each one on "
-      "a line of its own that starts with the number and a period, like \"1. \", without the brackets. Keep every "
-      "number, once "
-      "and in order; do not merge, split or skip sentences. Keep each close and literal to the original "
-      "wording, but easy to read. Return only the translation, no commentary.\n\n";
+  if (sentenceCount > 0) {
+    char count[64];
+    snprintf(count, sizeof(count), " sentence by sentence. It has %u numbered sentences", sentenceCount);
+    prompt += count;
+    prompt +=
+        ", each starting with its number in brackets, like [1]. Return a JSON array of exactly that many strings: "
+        "string N is the translation of sentence [N] alone, without its number. Never merge sentences, even where "
+        "a published translation does; a fragment is translated as a fragment. Use your own wording, never a "
+        "published translation's. Keep each close and literal to the original wording, but easy to read.\n\n";
+  } else {
+    prompt +=
+        " sentence by sentence. Each sentence starts with its number in brackets, like [1]. Translate each one on "
+        "a line of its own that starts with the number and a period, like \"1. \", without the brackets. Keep "
+        "every number, once and in order; do not split, merge or skip sentences. Use your own wording, never a "
+        "published translation's. Keep each close and literal to the original wording, but easy to read. Return "
+        "only the translation, no commentary.\n\n";
+  }
   // Furigana stay in the saved original only; the translator reads the plain text.
   prompt += page_translation::numberSentences(page_translation::stripRuby(sourceText), "[", "]");
   textPart["text"] = prompt;
@@ -428,26 +545,33 @@ bool EpubReaderTranslationActivity::callGeminiApi(const std::string& apiKey, con
     if (strcmp(m.name, model) == 0) thinking = m.thinking;
   }
   config["thinkingConfig"].to<JsonObject>()["thinkingLevel"] = thinking;
+  if (sentenceCount > 0) {
+    config["responseMimeType"] = "application/json";
+    auto schema = config["responseSchema"].to<JsonObject>();
+    schema["type"] = "ARRAY";
+    schema["items"].to<JsonObject>()["type"] = "STRING";
+    schema["minItems"] = sentenceCount;
+    schema["maxItems"] = sentenceCount;
+  }
 
   std::string body;
   serializeJson(reqDoc, body);
 
-  freeink::SecureHttpClient http;
-  http.setInsecure();                  // same as KOReaderSync: the wolfSSL transport has no CA bundle wired up
-  http.setTimeout(GEMINI_TIMEOUT_MS);  // crosspoint
-  if (!http.begin(url)) {
-    LOG_ERR("XLAT", "Failed to open connection");
+  std::string response;
+  const int httpCode = postGemini(apiKey, model, body, response);
+  if (httpCode == 0) {
     errorMessage = tr(STR_TRANSLATION_FAILED);
     return false;
   }
-  http.addHeader("Content-Type", "application/json");
-
-  const int httpCode = http.POST(body);
   lastHttpCode = httpCode;  // crosspoint
-  const std::string response = http.getString();
-  http.end();
 
   LOG_DBG("XLAT", "Gemini response: HTTP %d (%u bytes)", httpCode, static_cast<unsigned>(response.size()));
+  if (httpCode == 400 && sentenceCount > 0) {
+    LOG_INF("XLAT", "%s refused the JSON schema; asking for numbered lines", model);
+    schemaRejected = true;
+    retryAsLines = true;
+    return false;
+  }
 
   if (httpCode != 200 || response.empty()) {
     LOG_ERR("XLAT", "API call failed: http=%d", httpCode);
@@ -487,6 +611,14 @@ bool EpubReaderTranslationActivity::callGeminiApi(const std::string& apiKey, con
     // crosspoint: name why the reply came back empty instead of a bare "failed".
     const char* finish = respDoc["candidates"][0]["finishReason"] | "?";
     LOG_ERR("XLAT", "No text in Gemini response (finish=%s)", finish);
+    if (strcmp(finish, "RECITATION") == 0 && sentenceCount > 0) {
+      // One string per sentence pins the reply to the published edition's wording; free lines
+      // let the model rephrase (at the cost of the odd merged sentence).
+      LOG_INF("XLAT", "JSON reply withheld as recitation; asking for numbered lines");
+      schemaRejected = true;
+      retryAsLines = true;
+      return false;
+    }
     if (strcmp(finish, "RECITATION") == 0) {
       errorMessage = tr(STR_TRANSLATION_RECITATION);
     } else if (strcmp(finish, "SAFETY") == 0 || strcmp(finish, "PROHIBITED_CONTENT") == 0 ||
@@ -501,6 +633,18 @@ bool EpubReaderTranslationActivity::callGeminiApi(const std::string& apiKey, con
   }
 
   translatedText = std::move(joined);
+  if (sentenceCount > 0) {
+    // The JSON reply, as "N. text" lines; a cut-off one keeps its finished strings. Anything else
+    // stays as it came: the line reader takes it.
+    std::vector<std::string> sentences;
+    sentences.reserve(sentenceCount);
+    if (page_translation::jsonStringArray(translatedText, sentences)) {
+      LOG_INF("XLAT", "JSON reply: %u of %u sentences", static_cast<unsigned>(sentences.size()), sentenceCount);
+      translatedText = page_translation::numberedLines(sentences);
+    } else {
+      LOG_INF("XLAT", "Reply is not a JSON array; reading it as lines");
+    }
+  }
   const char* finishReason = respDoc["candidates"][0]["finishReason"] | "";
   cutOff = finishReason[0] != '\0' && strcmp(finishReason, "STOP") != 0;
   errorMessage.clear();  // crosspoint: a failed first model left its message here
@@ -539,7 +683,11 @@ void EpubReaderTranslationActivity::onWifiComplete(bool success) {
 
   // crosspoint: out of quota or busy -> the next model, which has its own quota and capacity.
   modelIndex = 0;
+  schemaRejected = false;
+  retryAsLines = false;
   bool translated = callGeminiApi(apiKey, GEMINI_MODELS[0].name);
+  // Asked again as numbered lines once this call's buffers are freed: the TLS session needs the heap.
+  if (!translated && retryAsLines) translated = callGeminiApi(apiKey, GEMINI_MODELS[0].name);
   bool timeoutRetried = false;  // crosspoint
   while (!translated && modelIndex + 1 < GEMINI_MODEL_COUNT) {
     if (lastHttpCode < 0) {
@@ -552,9 +700,18 @@ void EpubReaderTranslationActivity::onWifiComplete(bool success) {
             GEMINI_MODELS[modelIndex + 1].name);
     ++modelIndex;
     translated = callGeminiApi(apiKey, GEMINI_MODELS[modelIndex].name);
+    if (!translated && retryAsLines) translated = callGeminiApi(apiKey, GEMINI_MODELS[modelIndex].name);
   }
   LOG_DBG("XLAT", "Result ok=%d model=%u err='%s' chars=%u", translated ? 1 : 0, static_cast<unsigned>(modelIndex),
           errorMessage.c_str(), static_cast<unsigned>(translatedText.size()));  // crosspoint
+  // A reply short of sentences is often the published edition's sentence breaks, not a gap.
+  if (translated && !cutOff) {
+    translatedText = page_translation::normalizeNumbering(translatedText);
+    const unsigned total = page_translation::countSourceSentences(page_translation::stripRuby(sourceText));
+    if (page_translation::missingNumbers(translatedText, total) > 0) {
+      alignSentences(apiKey, GEMINI_MODELS[modelIndex].name, total);
+    }
+  }
   if (translated) {
     RenderLock lock(*this);
     // crosspoint: a cut-off reply, or one missing any sentence number, is

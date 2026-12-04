@@ -6,6 +6,7 @@
 #include <Kinsoku.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -94,6 +95,59 @@ void forEachVerticalClipCell(const GfxRenderer& renderer, const VerticalPage& pa
   const int cellPx = knownCellPx > 0 ? knownCellPx : verticalCellPx(renderer, fontId);
   std::vector<int> columnX;
   verticalColumnXs(page, columnX);
+  // A cell's span across its column, margins not applied. A sideways run is drawn with its
+  // baseline on the column's left edge and its ascent to the right
+  // (GfxRenderer::drawTextRotated90CCW), so its box spans its draw font's descender to ascender.
+  const auto acrossOf = [&](const VerticalGlyph& g, int& left, int& width) {
+    left = g.column < columnX.size() && columnX[g.column] >= 0 ? columnX[g.column] : g.x;
+    width = glyphCellPx(g, cellPx);
+    if (g.renderKind != VerticalGlyph::RotatedRun) return;
+    const int font = runDrawFont(g, fontId);
+    const int ascender = renderer.getFontAscenderSize(font);
+    if (ascender <= 0) return;
+    const int descender = std::max(0, renderer.getFontInkHeight(font) - ascender);
+    left -= descender;
+    width = ascender + descender;
+  };
+  // Where a run's descender or a tall ascender reaches into a neighbouring column's box (Other
+  // Lines at its tightest), both stop at the middle of the overlap: a range across the two columns
+  // would otherwise invert the shared strip twice and show it as a stripe. Columns run right to
+  // left, so column c + 1 is on c's left.
+  // Per column: [2c] the lowest left any cell may take, [2c + 1] the highest right. Filled first
+  // with the cells' own extents; each extent is read by exactly one neighbour pair, which then
+  // overwrites it with that pair's bound.
+  std::vector<int> bound;
+  if (columnX.size() < bound.max_size() / 2) bound.assign(columnX.size() * 2, 0);
+  for (size_t c = 0; c < columnX.size() && !bound.empty(); c++) {
+    bound[2 * c] = INT_MAX;
+    bound[2 * c + 1] = INT_MIN;
+  }
+  if (!bound.empty()) {
+    for (const VerticalGlyph& g : page.glyphs) {
+      if (g.column >= columnX.size() || VerticalParsedText::isImageMarker(g.codepoint)) continue;
+      int left = 0;
+      int width = 0;
+      acrossOf(g, left, width);
+      bound[2 * g.column] = std::min(bound[2 * g.column], left);
+      bound[2 * g.column + 1] = std::max(bound[2 * g.column + 1], left + width);
+    }
+    const size_t columns = columnX.size();
+    for (size_t c = 0; c + 1 < columns; c++) {
+      int& rightColumnLeft = bound[2 * c];      // column c
+      int& leftColumnRight = bound[2 * c + 3];  // column c + 1, on its left
+      const bool bothDrawn = rightColumnLeft != INT_MAX && leftColumnRight != INT_MIN;
+      if (bothDrawn && leftColumnRight > rightColumnLeft) {
+        const int middle = rightColumnLeft + (leftColumnRight - rightColumnLeft) / 2;
+        rightColumnLeft = middle;
+        leftColumnRight = middle;
+      } else {
+        rightColumnLeft = INT_MIN;
+        leftColumnRight = INT_MAX;
+      }
+    }
+    bound[1] = INT_MAX;                  // column 0 has nothing on its right
+    bound[2 * (columns - 1)] = INT_MIN;  // the last column has nothing on its left
+  }
   uint32_t offset = page.visibleTextOffset;
   uint32_t previousParagraph = UINT32_MAX;
   // Cells are handed over one behind, so a cell can be stretched down to the next one in its
@@ -130,22 +184,18 @@ void forEachVerticalClipCell(const GfxRenderer& renderer, const VerticalPage& pa
       continue;
     }
     VerticalClipCell cell;
-    const int x = g.column < columnX.size() && columnX[g.column] >= 0 ? columnX[g.column] : g.x;
-    cell.x = static_cast<int16_t>(x + marginLeft);
-    cell.y = static_cast<int16_t>(verticalCellTop(page, i, cellPx) + marginTop);
-    cell.width = static_cast<int16_t>(glyphCell);
-    cell.height = static_cast<int16_t>(height);
-    if (g.renderKind == VerticalGlyph::RotatedRun) {
-      // Drawn with its baseline on the column's left edge, ascent to the right
-      // (GfxRenderer::drawTextRotated90CCW): the box spans descender to ascender.
-      const int font = runDrawFont(g, fontId);
-      const int ascender = renderer.getFontAscenderSize(font);
-      const int descender = std::max(0, renderer.getFontInkHeight(font) - ascender);
-      if (ascender > 0) {
-        cell.x = static_cast<int16_t>(cell.x - descender);
-        cell.width = static_cast<int16_t>(ascender + descender);
-      }
+    int left = 0;
+    int width = 0;
+    acrossOf(g, left, width);
+    if (g.column < columnX.size() && !bound.empty()) {
+      const int right = std::min(left + width, bound[2 * g.column + 1]);
+      left = std::max(left, bound[2 * g.column]);
+      width = std::max(1, right - left);
     }
+    cell.x = static_cast<int16_t>(left + marginLeft);
+    cell.y = static_cast<int16_t>(verticalCellTop(page, i, cellPx) + marginTop);
+    cell.width = static_cast<int16_t>(width);
+    cell.height = static_cast<int16_t>(height);
     cell.column = g.column;
     cell.row = g.row;
     cell.glyphIndex = static_cast<uint16_t>(std::min<size_t>(i, UINT16_MAX));

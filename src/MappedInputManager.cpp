@@ -454,13 +454,17 @@ bool MappedInputManager::wasLightPanelGesture() const {
   return Frontlight.present() && wasMenuGesture();
 }
 
+bool MappedInputManager::powerLightDoubleClickEnabled() {
+  return (BoardConfig::isX4Pro() || BoardConfig::isEegoA4()) && SETTINGS.doubleClickPwrLight && Frontlight.present();
+}
+
 #if FREEINK_CAP_TOUCH
 bool MappedInputManager::wasPowerConfirmClick() const {
   if (!gpio.hasTouch() || SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::PWR_CONFIRM) return false;
-  // Wait out the X4 Pro's frontlight double-click window before treating its
+  // Wait out the frontlight double-click window before treating its
   // first release as Confirm; main.cpp supplies that one-frame event. With the frontlight
   // shortcut off there is no window to wait for, so the release counts directly.
-  if (BoardConfig::isX4Pro() && SETTINGS.doubleClickPwrLight) return powerConfirmClickFrame;
+  if (powerLightDoubleClickEnabled()) return powerConfirmClickFrame;
   return gpio.wasReleased(HalGPIO::BTN_POWER) && gpio.getPowerButtonHeldTime() <= SETTINGS.getPowerButtonDuration();
 }
 #endif

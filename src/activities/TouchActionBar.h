@@ -36,19 +36,25 @@ class TouchActionBar {
     height_ = renderer.getLineHeight(fontId) + kPaddingY * 2;
     const auto& metrics = UITheme::getInstance().getMetrics();
     const int screenWidth = renderer.getScreenWidth();
-    const int inset = std::max(kMargin, metrics.contentSidePadding);
+    // Clear of the bezel as well, in this rotation (EEGO A4: 24 px on the top glass edge).
+    int bezelTop = 0, bezelRight = 0, bezelBottom = 0, bezelLeft = 0;
+    renderer.getOrientedViewableTRBL(&bezelTop, &bezelRight, &bezelBottom, &bezelLeft);
+    const int sideInset = std::max(kMargin, metrics.contentSidePadding);
+    const int left = std::max(sideInset, bezelLeft);
+    const int right = std::max(sideInset, bezelRight);
     const int gaps = kGap * (count_ - 1);
-    const int width = std::max(1, (screenWidth - inset * 2 - gaps) / count_);
-    const int y = renderer.getScreenHeight() - kMargin - height_;
+    const int width = std::max(1, (screenWidth - left - right - gaps) / count_);
+    bottomMargin_ = std::max(kMargin, bezelBottom);
+    const int y = renderer.getScreenHeight() - bottomMargin_ - height_;
     for (int i = 0; i < count_; i++) {
-      buttons_[i] = {inset + i * (width + kGap), y, width, height_};
+      buttons_[i] = {left + i * (width + kGap), y, width, height_};
     }
     // The last box absorbs the rounding remainder so the row ends flush with the inset.
-    buttons_[count_ - 1].w = screenWidth - inset - buttons_[count_ - 1].x;
+    buttons_[count_ - 1].w = screenWidth - right - buttons_[count_ - 1].x;
   }
 
   // Total vertical space the bar occupies, including its bottom margin. 0 when inert.
-  int reservedHeight() const { return count_ > 0 ? height_ + kMargin : 0; }
+  int reservedHeight() const { return count_ > 0 ? height_ + bottomMargin_ : 0; }
   bool active() const { return count_ > 0; }
 
   // `labels` must hold at least the count passed to layout(). All buttons draw outlined; the one
@@ -150,6 +156,7 @@ class TouchActionBar {
   };
 
   static constexpr int kMargin = 20;
+  int bottomMargin_ = kMargin;  // kMargin, or the bezel when that is deeper
   static constexpr int kGap = 20;
   // Finger-sized without being tall: one line of text plus this above and below.
   static constexpr int kPaddingY = 12;

@@ -95,8 +95,17 @@ class EpubReaderTranslationActivity final : public Activity {
   bool readApiKey(std::string& keyOut);
   // crosspoint: `model` null means the first GEMINI_MODELS entry; lastHttpCode is the reply's status (0 if none).
   bool callGeminiApi(const std::string& apiKey, const char* model = nullptr);
+  // POSTs one generateContent request; the reply body goes to `response`. Returns the HTTP status,
+  // or 0 when no connection opened.
+  int postGemini(const std::string& apiKey, const char* model, const std::string& body, std::string& response);
+  // A reply that came back with fewer lines than the source has sentences: asks which sentences
+  // each line covers and relabels the lines ("6-7. "). False, text untouched, when it cannot tell.
+  bool alignSentences(const std::string& apiKey, const char* model, unsigned total);
   int lastHttpCode = 0;
   uint8_t modelIndex = 0;  // the GEMINI_MODELS entry last asked
+  // The JSON reply was refused (HTTP 400) or withheld as recitation: ask for numbered lines.
+  bool schemaRejected = false;
+  bool retryAsLines = false;  // the last call failed only for the JSON form: call again
   // crosspoint: Confirm on an error screen asks again. Only once the network was brought up: a
   // low-memory or missing-key error would fail the same way.
   bool canRetry() const;

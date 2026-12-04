@@ -36,6 +36,7 @@ uint32_t uptimeS() { return millis() / 1000; }
 
 const char* boardSlug() {
   if (BoardConfig::isX4Pro()) return "x4pro";
+  if (BoardConfig::isEegoA4()) return "eego_a4";  // before deviceIsX4(), which every S3 board reports
   if (gpio.deviceIsX3()) return "x3";
   if (gpio.deviceIsX4()) return "x4";
   return "other";

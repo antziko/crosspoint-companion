@@ -74,8 +74,6 @@ void EpubReaderActivity::refreshBookScript() {
   Dictionary::setBookOtherDict(dictLang != DictLang::Other && epub
                                    ? Dictionary::readBookOtherDictPath(epub->getCachePath().c_str()).c_str()
                                    : "");
-  SdDebugLog::log("LANG", "tag=%s override=%u sniffed=%u read-as=%s", epub ? epub->getLanguage().c_str() : "",
-                  cjkPrefs.languageOverride, cjkPrefs.detectedLanguage, effectiveLanguage_.c_str());
   SdDebugLog::log("DICT", "book lang=%u default=%s book=%s other=%s", static_cast<unsigned>(dictLang),
                   Dictionary::bookLangDefault(),
                   epub ? Dictionary::readDictPath(epub->getCachePath().c_str()).c_str() : "",

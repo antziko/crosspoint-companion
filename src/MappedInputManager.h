@@ -109,6 +109,8 @@ class MappedInputManager {
   // Power double click (boards without a Home key; see powerDoubleClickAction). main.cpp
   // tracks the clicks and reports through the two setters, once per frame after update().
   bool powerDoubleClickEnabled() const;
+  // Double click of POWER toggles the frontlight (X4 Pro, EEGO A4 with a light fitted).
+  static bool powerLightDoubleClickEnabled();
   // A short power press for the Short Power Button action. With a double-click action set it
   // is the one-frame event main.cpp raises once the window passes without a second click;
   // otherwise it is the plain release.

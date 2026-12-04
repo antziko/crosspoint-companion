@@ -795,11 +795,6 @@ struct VerticalParsedText::LayoutCursor {
       // Only the columns this page used hold widths.
       const size_t usedColumns = std::min<size_t>(static_cast<size_t>(column) + 1, MAX_PAGE_COLUMNS);
       o.prevPageColWidened_ = o.pendingColWidened_;
-      o.statCols_ += usedColumns;
-      for (size_t c = 0; c < usedColumns; c++) {
-        if (o.pendingColKind_[c] == COL_OTHER) o.statOtherCols_++;
-        if (o.pendingColKind_[c] == COL_MIXED) o.statMixedCols_++;
-      }
       if (o.pendingColWidened_) {
         std::copy(o.pendingColW_, o.pendingColW_ + usedColumns, o.prevPageColW_);
         std::fill(o.prevPageColW_ + usedColumns, std::end(o.prevPageColW_), 0);

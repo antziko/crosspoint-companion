@@ -78,18 +78,7 @@ inline uint32_t circledNumber(const unsigned n) {
   if (n >= 36 && n <= 50) return 0x32B1 + (n - 36);
   return 0;
 }
-inline void appendUtf8(std::string& out, const uint32_t cp) {
-  if (cp < 0x80) {
-    out += static_cast<char>(cp);
-  } else if (cp < 0x800) {
-    out += static_cast<char>(0xC0 | (cp >> 6));
-    out += static_cast<char>(0x80 | (cp & 0x3F));
-  } else {
-    out += static_cast<char>(0xE0 | (cp >> 12));
-    out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-    out += static_cast<char>(0x80 | (cp & 0x3F));
-  }
-}
+// appendUtf8: PageTranslationIndex.h
 inline bool isCircledNumber(const uint32_t cp) {
   return (cp >= 0x2460 && cp <= 0x2473) || (cp >= 0x3251 && cp <= 0x325F) || (cp >= 0x32B1 && cp <= 0x32BF);
 }
@@ -387,7 +376,7 @@ inline std::string renderEntry(const EntryData& d, const bool chapterHeading, co
   }
   if (!d.images.empty()) s += "</div>\n\n";
   s += "</div>\n\n<div lang=\"en\" style=\"break-before:page\">\n\n";
-  const std::string translated = normalizeNumbering(d.translated);
+  const std::string translated = separateMergedLines(normalizeNumbering(d.translated));
   size_t tEnd = translated.size();
   while (tEnd > 0 && (translated[tEnd - 1] == '\n' || translated[tEnd - 1] == '\r' || translated[tEnd - 1] == ' ')) {
     tEnd--;
@@ -411,7 +400,8 @@ inline bool parseEntry(const std::string_view bytes, EntryData& d) {
   const auto appendImage = [&](std::string_view line) {
     std::string_view target = line.substr(4);
     if (!target.empty() && target.back() == ')') target.remove_suffix(1);
-    if (target.size() >= 2 && target.front() == '<' && target.back() == '>') target = target.substr(1, target.size() - 2);
+    if (target.size() >= 2 && target.front() == '<' && target.back() == '>')
+      target = target.substr(1, target.size() - 2);
     if (!target.empty()) d.images.emplace_back(target);
   };
   while (pos < bytes.size()) {

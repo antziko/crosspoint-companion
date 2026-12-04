@@ -261,6 +261,9 @@ TEST(TextBookMd, ListsNestAndContinue) {
             "<ul>\n<li>a</li>\n<li>b<ul>\n<li>c</li>\n</ul>\n</li>\n<li>d</li>\n</ul>\n");
   EXPECT_EQ(mdBody("3. x\n4. y\n"), "<ol start=\"3\">\n<li>x</li>\n<li>y</li>\n</ol>\n");
   EXPECT_EQ(mdBody("- a\n\n- b\n"), "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n");
+  // A merged translation line stands alone, so the list after it keeps the sentence numbers.
+  EXPECT_EQ(mdBody("1. a\n\n2-3. b\n\n4. c\n"),
+            "<ol>\n<li>a</li>\n</ol>\n<p>2-3. b</p>\n<ol start=\"4\">\n<li>c</li>\n</ol>\n");
   EXPECT_EQ(mdBody("- a\n+ b\n"), "<ul>\n<li>a</li>\n</ul>\n<ul>\n<li>b</li>\n</ul>\n");
 }
 

@@ -16,7 +16,8 @@ TEST(PageTranslationFormat, NumbersSentencesLikeTheCount) {
 TEST(PageTranslationFormat, StripsMarks) {
   EXPECT_EQ(stripSentenceMarks("<sup lang=\"en\">1</sup>他走。<sup>12</sup>雨。"), "他走。雨。");
   EXPECT_EQ(stripSentenceMarks("<b lang=\"en\">[1]</b>他走。<b>[12]</b>雨。<b>强</b>"), "他走。雨。<b>强</b>");
-  EXPECT_EQ(stripSentenceMarks("<sup lang=\"en\" style=\"font-size:0.75em\"><b>[4]</b></sup>他走。<sup>x</sup>"), "他走。<sup>x</sup>");
+  EXPECT_EQ(stripSentenceMarks("<sup lang=\"en\" style=\"font-size:0.75em\"><b>[4]</b></sup>他走。<sup>x</sup>"),
+            "他走。<sup>x</sup>");
   EXPECT_EQ(stripSentenceMarks("<sup><b>①</b></sup>他走。<sup><b>㉑</b></sup>雨。<sup><b>51</b></sup>风。<b>强</b>"),
             "他走。雨。风。<b>强</b>");
   EXPECT_EQ(stripSentenceMarks("x<sup>a</sup>y"), "x<sup>a</sup>y");  // not a number
@@ -71,6 +72,17 @@ TEST(PageTranslationFormat, EntryRoundTrip) {
   EXPECT_EQ(renderEntry(out, true, "zh"), md);
 }
 
+TEST(PageTranslationFormat, MergedLineRoundTrip) {
+  EntryData in = sample();
+  in.translated = "1-2. He walked into the room as it rained.\n3. #3 Second paragraph.";
+  const std::string md = renderEntry(in, true, "zh");
+  EXPECT_NE(md.find("\n\n1-2. He walked into the room as it rained.\n\n3. #3"), std::string::npos) << md;
+  EntryData out;
+  ASSERT_TRUE(parseEntry(md, out));
+  EXPECT_EQ(missingNumbers(out.translated, 3), 0u);
+  EXPECT_EQ(renderEntry(out, true, "zh"), md);
+}
+
 TEST(PageTranslationFormat, ImagesRoundTrip) {
   EntryData in = sample();
   in.images = {"My Book.translations/s5-fig 1.jpg", "My Book.translations/s5-b.png"};
@@ -116,7 +128,10 @@ TEST(PageTranslationFormat, ReadsTheEarlierFormat) {
 
 TEST(PageTranslationFormat, PreambleHasLanguage) {
   const std::string p = renderPreamble("三体", "刘慈欣", "zh");
-  EXPECT_EQ(p.rfind("---\ntitle: \"三体 (Translation)\"\nauthor: \"刘慈欣\"\nlanguage: zh\nheading-size: text\nxl-format: 8\n---\n", 0), 0u);
+  EXPECT_EQ(p.rfind("---\ntitle: \"三体 (Translation)\"\nauthor: \"刘慈欣\"\nlanguage: zh\nheading-size: "
+                    "text\nxl-format: 8\n---\n",
+                    0),
+            0u);
   EXPECT_NE(p.find("<div lang=\"en\">"), std::string::npos);
 }
 

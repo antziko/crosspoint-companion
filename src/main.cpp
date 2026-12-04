@@ -1154,11 +1154,11 @@ static void toggleFrontlightWithFeedback() {
   activityManager.requestUpdate();
 }
 
-// X4 Pro: a double click of POWER toggles the frontlight. Returns true when the
+// X4 Pro / EEGO A4: a double click of POWER toggles the frontlight. Returns true when the
 // release was consumed as the second click, so the caller skips the configured
 // short-press action for it.
 static bool handleX4ProFrontlightDoubleClick() {
-  if (!BoardConfig::isX4Pro() || !SETTINGS.doubleClickPwrLight || !gpio.wasReleased(HalGPIO::BTN_POWER)) {
+  if (!MappedInputManager::powerLightDoubleClickEnabled() || !gpio.wasReleased(HalGPIO::BTN_POWER)) {
     return false;
   }
 
@@ -1464,7 +1464,7 @@ void loop() {
   // Declared here rather than beside the click handling because this fork
   // evaluates the sleep-hold guard below BEFORE it calls
   // handleX4ProFrontlightDoubleClick(); upstream calls the handler first.
-  const bool x4ProDoubleClickPwrLight = BoardConfig::isX4Pro() && SETTINGS.doubleClickPwrLight;
+  const bool x4ProDoubleClickPwrLight = MappedInputManager::powerLightDoubleClickEnabled();
 
   const unsigned long sleepTimeoutMs = SETTINGS.getSleepTimeoutMs();
   if (sleepTimeoutMs > 0 && millis() - lastActivityTime >= sleepTimeoutMs) {
