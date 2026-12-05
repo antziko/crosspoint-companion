@@ -862,8 +862,7 @@ void HomeActivity::render(RenderLock&&) {
         requestUpdate();
       }
     }
-    renderer.displayBuffer(cleanInitialRefresh && !firstRenderDone ? HalDisplay::HALF_REFRESH
-                                                                   : HalDisplay::FAST_REFRESH);
+    presentFrame();
     firstRenderDone = true;
     return;
   }
@@ -930,11 +929,7 @@ void HomeActivity::render(RenderLock&&) {
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
   const unsigned long tDraw = millis();
-  // A splashless wake with no restored frame leaves the sleep image on the panel and paints
-  // nothing over it until this render. FAST is a differential update against a framebuffer
-  // that no longer matches the glass, so the sleep image survives underneath Home; scrub it
-  // once with HALF on the first paint only.
-  renderer.displayBuffer(cleanInitialRefresh && !firstRenderDone ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+  presentFrame();
   const unsigned long displayMs = millis() - tDraw;
 
   LOG_DBG("HOME", "paint draw=%lu display=%lu free=%u largest=%u", tDraw - tStart, displayMs,
@@ -985,8 +980,48 @@ void HomeActivity::render(RenderLock&&) {
   }
 }
 
+void HomeActivity::presentFrame() {
+  renderedSelection = selectorIndex;
+  if (openingPopup && !(cleanInitialRefresh && !firstRenderDone)) {
+    // drawPopup refreshes the panel itself: the new highlight and the popup go up in one refresh.
+    GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+    popupShown = true;
+    return;
+  }
+  // A splashless wake with no restored frame leaves the sleep image on the panel and paints
+  // nothing over it until this render. FAST is a differential update against a framebuffer
+  // that no longer matches the glass, so the sleep image survives underneath Home; scrub it
+  // once with HALF on the first paint only.
+  renderer.displayBuffer(cleanInitialRefresh && !firstRenderDone ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+}
+
 void HomeActivity::onSelectBook(const std::string& path) {
-  showBookOpeningPopup(renderer, path);
+  // A tap or Back opens a book whose tile may not be highlighted yet: highlight it first, with
+  // "Loading..." over it, so the screen shows which book is opening.
+  int index = -1;
+  for (size_t i = 0; i < recentBooks.size(); i++) {
+    if (recentBooks[i].path == path) {
+      index = static_cast<int>(i);
+      break;
+    }
+  }
+  if (index >= 0) selectorIndex = index;
+  // Home always shows the popup for a cached book, even with a scrub pending: this paint takes
+  // that scrub, and the switch arms a fresh one for the reader's first page. The flag stays set
+  // until Home exits, so a paint already queued (the tap's own highlight) keeps the popup too.
+  openingPopup = bookIsCached(path);
+  // Waits out a paint in flight (Home's first paint, or the tap's highlight), then paints here:
+  // the whole screen when the panel shows another selection, else only the popup over it.
+  {
+    RenderLock lock;
+    SdDebugLog::log("HOME", "open index=%d shown=%d popup=%d popupShown=%d", index, renderedSelection,
+                    openingPopup ? 1 : 0, popupShown ? 1 : 0);
+    if (renderedSelection != selectorIndex) render(std::move(lock));
+    if (openingPopup && !popupShown) {
+      GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+      popupShown = true;
+    }
+  }
   activityManager.goToReader(path);
 }
 

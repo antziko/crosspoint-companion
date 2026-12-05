@@ -60,7 +60,10 @@ TEST(IndexTermPageRef, RecognisesNumbersNumeralsAndRanges) {
   EXPECT_TRUE(IndexTerm::isPageRef("323", 3));
   EXPECT_TRUE(IndexTerm::isPageRef("xvii", 4));
   EXPECT_TRUE(IndexTerm::isPageRef("336-339", 7));
-  EXPECT_TRUE(IndexTerm::isPageRef("336\xE2\x80\x93" "339", 9));  // en dash
+  EXPECT_TRUE(
+      IndexTerm::isPageRef("336\xE2\x80\x93"
+                           "339",
+                           9));  // en dash
   EXPECT_FALSE(IndexTerm::isPageRef("Hawke", 5));
   EXPECT_FALSE(IndexTerm::isPageRef("XVII", 4));  // capitals are a word, not a numeral
   EXPECT_FALSE(IndexTerm::isPageRef("COVID-19", 8));
@@ -75,8 +78,9 @@ TEST(IndexTermPageRef, SeparatorsHaveNoLetterOrDigit) {
 // The layout without focus reading: punctuation stays on its word, as these lines of the
 // "Standing Tall" index lay out on the device ("Badawi," is one word, the link "207" another).
 TEST(IndexTermExtract, PunctuationAttachedToWords) {
-  Tokens t("Abdullah Badawi, 207 , 322|African National Congress (ANC), 143 , 144|Al-Qaeda, 231 , 232|"
-           "Bob Hawke, 323|Chiam See Tong, 17 , 18 , 42 ,|119 , 224");
+  Tokens t(
+      "Abdullah Badawi, 207 , 322|African National Congress (ANC), 143 , 144|Al-Qaeda, 231 , 232|"
+      "Bob Hawke, 323|Chiam See Tong, 17 , 18 , 42 ,|119 , 224");
   EXPECT_EQ(t.term(t.find("207")), "Abdullah Badawi");
   EXPECT_EQ(t.term(t.find("322")), "Abdullah Badawi");
   EXPECT_EQ(t.term(t.find("144")), "African National Congress (ANC)");
@@ -131,8 +135,9 @@ TEST(IndexTermExtract, HyphenatedLineBreakIsRejoined) {
   Tokens t("Corrupt Practices Investi-|gation Bureau ( CPIB ) , 306");
   // The ")" before the comma is taken with the references; candidates still read "CPIB".
   EXPECT_EQ(t.term(t.find("306")), "Corrupt Practices Investigation Bureau ( CPIB");
-  EXPECT_EQ(candidates("Corrupt Practices Investigation Bureau ( CPIB"),
-            (std::vector<std::string>{"Corrupt Practices Investigation Bureau", "CPIB", "Corrupt Practices", "Bureau"}));
+  EXPECT_EQ(
+      candidates("Corrupt Practices Investigation Bureau ( CPIB"),
+      (std::vector<std::string>{"Corrupt Practices Investigation Bureau", "CPIB", "Corrupt Practices", "Bureau"}));
 }
 
 TEST(IndexTermExtract, FootnoteMarkersAndNoteNumbersHaveNoTerm) {
@@ -149,16 +154,18 @@ TEST(IndexTermCandidates, FullNameThenSurname) {
 }
 
 TEST(IndexTermCandidates, ParentheticalBecomesItsOwnCandidate) {
-  EXPECT_EQ(candidates("Corrupt Practices Investigation Bureau ( CPIB )"),
-            (std::vector<std::string>{"Corrupt Practices Investigation Bureau", "CPIB", "Corrupt Practices", "Bureau"}));
+  EXPECT_EQ(
+      candidates("Corrupt Practices Investigation Bureau ( CPIB )"),
+      (std::vector<std::string>{"Corrupt Practices Investigation Bureau", "CPIB", "Corrupt Practices", "Bureau"}));
 }
 
 TEST(IndexTermCandidates, AttachedPunctuation) {
   EXPECT_EQ(candidates("Hawke, Bob"), (std::vector<std::string>{"Bob Hawke", "Hawke"}));
   EXPECT_EQ(candidates("African National Congress (ANC)"),
             (std::vector<std::string>{"African National Congress", "ANC", "African National", "Congress"}));
-  EXPECT_EQ(candidates("Corrupt Practices Investigation Bureau (CPIB)"),
-            (std::vector<std::string>{"Corrupt Practices Investigation Bureau", "CPIB", "Corrupt Practices", "Bureau"}));
+  EXPECT_EQ(
+      candidates("Corrupt Practices Investigation Bureau (CPIB)"),
+      (std::vector<std::string>{"Corrupt Practices Investigation Bureau", "CPIB", "Corrupt Practices", "Bureau"}));
   EXPECT_EQ(candidates("Chinese Communist Party (Chinese Communists)"),
             (std::vector<std::string>{"Chinese Communist Party", "Chinese Communists", "Chinese Communist", "Party"}));
 }
@@ -220,7 +227,7 @@ TEST(SnippetMatchCaseFold, PageWordPunctuationIsIgnoredWhenSearching) {
   EXPECT_TRUE(matches("Hawke", {"Hawke's"}, true));
   EXPECT_TRUE(matches("Hawke", {"Hawke\xE2\x80\x99s"}, true));
   EXPECT_TRUE(matches("Mahathir Mohamad", {"\xE2\x80\x9CMahathir", "Mohamad.\xE2\x80\x9D"}, true));
-  EXPECT_FALSE(matches("Hawke", {"Hawkesbury"}, true));  // a longer word is not the name
+  EXPECT_FALSE(matches("Hawke", {"Hawkesbury"}, true));          // a longer word is not the name
   EXPECT_FALSE(matches("Bob Hawke", {"Bob", "Hawke,"}, false));  // quotes keep exact matching
 }
 
@@ -248,9 +255,9 @@ TEST(IndexTermExtract, SplitRangeClosesThePreviousEntry) {
 }
 
 TEST(IndexTermCandidates, QuotedTitle) {
-  EXPECT_EQ(candidates("\"All Watched Over by Machines of Loving Grace\" (Brautigan)"),
-            (std::vector<std::string>{"All Watched Over by Machines of Loving Grace", "Brautigan", "All Watched",
-                                      "Grace"}));
+  EXPECT_EQ(
+      candidates("\"All Watched Over by Machines of Loving Grace\" (Brautigan)"),
+      (std::vector<std::string>{"All Watched Over by Machines of Loving Grace", "Brautigan", "All Watched", "Grace"}));
   EXPECT_EQ(candidates("“Think Different” campaign"),
             (std::vector<std::string>{"Think Different campaign", "Think Different"}));
 }
@@ -333,9 +340,11 @@ TEST(IndexTermParent, FlushIndexHasNoHeadings) {
 }
 
 TEST(IndexTermCandidates, SubEntryFallsBackToItsHeading) {
-  EXPECT_EQ(candidates("failure of\x1F" "Apple III computer"),
+  EXPECT_EQ(candidates("failure of\x1F"
+                       "Apple III computer"),
             (std::vector<std::string>{"failure", "Apple III computer", "Apple III"}));
-  EXPECT_EQ(candidates("checkout design of\x1F" "Apple Stores"),
+  EXPECT_EQ(candidates("checkout design of\x1F"
+                       "Apple Stores"),
             (std::vector<std::string>{"checkout design", "checkout", "Apple Stores"}));
 }
 
@@ -368,7 +377,8 @@ TEST(IndexTermCandidates, PluralPhraseAlsoSearchedSingular) {
 }
 
 TEST(IndexTermCandidates, SingleWordPluralAlsoSearchedSingular) {
-  EXPECT_EQ(candidates("prototypes of\x1F" "Apple Stores"),
+  EXPECT_EQ(candidates("prototypes of\x1F"
+                       "Apple Stores"),
             (std::vector<std::string>{"prototypes", "prototype", "Apple Stores"}));
   EXPECT_EQ(candidates("status"), (std::vector<std::string>{"status"}));
   EXPECT_EQ(candidates("glass"), (std::vector<std::string>{"glass"}));

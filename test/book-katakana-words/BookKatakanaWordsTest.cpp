@@ -153,6 +153,12 @@ TEST(BookKatakanaWords, NamesPathReplacesExtension) {
   EXPECT_EQ(BookKatakanaWords::namesPathFor(""), "");
 }
 
+TEST(BookKatakanaWords, TranslationsBookUsesOriginalLists) {
+  EXPECT_EQ(BookKatakanaWords::namesPathFor("/books/哈利.translations.md"), "/books/哈利.names");
+  EXPECT_EQ(BookKatakanaWords::listPathFor("/books/hp.Translations.MD"), "/books/hp.katakana");
+  EXPECT_EQ(BookKatakanaWords::listPathFor("/books/notes.md"), "/books/notes.katakana");
+}
+
 TEST_F(BookKatakanaWordsLoad, LoadsNamesBesideKatakana) {
   writeList("ハリー\n");
   std::ofstream(root_ / "books" / "hp.names", std::ios::binary)

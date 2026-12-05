@@ -12,6 +12,6 @@ enum class SettingsSection : uint8_t { General, Display, Reader, Controls, Libra
 inline constexpr size_t SETTINGS_SECTION_COUNT = static_cast<size_t>(SettingsSection::End);
 
 inline constexpr StrId SETTINGS_SECTION_TITLES[SETTINGS_SECTION_COUNT] = {
-    StrId::STR_SETTINGS_GENERAL, StrId::STR_CAT_DISPLAY,  StrId::STR_CAT_READER,
+    StrId::STR_SETTINGS_GENERAL, StrId::STR_CAT_DISPLAY, StrId::STR_CAT_READER,
     StrId::STR_CAT_CONTROLS,     StrId::STR_SYS_LIBRARY, StrId::STR_SETTINGS_NETWORK,
 };

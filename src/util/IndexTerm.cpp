@@ -3,7 +3,6 @@
 #include <strings.h>
 
 #include <algorithm>
-
 #include <cstring>
 
 namespace IndexTerm {
@@ -98,9 +97,7 @@ bool endsWithListComma(const char* t, size_t len) {
   return false;
 }
 
-bool isListComma(const Token& t) {
-  return t.len == 1 && (t.text[0] == ',' || t.text[0] == ';' || t.text[0] == ':');
-}
+bool isListComma(const Token& t) { return t.len == 1 && (t.text[0] == ',' || t.text[0] == ';' || t.text[0] == ':'); }
 
 bool hasLetter(const char* t, const size_t len) {
   for (size_t i = 0; i < len; i++) {
@@ -122,10 +119,9 @@ bool asciiEqualsIgnoreCase(const char* a, const size_t alen, const char* b) {
 
 // Joining words that open a term ("the Netherlands") or close a sub-entry ("media and").
 bool isStopword(const char* t, const size_t len) {
-  static constexpr const char* kStopwords[] = {"and",  "of",      "in",    "on",    "the",     "see",
-                                               "for",  "with",    "as",    "to",    "by",      "at",
-                                               "from", "about",   "vs",    "after", "against", "between",
-                                               "into", "towards", "toward"};
+  static constexpr const char* kStopwords[] = {"and",  "of",    "in",      "on",      "the",  "see",     "for",
+                                               "with", "as",    "to",      "by",      "at",   "from",    "about",
+                                               "vs",   "after", "against", "between", "into", "towards", "toward"};
   for (const char* s : kStopwords) {
     if (asciiEqualsIgnoreCase(t, len, s)) return true;
   }
@@ -140,10 +136,10 @@ struct Word {
 // A trailing word that says what kind of thing the term names ("chmod command", "AWK programming
 // language", "PATH variable"): the text names the thing alone.
 bool isCategoryWord(const char* t, const size_t len) {
-  static constexpr const char* kCategories[] = {"command",  "commands", "program",  "programs",  "utility",
-                                                "language", "variable", "variables", "function", "functions",
-                                                "statement", "option",  "options",  "operator", "file",
-                                                "package",  "tool",     "builtin",  "keyword"};
+  static constexpr const char* kCategories[] = {"command",   "commands", "program",   "programs", "utility",
+                                                "language",  "variable", "variables", "function", "functions",
+                                                "statement", "option",   "options",   "operator", "file",
+                                                "package",   "tool",     "builtin",   "keyword"};
   for (const char* c : kCategories) {
     if (asciiEqualsIgnoreCase(t, len, c)) return true;
   }
@@ -572,7 +568,8 @@ size_t buildTermCandidates(const char* term, char (*out)[kMaxTerm], const size_t
   if (!phraseOnly && joinWords(parenWords, 0, parenCount, buf, sizeof(buf))) addCandidate(buf, out, count, maxOut);
 
   // The thing without its category ("chmod" of "chmod command", "AWK" of "AWK programming language").
-  if (!inverted && !phraseOnly && tail - lead >= 2 && isCategoryWord(mainWords[tail - 1].text, mainWords[tail - 1].len)) {
+  if (!inverted && !phraseOnly && tail - lead >= 2 &&
+      isCategoryWord(mainWords[tail - 1].text, mainWords[tail - 1].len)) {
     size_t end = tail - 1;
     // "programming language": the qualifier goes with the category.
     if (end - lead >= 2 && asciiEqualsIgnoreCase(mainWords[end - 1].text, mainWords[end - 1].len, "programming")) end--;
@@ -599,7 +596,8 @@ size_t buildTermCandidates(const char* term, char (*out)[kMaxTerm], const size_t
     size_t pick = surnameEnd - 1;
     if (subEntry) {
       for (size_t i = lead; i < surnameEnd; i++) {
-        if (isCapitalised(mainWords[i]) && (!isCapitalised(mainWords[pick]) || mainWords[i].len > mainWords[pick].len)) {
+        if (isCapitalised(mainWords[i]) &&
+            (!isCapitalised(mainWords[pick]) || mainWords[i].len > mainWords[pick].len)) {
           pick = i;
         }
       }

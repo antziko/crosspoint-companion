@@ -4,6 +4,7 @@
 #include <Logging.h>
 #include <Memory.h>
 #include <SdDebugLog.h>
+#include <strings.h>  // strcasecmp
 
 #include <algorithm>
 #include <cstring>
@@ -172,8 +173,17 @@ size_t normalizeJoiners(const std::string_view word, char* out, const size_t cap
 }
 
 namespace {
+// A book's saved translations ("<book>.translations.md", PageTranslationStore) read the
+// original book's lists, so the whole two-part suffix is the extension.
+constexpr char kTranslationSuffix[] = ".translations.md";
+
 std::string withExtension(const std::string& bookPath, const char* extension) {
   if (bookPath.empty()) return {};
+  constexpr size_t suffixLen = sizeof(kTranslationSuffix) - 1;
+  if (bookPath.size() > suffixLen &&
+      strcasecmp(bookPath.c_str() + bookPath.size() - suffixLen, kTranslationSuffix) == 0) {
+    return bookPath.substr(0, bookPath.size() - suffixLen) + extension;
+  }
   const size_t slash = bookPath.find_last_of('/');
   const size_t dot = bookPath.find_last_of('.');
   const size_t stem = (dot != std::string::npos && (slash == std::string::npos || dot > slash)) ? dot : bookPath.size();

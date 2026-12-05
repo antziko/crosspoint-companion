@@ -49,8 +49,8 @@ class SwipeDeleteReveal {
       int x = 0;
       int y = 0;
       if (input.wasScreenTapped(x, y)) {
-        const bool onTrash = x >= button_.x && x < button_.x + button_.width && y >= button_.y &&
-                             y < button_.y + button_.height;
+        const bool onTrash =
+            x >= button_.x && x < button_.x + button_.width && y >= button_.y && y < button_.y + button_.height;
         if (onTrash) {
           result.kind = Kind::Delete;
           result.row = row_;

@@ -17,17 +17,22 @@ class HomeActivity final : public Activity {
   bool recentsLoading = false;
   bool recentsLoaded = false;
   bool firstRenderDone = false;
+  // The selection the panel last showed, and whether the next paint ends with "Loading..." over
+  // it (a book opened by tap or Back before its tile was highlighted).
+  int renderedSelection = -1;
+  bool openingPopup = false;
+  bool popupShown = false;
   bool hasOpdsServers = false;
   bool hasPlugins = false;
   // The home "library" slot shows Plugins when any plugin is installed,
   // otherwise OPDS. The index converters gate on its presence.
   bool hasLibrarySlot() const { return hasPlugins || hasOpdsServers; }
   bool hasReadingStats = false;
-  bool coverRendered = false;       // Track if cover has been rendered once
-  bool coverBufferStored = false;   // Track if cover buffer is stored
+  bool coverRendered = false;        // Track if cover has been rendered once
+  bool coverBufferStored = false;    // Track if cover buffer is stored
   bool coverBufferInverted = false;  // output polarity the cover snapshot was taken in
-  bool longPressFired = false;      // Swallow Confirm release after a long-press fired
-  bool backLongPressFired = false;  // Swallow Back release after a hold-Back fired
+  bool longPressFired = false;       // Swallow Confirm release after a long-press fired
+  bool backLongPressFired = false;   // Swallow Back release after a hold-Back fired
   // Home can be entered while Back is still held (leaving Settings with Back):
   // ignore that stale release until a fresh Back press is seen (upstream #2619).
   bool backPressSeen = false;
@@ -119,6 +124,7 @@ class HomeActivity final : public Activity {
   // the panel still physically holds the sleep image, which a FAST diff will not clear.
   const bool cleanInitialRefresh = false;
 
+  void presentFrame();
   // Open whatever selectorIndex points at (recent cover tile or menu row);
   // shared by the Confirm release and the touch paths.
   void activateSelection();

@@ -24,8 +24,8 @@ void promptDeleteOpdsServer(Activity& host, GfxRenderer& renderer, MappedInputMa
       renderer, mappedInput, tr(STR_DELETE_SERVER), body);
 }
 
-void promptDeleteKOReaderServer(Activity& host, GfxRenderer& renderer, MappedInputManager& mappedInput,
-                                const int index, const ServerDeletedFn done) {
+void promptDeleteKOReaderServer(Activity& host, GfxRenderer& renderer, MappedInputManager& mappedInput, const int index,
+                                const ServerDeletedFn done) {
   const auto* server = KOREADER_STORE.getServer(static_cast<size_t>(index));
   if (!server) return;
   const std::string body = server->name.empty() ? server->serverUrl : server->name;

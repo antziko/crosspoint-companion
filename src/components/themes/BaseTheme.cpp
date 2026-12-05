@@ -214,18 +214,58 @@ void BaseTheme::drawProgressBar(const GfxRenderer& renderer, Rect rect, const si
   const int percent = static_cast<int>((static_cast<uint64_t>(current) * 100) / total);
 
   LOG_DBG("UI", "Drawing progress bar: current=%u, total=%u, percent=%d", current, total, percent);
-  // Draw outline
-  renderer.drawRect(rect.x, rect.y, rect.width, rect.height);
-
-  // Draw filled portion
-  const int fillWidth = (rect.width - 4) * percent / 100;
-  if (fillWidth > 0) {
-    renderer.fillRect(rect.x + 2, rect.y + 2, fillWidth, rect.height - 4);
-  }
+  drawProgressTrack(renderer, rect, percent);
 
   // Draw percentage text centered below bar
   const std::string percentText = std::to_string(percent) + "%";
   renderer.drawCenteredText(UI_10_FONT_ID, rect.y + rect.height + 15, percentText.c_str());
+}
+
+void BaseTheme::drawProgressTrack(const GfxRenderer& renderer, const Rect rect, const int percent,
+                                  const bool shadedTrack) {
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const int pct = std::clamp(percent, 0, 100);
+  const int radius = UITheme::getInstance().getMetrics().controlRadius;
+  constexpr int OUTLINED_MIN_HEIGHT = 12;
+
+  if (radius <= 0) {
+    renderer.drawRect(rect.x, rect.y, rect.width, rect.height);
+    const int inset = rect.height >= OUTLINED_MIN_HEIGHT ? 2 : 0;
+    const int fw = (rect.width - 2 * inset) * pct / 100;
+    if (fw > 0) renderer.fillRect(rect.x + inset, rect.y + inset, fw, rect.height - 2 * inset);
+    return;
+  }
+
+  int ix = rect.x;
+  int iy = rect.y;
+  int iw = rect.width;
+  int ih = rect.height;
+  if (rect.height >= OUTLINED_MIN_HEIGHT) {
+    constexpr int BORDER = 2;
+    constexpr int INSET = 4;  // border to track
+    renderer.drawRoundedRect(rect.x, rect.y, rect.width, rect.height, BORDER, std::min(radius, rect.height / 2), true);
+    ix += INSET;
+    iy += INSET;
+    iw -= 2 * INSET;
+    ih -= 2 * INSET;
+    if (iw <= 0 || ih <= 0) return;
+  } else if (!shadedTrack) {
+    // A thin pill with no shading still needs an edge to show its length.
+    renderer.drawRoundedRect(ix, iy, iw, ih, 1, ih / 2, true);
+  }
+  if (shadedTrack) renderer.fillRoundedRect(ix, iy, iw, ih, ih / 2, Color::LightGray);
+  const int fw = iw * pct / 100;
+  if (fw > 0) renderer.fillRoundedRect(ix, iy, fw, ih, std::min(ih / 2, fw / 2), Color::Black);
+}
+
+void BaseTheme::fillChartBar(const GfxRenderer& renderer, const int x, const int y, const int width, const int height) {
+  if (width <= 0 || height <= 0) return;
+  const int radius = std::min({UITheme::getInstance().getMetrics().controlRadius, width / 2, height});
+  if (radius > 0) {
+    renderer.fillRoundedRect(x, y, width, height, radius, true, true, false, false, Color::Black);
+  } else {
+    renderer.fillRect(x, y, width, height, true);
+  }
 }
 
 // Centre a button-hint label inside its box, by text height. A label too wide to fit
@@ -1288,11 +1328,16 @@ void BaseTheme::fillPopupProgress(const GfxRenderer& renderer, const Rect& layou
   const int scaledProgress = metrics.popupProgressClampPercent ? std::clamp(progress, 0, 100) : progress;
   const int fillWidth = barWidth * scaledProgress / 100;
 
-  if (metrics.popupProgressDrawOutline) {
-    renderer.drawRect(barX, barY, barWidth, barHeight, 1, metrics.popupProgressOutlineInverted);
-  }
-  if (fillWidth > 0) {
-    renderer.fillRect(barX, barY, fillWidth, barHeight, metrics.popupProgressFillInverted);
+  if (metrics.controlRadius > 0 && !metrics.popupProgressFillInverted) {
+    // Rounded themes share the pill bar; the square theme keeps its inverted strip.
+    drawProgressTrack(renderer, Rect{barX, barY, barWidth, barHeight}, scaledProgress);
+  } else {
+    if (metrics.popupProgressDrawOutline) {
+      renderer.drawRect(barX, barY, barWidth, barHeight, 1, metrics.popupProgressOutlineInverted);
+    }
+    if (fillWidth > 0) {
+      renderer.fillRect(barX, barY, fillWidth, barHeight, metrics.popupProgressFillInverted);
+    }
   }
 
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);

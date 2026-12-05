@@ -75,8 +75,8 @@ ImageViewerActivity::Fit ImageViewerActivity::fitFor(const GfxRenderer::Orientat
   const int availH = renderer.getScreenHeight() - top - bottom;
   Fit fit;
   if (availW <= 0 || availH <= 0 || sourceWidth_ <= 0 || sourceHeight_ <= 0) return fit;
-  const float scale = std::min({static_cast<float>(availW) / sourceWidth_, static_cast<float>(availH) / sourceHeight_,
-                                kMaxZoom});
+  const float scale =
+      std::min({static_cast<float>(availW) / sourceWidth_, static_cast<float>(availH) / sourceHeight_, kMaxZoom});
   fit.width = std::clamp(static_cast<int>(sourceWidth_ * scale + 0.5f), 1, availW);
   fit.height = std::clamp(static_cast<int>(sourceHeight_ * scale + 0.5f), 1, availH);
   fit.x = left + (availW - fit.width) / 2;

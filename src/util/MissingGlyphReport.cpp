@@ -7,8 +7,8 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <iterator>
 #include <ctime>
+#include <iterator>
 
 #include "CrossPointSettings.h"
 
@@ -22,8 +22,8 @@ constexpr size_t MAX_BYTES = 512 * 1024;
 // Font id and style holding `font`, or false when it is no longer loaded.
 bool findFont(const GfxRenderer& renderer, const EpdFont* font, int& fontId, int& style) {
   if (!font) return false;
-  static constexpr EpdFontFamily::Style kStyles[] = {EpdFontFamily::REGULAR, EpdFontFamily::BOLD,
-                                                     EpdFontFamily::ITALIC, EpdFontFamily::BOLD_ITALIC};
+  static constexpr EpdFontFamily::Style kStyles[] = {EpdFontFamily::REGULAR, EpdFontFamily::BOLD, EpdFontFamily::ITALIC,
+                                                     EpdFontFamily::BOLD_ITALIC};
   for (const auto& [id, family] : renderer.getFontMap()) {
     for (const auto s : kStyles) {
       if (family.getData(s) == font->data) {
@@ -93,8 +93,7 @@ void flush(const GfxRenderer& renderer, const char* bookPath, const int spine, c
     snprintf(kindLabel, sizeof(kindLabel), "%s%s%s", kind < std::size(kKindNames) ? kKindNames[kind] : "?",
              entries[i].script ? ":" : "", entries[i].script ? entries[i].script : "");
     put(snprintf(line, sizeof(line), "%s\tU+%04lX\t%s\t%s\tfont=%s\tspine=%d page=%d\t%s\n", when,
-                 static_cast<unsigned long>(cp), ch, kindLabel, fontLabel, spine, page + 1,
-                 bookPath ? bookPath : "-"));
+                 static_cast<unsigned long>(cp), ch, kindLabel, fontLabel, spine, page + 1, bookPath ? bookPath : "-"));
   }
   if (overflow) {
     put(snprintf(line, sizeof(line), "%s\t(table full: further missing characters in this book not recorded)\t%s\n",

@@ -46,9 +46,11 @@
 
 namespace {
 
-// Gloss box chrome, in pixels: 1 px frame, then padding before the text. Deliberately tight —
-// the box costs page rows, so every pixel of chrome is a pixel of definition not shown.
-constexpr int kGlossFrame = 1;
+// Gloss box chrome, in pixels: 2 px rounded frame, then padding before the text. Deliberately
+// tight — the box costs page rows, so every pixel of chrome is a pixel of definition not shown.
+// The weight and the corners set it apart from a book's own 1 px square table rules.
+constexpr int kGlossFrame = 2;
+constexpr int kGlossCornerRadius = 6;
 constexpr int kGlossPad = 4;
 // Above the first text row; the row's own leading adds 1-2 px of air over the ink. The box
 // height counts kGlossPad here, so the spare pixel falls to the bottom.
@@ -3829,9 +3831,9 @@ void DictionaryWordSelectActivity::drawGloss() {
   const int y = gloss_->y;
 
   renderer.clearRect(gloss_->x, y, gloss_->width, gloss_->height);
-  renderer.drawRect(gloss_->x, y, gloss_->width, gloss_->height, true);
-  // A 3 px frame says a range is open. It eats into kGlossPad only, so the layout is unchanged.
-  if (manualRangeActive()) renderer.drawRect(gloss_->x, y, gloss_->width, gloss_->height, 3, true);
+  // A 4 px frame says a range is open. It eats into kGlossPad only, so the layout is unchanged.
+  const int frame = manualRangeActive() ? 4 : kGlossFrame;
+  renderer.drawRoundedRect(gloss_->x, y, gloss_->width, gloss_->height, frame, kGlossCornerRadius, true);
 
   const int textX = gloss_->textX;
   int textY = y + kGlossFrame + kGlossPadTop;
@@ -4017,7 +4019,9 @@ void DictionaryWordSelectActivity::drawGloss() {
     const int tagH = renderer.getLineHeight(SMALL_FONT_ID);
     const int tagX = gloss_->x + gloss_->width - kGlossFrame - tagW;
     const int tagY = y + kGlossFrame;
-    renderer.fillRect(tagX, tagY, tagW, tagH, true);
+    // Its top-right corner follows the frame's inner curve.
+    renderer.fillRoundedRect(tagX, tagY, tagW, tagH, kGlossCornerRadius - kGlossFrame, false, true, false, false,
+                             Color::Black);
     renderer.drawText(SMALL_FONT_ID, tagX + kGlossPad, tagY, text, false);
   }
   glossNoteDrawn_.store(note);

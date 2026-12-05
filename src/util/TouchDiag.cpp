@@ -84,8 +84,8 @@ void frame(const MappedInputManager& input, const char* activityName) {
                     now, down ? now - downMs : 0, gpio.lastTouchHeldMs(), frames, maxGapInContact,
                     static_cast<int>(downX * 1000), static_cast<int>(downY * 1000),
                     static_cast<int>((lastX - downX) * 1000), static_cast<int>((lastY - downY) * 1000),
-                    dirIndex < std::size(kDir) ? kDir[dirIndex] : "?", tap ? 1 : 0, input.wasReaderMenuSwipeUp() ? 1 : 0,
-                    input.wasHomeGesture() ? 1 : 0);
+                    dirIndex < std::size(kDir) ? kDir[dirIndex] : "?", tap ? 1 : 0,
+                    input.wasReaderMenuSwipeUp() ? 1 : 0, input.wasHomeGesture() ? 1 : 0);
     down = false;
   }
 }

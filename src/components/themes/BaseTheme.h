@@ -273,6 +273,14 @@ class BaseTheme {
   // slot. Rescaling a dithered bitmap aliases badly, so overflow is cropped.
   static bool drawCoverThumbFill(const GfxRenderer& renderer, const Bitmap& bitmap, Rect slot);
   static void drawProgressBar(const GfxRenderer& renderer, Rect rect, size_t current, size_t total);
+  // The shared progress bar, filled to percent (clamped 0..100). Rounded themes
+  // (controlRadius > 0) draw a pill: bars 12 px or taller get a rounded outline around an
+  // inset track, thinner ones are the track alone. shadedTrack paints the empty part light
+  // grey; pass false on screens held for minutes, where the dither can ghost. Square
+  // themes draw an outline with a solid fill.
+  static void drawProgressTrack(const GfxRenderer& renderer, Rect rect, int percent, bool shadedTrack = true);
+  // A chart bar standing on a baseline: top corners rounded on rounded themes.
+  static void fillChartBar(const GfxRenderer& renderer, int x, int y, int width, int height);
   void drawBatteryLeft(const GfxRenderer& renderer, Rect rect,
                        bool showPercentage = true) const;  // Left aligned (reader mode)
   virtual void fillBatteryIcon(const GfxRenderer& renderer, Rect rect, uint16_t percentage) const;

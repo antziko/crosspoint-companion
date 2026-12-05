@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 
 #include "DictionaryDefinitionActivity.h"
@@ -550,9 +551,11 @@ void FlashcardReviewActivity::render(RenderLock&&) {
   char titleBuf[64];
   if (phase == Phase::Front || phase == Phase::Revealed || phase == Phase::AwaitingGrade) {
     snprintf(titleBuf, sizeof(titleBuf), "%s  %d/%d", tr(STR_FLASHCARDS_REVIEW), pos, sessionTotal);
-  } else {
-    // Overview / summary: show the whole-deck card count alongside the title.
+  } else if (phase == Phase::Summary) {
     snprintf(titleBuf, sizeof(titleBuf), "%s (%d)", tr(STR_FLASHCARDS_REVIEW), stats.total);
+  } else {
+    // The overview's status pill carries the deck size.
+    snprintf(titleBuf, sizeof(titleBuf), "%s", tr(STR_FLASHCARDS_REVIEW));
   }
   GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer), titleBuf);
 
@@ -601,6 +604,8 @@ int FlashcardReviewActivity::contentTopY() const {
   return UITheme::getInstance().getScreenSafeArea(renderer, true, false).y + metrics.topPadding + metrics.headerHeight +
          metrics.verticalSpacing;
 }
+
+int FlashcardReviewActivity::styleRowHeight() const { return renderer.getLineHeight(UI_10_FONT_ID) + 16; }
 
 int FlashcardReviewActivity::buildTapActions(Tap* actions, const char** labels) {
   if (!tapBar || stats.total == 0) return 0;
@@ -671,9 +676,20 @@ void FlashcardReviewActivity::drawTapBar(const int filledIdx) {
   const TapBarRect bar = tapBarRect();
   const int step = bar.width / count;
   const int width = step - TAP_BUTTON_GAP;
+  // With cards due, Due 1st is the expected tap: a heavier outline marks it. Fill stays
+  // reserved for press feedback.
+  const bool markDue = phase == Phase::Overview && clockOk && stats.due > 0;
+  const int radius = UITheme::getInstance().getMetrics().controlRadius;
   for (int i = 0; i < count; ++i) {
-    TouchActionBar::drawButton(renderer, UI_10_FONT_ID, bar.x + step * i, bar.y, width, bar.height, labels[i],
-                               i == filledIdx);
+    const int x = bar.x + step * i;
+    TouchActionBar::drawButton(renderer, UI_10_FONT_ID, x, bar.y, width, bar.height, labels[i], i == filledIdx);
+    if (markDue && actions[i] == Tap::StartDue && i != filledIdx) {
+      if (radius > 0) {
+        renderer.drawRoundedRect(x, bar.y, width, bar.height, 3, radius, true);
+      } else {
+        renderer.drawRect(x, bar.y, width, bar.height, 3, true);
+      }
+    }
   }
 }
 
@@ -716,16 +732,15 @@ bool FlashcardReviewActivity::handleTapBar() {
 
 bool FlashcardReviewActivity::handleStyleTap() {
   if (!tapBar || phase != Phase::Overview || stats.total == 0) return false;
-  // The two style boxes renderOverview draws at the top of the content band. Their own
-  // height is one text line, so the hit band is grown to a finger; the "Due N" line below
-  // is a whole row plus two spacings away.
+  // The style toggle renderOverview draws at the top of the content band, grown a little
+  // toward a finger; the status pill below is two spacings away.
   const auto& metrics = UITheme::getInstance().getMetrics();
   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
   const int left = safe.x + metrics.contentSidePadding;
   const int halfWidth = (safe.width - 2 * metrics.contentSidePadding) / 2;
-  const int boxTop = contentTopY() - 1;
-  const int boxHeight = renderer.getLineHeight(UI_10_FONT_ID) + 2;
-  constexpr int GROW = 8;
+  const int boxTop = contentTopY();
+  const int boxHeight = styleRowHeight();
+  constexpr int GROW = 4;
   int column = 0;
   if (mappedInput.colTouch(column, left, halfWidth, 2, boxTop - GROW, boxTop + boxHeight + GROW) !=
       MappedInputManager::RowTouch::Tap) {
@@ -792,88 +807,150 @@ void FlashcardReviewActivity::runTapAction(const Tap action) {
 void FlashcardReviewActivity::renderOverview(int contentTop, int contentBottom, int pageWidth) {
   const auto& metrics = UITheme::getInstance().getMetrics();
   const int left = contentArea_.x + metrics.contentSidePadding;
-  const int rowH = metrics.listRowHeight;
-  const int countRight = contentArea_.x + pageWidth - metrics.contentSidePadding;
+  const int right = contentArea_.x + pageWidth - metrics.contentSidePadding;
+  const int innerW = right - left;
+  const int radius = metrics.controlRadius;
+  const int gap = metrics.verticalSpacing;
+  const int lh = renderer.getLineHeight(UI_10_FONT_ID);
+  const int smallLh = renderer.getLineHeight(SMALL_FONT_ID);
 
   int y = contentTop;
 
-  // Card-style selector: two equal half-width buttons spanning the content width.
-  // The active one is filled (inverted), the other outlined. Up/Down toggles it.
-  const bool clozeSel = cardStyle == CrossPointSettings::FLASHCARD_STYLE_CLOZE;
-  const int sf = UI_10_FONT_ID;
-  const int lh = renderer.getLineHeight(sf);
-  const char* opt0 = tr(STR_FLASHCARD_STYLE_CLOZE);
-  const char* opt1 = tr(STR_FLASHCARD_STYLE_WORD_CONTEXT);
-  const int halfW = (countRight - left) / 2;
-
-  auto drawHalf = [&](const char* t, int boxX, bool sel) {
-    if (sel) {
-      renderer.fillRect(boxX, y - 1, halfW, lh + 2, true);  // inverted (filled)
+  // Card-style toggle: one rounded outline, the active half filled. Up/Down or a tap toggles it.
+  {
+    const bool clozeSel = cardStyle == CrossPointSettings::FLASHCARD_STYLE_CLOZE;
+    const int segH = styleRowHeight();
+    const int halfW = innerW / 2;
+    const int selX = clozeSel ? left : left + halfW;
+    const int selW = clozeSel ? halfW : innerW - halfW;
+    if (radius > 0) {
+      renderer.fillRoundedRect(selX, y, selW, segH, radius, clozeSel, !clozeSel, clozeSel, !clozeSel, Color::Black);
+      renderer.drawRoundedRect(left, y, innerW, segH, 1, radius, true);
     } else {
-      renderer.drawRect(boxX, y - 1, halfW, lh + 2, true);  // outlined
+      renderer.fillRect(selX, y, selW, segH, true);
+      renderer.drawRect(left, y, innerW, segH, true);
     }
-    const int tw = renderer.getTextWidth(sf, t);
-    renderer.drawText(sf, boxX + (halfW - tw) / 2, y, t, !sel);  // white text when filled
-  };
-  drawHalf(opt0, left, clozeSel);
-  drawHalf(opt1, left + halfW, !clozeSel);
-  y += rowH + metrics.verticalSpacing * 2;
-
-  if (!clockOk) {
-    // Without a date there is no schedule: grade() refuses to write, buildSession has
-    // dropped the due filter, and stats.due counts only never-scheduled cards. Showing
-    // "Due N" here would be a number that means nothing, so say what is actually going
-    // on instead -- the session still works as a drill, it just records nothing.
-    UITheme::drawCenteredText(renderer, asRect(contentArea_), UI_10_FONT_ID, y, tr(STR_FLASHCARD_NO_CLOCK));
-    y += lh;
-    UITheme::drawCenteredText(renderer, asRect(contentArea_), SMALL_FONT_ID, y, tr(STR_FLASHCARD_NO_CLOCK_HINT));
-    y += rowH + metrics.verticalSpacing;
-  } else {
-    // Cards due for review right now -- the only "do this now" number; New/Mastered
-    // are conveyed by the box ladder below. Same font (UI_10) as the progress row.
-    char stat[48];
-    snprintf(stat, sizeof(stat), "%s %d", tr(STR_FLASHCARD_STAT_DUE), stats.due);
-    UITheme::drawCenteredText(renderer, asRect(contentArea_), UI_10_FONT_ID, y, stat);
-    y += rowH + metrics.verticalSpacing * 2;
+    const int textY = y + (segH - lh) / 2;
+    const char* opts[2] = {tr(STR_FLASHCARD_STYLE_CLOZE), tr(STR_FLASHCARD_STYLE_WORD_CONTEXT)};
+    for (int i = 0; i < 2; i++) {
+      const int bx = i == 0 ? left : left + halfW;
+      const int bw = i == 0 ? halfW : innerW - halfW;
+      const bool sel = (i == 0) == clozeSel;
+      renderer.drawText(UI_10_FONT_ID, bx + (bw - renderer.getTextWidth(UI_10_FONT_ID, opts[i])) / 2, textY, opts[i],
+                        !sel);
+    }
+    y += segH + gap * 2;
   }
 
-  // Box-distribution ladder: one cell per Leitner stage -- New (box 0), the boxes up to
-  // TOP_BOX, then Mastered -- each showing how many cards currently sit there. Cards
-  // march rightward as they are promoted, so the distribution visibly shifts session to
-  // session: progress you can see long before anything graduates. Counts come straight
-  // from boxHist[] + mastered, no new storage. Sized from TOP_BOX so shortening the
-  // ladder cannot leave dead cells that can never be reached.
-  constexpr int LADDER_CELLS = FlashcardDeck::TOP_BOX + 2;  // New, box1..TOP_BOX, Mastered
-  int counts[LADDER_CELLS] = {};
-  for (int b = 0; b <= FlashcardDeck::TOP_BOX; b++) counts[b] = stats.boxHist[b];
-  counts[LADDER_CELLS - 1] = stats.mastered;
-  const int cellW = (countRight - left) / LADDER_CELLS;
-  const int cellH = lh + 2;
-  for (int i = 0; i < LADDER_CELLS; i++) {
-    const int cx = left + i * cellW;
-    const bool fill = (i == LADDER_CELLS - 1) && counts[i] > 0;  // Mastered cell filled solid
-    if (fill) {
-      renderer.fillRect(cx, y - 1, cellW, cellH, true);
+  // Status pill: filled when there is something to do now, outlined otherwise. Without a
+  // clock there is no schedule (grade() refuses to write, buildSession drops the due
+  // filter), so the pill says that instead of a due count that would mean nothing.
+  {
+    char main[72];
+    char pill[96];
+    bool filled = false;
+    if (!clockOk) {
+      snprintf(main, sizeof(main), "%s", tr(STR_FLASHCARD_NO_CLOCK));
+    } else if (stats.due > 0) {
+      snprintf(main, sizeof(main), tr(STR_FC_PILL_DUE), stats.due, stats.total);
+      filled = true;
+    } else if (stats.nextDueDay > today) {
+      const int days = static_cast<int>(stats.nextDueDay - today);
+      if (days == 1) {
+        snprintf(main, sizeof(main), tr(STR_FC_PILL_NEXT_TOMORROW), stats.total);
+      } else {
+        snprintf(main, sizeof(main), tr(STR_FC_PILL_NEXT_DAYS), days, stats.total);
+      }
     } else {
-      renderer.drawRect(cx, y - 1, cellW, cellH, true);
+      snprintf(main, sizeof(main), tr(STR_FC_PILL_NONE), stats.total);
+    }
+    if (stats.suspended > 0) {
+      snprintf(pill, sizeof(pill), tr(STR_FC_PILL_ASIDE), main, stats.suspended);
+    } else {
+      snprintf(pill, sizeof(pill), "%s", main);
+    }
+
+    constexpr int PILL_PAD_X = 16;
+    constexpr int PILL_PAD_Y = 6;
+    const int pillH = lh + PILL_PAD_Y * 2;
+    const int textW = renderer.getTextWidth(UI_10_FONT_ID, pill);
+    const int pillW = std::min(innerW, textW + PILL_PAD_X * 2);
+    const int pillX = left + (innerW - pillW) / 2;
+    const int pillR = radius > 0 ? pillH / 2 : 0;
+    if (filled) {
+      if (pillR > 0) {
+        renderer.fillRoundedRect(pillX, y, pillW, pillH, pillR, Color::Black);
+      } else {
+        renderer.fillRect(pillX, y, pillW, pillH, true);
+      }
+    } else if (pillR > 0) {
+      renderer.drawRoundedRect(pillX, y, pillW, pillH, 1, pillR, true);
+    } else {
+      renderer.drawRect(pillX, y, pillW, pillH, true);
+    }
+    const int textX = pillX + std::max(PILL_PAD_X, (pillW - textW) / 2);
+    renderer.drawText(UI_10_FONT_ID, textX, y + PILL_PAD_Y, pill, !filled);
+    y += pillH + gap;
+    if (!clockOk) {
+      UITheme::drawCenteredText(renderer, asRect(contentArea_), SMALL_FONT_ID, y, tr(STR_FLASHCARD_NO_CLOCK_HINT));
+      y += smallLh;
+    }
+    y += gap;
+  }
+
+  // Bottom-up: the progress row sits on contentBottom, the bar labels above it, and the
+  // bar chart takes whatever height is left between the pill and the labels.
+  const int progY = contentBottom - lh - gap;
+  const int labY = progY - gap * 2 - smallLh;
+  const int baseY = labY - 4;
+
+  // Leitner distribution: one bar per stage -- New (box 0), the boxes up to TOP_BOX, then
+  // Mastered. Cards march rightward as they are promoted, so progress shows long before
+  // anything graduates. Square-root scaling keeps a 500-card New bar from flattening a
+  // 3-card neighbour to nothing; any non-zero bar is at least one text line tall.
+  constexpr int CELLS = FlashcardDeck::TOP_BOX + 2;
+  static_assert(CELLS == 4, "bar labels assume New, two boxes, Mastered");
+  int counts[CELLS] = {};
+  for (int b = 0; b <= FlashcardDeck::TOP_BOX; b++) counts[b] = stats.boxHist[b];
+  counts[CELLS - 1] = stats.mastered;
+  int maxCount = 0;
+  for (const int c : counts) maxCount = std::max(maxCount, c);
+
+  const int cellW = innerW / CELLS;
+  const int barW = cellW * 3 / 5;
+  const int maxBarH = std::max(lh, baseY - y - lh - 4);
+  const int minBarH = std::min(lh, maxBarH);
+  const float maxRoot = maxCount > 0 ? sqrtf(static_cast<float>(maxCount)) : 1.0f;
+  const char* labels[CELLS] = {tr(STR_FLASHCARD_STAT_NEW), tr(STR_FC_BOX_LEARNING), tr(STR_FC_BOX_FAMILIAR),
+                               tr(STR_FLASHCARD_SUMMARY_MASTERED)};
+  for (int i = 0; i < CELLS; i++) {
+    const int cellX = left + i * cellW;
+    int h = 0;
+    if (counts[i] > 0) {
+      h = minBarH + static_cast<int>((maxBarH - minBarH) * sqrtf(static_cast<float>(counts[i])) / maxRoot);
+      BaseTheme::fillChartBar(renderer, cellX + (cellW - barW) / 2, baseY - h, barW, h);
     }
     char c[8];
     snprintf(c, sizeof(c), "%d", counts[i]);
-    const int cw = renderer.getTextWidth(sf, c);
-    renderer.drawText(sf, cx + (cellW - cw) / 2, y, c, !fill);  // white digit when filled
-  }
-  // Caption row under the ladder: New / Mastered at the ends only (the middle cells
-  // are the intermediate Leitner boxes -- left to right = least to most learned).
-  const int capY = y + cellH;
-  renderer.drawText(SMALL_FONT_ID, left, capY, tr(STR_FLASHCARD_STAT_NEW), true);
-  const char* mLabel = tr(STR_FLASHCARD_SUMMARY_MASTERED);
-  renderer.drawText(SMALL_FONT_ID, countRight - renderer.getTextWidth(SMALL_FONT_ID, mLabel), capY, mLabel, true);
-  y += cellH + renderer.getLineHeight(SMALL_FONT_ID) + metrics.verticalSpacing * 2;
+    renderer.drawText(UI_10_FONT_ID, cellX + (cellW - renderer.getTextWidth(UI_10_FONT_ID, c)) / 2, baseY - h - lh - 2,
+                      c, true);
 
-  // Weighted learning-progress bar: every card contributes its box position toward the
-  // bar (box b of TOP_BOX+1, Mastered = full), so it advances on each promotion rather
-  // than only when a card graduates -- far more responsive than mastered/total. The
-  // denominator is the active deck (suspended cards excluded).
+    const char* label = labels[i];
+    if (renderer.getTextWidth(SMALL_FONT_ID, label) > cellW - 4) {
+      // Only a long translation lands here; the std::string is a one-off per render.
+      const std::string cut = renderer.truncatedText(SMALL_FONT_ID, label, cellW - 4);
+      renderer.drawText(SMALL_FONT_ID, cellX + (cellW - renderer.getTextWidth(SMALL_FONT_ID, cut.c_str())) / 2, labY,
+                        cut.c_str(), true);
+    } else {
+      renderer.drawText(SMALL_FONT_ID, cellX + (cellW - renderer.getTextWidth(SMALL_FONT_ID, label)) / 2, labY, label,
+                        true);
+    }
+  }
+  renderer.fillRect(left, baseY, innerW, 2, true);
+
+  // Weighted learning progress: every card contributes its box position (box b of
+  // TOP_BOX+1, Mastered = full), so it advances on each promotion rather than only on
+  // graduation. The denominator is the active deck (suspended cards excluded).
   constexpr long FULL = FlashcardDeck::TOP_BOX + 1L;
   int active = stats.mastered;
   long weighted = stats.mastered * FULL;
@@ -882,36 +959,20 @@ void FlashcardReviewActivity::renderOverview(int contentTop, int contentBottom, 
     weighted += static_cast<long>(stats.boxHist[b]) * b;
   }
   const int pct = active > 0 ? static_cast<int>(weighted * 100 / (active * FULL)) : 0;
-  renderer.drawText(UI_10_FONT_ID, left, y, tr(STR_FLASHCARD_PROGRESS));
-  char pctBuf[8];
-  snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
+  char pctBuf[40];
+  snprintf(pctBuf, sizeof(pctBuf), tr(STR_FC_LEARNED_PCT), pct);
   const int pctW = renderer.getTextWidth(UI_10_FONT_ID, pctBuf);
-  renderer.drawText(UI_10_FONT_ID, countRight - pctW, y, pctBuf);
-  const int barX = left + renderer.getTextWidth(UI_10_FONT_ID, tr(STR_FLASHCARD_PROGRESS)) + 12;
-  const int barMaxW = std::max(1, (countRight - pctW - 12) - barX);
-  const int barH = std::max(6, lh - 4);                // a little shorter than the text line
-  const int barY = y + (lh - barH) / 2;                // vertically centred with the label/percent
-  renderer.drawRect(barX, barY, barMaxW, barH, true);  // outline
-  if (pct > 0) renderer.fillRect(barX, barY, barMaxW * pct / 100, barH, true);
-  y += rowH + metrics.verticalSpacing;
+  renderer.drawText(UI_10_FONT_ID, right - pctW, progY, pctBuf, true);
+  const int barMaxW = std::max(1, right - pctW - 12 - left);
+  const int barH = std::max(6, lh / 2);
+  const int barY = progY + (lh - barH) / 2;
+  BaseTheme::drawProgressTrack(renderer, Rect{left, barY, barMaxW, barH}, pct);
 
-  // When cards are set aside, centre a compact "(N)" directly above the Suspend
-  // button (hint slot 1 == btn2). Ask the active theme for that slot's centre so
-  // the badge lands correctly across themes and on both X3/X4 layouts.
-  if (stats.suspended > 0 && !tapBar) {
-    const int buttonCenter = GUI.getButtonHintSlotCenterX(renderer, 1, tr(STR_FLASHCARD_SCOPE_SUSPENDED));
-    char badge[12];
-    snprintf(badge, sizeof(badge), "(%d)", stats.suspended);
-    const int bw = renderer.getTextWidth(SMALL_FONT_ID, badge);
-    renderer.drawText(SMALL_FONT_ID, buttonCenter - bw / 2, contentBottom - renderer.getLineHeight(SMALL_FONT_ID) - 2,
-                      badge, true);
-  }
-
-  // Pick the session order here: Left = due-first, Right = shuffled. When cards
-  // are set aside, Confirm enters the suspended-review (unsuspend) pass.
-  const auto labels = mappedInput.mapLabels(tr(STR_BACK), stats.suspended > 0 ? tr(STR_FLASHCARD_SCOPE_SUSPENDED) : "",
-                                            tr(STR_FLASHCARD_SCOPE_DUE_FIRST), tr(STR_FLASHCARD_SCOPE_ALL_SHUFFLED));
-  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+  // Session order: Left = due-first, Right = shuffled. When cards are set aside, Confirm
+  // enters the suspended-review (unsuspend) pass; the pill carries their count.
+  const auto hints = mappedInput.mapLabels(tr(STR_BACK), stats.suspended > 0 ? tr(STR_FLASHCARD_SCOPE_SUSPENDED) : "",
+                                           tr(STR_FLASHCARD_SCOPE_DUE_FIRST), tr(STR_FLASHCARD_SCOPE_ALL_SHUFFLED));
+  GUI.drawButtonHints(renderer, hints.btn1, hints.btn2, hints.btn3, hints.btn4);
 }
 
 void FlashcardReviewActivity::renderFront(int contentTop, int contentBottom, int pageWidth) {

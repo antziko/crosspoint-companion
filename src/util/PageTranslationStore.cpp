@@ -1,7 +1,5 @@
 #include "PageTranslationStore.h"
 
-#include "util/PageTranslationFormat.h"
-
 #include <FsHelpers.h>
 #include <HalStorage.h>
 #include <Logging.h>
@@ -11,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+
+#include "util/PageTranslationFormat.h"
 
 using page_translation::Entry;
 
@@ -77,7 +77,7 @@ bool scanMd(const std::string& path, std::vector<Located>& out, ScanInfo& info) 
   uint32_t lineStart = 0;
   bool firstLine = true;
   bool inFrontMatter = false;
-  int64_t blockStart = -1;  // where the entry being read began
+  int64_t blockStart = -1;   // where the entry being read began
   bool prevHeading = false;  // the previous line was a "##" / "###" heading
   bool prevChapterLevel = false;
   std::string candidate;  // a "## " line: a chapter heading unless a header follows it directly
@@ -89,9 +89,12 @@ bool scanMd(const std::string& path, std::vector<Located>& out, ScanInfo& info) 
   const auto endLine = [&]() {
     while (prefixLen > 0 && prefix[prefixLen - 1] == '\r') prefixLen--;
     prefix[prefixLen] = '\0';
-    if (firstLine) inFrontMatter = strcmp(prefix, "---") == 0;
-    else if (inFrontMatter && strcmp(prefix, "---") == 0) inFrontMatter = false;
-    else if (inFrontMatter && strcmp(prefix, page_translation::PREAMBLE_MARK) == 0) info.frontMatter = true;
+    if (firstLine)
+      inFrontMatter = strcmp(prefix, "---") == 0;
+    else if (inFrontMatter && strcmp(prefix, "---") == 0)
+      inFrontMatter = false;
+    else if (inFrontMatter && strcmp(prefix, page_translation::PREAMBLE_MARK) == 0)
+      info.frontMatter = true;
     firstLine = false;
     const std::string_view line(prefix, prefixLen);
     const bool blank = line.find_first_not_of(" \t") == std::string_view::npos;
@@ -219,7 +222,7 @@ bool writeAll(HalFile& f, const std::string& s) {
 }
 
 page_translation::EntryData entryFor(const PageTranslationAnchor& anchor, const std::string& original,
-                                    const std::string& translated) {
+                                     const std::string& translated) {
   page_translation::EntryData d;
   d.range = anchor.range;
   d.savedAt = anchor.savedAt;
@@ -250,9 +253,7 @@ bool readEntry(HalFile& f, const Located& l, page_translation::EntryData& d) {
 bool rewriteMd(const std::string& md, const std::vector<Located>& located, const std::string& title,
                const std::string& author, const std::string& lang, const page_translation::EntryData* added,
                const Entry* n) {
-  const auto replaced = [&](const Located& l) {
-    return n && l.e.spine == n->spine && l.e.a >= n->a && l.e.b <= n->b;
-  };
+  const auto replaced = [&](const Located& l) { return n && l.e.spine == n->spine && l.e.a >= n->a && l.e.b <= n->b; };
   const std::string tmp = md + ".tmp";
   bool ok = true;
   {

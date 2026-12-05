@@ -6,6 +6,7 @@
 #include <InflateReader.h>
 #include <Logging.h>
 
+#include <algorithm>
 #include <memory>
 
 #include "I18nKeys.h"
@@ -754,7 +755,7 @@ void DictPrepareActivity::render(RenderLock&&) {
   }
 
   // PROCESSING / SUCCESS / FAILED / CANCELLED — show per-step status with always-visible indicators.
-  // Status prefix column: 5 chars wide so step labels align.
+  // Status mark column: a fixed width so step labels align.
   // Bold: current (IN_PROGRESS) and failed steps only. Completed steps use regular weight.
   int y = contentTop;
 
@@ -767,12 +768,26 @@ void DictPrepareActivity::render(RenderLock&&) {
     const bool failed = step.status == StepStatus::FAILED;
     const bool inProgress = step.status == StepStatus::IN_PROGRESS;
 
-    const char* prefix = complete ? "[OK] " : (failed ? "[!!] " : (inProgress ? "[ > ] " : "[   ] "));
     const EpdFontFamily::Style style = (inProgress || failed) ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR;
 
-    char labelBuf[64];
-    snprintf(labelBuf, sizeof(labelBuf), "%s%s", prefix, stepLabel(step.type));
-    renderer.drawText(UI_10_FONT_ID, safe.x + metrics.contentSidePadding, y, labelBuf, true, style);
+    // Status mark in a fixed column: filled dot = done, ring = waiting, ring with a dot =
+    // running, bold "!" = failed.
+    const int markX = safe.x + metrics.contentSidePadding;
+    const int markD = std::max(8, lineHeight / 2);
+    const int markY = y + (lineHeight - markD) / 2;
+    if (failed) {
+      renderer.drawText(UI_10_FONT_ID, markX + (markD - renderer.getTextWidth(UI_10_FONT_ID, "!", style)) / 2, y, "!",
+                        true, style);
+    } else if (complete) {
+      renderer.fillRoundedRect(markX, markY, markD, markD, markD / 2, Color::Black);
+    } else {
+      renderer.drawRoundedRect(markX, markY, markD, markD, 2, markD / 2, true);
+      if (inProgress) {
+        const int dot = markD / 2 - 1;
+        renderer.fillRoundedRect(markX + (markD - dot) / 2, markY + (markD - dot) / 2, dot, dot, dot / 2, Color::Black);
+      }
+    }
+    renderer.drawText(UI_10_FONT_ID, markX + markD + 10, y, stepLabel(step.type), true, style);
     y += lineHeight;
 
     if (inProgress && step.total > 0) {
@@ -785,9 +800,7 @@ void DictPrepareActivity::render(RenderLock&&) {
       const int barRight = pctX - 4;
       const int barWidth = barRight - barLeft;
       if (barWidth > 4) {
-        renderer.drawRect(barLeft, y, barWidth, BAR_HEIGHT);
-        const int fillWidth = (barWidth - 4) * percent / 100;
-        if (fillWidth > 0) renderer.fillRect(barLeft + 2, y + 2, fillWidth, BAR_HEIGHT - 4);
+        BaseTheme::drawProgressTrack(renderer, Rect{barLeft, y, barWidth, BAR_HEIGHT}, percent);
       }
       const int pctY = y + (BAR_HEIGHT - lineHeight) / 2;
       renderer.drawText(UI_10_FONT_ID, pctX, pctY, pctBuf, true);

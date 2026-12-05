@@ -94,8 +94,8 @@ bool termForLink(const Page& page, const Page* before, const size_t linkIndex, c
   if (!IndexTerm::looksLikeIndex(page.links.size(), refLinks)) {
     // Logged on every followed link (a deliberate action, so a handful of lines a session): the
     // one place an index can be missed without trace otherwise.
-    SdDebugLog::log("IDX", "not an index: link %u \"%s\" links=%u refs=%u", static_cast<unsigned>(linkIndex),
-                    chosen, static_cast<unsigned>(page.links.size()), static_cast<unsigned>(refLinks));
+    SdDebugLog::log("IDX", "not an index: link %u \"%s\" links=%u refs=%u", static_cast<unsigned>(linkIndex), chosen,
+                    static_cast<unsigned>(page.links.size()), static_cast<unsigned>(refLinks));
     return false;
   }
 
@@ -124,7 +124,8 @@ bool termForLink(const Page& page, const Page* before, const size_t linkIndex, c
   }
   const auto fill = [&](const Page& p, const size_t offset, const uint16_t lineOffset) {
     forEachWord(p, [&](const PageLine& line, const TextBlock& block, uint16_t w, size_t index, uint16_t lineOrdinal) {
-      tokens[offset + index] = {block.wordText(w), block.wordTextLen(w), static_cast<uint16_t>(lineOffset + lineOrdinal),
+      tokens[offset + index] = {block.wordText(w), block.wordTextLen(w),
+                                static_cast<uint16_t>(lineOffset + lineOrdinal),
                                 static_cast<int16_t>(line.xPos + block.wordXpos(w))};
       return true;
     });
@@ -150,8 +151,8 @@ bool termForLink(const Page& page, const Page* before, const size_t linkIndex, c
       std::strcpy(out + termLen + 1, parent);
     }
     const auto& lineHead = tokens[first];
-    SdDebugLog::log("IDX", "term \"%.*s\" parent=\"%s\" for link %u \"%s\" x=%d (links=%u refs=%u)", (int)termLen,
-                    out, hasParent ? parent : "", static_cast<unsigned>(linkIndex), chosen, lineHead.x,
+    SdDebugLog::log("IDX", "term \"%.*s\" parent=\"%s\" for link %u \"%s\" x=%d (links=%u refs=%u)", (int)termLen, out,
+                    hasParent ? parent : "", static_cast<unsigned>(linkIndex), chosen, lineHead.x,
                     static_cast<unsigned>(page.links.size()), static_cast<unsigned>(refLinks));
     return true;
   }

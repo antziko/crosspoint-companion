@@ -153,7 +153,19 @@ struct VerticalBlockParams {
   enum class BlockAlign : uint8_t { None, Center, End };
   BlockAlign blockAlign = BlockAlign::None;  // the block as a whole, its columns starting together
   uint8_t borderEdges = 0;                   // CSS physical TOP/RIGHT/BOTTOM/LEFT bits (match DRAW_* order)
+  // A table row (its own rule, DRAW_LEFT): no blank column on either side and no foot reserve,
+  // since nothing but the row's own entries meet the rule.
+  bool tableRow = false;
   [[nodiscard]] bool aligns() const { return alignCenter || alignEnd || blockAlign != BlockAlign::None; }
+  // A frame that takes the blank columns and foot reserve around it. A lone side rule (a table
+  // row's, or a CSS border-left or border-right on its own, as a quote bar) sits in the column gap
+  // instead.
+  [[nodiscard]] bool framed() const {
+    if (borderEdges == 0 || tableRow) return false;
+    const bool leftOnly = borderEdges == VerticalBoxRect::DRAW_LEFT;
+    const bool rightOnly = borderEdges == VerticalBoxRect::DRAW_RIGHT;
+    return !leftOnly && !rightOnly;
+  }
   [[nodiscard]] bool any() const {
     return startEm > 0 || beforeEm > 0 || afterEm > 0 || hangEm > 0 || aligns() || borderEdges != 0;
   }
@@ -172,6 +184,7 @@ inline void mergeBlockParams(VerticalBlockParams& into, const VerticalBlockParam
   }
   if (nested.blockAlign != VerticalBlockParams::BlockAlign::None) into.blockAlign = nested.blockAlign;
   into.borderEdges = static_cast<uint8_t>(into.borderEdges | nested.borderEdges);
+  into.tableRow = into.tableRow || nested.tableRow;
 }
 
 struct VerticalPage {
@@ -354,7 +367,8 @@ class VerticalParsedText {
   void reset() {
     // Carry box markers sitting exactly at the batch boundary into the next batch: they were
     // recorded for content that hasn't been added yet, so the layout loop (idx < stream size)
-    // never visited them. layoutPages() re-records a carried marker at index 0.
+    // never visited them. layoutPages() re-records a carried marker at the batch head, after any carried rotated-run
+    // tail.
     boxStartCarry_ =
         boxStartCarry_ || (!boxStartsBeforeIndex_.empty() && boxStartsBeforeIndex_.back() == stream_.size());
     boxEndCarry_ = boxEndCarry_ || (!boxEndsBeforeIndex_.empty() && boxEndsBeforeIndex_.back() == stream_.size());
@@ -363,6 +377,7 @@ class VerticalParsedText {
     paragraphBreaksBeforeIndex_.clear();
     boxStartsBeforeIndex_.clear();
     boxEndsBeforeIndex_.clear();
+    carriedTailEnd_ = 0;
     // blockParamsQueue_ is NOT cleared: entries are consumed by the layout loop in marker
     // order, and a carried start marker still owns its queued params.
     oom_ = false;
@@ -548,6 +563,19 @@ class VerticalParsedText {
   std::vector<size_t> boxEndsBeforeIndex_;
   bool boxStartCarry_ = false;
   bool boxEndCarry_ = false;
+  // Where this batch's carried box markers go: after the rotated-run tail held back from the
+  // previous batch, which is content from BEFORE the boundary they mark. 0 without a tail.
+  size_t carriedTailEnd_ = 0;
+  // Box markers recorded at `from` before a carried tail was pushed there move to `to`.
+  void moveMarkersPastCarriedTail(const size_t from, const size_t to) {
+    for (auto& i : boxStartsBeforeIndex_) {
+      if (i == from) i = to;
+    }
+    for (auto& i : boxEndsBeforeIndex_) {
+      if (i == from) i = to;
+    }
+    if (from == 0) carriedTailEnd_ = to;
+  }
   bool inBox_ = false;
   uint16_t boxStartCol_ = 0;
   std::vector<VerticalBlockParams> blockParamsQueue_;  // FIFO, one entry per markBlockStart
@@ -606,6 +634,8 @@ class VerticalParsedText {
   void clearColumnWidths();
   void alignBlockColumns(VerticalPage& p, uint16_t startCol, uint16_t endCol) const;
   static uint16_t lastBlockColumn(const VerticalPage& p, uint16_t startCol);
+  // ASCII ( ) around Chinese or Japanese text are set as （ ）: see VerticalLayout.cpp.
+  void centreAsciiBrackets();
 
   // The page currently being filled by layoutPages(), plus its fill position -- persists ACROSS
   // layoutPages() calls (when isFinalFlush=false) so a batch boundary landing mid-page continues

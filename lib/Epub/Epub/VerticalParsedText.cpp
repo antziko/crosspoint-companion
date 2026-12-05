@@ -304,11 +304,13 @@ void VerticalParsedText::addParagraph(const std::string& utf8Text) {
   if (!carriedRunTail_.empty()) {
     const uint32_t carryIndex =
         paragraphBreaksBeforeIndex_.empty() ? 0 : static_cast<uint32_t>(paragraphBreaksBeforeIndex_.size() - 1);
+    const size_t tailStart = stream_.size();
     for (auto& carried : carriedRunTail_) {
       if (!canPushStreamChar()) break;
       carried.paragraphIndex = carryIndex;
       pushCarried(carried);
     }
+    moveMarkersPastCarriedTail(tailStart, stream_.size());
     carriedRunTail_.clear();
     carriedRubyPool_.clear();
   }
@@ -373,11 +375,13 @@ void VerticalParsedText::addAnnotatedParagraph(const std::vector<RubyRun>& runs,
   if (!carriedRunTail_.empty()) {
     const uint32_t carryIndex =
         paragraphBreaksBeforeIndex_.empty() ? 0 : static_cast<uint32_t>(paragraphBreaksBeforeIndex_.size() - 1);
+    const size_t tailStart = stream_.size();
     for (auto& carried : carriedRunTail_) {
       if (!canPushStreamChar()) break;
       carried.paragraphIndex = carryIndex;
       pushCarried(carried);
     }
+    moveMarkersPastCarriedTail(tailStart, stream_.size());
     carriedRunTail_.clear();
     carriedRubyPool_.clear();
   }

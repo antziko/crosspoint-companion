@@ -512,7 +512,7 @@ void StatsTimelineView::renderWeekChart(GfxRenderer& renderer, const Rect& rect,
     if (day > anchorDay) continue;  // after the newest recorded day
     if (seconds[i] > 0) {
       const int h = std::max(2, static_cast<int>(static_cast<uint64_t>(seconds[i]) * barMaxH / maxSecs));
-      renderer.fillRect(centerX - barW / 2, baseline - h, barW, h, true);
+      BaseTheme::fillChartBar(renderer, centerX - barW / 2, baseline - h, barW, h);
       char value[16];
       formatDurationCompact(seconds[i], value, sizeof(value));
       drawCentered(baseline - h - lineH - 1, value);
@@ -687,18 +687,14 @@ void StatsTimelineView::renderHeatmap(GfxRenderer& renderer, const Rect& rect, c
     }
   }
 
-  // Single frame around the whole grid, 1px white gutter outside the cells so an
-  // edge cell never merges into it. gridWidth/gridHeight include the trailing
-  // right/bottom CELL_GAP, so subtract it before adding the gutter + frame.
-  renderer.drawRect(gridX - 2, gridY - 2, gridWidth - CELL_GAP + 4, gridHeight - CELL_GAP + 4, true);
-
-  // Selected week: a frame around its column, doubled while the buttons move it.
+  // No frame around the grid: the white gaps between cells already draw it.
+  // Selected week: a frame around its column (gridHeight includes the trailing CELL_GAP),
+  // 2 px while the buttons move it.
   const int selCol = columns - 1 - (selectedWeeksBack - endWeeksBack);
   if (selectedWeeksBack >= 0 && selCol >= 0 && selCol < columns) {
     const int fx = gridX + selCol * cellSize - 2;
     const int fw = cellSize - CELL_GAP + 4;
     const int fh = gridHeight - CELL_GAP + 4;
-    renderer.drawRect(fx, gridY - 2, fw, fh, true);
-    if (focused) renderer.drawRect(fx - 1, gridY - 3, fw + 2, fh + 2, true);
+    renderer.drawRect(fx, gridY - 2, fw, fh, focused ? 2 : 1, true);
   }
 }

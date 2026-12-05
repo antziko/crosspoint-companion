@@ -157,7 +157,20 @@ namespace {
 // v171: no format change. A list item starts with its number (circled up to 50) or bullet.
 // v178: no format change. A run over 170 characters, sliced for the layout batch, keeps its size,
 // language and font on every slice.
-constexpr uint8_t VSECTION_FILE_VERSION = 178;
+// v179: no format change. A table row is one entry with a rule after it; its cells, and the blocks
+// inside them, run inline, set apart by a full-width space. Cell borders are not drawn.
+// v180: no format change. A box ending on an English run that a layout batch held back keeps
+// that run inside it; the run had been placed past the box's rule, in the next block.
+// v181: no format change. A box whose last glyph fills its column closes at that column, not the
+// empty one after it; a box carried onto a page with nothing on it draws no rect.
+// v182: no format change. An ideographic space after a sideways run starts one ink gap after it;
+// a lone digit or pair after a space stands upright; a pair too wide for a cell goes sideways.
+// v183: no format change. A sideways run's cells are counted in its own pitch from where it starts.
+// v184: no format change. ASCII ( ) around CJK text are laid out as （ ）.
+// v185: no format change. A digit pair in a column placed left of the screen keeps its offset.
+// v186: no format change. v185 caches were also written by a diagnostic build.
+// v187: no format change. A lone side rule (border-left/right) takes no blank columns.
+constexpr uint8_t VSECTION_FILE_VERSION = 187;
 // Top bit of an anchor's stored offset: no text lies between the anchor and the next image. An
 // image page adds no visible characters, so it shares its start offset with the text page after
 // it; this is what tells the two apart.
@@ -260,6 +273,25 @@ struct TextExtractor {
   VerticalBlockParams openParams;
   VerticalBlockParams preMergeParams;
   int mergedAtDepth = -1;
+
+  // Tables have no grid in tategaki: each <tr> is one entry (a block with a rule after it), and its
+  // cells -- and any blocks inside them -- run inline, set apart by a full-width space.
+  int tableDepth = 0;
+  int rowOpenedAtDepth = -1;      // elementDepth of the open <tr>, else -1
+  bool rowHasText = false;        // the open row has laid out text, so a cell break needs a separator
+  bool cellBreakPending = false;  // a cell or block boundary passed since the row's last text
+  bool inTableRow() const { return rowOpenedAtDepth >= 0; }
+  // The separator is its own run, like a list marker: synthetic text with no source position, so
+  // the real characters around it keep their offsets.
+  void emitPendingCellBreak() {
+    if (!cellBreakPending) return;
+    cellBreakPending = false;
+    if (!rowHasText) return;
+    flushCurrentText();
+    beginTextRunIfEmpty();
+    currentText += "\xe3\x80\x80";  // U+3000
+    flushCurrentText();
+  }
 
   // Ruby parsing state
   bool inRuby = false;
@@ -804,7 +836,37 @@ struct TextExtractor {
         }
       }
     }
-    if (self->boxOpenedAtDepth >= 0 && !self->boxHasText) {
+    bool tableTag = false;
+    if (strcasecmp(name, "table") == 0) {
+      tableTag = true;
+      if (!self->inTableRow()) self->flushParagraph();
+      self->tableDepth++;
+    } else if (self->tableDepth > 0 && strcasecmp(name, "tr") == 0) {
+      tableTag = true;
+      if (!self->inTableRow()) {
+        self->flushParagraph();
+        self->rowOpenedAtDepth = self->elementDepth;
+        self->rowHasText = false;
+        self->cellBreakPending = false;
+        if (self->boxOpenedAtDepth < 0) {
+          // A row inside a framed block stays a plain paragraph: one box at a time.
+          VerticalBlockParams params;
+          params.tableRow = true;
+          params.borderEdges = VerticalBoxRect::DRAW_LEFT;
+          if (self->sink) self->sink->onBlockStyleStart(params);
+          self->boxOpenedAtDepth = self->elementDepth;
+          self->boxHasText = false;
+          self->openParams = params;
+          self->mergedAtDepth = -1;
+        }
+      }
+    } else if (self->inTableRow() && (strcasecmp(name, "td") == 0 || strcasecmp(name, "th") == 0)) {
+      tableTag = true;
+      self->cellBreakPending = true;
+    }
+    if (tableTag || self->inTableRow()) {
+      // Cell and row CSS (borders, padding) has no meaning without the grid.
+    } else if (self->boxOpenedAtDepth >= 0 && !self->boxHasText) {
       VerticalBlockParams params;
       if (self->resolveBlockStyle(name, atts, params) && params.any()) {
         LOG_DBG("VSC", "styled block merge: <%s> start=%.1f hang=%.1f edges=0x%X", name, params.startEm, params.hangEm,
@@ -832,7 +894,9 @@ struct TextExtractor {
         self->mergedAtDepth = -1;
       }
     }
-    if (isBlockTag(name)) {
+    if (isBlockTag(name) && self->inTableRow()) {
+      self->cellBreakPending = true;
+    } else if (isBlockTag(name)) {
       if (self->blockDepth == 0) {
         self->flushParagraph();
       }
@@ -845,6 +909,7 @@ struct TextExtractor {
       }
     }
     if (strcasecmp(name, "ruby") == 0) {
+      self->emitPendingCellBreak();
       self->flushCurrentText();
       self->inRuby = true;
       self->rubyBase.clear();
@@ -904,7 +969,7 @@ struct TextExtractor {
         self->langCount++;
       }
       // break-before: page / page-break-before: always in the element's own style.
-      if (style && isBlockTag(name)) {
+      if (style && isBlockTag(name) && !self->inTableRow()) {
         std::string compact;
         for (const char* c = style; *c; c++) {
           if (*c != ' ' && *c != '\t') compact += static_cast<char>(tolower(static_cast<unsigned char>(*c)));
@@ -1077,6 +1142,14 @@ struct TextExtractor {
         self->sink->onBlockStyleSet(self->openParams);
       }
     }
+    if (self->inTableRow() && self->elementDepth == self->rowOpenedAtDepth - 1) {
+      self->rowOpenedAtDepth = -1;
+      self->cellBreakPending = false;
+      self->flushParagraph();  // a row without its own box still ends its entry
+    } else if (self->tableDepth > 0 && !self->inTableRow() && strcasecmp(name, "table") == 0) {
+      self->tableDepth--;
+      self->flushParagraph();
+    }
     if (self->boxOpenedAtDepth >= 0 && self->elementDepth == self->boxOpenedAtDepth - 1) {
       self->flushParagraph();
       if (self->sink) self->sink->onBlockStyleEnd();
@@ -1148,7 +1221,9 @@ struct TextExtractor {
       self->emphasisStack.close();
     }
     if (self->listCount > 0 && self->lists[self->listCount - 1].depth - 1 == self->elementDepth) self->listCount--;
-    if (isBlockTag(name)) {
+    if (isBlockTag(name) && self->inTableRow()) {
+      self->cellBreakPending = true;
+    } else if (isBlockTag(name)) {
       if (self->indentCount > 0 && self->indentLevels[self->indentCount - 1].depth - 1 == self->elementDepth) {
         self->flushCurrentText();
         self->indentCount--;
@@ -1193,11 +1268,20 @@ struct TextExtractor {
     } else if (self->inRuby) {
       self->anchorsPending = 0;
       if (self->boxOpenedAtDepth >= 0) self->boxHasText = true;  // a ruby word is the block's text too
+      if (self->inTableRow()) self->rowHasText = true;
       if (self->rubyBase.empty()) self->rubyBaseOffset = offsetOfThisRun;
       self->appendChecked(self->rubyBase, s, static_cast<size_t>(len));
     } else {
       // Forced split for markup-less mega-paragraphs; see MAX_PARAGRAPH_BYTES. (Not applied
       // inside <ruby> -- ruby runs are a handful of characters by nature.)
+      if (self->cellBreakPending) {
+        // Whitespace between cells is markup layout, not text; the break is the separator.
+        int ink = 0;
+        while (ink < len && (s[ink] == '\n' || s[ink] == '\r' || s[ink] == '\t' || s[ink] == ' ')) ink++;
+        if (ink == len) return;
+        self->emitPendingCellBreak();
+      }
+      if (self->inTableRow()) self->rowHasText = true;
       if (self->currentText.size() + static_cast<size_t>(len) > MAX_PARAGRAPH_BYTES) {
         LOG_DBG("VSC", "MAX_PARAGRAPH_BYTES forced split at %u bytes", static_cast<unsigned>(self->currentText.size()));
         self->flushParagraph();

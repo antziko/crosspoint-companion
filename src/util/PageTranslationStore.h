@@ -23,7 +23,7 @@ struct PageTranslationAnchor {
   // When and by which model it was translated: set once the reply arrives (0 = clock not set).
   uint32_t savedAt = 0;
   std::string model;
-  bool numbered = false;  // the translation numbers the sentences numberSentences marks
+  bool numbered = false;            // the translation numbers the sentences numberSentences marks
   std::vector<std::string> images;  // the page's images copied beside the Markdown, relative to it
 
   bool valid() const { return !bookPath.empty() && !cachePath.empty(); }

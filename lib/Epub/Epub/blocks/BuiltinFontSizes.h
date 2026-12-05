@@ -13,8 +13,7 @@
 namespace BuiltinFontSizes {
 
 inline constexpr uint8_t POINTS[] = {12, 14, 16, 18};
-inline constexpr int FONT_IDS[] = {NOTOSANS_12_FONT_ID, NOTOSANS_14_FONT_ID, NOTOSANS_16_FONT_ID,
-                                   NOTOSANS_18_FONT_ID};
+inline constexpr int FONT_IDS[] = {NOTOSANS_12_FONT_ID, NOTOSANS_14_FONT_ID, NOTOSANS_16_FONT_ID, NOTOSANS_18_FONT_ID};
 static_assert(std::size(POINTS) == std::size(FONT_IDS), "one id per built-in size");
 
 // The built-in font at `pt`, or 0 when there is none.

@@ -199,6 +199,8 @@ class FlashcardReviewActivity final : public Activity {
   void runTapAction(Tap action);
   // Top of the content band. Shared by render() and the overview's hit test.
   int contentTopY() const;
+  // Height of the overview's card-style toggle; renderOverview and handleStyleTap share it.
+  int styleRowHeight() const;
 
   // Render helpers.
   void renderOverview(int contentTop, int contentBottom, int pageWidth);
