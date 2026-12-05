@@ -51,6 +51,10 @@ jobs:
       - name: Build CrossPoint (X4 Pro)
         run: pio run -e x4pro-gh_release
 
+      # EEGO A4: ESP32-S3 too, and OTA there asks for its own asset.
+      - name: Build CrossPoint (EEGO A4)
+        run: pio run -e eego_a4-gh_release
+
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -72,3 +76,14 @@ jobs:
             .pio/build/x4pro-gh_release/firmware.elf
             .pio/build/x4pro-gh_release/firmware.map
             .pio/build/x4pro-gh_release/partitions.bin
+
+      - name: Upload Artifacts (EEGO A4)
+        uses: actions/upload-artifact@v4
+        with:
+          name: CrossPoint-eego_a4-${{ github.ref_name }}
+          path: |
+            .pio/build/eego_a4-gh_release/bootloader.bin
+            .pio/build/eego_a4-gh_release/firmware.bin
+            .pio/build/eego_a4-gh_release/firmware.elf
+            .pio/build/eego_a4-gh_release/firmware.map
+            .pio/build/eego_a4-gh_release/partitions.bin

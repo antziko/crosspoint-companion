@@ -58,6 +58,11 @@ jobs:
           CROSSPOINT_RC_HASH: ${{ env.SHORT_SHA }}
         run: pio run -e x4pro-gh_release_rc
 
+      - name: Build CrossPoint Release Candidate (EEGO A4)
+        env:
+          CROSSPOINT_RC_HASH: ${{ env.SHORT_SHA }}
+        run: pio run -e eego_a4-gh_release_rc
+
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -79,3 +84,14 @@ jobs:
             .pio/build/x4pro-gh_release_rc/firmware.elf
             .pio/build/x4pro-gh_release_rc/firmware.map
             .pio/build/x4pro-gh_release_rc/partitions.bin
+
+      - name: Upload Artifacts (EEGO A4)
+        uses: actions/upload-artifact@v4
+        with:
+          name: CrossPoint-RC-eego_a4-${{ env.BRANCH_SUFFIX }}
+          path: |
+            .pio/build/eego_a4-gh_release_rc/bootloader.bin
+            .pio/build/eego_a4-gh_release_rc/firmware.bin
+            .pio/build/eego_a4-gh_release_rc/firmware.elf
+            .pio/build/eego_a4-gh_release_rc/firmware.map
+            .pio/build/eego_a4-gh_release_rc/partitions.bin

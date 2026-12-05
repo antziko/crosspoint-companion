@@ -436,7 +436,10 @@ void ActivityManager::goToFullScreenMessage(std::string message, EpdFontFamily::
                                                     style);
 }
 
-void ActivityManager::goHome(HomeMenuItem initialMenuItem, const bool cleanInitialRefresh) {
+void ActivityManager::goHome(HomeMenuItem initialMenuItem, bool cleanInitialRefresh) {
+  // EEGO A4: after a gray reader page, a fast refresh leaves the page ghosting in Home's
+  // dithered areas.
+  if (BoardConfig::isEegoA4() && isReaderActivity()) cleanInitialRefresh = true;
   if (initialMenuItem == HomeMenuItem::NONE && currentActivity) {
     const auto& activityName = currentActivity->name;
     if (activityName == "FileBrowser") {

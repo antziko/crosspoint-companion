@@ -855,9 +855,9 @@ void setup() {
     case HalGPIO::WakeupReason::AfterUSBPower:
       // If USB power caused a cold boot, go back to sleep
       LOG_DBG("MAIN", "Wakeup reason: After USB Power");
-#if FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_PAPERMONO
-      // X4 Pro must stay awake so USB Serial/JTAG stays available after leaving USB Drive and
-      // reconnecting the cable; Paper Mono has no armable GPIO wake (its button is behind the
+#if FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PAPERMONO
+      // X4 Pro and EEGO A4 must stay awake so USB Serial/JTAG stays available after leaving USB
+      // Drive and reconnecting the cable; Paper Mono has no armable GPIO wake (its button is behind the
       // PMIC). Sleeping either here strands the device in a USB-replug boot loop.
       break;
 #else

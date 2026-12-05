@@ -1,6 +1,9 @@
 #include "AboutActivity.h"
 
 #include <BoardConfig.h>
+#if FREEINK_DEVICE_EEGO_A4
+#include <EegoDeviceId.h>
+#endif
 #include <GfxRenderer.h>
 #include <HalClock.h>
 #include <HalFrontlight.h>
@@ -34,7 +37,12 @@ enum MenuItem {
   ITEM_RTC,
   ITEM_IMU,
   ITEM_MAC,
+#if FREEINK_DEVICE_EEGO_A4
+  ITEM_UID,
+#endif
+  ITEM_ENUM_COUNT,
 };
+static_assert(ITEM_ENUM_COUNT == AboutActivity::ITEM_COUNT, "About rows and ITEM_COUNT differ");
 
 // Deliberately hardcoded English, exempt from the tr() rule: support reads
 // these screenshots across every device language, so the labels must be
@@ -54,6 +62,9 @@ const char* const menuNames[AboutActivity::ITEM_COUNT] = {
     "RTC",
     "Tilt Sensor (IMU)",
     "MAC Address",
+#if FREEINK_DEVICE_EEGO_A4
+    "UID",
+#endif
 };
 
 // "14.5 GB" / "35 MB": GiB with one decimal, MiB below 1 GiB.
@@ -156,6 +167,16 @@ void AboutActivity::onEnter() {
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
   snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
   rowValues_[ITEM_MAC] = buf;
+#if FREEINK_DEVICE_EEGO_A4
+  // Stock firmware's UID, read from the factory MAC.
+  uint32_t uid = 0;
+  if (freeink::readEegoA4Uid(uid)) {
+    snprintf(buf, sizeof(buf), "%lu", static_cast<unsigned long>(uid));
+    rowValues_[ITEM_UID] = buf;
+  } else {
+    rowValues_[ITEM_UID] = "Error.";
+  }
+#endif
 
   // The used-space scan walks the whole FAT (seconds on a large card): answer the press with "Loading" first.
   // onEnter runs without the render lock; take it for the popup.

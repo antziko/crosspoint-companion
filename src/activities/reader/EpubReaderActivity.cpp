@@ -4297,6 +4297,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
             }
             // One page at a time until the popup is up, so the deadline is checked per page: a
             // chunk of CJK pages takes several seconds, which is the whole wait.
+            if (BoardConfig::isEegoA4()) display.controllerIdle();  // see the partial-build loop below
             if (!section->buildSomeMore(buildPopupPending ? 1 : BUILD_PAGES_PER_CHUNK)) {
               LOG_ERR("ERS", "Failed during incremental section build");
               buildPopupPending = false;
@@ -4474,6 +4475,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
     }
     // Extend until either the target page exists or the build completes.
     while (!section->isBuildComplete() && section->currentPage >= static_cast<int>(section->pageCount)) {
+      // The render lock is held for the whole build, so the main loop cannot power the EEGO A4
+      // panel down; left powered it fuzzes.
+      if (BoardConfig::isEegoA4()) display.controllerIdle();
       if (!section->buildSomeMore(BUILD_PAGES_PER_CHUNK)) {
         LOG_ERR("ERS", "Failed during incremental section build");
         const Section::BuildFailure bf = section->lastBuildFailure();
@@ -4488,6 +4492,9 @@ void EpubReaderActivity::render(RenderLock&& lock) {
   // For an in-progress incremental build, make sure the page we're about to show has been laid out.
   if (section->isBuilding()) {
     while (!section->isBuildComplete() && section->currentPage >= static_cast<int>(section->pageCount)) {
+      // The render lock is held for the whole build, so the main loop cannot power the EEGO A4
+      // panel down; left powered it fuzzes.
+      if (BoardConfig::isEegoA4()) display.controllerIdle();
       if (!section->buildSomeMore(BUILD_PAGES_PER_CHUNK)) {
         LOG_ERR("ERS", "Failed during incremental section build");
         const Section::BuildFailure bf = section->lastBuildFailure();
@@ -5151,7 +5158,9 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   // mode and with Images set to Black & White; text contributes grey to the grayscale planes only in Antialiased mode.
   const uint8_t aaMode = SETTINGS.getReaderTextAntiAliasing();
   const bool bwImages = SETTINGS.imageRendering == CrossPointSettings::IMAGES_DISPLAY_BW;
-  renderer.setOneBitImages(oneBitImagePanel(renderer) || aaMode == CrossPointSettings::TEXT_AA_OFF || bwImages);
+  // EEGO A4: images take the gray pass in full tone (setOverlayFullTone below).
+  const bool oneBitImages = oneBitImagePanel(renderer) && !BoardConfig::isEegoA4();
+  renderer.setOneBitImages(oneBitImages || aaMode == CrossPointSettings::TEXT_AA_OFF || bwImages);
   renderer.setTextAntiAlias(aaMode == CrossPointSettings::TEXT_AA_ANTIALIASED);
 
   // Font prewarm: scan pass accumulates text, then prewarm, then real render
@@ -5188,14 +5197,15 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   // Antialiased always runs the gray pass (text AA, even text-only pages). Sharp runs
   // it only for image pages — pure-text Sharp pages stay single-pass solid black.
   const bool doGrayscalePass = (aaMode == CrossPointSettings::TEXT_AA_ANTIALIASED) || grayImages;
-  // X4 Pro text pages: the B/W base and the gray planes go out as one waveform.
-  const bool combinedGrayscaleBase =
-      doGrayscalePass && !page->hasImages() && renderer.supportsStripGrayscale() && display.combinedGrayscaleBase();
+  // X4 Pro text pages: the B/W base and the gray planes go out as one waveform. The EEGO A4
+  // combines image pages too: its driver shows base and grays itself.
+  const bool combinedGrayscaleBase = doGrayscalePass && (!page->hasImages() || BoardConfig::isEegoA4()) &&
+                                     renderer.supportsStripGrayscale() && display.combinedGrayscaleBase();
   // Any grayscale image page must use the FAST_REFRESH blanking dance below
   // (even with text AA off): a HALF/FULL refresh sets the e-ink particles too
   // firmly for the following grayscale LUT to adjust, which washed image pages
   // out to near-white. So gate this on grayImages, not on text AA.
-  bool imagePageWithAA = grayImages;
+  bool imagePageWithAA = grayImages && !combinedGrayscaleBase;
 
   // Whether any image on this page still needs decoding — gates the placeholder
   // pre-pass below (upstream #1003). Grayscale/refresh cadence still keys off
@@ -5388,6 +5398,11 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   // Both text (drawPixel) and images (DirectPixelWriter) honor the active strip target.
   if (doGrayscalePass) {
     lastPageUsedGrayscale = true;
+    // Images keep every gray level on panels that otherwise render the text overlay with fewer.
+    struct FullToneScope {
+      ~FullToneScope() { display.setOverlayFullTone(false); }
+    } fullToneScope;
+    display.setOverlayFullTone(grayImages);
     const bool painted = ReaderUtils::paintGrayPlanes(
         renderer, [](void* ctx) { (*static_cast<decltype(renderGrayscalePass)*>(ctx))(); }, &renderGrayscalePass);
     // The combined base is still deferred when the planes could not be painted: flush it so the

@@ -8,6 +8,8 @@ class HalDisplay {
   const char* controllerName() const { return einkDisplay.getControllerName(); }
   // True while book pages are presented; panels with a reading waveform use it.
   void setReaderRefresh(bool reading) { einkDisplay.setReaderRefresh(reading); }
+  // True asks text-overlay gray passes for every gray level (image pages).
+  void setOverlayFullTone(bool fullTone) { einkDisplay.setOverlayFullTone(fullTone); }
   // True when the panel joins the B/W base and the gray planes in one waveform (X4 Pro
   // one-pass text AA while reading): the base is stashed, displayGrayBuffer() commits both.
   bool combinedGrayscaleBase() const {
