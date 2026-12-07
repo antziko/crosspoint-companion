@@ -45,7 +45,8 @@ class Epub {
 
   bool findContentOpfFile(std::string* contentOpfFile, ZipFile* sharedZip = nullptr) const;
   bool parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, bool writeSpineEntries = true,
-                       bool metadataOnly = false, ZipFile* sharedZip = nullptr, std::string* outDate = nullptr);
+                       bool metadataOnly = false, ZipFile* sharedZip = nullptr, std::string* outDate = nullptr,
+                       bool normalizeLookup = false);
   // thumbPath / targetWidth / targetHeight / crop are resolved by the public entry points
   // below, so the cover-fit and contain-fit variants share one decode path.
   bool generateThumbBmpForCover(const std::string& thumbPath, int targetWidth, int targetHeight, bool crop,
@@ -53,9 +54,10 @@ class Epub {
   // readFailed: the TOC document exists but its contents could not be read
   // (e.g. a decrypt or inflate failure under heap pressure), as opposed to
   // being absent or unparseable.
-  bool parseTocNcxFile(bool* readFailed) const;
-  bool parseTocNavFile(bool* readFailed) const;
-  void discoverCssFilesFromZip();
+  // sharedZip: an archive the caller keeps open across these reads (null opens one per read).
+  bool parseTocNcxFile(bool* readFailed, ZipFile* sharedZip = nullptr) const;
+  bool parseTocNavFile(bool* readFailed, ZipFile* sharedZip = nullptr) const;
+  void discoverCssFilesFromZip(ZipFile* sharedZip = nullptr);
   bool parseCssFiles() const;
   bool loadTextBook(bool buildIfMissing);
   bool buildTextBookCache();
