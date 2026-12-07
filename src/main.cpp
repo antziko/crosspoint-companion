@@ -1617,6 +1617,9 @@ void loop() {
   activityManager.loop();
   HangTrace::mark(HangTrace::Loop, HangTrace::LoopIdle);
   const unsigned long activityDuration = millis() - activityStartTime;
+  // Time blocked in the activity (e.g. a synchronous download) is not idle
+  // time, so it is not counted toward auto-sleep.
+  lastActivityTime += activityDuration;
 
   // Global "hold = Refresh Screen", for every screen that does not run the hold itself.
   //
