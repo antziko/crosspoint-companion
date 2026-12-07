@@ -649,6 +649,9 @@ HttpDownloader::DownloadError runGet(const std::string& startUrl, const std::str
     freeink::SecureHttpClient http;
     http.setTimeout(resumeOffset > 0 ? RESUME_TIMEOUT_MS : HTTP_TIMEOUT_MS);
     http.setInsecure();
+    // Servers that ignore max_fragment_length send 16KB records: keep one record buffer
+    // for the whole transfer instead of regrowing it per record.
+    http.setReserveFullRecord(true);
     if (!http.begin(url)) {
       LOG_ERR("HTTP", "wolfSSL bad URL: %s", url.c_str());
       setDetail(sink.detail, "bad URL");
