@@ -450,8 +450,8 @@ void FileBrowserActivity::openSelectedEntry() {
   std::string fullPath;
   {
     RenderLock lock(*this);
-    if (basepath.back() != '/') basepath += "/";
-    fullPath = basepath + entry;  // own the string: `entry` points into files[]
+    // An open can fail and leave this screen up, so the file path must not edit basepath.
+    fullPath = basepath + (basepath.back() == '/' ? "" : "/") + entry;  // `entry` points into files[]
   }
   onSelectBook(fullPath);  // launches an activity: never under the lock
 }

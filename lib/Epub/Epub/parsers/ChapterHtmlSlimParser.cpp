@@ -2041,6 +2041,8 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
                     new (std::nothrow) ImageBlock(cachedImagePath, resolvedPath, displayWidth, displayHeight));
                 if (!imageBlock) {
                   LOG_ERR("EHP", "Failed to create ImageBlock");
+                  self->signalOutOfMemory("ImageBlock");
+                  self->depth += 1;  // endElement still runs for this element
                   return;
                 }
                 int xPos = (self->viewportWidth - displayWidth) / 2;
@@ -2055,6 +2057,8 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
                     std::shared_ptr<PageImage>(new (std::nothrow) PageImage(imageBlock, xPos, self->currentPageNextY));
                 if (!pageImage) {
                   LOG_ERR("EHP", "Failed to create PageImage");
+                  self->signalOutOfMemory("PageImage");
+                  self->depth += 1;  // endElement still runs for this element
                   return;
                 }
                 self->currentPage->elements.push_back(pageImage);
