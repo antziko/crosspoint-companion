@@ -1372,8 +1372,8 @@ void BaseTheme::drawStatusBar(GfxRenderer& renderer, const float bookProgress, c
   const auto screenHeight = renderer.getScreenHeight();
   const int statusBarHeight =
       fillMargin ? UITheme::getReaderStatusBarHeight() : UITheme::getInstance().getStatusBarHeight();
-  auto textY =
-      screenHeight - statusBarHeight - orientedMarginBottom - paddingBottom - 4 + UITheme::getStatusBarOffsetY(renderer);
+  auto textY = screenHeight - statusBarHeight - orientedMarginBottom - paddingBottom - 4 +
+               UITheme::getStatusBarOffsetY(renderer);
   int progressTextWidth = 0;
 
   if (!hidden && (SETTINGS.statusBarBookProgressPercentage || SETTINGS.statusBarChapterPageCount)) {

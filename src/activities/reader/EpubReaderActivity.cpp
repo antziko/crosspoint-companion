@@ -2387,7 +2387,8 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
   // word-select activity uses this to clear exactly the strip we drew the
   // status-bar / auto-turn label into, so its first frame matches the menu
   // path which wipes everything via clearScreen + page->render.
-  const int reservedBottomHeight = SETTINGS.getReaderScreenMargin() + readerStatusBarReserve(renderer, automaticPageTurnActive);
+  const int reservedBottomHeight =
+      SETTINGS.getReaderScreenMargin() + readerStatusBarReserve(renderer, automaticPageTurnActive);
   // Runs before the word scan's heap check, which needs what this frees.
   // An in-flight chapter build pins its parser and CSS parser for as long as that chapter is
   // being read — finalizeBuild() only runs once the chapter is fully consumed, so on device

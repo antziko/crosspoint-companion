@@ -53,8 +53,7 @@ size_t validSequenceAt(const std::string& text, const size_t i) {
     cp = (cp << 6) | (c & 0x3F);
   }
   const uint32_t minimum = need == 2 ? 0x80 : need == 3 ? 0x800 : 0x10000;
-  const bool valid =
-      cp >= minimum && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF) && cp != 0xFFFE && cp != 0xFFFF;
+  const bool valid = cp >= minimum && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF) && cp != 0xFFFE && cp != 0xFFFF;
   return valid ? need : 0;
 }
 
