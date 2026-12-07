@@ -176,14 +176,14 @@ bool xteinkClassPanel() { return gpio.isXteinkDevice() || BoardConfig::isX4Pro()
 // Bottom reserve for the status bar under the page text, past the screen margin. The EEGO A4
 // draws its progress bar inside the bezel inset and lowers the status line by
 // statusBarOffsetY (BaseTheme::drawStatusBar); the text follows it down.
-int readerStatusBarReserve(const bool automaticPageTurnActive) {
+int readerStatusBarReserve(const GfxRenderer& renderer, const bool automaticPageTurnActive) {
   const int statusBarHeight = UITheme::getReaderStatusBarHeight();
   if (automaticPageTurnActive &&
       (statusBarHeight == 0 || statusBarHeight == UITheme::getInstance().getProgressBarHeight())) {
     return statusBarHeight + UITheme::getInstance().getMetrics().statusBarVerticalMargin;
   }
   const bool textLane = UITheme::getStatusBarHeight() > UITheme::getProgressBarHeight();
-  return textLane ? std::max(0, statusBarHeight - BoardConfig::ACTIVE.statusBarOffsetY) : statusBarHeight;
+  return textLane ? std::max(0, statusBarHeight - UITheme::getStatusBarOffsetY(renderer)) : statusBarHeight;
 }
 
 using ReaderUtils::oneBitImagePanel;
@@ -2370,7 +2370,7 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
   // word-select activity uses this to clear exactly the strip we drew the
   // status-bar / auto-turn label into, so its first frame matches the menu
   // path which wipes everything via clearScreen + page->render.
-  const int reservedBottomHeight = SETTINGS.getReaderScreenMargin() + readerStatusBarReserve(automaticPageTurnActive);
+  const int reservedBottomHeight = SETTINGS.getReaderScreenMargin() + readerStatusBarReserve(renderer, automaticPageTurnActive);
   // Runs before the word scan's heap check, which needs what this frees.
   // An in-flight chapter build pins its parser and CSS parser for as long as that chapter is
   // being read — finalizeBuild() only runs once the chapter is fully consumed, so on device
@@ -4064,7 +4064,7 @@ void EpubReaderActivity::render(RenderLock&& lock) {
   orientedMarginRight += SETTINGS.getReaderScreenMargin();
 
   // Reserves space for the automatic page turn indicator when no status bar or progress bar only.
-  orientedMarginBottom += SETTINGS.getReaderScreenMargin() + readerStatusBarReserve(automaticPageTurnActive);
+  orientedMarginBottom += SETTINGS.getReaderScreenMargin() + readerStatusBarReserve(renderer, automaticPageTurnActive);
 
   const uint16_t viewportWidth = renderer.getScreenWidth() - orientedMarginLeft - orientedMarginRight;
   const uint16_t viewportHeight = renderer.getScreenHeight() - orientedMarginTop - orientedMarginBottom;
@@ -6466,7 +6466,7 @@ void EpubReaderActivity::lightStatusBarRefresh() {
   // text, worst in landscape). The only above-bar content is the progress text, which
   // does not change on a bookmark toggle, so it needs no blank/redraw region here.
   // The band the page leaves the bar (EEGO A4: the text runs into the full bar's height).
-  int stripY = sh - readerStatusBarReserve(false) - orientedBottom;
+  int stripY = sh - readerStatusBarReserve(renderer, false) - orientedBottom;
   if (stripY < 0) stripY = 0;
   const int stripH = sh - stripY;
   renderer.fillRect(0, stripY, sw, stripH, false);
