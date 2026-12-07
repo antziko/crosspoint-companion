@@ -755,7 +755,7 @@ struct VerticalParsedText::LayoutCursor {
     g.paragraphIndex = pc.paragraphIndex;
     g.fontSlot = pc.fontSlot;
     g.byteOffset = pc.byteOffset;
-    g.style = pc.style;
+    g.setStyle(pc.style);
     g.emphasis = pc.emphasis;
     pushGlyph(page, g, o.rubyOf(pc));  // shares the previous mark's cell: lastCellTop stays
     return true;
@@ -876,7 +876,7 @@ struct VerticalParsedText::LayoutCursor {
     g.paragraphIndex = pc.paragraphIndex;
     g.fontSlot = pc.fontSlot;
     g.byteOffset = pc.byteOffset;
-    g.style = pc.style;
+    g.setStyle(pc.style);
     g.emphasis = pc.emphasis;
 
     if (Kinsoku::needsVerticalRotation(pc.codepoint)) {
@@ -977,12 +977,18 @@ struct VerticalParsedText::LayoutCursor {
     int l1 = 0, w1 = 0, t1 = 0, h1 = 0, lN = 0, wN = 0, tN = 0, hN = 0;
     if (!face.getGlyphMetrics(tcyFont, o.stream_[i0].codepoint, tcyStyle, &l1, &w1, &t1, &h1) ||
         !face.getGlyphMetrics(tcyFont, o.stream_[i0 + 1].codepoint, tcyStyle, &lN, &wN, &tN, &hN)) {
-      return runWidthPx <= geom.cellPx;
+      return runWidthPx <= tcyInkLimit();
     }
     std::string lastUtf8;
     utf8AppendCodepoint(o.stream_[i0 + 1].codepoint, lastUtf8);
     const int lastAdvance = face.getRenderAdvanceX(tcyFont, lastUtf8.c_str(), tcyStyle);
-    return (runWidthPx - lastAdvance + lN + wN) - l1 <= geom.cellPx;
+    return (runWidthPx - lastAdvance + lN + wN) - l1 <= tcyInkLimit();
+  }
+  // Widest pair ink set upright: a few pixels past the cell, half on each side, into the column gap.
+  // Most fonts' digit pairs are just over one em (LXGW WenKai: 42-47 px in a 42 px cell).
+  int tcyInkLimit() const {
+    const int gapPx = std::max(0, geom.columnAdvancePx - geom.cellPx);
+    return geom.cellPx + std::min(geom.cellPx / 6, gapPx / 2);
   }
 
   void placeTcyPairAt(size_t i0) {
@@ -1013,7 +1019,7 @@ struct VerticalParsedText::LayoutCursor {
         const int lastAdvance = face.getRenderAdvanceX(tcyFont, lastUtf8.c_str(), tcyStyle);
         // Ink spans pen+l1 .. pen+(runWidthPx-lastAdvance)+lN+wN.
         const int inkWidth = (runWidthPx - lastAdvance + lN + wN) - l1;
-        if (inkWidth > 0 && inkWidth <= geom.cellPx) {
+        if (inkWidth > 0 && inkWidth <= tcyInkLimit()) {
           // Align the pair's ink center with the ink center of the column's CJK glyphs rather
           // than the geometric cell center: CJK glyphs carry uneven side bearings, so pure cell
           // centering reads shifted next to them. The previous fixed nudge of
@@ -1051,7 +1057,7 @@ struct VerticalParsedText::LayoutCursor {
     g.paragraphIndex = o.stream_[i0].paragraphIndex;
     g.fontSlot = o.stream_[i0].fontSlot;
     g.byteOffset = o.stream_[i0].byteOffset;
-    g.style = o.stream_[i0].style;
+    g.setStyle(o.stream_[i0].style);
     g.renderKind = VerticalGlyph::UprightRun;
     lastCellTop = rowY;
     pushGlyph(page, g, runUtf8);
@@ -1155,14 +1161,31 @@ struct VerticalParsedText::LayoutCursor {
     return widthBeforePx;
   }
   bool forcePageBreak = false;  // close the page at the next finalizePageIfNeeded(), however full
-  // True when not even a body-width column fits left of the ones already set.
-  bool pageFull() const { return forcePageBreak || widthBefore(column) + base.cellPx > base.usableWidthPx; }
-  // Text larger than the body at the head of a column that its width no longer fits starts the next
-  // page instead of running off the left edge.
+  // Width the columns right of the current one take, with the gap before it as the text being
+  // placed would have it: Other Lines set other-language columns closer together.
+  int widthBeforeFor(const bool other) const {
+    int before = widthBefore(column);
+    if (other && o.otherColGapEighths_ != 0 && column > 0 && column < MAX_PAGE_COLUMNS &&
+        o.pendingColKind_[column - 1] == VerticalParsedText::COL_OTHER &&
+        o.pendingColKind_[column] == VerticalParsedText::COL_EMPTY) {
+      before += std::max(2, base.cellPx * o.otherColGapEighths_ / 8) - o.gapAfterPx(o.pendingColKind_, column - 1);
+    }
+    return before;
+  }
+  // True when no column fits left of the ones already set: a body-width one, or for other-language
+  // text one at its own (smaller) size.
+  bool pageFull() const {
+    if (forcePageBreak) return true;
+    const bool other = otherLang && geom.cellPx < base.cellPx;
+    return widthBeforeFor(other) + (other ? geom.cellPx : base.cellPx) > base.usableWidthPx;
+  }
+  // Text at the head of a column too narrow for it (larger than the body, or body text after an
+  // other-language column admitted at its smaller size) starts the next page instead of running
+  // off the left edge.
   void makeRoomForWidth() {
-    if (geom.cellPx <= widthOf(column) || column == 0) return;
+    if (column == 0) return;
     const bool columnEmpty = page.glyphs.empty() || page.glyphs.back().column < column;
-    if (!columnEmpty || widthBefore(column) + geom.cellPx <= base.usableWidthPx) return;
+    if (!columnEmpty || widthBeforeFor(otherLang) + geom.cellPx <= base.usableWidthPx) return;
     forcePageBreak = true;
     finalizePageIfNeeded();
     setRow(columnStartRow(false));
@@ -1311,7 +1334,7 @@ struct VerticalParsedText::LayoutCursor {
       g.paragraphIndex = pc.paragraphIndex;
       g.fontSlot = pc.fontSlot;
       g.byteOffset = pc.byteOffset;
-      g.style = pc.style;
+      g.setStyle(pc.style);
       g.renderKind = VerticalGlyph::Upright;
       lastCellTop = 0;
       pushGlyph(page, g, o.inlineImages_[id].info);
@@ -1352,7 +1375,7 @@ struct VerticalParsedText::LayoutCursor {
     g.paragraphIndex = pc.paragraphIndex;
     g.fontSlot = pc.fontSlot;
     g.byteOffset = pc.byteOffset;
-    g.style = pc.style;
+    g.setStyle(pc.style);
     g.renderKind = VerticalGlyph::RotatedRun;
     pushGlyph(page, g, text);
   }
@@ -1365,6 +1388,15 @@ struct VerticalParsedText::LayoutCursor {
     if (!isAsciiDigit(pc.codepoint)) return false;
     size_t digitEnd = idx;
     while (digitEnd < limit && isAsciiDigit(o.stream_[digitEnd].codepoint)) digitEnd++;
+    // A number, or a "7. " list mark, ending a non-final batch has not seen what follows it: the
+    // Latin word that would turn it, or the rest of its digits. The rotated-run path holds such a
+    // tail back for the next batch.
+    if (!isFinalFlush && limit == o.stream_.size()) {
+      size_t tail = digitEnd;
+      if (tail < limit && o.stream_[tail].codepoint == '.') tail++;
+      while (tail < limit && o.stream_[tail].codepoint == ' ') tail++;
+      if (tail == limit) return false;
+    }
     const uint32_t after = digitEnd < limit ? o.stream_[digitEnd].codepoint : 0;
     const auto latinAt = [&](const size_t i) {
       if (i >= limit || o.stream_[i].paragraphIndex != pc.paragraphIndex) return false;
@@ -2288,7 +2320,7 @@ std::vector<VerticalPage> VerticalParsedText::layoutPages(void* ctx, PageReadyCa
       const size_t latin = cur.circledNumberLatinAt(idx, cur.boundaryLimit());
       cur.otherLang = latin != 0 && stream_[latin].otherLang;
     }
-    if (cur.geom.cellPx > geom.cellPx) cur.makeRoomForWidth();
+    if (cur.column > 0 && (page.glyphs.empty() || page.glyphs.back().column < cur.column)) cur.makeRoomForWidth();
     if (cur.nextBoxEndIdx < boxEndsBeforeIndex_.size() && idx == boxEndsBeforeIndex_[cur.nextBoxEndIdx]) {
       cur.closeBlocksAt(idx);
     }

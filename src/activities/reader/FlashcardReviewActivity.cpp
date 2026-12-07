@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include "DictionaryDefinitionActivity.h"
+#include "FlashcardListActivity.h"
 #include "MappedInputManager.h"
 #include "ReadingTimeHistory.h"  // readingHistoryDayIndex
 #include "activities/TouchActionBar.h"
@@ -37,6 +38,60 @@ uint32_t xorshift32(uint32_t& s) {
   return s;
 }
 
+// Two white zig-zags across the top of a bar that was cut to fit.
+void drawBarCut(const GfxRenderer& renderer, const int x, const int top, const int w, const int h) {
+  constexpr int TOOTH = 8;  // zig-zag period, px
+  for (int line = 0; line < 2; line++) {
+    const int cy = top + h / 6 + line * 6;
+    for (int zx = x; zx < x + w; zx += TOOTH) {
+      const int mid = std::min(zx + TOOTH / 2, x + w);
+      const int end = std::min(zx + TOOTH, x + w);
+      renderer.drawLine(zx, cy, mid, cy + 3, 2, false);
+      renderer.drawLine(mid, cy + 3, end, cy, 2, false);
+    }
+  }
+}
+
+// The overview's Mastered bar: one segment per mastered step stacked bottom-up, light grey to
+// black as words settle, each segment's share of the bar its share of the cards (any non-empty
+// one at least a few px), with white gaps between. `cut`: the bar was cut to fit, so two white
+// zig-zags cross it near the top.
+void drawMasteredBar(const GfxRenderer& renderer, const int x, const int top, const int w, const int h,
+                     const int (&steps)[FlashcardDeck::MASTERED_STEPS], const bool cut) {
+  constexpr int GAP = 2;
+  constexpr int MIN_SEGMENT = 4;
+  static constexpr Color SHADES[FlashcardDeck::MASTERED_STEPS] = {Color::LightGray, Color::DarkGray, Color::Black};
+  int total = 0, filled = 0, topStep = -1;
+  for (int k = 0; k < FlashcardDeck::MASTERED_STEPS; k++) {
+    total += steps[k];
+    if (steps[k] > 0) {
+      filled++;
+      topStep = k;
+    }
+  }
+  if (total <= 0 || w <= 0 || h <= 0) return;
+  const int avail = std::max(filled, h - GAP * (filled - 1));
+  const int radius = std::min({UITheme::getInstance().getMetrics().controlRadius, w / 2, h});
+  int bottom = top + h;
+  int used = 0;
+  for (int k = 0; k <= topStep; k++) {
+    if (steps[k] <= 0) continue;
+    const int segment = k == topStep ? std::max(1, avail - used)
+                                     : std::min(avail - used, std::max(MIN_SEGMENT, avail * steps[k] / total));
+    used += segment;
+    const int y = bottom - segment;
+    if (k == topStep && radius > 0) {
+      renderer.fillRoundedRect(x, y, w, segment, radius, true, true, false, false, SHADES[k]);
+    } else if (SHADES[k] == Color::Black) {
+      renderer.fillRect(x, y, w, segment, true);
+    } else {
+      renderer.fillRectDither(x, y, w, segment, SHADES[k]);
+    }
+    bottom = y - GAP;
+  }
+  if (cut) drawBarCut(renderer, x, top, w, h);
+}
+
 }  // namespace
 
 void FlashcardReviewActivity::onEnter() {
@@ -47,31 +102,29 @@ void FlashcardReviewActivity::onEnter() {
   DictUtils::ensureCardFontResident(renderer);
 
   // Resolve today in the user's local calendar day (same convention as reading
-  // stats); if the RTC is unavailable, today stays 0 and the scope falls back to
-  // all-shuffled inside buildSession.
+  // stats). Without a clock today stays 0: every card is ready and nothing is saved.
   uint8_t dayOfWeek = 0, day = 0, month = 0, hour = 0, minute = 0;
   uint16_t year = 0;
   clockOk = halClock.isAvailable() && halClock.getLocalDateTime(dayOfWeek, day, month, year, hour, minute);
   today = clockOk ? readingHistoryDayIndex(year, month, day) : 0;
 
-  stats = FlashcardDeck::computeStats(cachePath, today);
+  refreshStats();
   // Touch boards draw no button-hint strip (BaseTheme::drawButtonHints returns early), so
   // the card's actions get on-screen buttons of their own.
   tapBar = mappedInput.hasTouch();
-  cardStyle = SETTINGS.flashcardCardStyle;  // start from the remembered default
-  phase = Phase::Overview;                  // pre-session deck stats; the user picks style + scope here
+  cardStyle = SETTINGS.flashcardCardStyle;  // start from the remembered defaults
+  sizeIdx = SETTINGS.flashcardSessionSizeIdx < std::size(CrossPointSettings::FC_SESSION_SIZES)
+                ? SETTINGS.flashcardSessionSizeIdx
+                : 1;
+  phase = Phase::Overview;
 
   if (isInline()) {
     // Inline mode interrupts a page turn, so the overview would be a wasted refresh on a
     // screen the user did not ask for: go straight to the first card in the remembered
-    // style + scope. startSession leaves phase at Overview if the scope yields no cards,
-    // which the reader's hasDueCards() gate makes unreachable in practice; bail out to the
-    // book rather than stranding the user on an overview they never navigated to.
-    const uint8_t scope =
-        SETTINGS.flashcardSessionScope < static_cast<uint8_t>(CrossPointSettings::FLASHCARD_SESSION_SCOPE_COUNT)
-            ? SETTINGS.flashcardSessionScope
-            : static_cast<uint8_t>(CrossPointSettings::FLASHCARD_SCOPE_DUE_FIRST);
-    startSession(static_cast<FlashcardDeck::SessionScope>(scope));
+    // style. startSession leaves phase at Overview if nothing is ready, which the reader's
+    // hasReadyCards() gate makes unreachable in practice; bail out to the book rather than
+    // stranding the user on an overview they never navigated to.
+    startSession(/*aside=*/false);
     if (phase == Phase::Overview) finishInline(/*skipped=*/false);
     return;
   }
@@ -87,54 +140,137 @@ void FlashcardReviewActivity::finishInline(bool skipped) {
   finish();
 }
 
-void FlashcardReviewActivity::startSession(FlashcardDeck::SessionScope scope) {
-  // A suspended-review pass is a transient mode, never the remembered default.
-  suspendedMode = (scope == FlashcardDeck::SessionScope::Suspended);
-
-  // Persist the picked style + scope as the new defaults (value-change guarded so
-  // a single SPIFFS write happens only when something actually changed -- rule 8).
-  // The Suspended scope is excluded -- it must not become the startup default.
-  if (!suspendedMode) {
-    const uint8_t scopeV = static_cast<uint8_t>(scope);
-    if (SETTINGS.flashcardSessionScope != scopeV || SETTINGS.flashcardCardStyle != cardStyle) {
-      SETTINGS.flashcardSessionScope = scopeV;
-      SETTINGS.flashcardCardStyle = cardStyle;
-      SETTINGS.saveToFile();
-    }
+void FlashcardReviewActivity::startSession(const bool aside) {
+  // A set-aside pass is a transient mode, never the remembered default.
+  suspendedMode = aside;
+  if (!aside && !isInline() &&
+      (SETTINGS.flashcardSessionSizeIdx != sizeIdx || SETTINGS.flashcardCardStyle != cardStyle)) {
+    // One SD write, only when a pick changed (rule 8).
+    SETTINGS.flashcardSessionSizeIdx = sizeIdx;
+    SETTINGS.flashcardCardStyle = cardStyle;
+    SETTINGS.saveToFile();
   }
-  buildAndShuffleSession(scope);
+  buildAndShuffleSession(aside);
   if (!session.empty() && loadCurrentCard()) {
     phase = Phase::Front;
   }
   requestUpdate();
 }
 
-void FlashcardReviewActivity::buildAndShuffleSession(FlashcardDeck::SessionScope scope) {
-  uint16_t buf[SESSION_CAP];
-  // Always select the full SESSION_CAP window, even inline. buildSession's selection is
-  // deterministic (newest-first within each tier), so asking it for just `inlineCap` cards
-  // would hand back the SAME few cards every review until they were graded -- and a skipped
-  // review grades nothing, so the identical cards would come round again. Selecting the wide
-  // window and shuffling BEFORE truncating means each inline review draws a different sample
-  // from everything currently eligible.
-  const int n = FlashcardDeck::buildSession(cachePath, scope, today, SESSION_CAP, buf);
+bool FlashcardReviewActivity::sessionAvailable() const {
+  if (stats.ready > 0) return true;
+  return FlashcardDeck::newWordQuota(CrossPointSettings::FC_SESSION_SIZES[sizeIdx],
+                                     stats.boxHist[FlashcardDeck::LEARNING_BOX], stats.inboxReady,
+                                     SETTINGS.flashcardLearningLimit()) > 0;
+}
+
+void FlashcardReviewActivity::stepSize(const int delta) {
+  if (!overviewActionEnabled(delta < 0 ? Tap::SizeDown : Tap::SizeUp)) {
+    requestUpdate();  // clears a press fill
+    return;
+  }
+  const int next = static_cast<int>(sizeIdx) + delta;
+  if (next >= 0 && next < static_cast<int>(std::size(CrossPointSettings::FC_SESSION_SIZES))) {
+    sizeIdx = static_cast<uint8_t>(next);
+  }
+  requestUpdate();  // also clears a press fill at either end
+}
+
+bool FlashcardReviewActivity::overviewActionEnabled(const Tap action) const {
+  switch (action) {
+    // The stepper only matters for a session that can start.
+    case Tap::SizeDown:
+      return sizeIdx > 0 && sessionAvailable();
+    case Tap::SizeUp:
+      return sizeIdx + 1 < std::size(CrossPointSettings::FC_SESSION_SIZES) && sessionAvailable();
+    case Tap::Start:
+      return sessionAvailable();
+    case Tap::StartSuspended:
+      return stats.suspended > 0;
+    case Tap::AddMore:
+      return extraCount > 0;
+    default:
+      return true;
+  }
+}
+
+const char* FlashcardReviewActivity::formatStartLabel() {
+  snprintf(startLabel, sizeof(startLabel), "%s \xC2\xB7 %d", tr(STR_FC_START),
+           static_cast<int>(CrossPointSettings::FC_SESSION_SIZES[sizeIdx]));
+  return startLabel;
+}
+
+void FlashcardReviewActivity::boxName(const uint8_t box, char* out, const size_t outSize) {
+  if (FlashcardDeck::isMastered(box)) {
+    snprintf(out, outSize, "%s %d", tr(STR_FC_BOX_MASTERED), box - FlashcardDeck::MASTERED_BOX + 1);
+  } else if (box == FlashcardDeck::LEARNING_BOX) {
+    snprintf(out, outSize, "%s", tr(STR_FC_BOX_LEARNING));
+  } else if (box == FlashcardDeck::FAMILIAR_BOX) {
+    snprintf(out, outSize, "%s", tr(STR_FC_BOX_FAMILIAR));
+  } else {
+    snprintf(out, outSize, "%s", tr(STR_FC_BOX_INBOX));
+  }
+}
+
+void FlashcardReviewActivity::noteMissed(const std::string& word) {
+  if (missedFull) return;
+  const size_t used = strlen(missedWords);
+  const size_t need = word.size() + (used > 0 ? 2 : 0);
+  constexpr size_t ELLIPSIS = 4;  // ", …" is 5 bytes; keep room for "…" + NUL
+  if (used + need + ELLIPSIS >= sizeof(missedWords)) {
+    snprintf(missedWords + used, sizeof(missedWords) - used, "%s\xE2\x80\xA6", used > 0 ? " " : "");
+    missedFull = true;
+    return;
+  }
+  snprintf(missedWords + used, sizeof(missedWords) - used, "%s%s", used > 0 ? ", " : "", word.c_str());
+}
+
+void FlashcardReviewActivity::buildAndShuffleSession(const bool aside) {
+  uint16_t buf[ASIDE_CAP];
+  static_assert(ASIDE_CAP >= FlashcardDeck::SESSION_MAX, "buf holds a whole session");
+  int n = 0;
+  int want = 0;
+  if (aside) {
+    n = FlashcardDeck::buildAsideSession(cachePath, ASIDE_CAP, buf);
+  } else {
+    FlashcardDeck::SessionPlan plan;
+    plan.size = isInline() ? std::min<int>(inlineCap, FlashcardDeck::SESSION_MAX)
+                           : CrossPointSettings::FC_SESSION_SIZES[sizeIdx];
+    plan.learningLimit = SETTINGS.flashcardLearningLimit();
+    plan.allowNew = !isInline();  // a review while reading never adds new words
+    want = plan.size;
+    n = FlashcardDeck::buildSession(cachePath, plan, today, buf, static_cast<uint32_t>(millis()) | 1u);
+  }
 
   session.clear();
-  session.reserve(n);
+  // Room for two repeats per card, so a miss never reallocates mid-session.
+  session.reserve(aside ? n : n * 3);
   session.assign(buf, buf + n);
+  showing.clear();
+  showing.reserve(session.capacity());
+  showing.assign(session.size(), 1);
+  pending.clear();
+  pending.reserve(aside ? 0 : n);
+  extraCount = 0;
+  shortSession = !aside && n < want;
 
-  // Fisher-Yates shuffle for presentation order (selection above is
-  // deterministic). Seed from millis so each session differs.
+  // Fisher-Yates shuffle for presentation order (selection groups the cards).
   uint32_t s = static_cast<uint32_t>(millis()) | 1u;
   for (int i = n - 1; i > 0; i--) {
     const int j = static_cast<int>(xorshift32(s) % static_cast<uint32_t>(i + 1));
     std::swap(session[i], session[j]);
   }
 
-  // Inline only: keep the first `inlineCap` of the shuffled window. Truncating after the
-  // shuffle is what makes the sample random rather than "the newest N".
-  if (isInline() && session.size() > inlineCap) {
-    session.resize(inlineCap);
+  // While reading: today's words looked up a while ago, once each, after the review cards.
+  if (isInline()) {
+    uint16_t checks[FlashcardDeck::SAME_DAY_CHECK_MAX];
+    const int want = std::min(SETTINGS.flashcardTodayWords(), FlashcardDeck::SAME_DAY_CHECK_MAX);
+    const int c = FlashcardDeck::dueSameDayChecks(cachePath, millis(), checks, want);
+    for (int i = 0; i < c; i++) {
+      if (std::find(session.begin(), session.end(), checks[i]) != session.end()) continue;
+      session.push_back(checks[i]);
+      showing.push_back(SHOWING_CHECK);
+    }
   }
 }
 
@@ -144,35 +280,116 @@ bool FlashcardReviewActivity::loadCurrentCard() {
 }
 
 void FlashcardReviewActivity::gradeAndAdvance(bool correctRecall) {
-  // grade() is a no-op without a clock, so this pass is drill-only: the cards are still
-  // shown and the session tally still reflects what the user answered, but no schedule is
-  // written and nothing can graduate. renderOverview says so up front.
-  const bool recorded = FlashcardDeck::grade(cachePath, card.word, correctRecall, today);
-  reviewed++;
-  if (correctRecall) correct++;
-
-  // Recompute the post-grade box locally to count graduations this session
-  // (mirrors what grade() persisted). Only meaningful when the grade was actually recorded.
-  if (recorded) {
-    uint8_t box = card.box;
-    uint32_t due = card.dueDay;
-    FlashcardDeck::applyGrade(box, due, correctRecall, today);
-    if (FlashcardDeck::isMastered(box)) mastered++;
+  const uint8_t shown = cursor < showing.size() ? showing[cursor] : 1;
+  const bool repeat = shown > 1;
+  moveLabel[0] = '\0';
+  if (shown == SHOWING_CHECK) {
+    // Practice only: the word's first graded review still waits for tomorrow.
+    FlashcardDeck::markSameDayChecked(cachePath, card.word);
+    advanceCard();
+    return;
   }
-
-  // A miss re-queues the card to the session tail for another pass. Never inline: the
-  // user was promised a fixed number of cards before they get their page back, and a
-  // re-queue would silently stretch that. A missed card is reset to box 0 by grade()
-  // above, so it comes back tomorrow regardless -- nothing is lost by not repeating it.
-  if (!correctRecall && !isInline() && session.size() < static_cast<size_t>(SESSION_CAP) * 2) {
-    session.push_back(session[cursor]);
+  if (!repeat) {
+    // grade() is a no-op without a clock: the session still runs and tallies, nothing is saved.
+    const FlashcardDeck::Sched before = card.sched();
+    FlashcardDeck::Sched after = before;
+    FlashcardDeck::applyAnswer(after, correctRecall, today);
+    const bool recorded = FlashcardDeck::grade(cachePath, card.word, correctRecall, today);
+    reviewed++;
+    if (correctRecall) correct++;
+    if (before.box == FlashcardDeck::INBOX_BOX) newWords++;
+    if (recorded) {
+      if (after.box > before.box && correctRecall) movedUp++;
+      if (FlashcardDeck::isMastered(after.box) && !FlashcardDeck::isMastered(before.box)) mastered++;
+      char from[24];
+      char to[24];
+      boxName(before.box, from, sizeof(from));
+      boxName(after.box, to, sizeof(to));
+      if (after.box == before.box) {
+        snprintf(moveLabel, sizeof(moveLabel), "%s \xC2\xB7 %s", card.word.c_str(), to);
+      } else {
+        snprintf(moveLabel, sizeof(moveLabel), "%s \xC2\xB7 %s \xC2\xBB %s", card.word.c_str(), from, to);
+      }
+    }
+    if (!correctRecall) {
+      noteMissed(card.word);
+      // Back after a short break. Never inline: the reader promised a fixed number of cards.
+      if (!isInline()) pending.push_back({session[cursor], 2, millis() + REPEAT_DELAY_MS});
+      // Keeps slipping: at HARD_MISSES, then every 3 more. Never while reading. A lookup since
+      // the last answer added a miss too (`dropped`), so a threshold it passed still counts.
+      const int from = before.misses - (before.dropped ? 1 : 0);
+      const auto band = [](const int m) {
+        return m < FlashcardDeck::HARD_MISSES ? -1 : (m - FlashcardDeck::HARD_MISSES) / 3;
+      };
+      if (recorded && !isInline() && band(after.misses) > band(from)) {
+        promptSlipping(after.misses);
+        return;
+      }
+    }
+  } else if (!correctRecall && shown < 3) {
+    // Missed again on its repeat: one last showing.
+    pending.push_back({session[cursor], 3, millis() + REPEAT_DELAY_MS});
   }
-
   advanceCard();
+}
+
+void FlashcardReviewActivity::promptSlipping(const int misses) {
+  const std::string word = card.word;
+  const uint16_t idx = session[cursor];
+  char title[96];
+  snprintf(title, sizeof(title), tr(STR_FC_SLIPPING_TITLE), word.c_str());
+  char body[48];
+  snprintf(body, sizeof(body), tr(STR_FC_SLIPPING_BODY), misses);
+  const bool started = startActivityForResultNoThrow<ConfirmationActivity>(
+      [this, word, idx](const ActivityResult& res) {
+        if (!res.isCancelled) {
+          FlashcardDeck::suspend(cachePath, word);
+          suspended++;
+          // Its repeat goes too.
+          pending.erase(
+              std::remove_if(pending.begin(), pending.end(), [idx](const PendingRepeat& r) { return r.idx == idx; }),
+              pending.end());
+        }
+        advanceCard();
+      },
+      renderer, mappedInput, title, body, tr(STR_FC_KEEP), tr(STR_FC_SET_ASIDE));
+  if (!started) advanceCard();
+}
+
+void FlashcardReviewActivity::refreshStats() {
+  stats = FlashcardDeck::computeStats(cachePath, today);
+  FlashcardDeck::retention(cachePath, today, FlashcardDeck::RETENTION_DAYS, retRight_, retTotal_);
+}
+
+int FlashcardReviewActivity::firstShowings(const size_t end) const {
+  int n = 0;
+  for (size_t i = 0; i < end && i < showing.size(); i++) n += showing[i] == 1;
+  return n;
+}
+
+bool FlashcardReviewActivity::promoteRepeat(const bool force) {
+  if (pending.empty()) return false;
+  const PendingRepeat r = pending.front();
+  if (!force && static_cast<int32_t>(millis() - r.dueMs) < 0) return false;
+  pending.erase(pending.begin());
+  const size_t at = std::min(cursor, session.size());
+  session.insert(session.begin() + at, r.idx);
+  showing.insert(showing.begin() + at, r.showing);
+  return true;
 }
 
 void FlashcardReviewActivity::advanceCard() {
   cursor++;
+  landOnCurrent();
+}
+
+void FlashcardReviewActivity::landOnCurrent() {
+  // A repeat whose break is over goes ahead of the unseen cards.
+  promoteRepeat(/*force=*/false);
+  if (cursor >= session.size() && !pending.empty() && !isInline()) {
+    enterWaiting();
+    return;
+  }
   if (cursor >= session.size() || !loadCurrentCard()) {
     // Inline: no summary page. Hand the tally to the reader, which draws it as a toast over
     // the page it is already repainting -- one refresh and no keypress, instead of a whole
@@ -203,10 +420,18 @@ void FlashcardReviewActivity::returnToOverview() {
   // recompute deck stats so any grading/suspending done this session is reflected.
   // cardStyle is kept (it is the overview's picker state).
   session.clear();
+  showing.clear();
+  pending.clear();
+  extraCount = 0;
   cursor = 0;
-  reviewed = correct = mastered = suspended = 0;
+  shortSession = false;
+  reviewed = correct = mastered = suspended = movedUp = newWords = 0;
+  moveLabel[0] = '\0';
+  missedWords[0] = '\0';
+  missedFull = false;
   suspendedMode = false;
-  stats = FlashcardDeck::computeStats(cachePath, today);
+  barSel_ = -1;
+  refreshStats();
   phase = Phase::Overview;
   requestUpdate();
 }
@@ -294,24 +519,90 @@ void FlashcardReviewActivity::dropCurrentCardFromSession() {
     // OLDER than the removed one (a larger newest-first index) shifts down by one. Drop the
     // current entry and fix the survivors so the header count (session.size()) and subsequent
     // loads stay correct -- do NOT advance the cursor; the next card slides into this slot.
+    // A missed card's repeat names the same row; it goes too.
     const uint16_t removed = session[cursor];
-    session.erase(session.begin() + cursor);
-    for (uint16_t& idx : session)
-      if (idx > removed) idx--;
-  }
-  if (cursor >= session.size() || !loadCurrentCard()) {
-    // Inline sessions have no summary page -- advanceCard hands the tally to the reader instead
-    // (see its isInline() branch), and deleting the last card has to take the same exit or the
-    // user is left on a screen this mode never draws.
-    if (isInline()) {
-      finishInline(/*skipped=*/false);
-      return;
+    size_t kept = 0;
+    size_t newCursor = cursor;
+    for (size_t i = 0; i < session.size(); i++) {
+      if (session[i] == removed) {
+        if (i < cursor) newCursor--;
+        continue;
+      }
+      showing[kept] = showing[i];
+      session[kept++] = session[i] > removed ? static_cast<uint16_t>(session[i] - 1) : session[i];
     }
-    phase = Phase::Summary;
-  } else {
-    phase = Phase::Front;
+    session.resize(kept);
+    showing.resize(kept);
+    cursor = newCursor;
+    size_t keptPending = 0;
+    for (const PendingRepeat& r : pending) {
+      if (r.idx == removed) continue;
+      pending[keptPending++] = {r.idx > removed ? static_cast<uint16_t>(r.idx - 1) : r.idx, r.showing, r.dueMs};
+    }
+    pending.resize(keptPending);
+    extraCount = 0;
   }
+  // Inline sessions have no summary page: landOnCurrent hands the tally to the reader, so
+  // deleting the last card takes the same exit.
+  landOnCurrent();
+}
+
+void FlashcardReviewActivity::enterWaiting() {
+  phase = Phase::Waiting;
+  // When the next missed card is back, as a clock time where there is one.
+  const uint32_t leftMs =
+      static_cast<int32_t>(pending.front().dueMs - millis()) > 0 ? pending.front().dueMs - millis() : 0;
+  const int mins = std::max<int>(1, static_cast<int>((leftMs + 59999) / 60000));
+  uint8_t dow = 0, day = 0, month = 0, hour = 0, minute = 0;
+  uint16_t year = 0;
+  if (halClock.isAvailable() && halClock.getLocalDateTime(dow, day, month, year, hour, minute)) {
+    const int at = (hour * 60 + minute + mins) % (24 * 60);
+    snprintf(waitLabel, sizeof(waitLabel), tr(STR_FC_WAIT_BACK_AT), at / 60, at % 60, mins);
+  } else {
+    snprintf(waitLabel, sizeof(waitLabel), tr(STR_FC_WAIT_BACK_IN), mins);
+  }
+
+  // "+5 cards": ready cards this session has not drawn first, new words only to fill the rest.
+  // Graded cards are resting and the session's own Inbox words moved to Learning, so the deck
+  // offers neither again; without a clock nothing rests, hence the in-session filter.
+  extraCount = 0;
+  const auto inSession = [this](const uint16_t idx) {
+    if (std::find(session.begin(), session.end(), idx) != session.end()) return true;
+    for (const PendingRepeat& r : pending)
+      if (r.idx == idx) return true;
+    return false;
+  };
+  uint16_t buf[EXTRA_BATCH];
+  FlashcardDeck::SessionPlan plan;
+  plan.size = EXTRA_BATCH;
+  plan.learningLimit = SETTINGS.flashcardLearningLimit();
+  plan.allowNew = false;
+  const uint32_t seed = static_cast<uint32_t>(millis()) | 1u;
+  int n = FlashcardDeck::buildSession(cachePath, plan, today, buf, seed);
+  for (int i = 0; i < n && extraCount < EXTRA_BATCH; i++)
+    if (!inSession(buf[i])) extra[extraCount++] = buf[i];
+  if (extraCount < EXTRA_BATCH) {
+    plan.allowNew = true;
+    int newCount = 0;
+    n = FlashcardDeck::buildSession(cachePath, plan, today, buf, seed, &newCount);
+    for (int i = 0; i < newCount && extraCount < EXTRA_BATCH; i++)  // new words come first in buf
+      if (!inSession(buf[i])) extra[extraCount++] = buf[i];
+  }
+  snprintf(addLabel, sizeof(addLabel), tr(STR_FC_ADD_CARDS), extraCount > 0 ? extraCount : EXTRA_BATCH);
   requestUpdate();
+}
+
+void FlashcardReviewActivity::addExtraCards() {
+  if (extraCount <= 0) {
+    requestUpdate();  // clears a press fill
+    return;
+  }
+  for (int i = 0; i < extraCount; i++) {
+    session.push_back(extra[i]);
+    showing.push_back(1);
+  }
+  extraCount = 0;
+  landOnCurrent();
 }
 
 void FlashcardReviewActivity::onExit() {
@@ -389,8 +680,13 @@ void FlashcardReviewActivity::loop() {
 
   // The on-screen buttons first: on a touch-only board they are the only route to flip and
   // grade, and they are drawn over the card face this phase is showing.
-  if (handleTapBar() || handleStyleTap()) return;
+  if (handleTapBar() || handleStyleTap() || handleChartHold()) return;
 
+  if (phase == Phase::Overview && barSel_ >= 0 && mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    barSel_ = -1;  // leave bar choosing, stay on the overview
+    requestUpdate();
+    return;
+  }
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     // Inline: Back is the "I'm in a rush" escape hatch -- it drops straight back to the
     // book from any phase, after a confirmation. Cards already graded this session keep
@@ -404,7 +700,7 @@ void FlashcardReviewActivity::loop() {
     // Back from a card abandons the in-progress session and returns to the deck
     // overview (the flashcard "home" page) rather than exiting to the reader; from
     // the overview/summary Back exits the activity.
-    if (phase == Phase::Front || phase == Phase::Revealed || phase == Phase::AwaitingGrade) {
+    if (phase == Phase::Front || phase == Phase::Revealed || phase == Phase::AwaitingGrade || phase == Phase::Waiting) {
       returnToOverview();
     } else {
       DictUtils::cancelAndFinish(*this);
@@ -414,20 +710,69 @@ void FlashcardReviewActivity::loop() {
 
   switch (phase) {
     case Phase::Overview:
-      // Up/Down toggle the card style (cloze <-> word+context); Left/Right start
-      // the session in that style with due-first / shuffled order respectively.
-      if (mappedInput.wasReleased(MappedInputManager::Button::Up) ||
-          mappedInput.wasReleased(MappedInputManager::Button::Down)) {
+      // Up/Down toggle the card style (cloze <-> word+context); Left/Right step the session
+      // size, Confirm starts, holding Confirm opens the set-aside pass. The hold fires at its
+      // threshold and swallows the release that follows.
+      if (barSel_ >= 0) {
+        // Choosing a chart bar: Up/Left back, Down/Right on, Confirm lists its cards.
+        if (upDownHoldFired && (mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+                                mappedInput.wasReleased(MappedInputManager::Button::Down))) {
+          upDownHoldFired = false;  // the hold that started choosing
+        } else if (mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+                   mappedInput.wasReleased(MappedInputManager::Button::Left)) {
+          barSel_ = (barSel_ + 3) % 4;
+          requestUpdate();
+        } else if (mappedInput.wasReleased(MappedInputManager::Button::Down) ||
+                   mappedInput.wasReleased(MappedInputManager::Button::Right)) {
+          barSel_ = (barSel_ + 1) % 4;
+          requestUpdate();
+        } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+          openBoxList(barSel_);
+        }
+        break;
+      }
+      if (!upDownHoldFired &&
+          (mappedInput.isPressed(MappedInputManager::Button::Up) ||
+           mappedInput.isPressed(MappedInputManager::Button::Down)) &&
+          mappedInput.getHeldTime() >= Dictionary::LONG_PRESS_MS) {
+        upDownHoldFired = true;
+        barSel_ = 0;
+        requestUpdate();
+        break;
+      }
+      if (!confirmHoldFired && stats.suspended > 0 && mappedInput.isPressed(MappedInputManager::Button::Confirm) &&
+          mappedInput.getHeldTime() >= Dictionary::LONG_PRESS_MS) {
+        confirmHoldFired = true;
+        startSession(/*aside=*/true);
+      } else if (confirmHoldFired && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+        confirmHoldFired = false;
+      } else if (upDownHoldFired && (mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+                                     mappedInput.wasReleased(MappedInputManager::Button::Down))) {
+        upDownHoldFired = false;
+      } else if (mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+                 mappedInput.wasReleased(MappedInputManager::Button::Down)) {
         cardStyle = (cardStyle == CrossPointSettings::FLASHCARD_STYLE_CLOZE)
                         ? CrossPointSettings::FLASHCARD_STYLE_WORD_CONTEXT
                         : CrossPointSettings::FLASHCARD_STYLE_CLOZE;
         requestUpdate();
       } else if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
-        startSession(FlashcardDeck::SessionScope::DueFirst);
+        stepSize(-1);
       } else if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
-        startSession(FlashcardDeck::SessionScope::AllShuffled);
-      } else if (stats.suspended > 0 && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-        startSession(FlashcardDeck::SessionScope::Suspended);  // review/unsuspend set-aside cards
+        stepSize(+1);
+      } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+        if (sessionAvailable()) startSession(/*aside=*/false);
+      }
+      break;
+    case Phase::Waiting:
+      // The first missed card back on time brings itself; the screen then shows it.
+      if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+        addExtraCards();
+      } else if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
+        runTapAction(Tap::ShowNow);
+      } else if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
+        runTapAction(Tap::Finish);
+      } else if (promoteRepeat(/*force=*/false)) {
+        landOnCurrent();
       }
       break;
     case Phase::Summary:
@@ -546,18 +891,38 @@ void FlashcardReviewActivity::render(RenderLock&&) {
 
   const auto& metrics = UITheme::getInstance().getMetrics();
 
-  const int sessionTotal = static_cast<int>(session.size());
-  const int pos = std::min(static_cast<int>(cursor) + 1, std::max(1, sessionTotal));
+  // Progress counts first showings; a missed card's repeat shows "again" instead.
+  const int sessionTotal = suspendedMode ? static_cast<int>(session.size()) : firstShowings(session.size());
+  const int pos = suspendedMode ? std::min(static_cast<int>(cursor) + 1, std::max(1, sessionTotal))
+                                : std::max(1, firstShowings(cursor + 1));
   char titleBuf[64];
+  const char* subtitle = nullptr;
   if (phase == Phase::Front || phase == Phase::Revealed || phase == Phase::AwaitingGrade) {
-    snprintf(titleBuf, sizeof(titleBuf), "%s  %d/%d", tr(STR_FLASHCARDS_REVIEW), pos, sessionTotal);
-  } else if (phase == Phase::Summary) {
-    snprintf(titleBuf, sizeof(titleBuf), "%s (%d)", tr(STR_FLASHCARDS_REVIEW), stats.total);
+    // The progress alone: next to the move label a longer title is cut, count first.
+    if (!suspendedMode && cursor < showing.size() && showing[cursor] == SHOWING_CHECK) {
+      snprintf(titleBuf, sizeof(titleBuf), "%s", tr(STR_FC_TODAY_CHECK));
+    } else if (!suspendedMode && cursor < showing.size() && showing[cursor] > 1) {
+      snprintf(titleBuf, sizeof(titleBuf), "%s", tr(STR_FC_AGAIN));
+    } else {
+      snprintf(titleBuf, sizeof(titleBuf), "%d / %d", pos, sessionTotal);
+    }
+    // The previous answer's move, on every face of this card until it is answered.
+    if (moveLabel[0] != '\0') subtitle = moveLabel;
   } else {
-    // The overview's status pill carries the deck size.
     snprintf(titleBuf, sizeof(titleBuf), "%s", tr(STR_FLASHCARDS_REVIEW));
   }
-  GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer), titleBuf);
+  const Rect headerRect = UITheme::getInstance().getSafeHeaderRect(renderer);
+  if (phase == Phase::Front || phase == Phase::Revealed || phase == Phase::AwaitingGrade) {
+    // The progress sits centred on the screen whatever the theme's title alignment.
+    GUI.drawHeader(renderer, headerRect, "", subtitle);
+    const int fontId = uiScaleSpec().titleFontId;
+    const int w = renderer.getTextWidth(fontId, titleBuf, EpdFontFamily::BOLD);
+    renderer.drawText(fontId, headerRect.x + (headerRect.width - w) / 2,
+                      headerRect.y + (headerRect.height - renderer.getLineHeight(fontId)) / 2, titleBuf, true,
+                      EpdFontFamily::BOLD);
+  } else {
+    GUI.drawHeader(renderer, headerRect, titleBuf, subtitle);
+  }
 
   // Everything below lays out across the area the button hints leave free, which is a side
   // column in landscape; the render* helpers read it from here.
@@ -591,6 +956,9 @@ void FlashcardReviewActivity::render(RenderLock&&) {
     case Phase::AwaitingGrade:
       renderAwaitingGrade(contentTop, contentBottom, contentArea_.width);
       break;
+    case Phase::Waiting:
+      renderWaiting(contentTop, contentBottom, contentArea_.width);
+      break;
     case Phase::Summary:
       renderSummary(contentTop, contentBottom, contentArea_.width);
       break;
@@ -618,15 +986,16 @@ int FlashcardReviewActivity::buildTapActions(Tap* actions, const char** labels) 
   };
   switch (phase) {
     case Phase::Overview:
-      // Hint-strip order again: the set-aside pass is the Confirm slot, ahead of the two
-      // scope choices on Left and Right.
-      if (stats.suspended > 0) {
-        snprintf(tapSuspendLabel, sizeof(tapSuspendLabel), "%s (%d)", tr(STR_FLASHCARD_SCOPE_SUSPENDED),
-                 stats.suspended);
-        add(Tap::StartSuspended, tapSuspendLabel);
-      }
-      add(Tap::StartDue, tr(STR_FLASHCARD_SCOPE_DUE_FIRST));
-      add(Tap::StartShuffled, tr(STR_FLASHCARD_SCOPE_ALL_SHUFFLED));
+      // The size stepper around Start; the set-aside pass last, only when cards are aside.
+      add(Tap::SizeDown, "\xE2\x88\x92");
+      add(Tap::Start, formatStartLabel());
+      add(Tap::SizeUp, "+");
+      if (stats.suspended > 0) add(Tap::StartSuspended, tr(STR_FC_MODE_ASIDE));
+      break;
+    case Phase::Waiting:
+      add(Tap::AddMore, addLabel);
+      add(Tap::ShowNow, tr(STR_FC_SHOW_NOW));
+      add(Tap::Finish, tr(STR_FC_FINISH));
       break;
     case Phase::Summary:
       add(Tap::Done, tr(STR_DONE));
@@ -676,14 +1045,22 @@ void FlashcardReviewActivity::drawTapBar(const int filledIdx) {
   const TapBarRect bar = tapBarRect();
   const int step = bar.width / count;
   const int width = step - TAP_BUTTON_GAP;
-  // With cards due, Due 1st is the expected tap: a heavier outline marks it. Fill stays
-  // reserved for press feedback.
-  const bool markDue = phase == Phase::Overview && clockOk && stats.due > 0;
+  // Start, when there is something to start, gets a heavier outline. Fill stays reserved for
+  // press feedback.
+  const bool markStart = phase == Phase::Overview && sessionAvailable();
   const int radius = UITheme::getInstance().getMetrics().controlRadius;
   for (int i = 0; i < count; ++i) {
     const int x = bar.x + step * i;
+    if ((phase == Phase::Overview || phase == Phase::Waiting) && i != filledIdx && !overviewActionEnabled(actions[i])) {
+      // Nothing to start: grey ground, no outline.
+      renderer.fillRoundedRect(x, bar.y, width, bar.height, std::max(radius, 0), Color::LightGray);
+      const int textW = renderer.getTextWidth(UI_10_FONT_ID, labels[i]);
+      renderer.drawText(UI_10_FONT_ID, x + (width - textW) / 2,
+                        bar.y + (bar.height - renderer.getLineHeight(UI_10_FONT_ID)) / 2, labels[i], true);
+      continue;
+    }
     TouchActionBar::drawButton(renderer, UI_10_FONT_ID, x, bar.y, width, bar.height, labels[i], i == filledIdx);
-    if (markDue && actions[i] == Tap::StartDue && i != filledIdx) {
+    if (markStart && actions[i] == Tap::Start && i != filledIdx) {
       if (radius > 0) {
         renderer.drawRoundedRect(x, bar.y, width, bar.height, 3, radius, true);
       } else {
@@ -730,6 +1107,34 @@ bool FlashcardReviewActivity::handleTapBar() {
   return true;
 }
 
+bool FlashcardReviewActivity::handleChartHold() {
+  if (!tapBar || phase != Phase::Overview || stats.total == 0 || chartCellW_ <= 0) return false;
+  int x = 0;
+  int y = 0;
+  if (!mappedInput.wasScreenLongPress(x, y)) return false;
+  if (y < chartTop_ || y > chartBottom_ || x < chartLeft_) return true;  // the hold is spent either way
+  const int cell = (x - chartLeft_) / chartCellW_;
+  if (cell > 3) return true;
+  openBoxList(cell);
+  return true;
+}
+
+void FlashcardReviewActivity::openBoxList(const int cell) {
+  // Inbox, Learning, Familiar, then every Mastered level.
+  const int box = cell <= FlashcardDeck::FAMILIAR_BOX ? cell : FlashcardDeck::MASTERED_BOX;
+  auto list =
+      makeUniqueNoThrow<FlashcardListActivity>(renderer, mappedInput, cachePath, nullptr, -1, std::string{}, box);
+  if (!list) {
+    LOG_ERR("FCR", "OOM: FlashcardListActivity");
+    return;
+  }
+  startActivityForResult(std::move(list), [this](const ActivityResult&) {
+    // The list can delete cards.
+    refreshStats();
+    requestUpdate();
+  });
+}
+
 bool FlashcardReviewActivity::handleStyleTap() {
   if (!tapBar || phase != Phase::Overview || stats.total == 0) return false;
   // The style toggle renderOverview draws at the top of the content band, grown a little
@@ -757,18 +1162,40 @@ bool FlashcardReviewActivity::handleStyleTap() {
 
 void FlashcardReviewActivity::runTapAction(const Tap action) {
   switch (action) {
-    case Tap::StartDue:
-      startSession(FlashcardDeck::SessionScope::DueFirst);
+    case Tap::SizeDown:
+      stepSize(-1);
       break;
-    case Tap::StartShuffled:
-      startSession(FlashcardDeck::SessionScope::AllShuffled);
+    case Tap::SizeUp:
+      stepSize(+1);
       break;
+    case Tap::Start:
     case Tap::StartSuspended:
-      startSession(FlashcardDeck::SessionScope::Suspended);
+      if (overviewActionEnabled(action)) {
+        startSession(action == Tap::StartSuspended);
+      } else {
+        requestUpdate();  // clear the press fill
+      }
       break;
     case Tap::Done:
       setResult(ActivityResult{});
       finish();
+      break;
+    case Tap::AddMore:
+      addExtraCards();
+      break;
+    case Tap::ShowNow:
+      // Every missed card back now, oldest first.
+      {
+        const size_t start = cursor;
+        while (promoteRepeat(/*force=*/true)) cursor++;
+        cursor = start;
+      }
+      landOnCurrent();
+      break;
+    case Tap::Finish:
+      pending.clear();
+      phase = Phase::Summary;
+      requestUpdate();
       break;
     case Tap::Flip:
       flipToBackFace();
@@ -842,57 +1269,32 @@ void FlashcardReviewActivity::renderOverview(int contentTop, int contentBottom, 
     y += segH + gap * 2;
   }
 
-  // Status pill: filled when there is something to do now, outlined otherwise. Without a
-  // clock there is no schedule (grade() refuses to write, buildSession drops the due
-  // filter), so the pill says that instead of a due count that would mean nothing.
+  // Status: the chart carries the box counts, so only what it cannot show is here -- the
+  // set-aside count and why Start may not run -- one centred line each.
   {
-    char main[72];
-    char pill[96];
-    bool filled = false;
+    char aside[32] = "";
+    if (stats.suspended > 0) snprintf(aside, sizeof(aside), "%s %d", tr(STR_FC_MODE_ASIDE), stats.suspended);
+    const char* status = nullptr;
     if (!clockOk) {
-      snprintf(main, sizeof(main), "%s", tr(STR_FLASHCARD_NO_CLOCK));
-    } else if (stats.due > 0) {
-      snprintf(main, sizeof(main), tr(STR_FC_PILL_DUE), stats.due, stats.total);
-      filled = true;
-    } else if (stats.nextDueDay > today) {
-      const int days = static_cast<int>(stats.nextDueDay - today);
-      if (days == 1) {
-        snprintf(main, sizeof(main), tr(STR_FC_PILL_NEXT_TOMORROW), stats.total);
-      } else {
-        snprintf(main, sizeof(main), tr(STR_FC_PILL_NEXT_DAYS), days, stats.total);
-      }
-    } else {
-      snprintf(main, sizeof(main), tr(STR_FC_PILL_NONE), stats.total);
+      status = tr(STR_FLASHCARD_NO_CLOCK);
+    } else if (!sessionAvailable()) {
+      status = tr(STR_FC_NOTHING_READY);
     }
-    if (stats.suspended > 0) {
-      snprintf(pill, sizeof(pill), tr(STR_FC_PILL_ASIDE), main, stats.suspended);
-    } else {
-      snprintf(pill, sizeof(pill), "%s", main);
+    char kept[48] = "";
+    // Only once there are enough answers for the number to mean something.
+    if (retTotal_ >= 10) {
+      snprintf(kept, sizeof(kept), tr(STR_FC_RETENTION), retRight_ * 100 / retTotal_, FlashcardDeck::RETENTION_DAYS);
     }
-
-    constexpr int PILL_PAD_X = 16;
-    constexpr int PILL_PAD_Y = 6;
-    const int pillH = lh + PILL_PAD_Y * 2;
-    const int textW = renderer.getTextWidth(UI_10_FONT_ID, pill);
-    const int pillW = std::min(innerW, textW + PILL_PAD_X * 2);
-    const int pillX = left + (innerW - pillW) / 2;
-    const int pillR = radius > 0 ? pillH / 2 : 0;
-    if (filled) {
-      if (pillR > 0) {
-        renderer.fillRoundedRect(pillX, y, pillW, pillH, pillR, Color::Black);
-      } else {
-        renderer.fillRect(pillX, y, pillW, pillH, true);
-      }
-    } else if (pillR > 0) {
-      renderer.drawRoundedRect(pillX, y, pillW, pillH, 1, pillR, true);
-    } else {
-      renderer.drawRect(pillX, y, pillW, pillH, true);
+    if (kept[0] != '\0') {
+      UITheme::drawCenteredText(renderer, asRect(contentArea_), UI_10_FONT_ID, y, kept);
+      y += lh + gap / 2;
     }
-    const int textX = pillX + std::max(PILL_PAD_X, (pillW - textW) / 2);
-    renderer.drawText(UI_10_FONT_ID, textX, y + PILL_PAD_Y, pill, !filled);
-    y += pillH + gap;
-    if (!clockOk) {
-      UITheme::drawCenteredText(renderer, asRect(contentArea_), SMALL_FONT_ID, y, tr(STR_FLASHCARD_NO_CLOCK_HINT));
+    if (aside[0] != '\0') {
+      UITheme::drawCenteredText(renderer, asRect(contentArea_), UI_10_FONT_ID, y, aside);
+      y += lh + gap / 2;
+    }
+    if (status) {
+      UITheme::drawCenteredText(renderer, asRect(contentArea_), SMALL_FONT_ID, y, status, true, EpdFontFamily::ITALIC);
       y += smallLh;
     }
     y += gap;
@@ -904,31 +1306,59 @@ void FlashcardReviewActivity::renderOverview(int contentTop, int contentBottom, 
   const int labY = progY - gap * 2 - smallLh;
   const int baseY = labY - 4;
 
-  // Leitner distribution: one bar per stage -- New (box 0), the boxes up to TOP_BOX, then
-  // Mastered. Cards march rightward as they are promoted, so progress shows long before
-  // anything graduates. Square-root scaling keeps a 500-card New bar from flattening a
-  // 3-card neighbour to nothing; any non-zero bar is at least one text line tall.
-  constexpr int CELLS = FlashcardDeck::TOP_BOX + 2;
-  static_assert(CELLS == 4, "bar labels assume New, two boxes, Mastered");
+  // Box distribution: Inbox, Learning, Familiar, and Mastered (its three steps stacked, first
+  // at the bottom). Square-root scaling keeps a 500-card bar from flattening a 3-card
+  // neighbour to nothing; any non-zero bar is at least one text line tall. A bar more than
+  // twice the next tallest is cut to fit: full height with a break, the others scaled to most
+  // of the height below it, so a large Inbox or Mastered pile never flattens the rest.
+  constexpr int CELLS = 4;
+  constexpr int MASTERED_CELL = CELLS - 1;
+  static_assert(FlashcardDeck::FAMILIAR_BOX + 2 == CELLS, "bar labels assume Inbox, two boxes, Mastered");
   int counts[CELLS] = {};
-  for (int b = 0; b <= FlashcardDeck::TOP_BOX; b++) counts[b] = stats.boxHist[b];
-  counts[CELLS - 1] = stats.mastered;
-  int maxCount = 0;
-  for (const int c : counts) maxCount = std::max(maxCount, c);
+  for (int b = 0; b <= FlashcardDeck::FAMILIAR_BOX; b++) counts[b] = stats.boxHist[b];
+  counts[MASTERED_CELL] = stats.mastered;
+  int tallest = 0;
+  for (int i = 1; i < CELLS; i++)
+    if (counts[i] > counts[tallest]) tallest = i;
+  int runnerUp = 0;
+  for (int i = 0; i < CELLS; i++)
+    if (i != tallest) runnerUp = std::max(runnerUp, counts[i]);
+  const int cutCell = runnerUp > 0 && counts[tallest] > runnerUp * 2 ? tallest : -1;
+  const bool masteredCut = cutCell >= 0;
+  const int scaleMax = masteredCut ? runnerUp : counts[tallest];
 
   const int cellW = innerW / CELLS;
   const int barW = cellW * 3 / 5;
-  const int maxBarH = std::max(lh, baseY - y - lh - 4);
+  const int chartH = std::max(lh, baseY - y - lh - 4);
+  // A cut Mastered bar stands taller than every learning bar.
+  const int maxBarH = masteredCut ? std::max(lh, chartH * 85 / 100) : chartH;
   const int minBarH = std::min(lh, maxBarH);
-  const float maxRoot = maxCount > 0 ? sqrtf(static_cast<float>(maxCount)) : 1.0f;
-  const char* labels[CELLS] = {tr(STR_FLASHCARD_STAT_NEW), tr(STR_FC_BOX_LEARNING), tr(STR_FC_BOX_FAMILIAR),
-                               tr(STR_FLASHCARD_SUMMARY_MASTERED)};
+  const float maxRoot = scaleMax > 0 ? sqrtf(static_cast<float>(scaleMax)) : 1.0f;
+  const char* labels[CELLS] = {tr(STR_FC_BOX_INBOX), tr(STR_FC_BOX_LEARNING), tr(STR_FC_BOX_FAMILIAR),
+                               tr(STR_FC_BOX_MASTERED)};
+  chartLeft_ = left;
+  chartCellW_ = cellW;
+  chartTop_ = baseY - chartH;
+  chartBottom_ = labY + smallLh;
   for (int i = 0; i < CELLS; i++) {
     const int cellX = left + i * cellW;
+    if (i == barSel_) renderer.drawRect(cellX + 2, chartTop_ - 4, cellW - 4, chartBottom_ - chartTop_ + 8, 2, true);
+    const int barX = cellX + (cellW - barW) / 2;
     int h = 0;
     if (counts[i] > 0) {
-      h = minBarH + static_cast<int>((maxBarH - minBarH) * sqrtf(static_cast<float>(counts[i])) / maxRoot);
-      BaseTheme::fillChartBar(renderer, cellX + (cellW - barW) / 2, baseY - h, barW, h);
+      h = i == cutCell
+              ? chartH
+              : minBarH + static_cast<int>((maxBarH - minBarH) * sqrtf(static_cast<float>(counts[i])) / maxRoot);
+      if (i == MASTERED_CELL) {
+        int steps[FlashcardDeck::MASTERED_STEPS];
+        for (int k = 0; k < FlashcardDeck::MASTERED_STEPS; k++) {
+          steps[k] = stats.boxHist[FlashcardDeck::MASTERED_BOX + k];
+        }
+        drawMasteredBar(renderer, barX, baseY - h, barW, h, steps, i == cutCell);
+      } else {
+        BaseTheme::fillChartBar(renderer, barX, baseY - h, barW, h);
+        if (i == cutCell) drawBarCut(renderer, barX, baseY - h, barW, h);
+      }
     }
     char c[8];
     snprintf(c, sizeof(c), "%d", counts[i]);
@@ -948,13 +1378,13 @@ void FlashcardReviewActivity::renderOverview(int contentTop, int contentBottom, 
   }
   renderer.fillRect(left, baseY, innerW, 2, true);
 
-  // Weighted learning progress: every card contributes its box position (box b of
-  // TOP_BOX+1, Mastered = full), so it advances on each promotion rather than only on
-  // graduation. The denominator is the active deck (suspended cards excluded).
-  constexpr long FULL = FlashcardDeck::TOP_BOX + 1L;
+  // Weighted learning progress: every card in study contributes its box position (Learning a
+  // third, Familiar two, any mastered step full), so it advances on each promotion. The Inbox
+  // is not in study yet and set-aside cards are out of it; neither counts.
+  constexpr long FULL = FlashcardDeck::MASTERED_BOX;
   int active = stats.mastered;
   long weighted = stats.mastered * FULL;
-  for (int b = 0; b <= FlashcardDeck::TOP_BOX; b++) {
+  for (int b = FlashcardDeck::LEARNING_BOX; b < FlashcardDeck::MASTERED_BOX; b++) {
     active += stats.boxHist[b];
     weighted += static_cast<long>(stats.boxHist[b]) * b;
   }
@@ -968,10 +1398,12 @@ void FlashcardReviewActivity::renderOverview(int contentTop, int contentBottom, 
   const int barY = progY + (lh - barH) / 2;
   BaseTheme::drawProgressTrack(renderer, Rect{left, barY, barMaxW, barH}, pct);
 
-  // Session order: Left = due-first, Right = shuffled. When cards are set aside, Confirm
-  // enters the suspended-review (unsuspend) pass; the pill carries their count.
-  const auto hints = mappedInput.mapLabels(tr(STR_BACK), stats.suspended > 0 ? tr(STR_FLASHCARD_SCOPE_SUSPENDED) : "",
-                                           tr(STR_FLASHCARD_SCOPE_DUE_FIRST), tr(STR_FLASHCARD_SCOPE_ALL_SHUFFLED));
+  // Left/Right step the session size, Confirm starts. Holding Confirm opens the set-aside pass;
+  // it has no slot of its own, the status line carries its count.
+  const auto hints = barSel_ >= 0 ? mappedInput.mapLabels(tr(STR_BACK), tr(STR_OPEN), "<", ">")
+                                  : mappedInput.mapLabels(tr(STR_BACK), sessionAvailable() ? formatStartLabel() : "",
+                                                          overviewActionEnabled(Tap::SizeDown) ? "\xE2\x88\x92" : "",
+                                                          overviewActionEnabled(Tap::SizeUp) ? "+" : "");
   GUI.drawButtonHints(renderer, hints.btn1, hints.btn2, hints.btn3, hints.btn4);
 }
 
@@ -1092,21 +1524,62 @@ void FlashcardReviewActivity::renderSummary(int contentTop, int contentBottom, i
     snprintf(buf, sizeof(buf), "%s: %d", tr(STR_FLASHCARD_SUMMARY_UNSUSPENDED), suspended);
     UITheme::drawCenteredText(renderer, asRect(contentArea_), statFontId, y, buf);
   } else {
-    snprintf(buf, sizeof(buf), "%s: %d", tr(STR_FLASHCARD_SUMMARY_REVIEWED), reviewed);
-    UITheme::drawCenteredText(renderer, asRect(contentArea_), statFontId, y, buf);
-    y += metrics.listRowHeight;
-    snprintf(buf, sizeof(buf), "%s: %d", tr(STR_FLASHCARD_SUMMARY_CORRECT), correct);
-    UITheme::drawCenteredText(renderer, asRect(contentArea_), statFontId, y, buf);
-    y += metrics.listRowHeight;
-    snprintf(buf, sizeof(buf), "%s: %d", tr(STR_FLASHCARD_SUMMARY_MASTERED), mastered);
-    UITheme::drawCenteredText(renderer, asRect(contentArea_), statFontId, y, buf);
-    if (suspended > 0) {
+    const int rows[4] = {reviewed, correct, movedUp, newWords};
+    const char* names[4] = {tr(STR_FLASHCARD_SUMMARY_REVIEWED), tr(STR_FLASHCARD_SUMMARY_CORRECT),
+                            tr(STR_FC_SUMMARY_MOVED_UP), tr(STR_FC_SUMMARY_NEW_WORDS)};
+    for (int k = 0; k < 4; k++) {
+      snprintf(buf, sizeof(buf), "%s: %d", names[k], rows[k]);
+      UITheme::drawCenteredText(renderer, asRect(contentArea_), statFontId, y, buf);
       y += metrics.listRowHeight;
+    }
+    if (suspended > 0) {
       snprintf(buf, sizeof(buf), "%s: %d", tr(STR_FLASHCARD_SUMMARY_SUSPENDED), suspended);
       UITheme::drawCenteredText(renderer, asRect(contentArea_), statFontId, y, buf);
+      y += metrics.listRowHeight;
+    }
+    if (missedWords[0] != '\0') {
+      // Missed words, wrapped to the content width in the small font.
+      y += metrics.verticalSpacing;
+      UITheme::drawCenteredText(renderer, asRect(contentArea_), SMALL_FONT_ID, y, tr(STR_FC_SUMMARY_MISSED), true,
+                                EpdFontFamily::BOLD);
+      y += renderer.getLineHeight(SMALL_FONT_ID);
+      const int maxW = pageWidth - 2 * metrics.contentSidePadding;
+      const auto lines = renderer.wrappedText(SMALL_FONT_ID, missedWords, maxW, 4);
+      for (const auto& l : lines) {
+        if (y + renderer.getLineHeight(SMALL_FONT_ID) > contentBottom) break;
+        UITheme::drawCenteredText(renderer, asRect(contentArea_), SMALL_FONT_ID, y, l.c_str());
+        y += renderer.getLineHeight(SMALL_FONT_ID);
+      }
+    }
+    if (shortSession && y + metrics.listRowHeight <= contentBottom) {
+      y += metrics.verticalSpacing;
+      UITheme::drawCenteredText(renderer, asRect(contentArea_), SMALL_FONT_ID, y, tr(STR_FC_ALL_READY_DONE), true,
+                                EpdFontFamily::ITALIC);
     }
   }
 
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_DONE), "", "");
+  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+}
+
+void FlashcardReviewActivity::renderWaiting(int contentTop, int contentBottom, int pageWidth) {
+  (void)pageWidth;
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int bodyFont = uiScaleSpec().bodyFontId;
+  const int bodyLh = renderer.getLineHeight(bodyFont);
+  const int smallLh = renderer.getLineHeight(SMALL_FONT_ID);
+  const int blockH = bodyLh * 2 + smallLh + metrics.verticalSpacing;
+  int y = contentTop + std::max(0, (contentBottom - contentTop - blockH) / 2);
+  char buf[48];
+  snprintf(buf, sizeof(buf), tr(STR_FC_WAIT_MISSED), static_cast<int>(pending.size()));
+  UITheme::drawCenteredText(renderer, asRect(contentArea_), bodyFont, y, buf, true, EpdFontFamily::BOLD);
+  y += bodyLh;
+  UITheme::drawCenteredText(renderer, asRect(contentArea_), bodyFont, y, waitLabel);
+  y += bodyLh + metrics.verticalSpacing;
+  UITheme::drawCenteredText(renderer, asRect(contentArea_), SMALL_FONT_ID, y, tr(STR_FC_WAIT_NOTE), true,
+                            EpdFontFamily::ITALIC);
+
+  const auto labels =
+      mappedInput.mapLabels(tr(STR_BACK), extraCount > 0 ? addLabel : "", tr(STR_FC_SHOW_NOW), tr(STR_FC_FINISH));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 }

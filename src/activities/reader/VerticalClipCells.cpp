@@ -49,8 +49,11 @@ void verticalColumnXs(const VerticalPage& page, std::vector<int>& columnX) {
   // Punctuation and small kana are drawn shifted inside their cell, so their glyph x is not the
   // column's. Anchor every cell to the leftmost upright glyph of its column (or the leftmost glyph
   // when a column has none), so a selection reads as one straight column.
-  columnX.assign(page.columnCount, -1);
-  std::vector<bool> columnUpright(page.columnCount, false);
+  // Narrow other-language columns can put more columns on a page than its body-size count.
+  size_t columns = page.columnCount;
+  for (const VerticalGlyph& g : page.glyphs) columns = std::max<size_t>(columns, g.column + 1u);
+  columnX.assign(columns, -1);
+  std::vector<bool> columnUpright(columns, false);
   for (const VerticalGlyph& g : page.glyphs) {
     if (g.column >= columnX.size() || VerticalParsedText::isImageMarker(g.codepoint)) continue;
     const bool upright = g.renderKind == VerticalGlyph::Upright;

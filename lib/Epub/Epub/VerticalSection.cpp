@@ -170,7 +170,11 @@ namespace {
 // v185: no format change. A digit pair in a column placed left of the screen keeps its offset.
 // v186: no format change. v185 caches were also written by a diagnostic build.
 // v187: no format change. A lone side rule (border-left/right) takes no blank columns.
-constexpr uint8_t VSECTION_FILE_VERSION = 187;
+// v189: no format change. A digit pair a few pixels wider than its cell still stands upright.
+// v190: no format change. A number ending a layout batch waits for the next one.
+// v191: A page takes another other-language column while one at that text's size still fits.
+// v192: A glyph's heavy flag (EpdFontFamily::HEAVY) rides in bit 1 of the lineHeadFlush byte.
+constexpr uint8_t VSECTION_FILE_VERSION = 192;
 // Top bit of an anchor's stored offset: no text lies between the anchor and the next image. An
 // image page adds no visible characters, so it shares its start offset with the text page after
 // it; this is what tells the two apart.
@@ -1014,13 +1018,16 @@ struct TextExtractor {
       self->flushCurrentText();
       self->beginTextRunIfEmpty();
       if (level.ordered && self->currentLangOther()) {
-        // In other-language text: a bold "N." at that text's size, sideways with the words. A
+        // In other-language text: a heavy bold "N." at that text's size, sideways with the words. A
         // circled number there is upright, too small to read at a reduced Other Size.
         char marker[16];
         snprintf(marker, sizeof(marker), "%d. ", ++level.counter);
         self->currentText += marker;
-        self->pushRun(RubyRun{
-            self->currentText, {}, static_cast<uint8_t>(self->currentStyle() | 1), false, self->currentTextOffset});
+        self->pushRun(RubyRun{self->currentText,
+                              {},
+                              static_cast<uint8_t>(self->currentStyle() | EpdFontFamily::BOLD | EpdFontFamily::HEAVY),
+                              false,
+                              self->currentTextOffset});
         self->currentText.clear();
       } else if (level.ordered) {
         // Circled up to 50, upright in the column like the bilingual book's sentence marks.
@@ -1405,7 +1412,7 @@ void visitGlyphFields(Ar& ar, G& g) {
   uint8_t renderKind = g.renderKind;
   uint8_t style = g.style;
   bool emphasis = g.emphasis;
-  uint8_t lineHeadFlush = g.lineHeadFlush;
+  uint8_t lineHeadFlush = static_cast<uint8_t>(g.lineHeadFlush | g.heavy << 1);  // bit 1: heavy
   uint8_t scale8 = g.scale8;
   uint8_t fontSlot = g.fontSlot;
   ar(codepoint);
@@ -1430,7 +1437,8 @@ void visitGlyphFields(Ar& ar, G& g) {
     g.renderKind = renderKind;
     g.style = style;
     g.emphasis = emphasis;
-    g.lineHeadFlush = lineHeadFlush;
+    g.lineHeadFlush = lineHeadFlush & 1;
+    g.heavy = (lineHeadFlush >> 1) & 1;
     g.scale8 = scale8;
     g.fontSlot = fontSlot;
   }

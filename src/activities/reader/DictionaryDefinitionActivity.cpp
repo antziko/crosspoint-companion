@@ -4,6 +4,7 @@
 #include <FontCacheManager.h>
 #include <FontDecompressor.h>
 #include <GfxRenderer.h>
+#include <HalClock.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
@@ -24,6 +25,7 @@
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
 #include "ReaderUtils.h"
+#include "ReadingTimeHistory.h"  // readingHistoryDayIndex
 #include "SdCardFontSystem.h"
 #include "activities/TapFeedback.h"
 #include "activities/util/ConfirmationActivity.h"
@@ -1985,7 +1987,14 @@ bool DictionaryDefinitionActivity::addCurrentCard() {
   // (DictionaryWordSelectActivity.cpp:630): that throttle exists to stop a re-LOOKUP of the same
   // word inflating its tally, and swallowing a button the user deliberately pressed would look
   // exactly like the press doing nothing.
-  if (!FlashcardDeck::enroll(cachePath, currentWord_, "", "", DictUtils::activeDictHash(cachePath.c_str()))) {
+  // `today` only dates the new card (no excerpt, so it never counts as forgetting a word).
+  uint8_t dow = 0, day = 0, month = 0, hour = 0, minute = 0;
+  uint16_t year = 0;
+  const uint32_t today = halClock.isAvailable() && halClock.getLocalDateTime(dow, day, month, year, hour, minute)
+                             ? readingHistoryDayIndex(year, month, day)
+                             : 0;
+  if (!FlashcardDeck::enroll(cachePath, currentWord_, "", "", DictUtils::activeDictHash(cachePath.c_str()), 0, 0,
+                             today)) {
     LOG_ERR("DDA", "add card failed for '%s'", currentWord_.c_str());
     SdDebugLog::log("DDA", "card add FAILED: %s", currentWord_.c_str());
     return false;  // offer stays up to be retried

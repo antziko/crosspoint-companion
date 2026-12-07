@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <iosfwd>
+#include <iterator>
 
 #include "util/HomeButtonInput.h"
 
@@ -377,15 +378,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     QUICK_RESUME_SLEEP_SCREEN_COUNT
   };
 
-  // Dictionary-lookup flashcards (FlashcardReviewActivity). Card front style and
-  // review-session card selection order. Values map to FlashcardDeck render /
-  // FlashcardDeck::SessionScope.
+  // Dictionary-lookup flashcards (FlashcardReviewActivity): card front style, session size
+  // and the Learning limit that paces new words (FlashcardDeck::newWordQuota).
   enum FLASHCARD_CARD_STYLE { FLASHCARD_STYLE_CLOZE = 0, FLASHCARD_STYLE_WORD_CONTEXT = 1, FLASHCARD_CARD_STYLE_COUNT };
-  enum FLASHCARD_SESSION_SCOPE {
-    FLASHCARD_SCOPE_DUE_FIRST = 0,
-    FLASHCARD_SCOPE_ALL_SHUFFLED = 1,
-    FLASHCARD_SESSION_SCOPE_COUNT
-  };
+  static constexpr uint8_t FC_SESSION_SIZES[] = {5, 10, 15, 20};
+  static constexpr uint8_t FC_LEARNING_LIMITS[] = {10, 20, 30};
+  // Today's words added to each review while reading (0 = off).
+  static constexpr uint8_t FC_TODAY_WORDS[] = {0, 1, 2, 3};
 
   // Per-book reader settings override.
   // When active, SETTINGS.getReaderFontId(), getReaderLineCompression(), and the
@@ -591,11 +590,23 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   static constexpr uint8_t DICT_FONT_POINT_MIN = 8;
   static constexpr uint8_t DICT_FONT_POINT_MAX = 22;
   uint8_t dictionaryFontPointSize = DEFAULT_FONT_POINT_SIZE;
-  // Dictionary-lookup flashcards: card front style + review session card order.
-  // Both are chosen on the FlashcardReviewActivity overview (not in SettingsList)
-  // and persisted here as the remembered defaults. Default style = word+context.
+  // Dictionary-lookup flashcards: card front style, session size (index into
+  // FC_SESSION_SIZES) and Learning limit (index into FC_LEARNING_LIMITS). Chosen on the
+  // review overview and in Text Settings > Cards (not in SettingsList).
   uint8_t flashcardCardStyle = FLASHCARD_STYLE_WORD_CONTEXT;
-  uint8_t flashcardSessionScope = FLASHCARD_SCOPE_DUE_FIRST;
+  uint8_t flashcardSessionSizeIdx = 1;    // 10 cards
+  uint8_t flashcardLearningLimitIdx = 1;  // 20 words
+  uint8_t flashcardTodayWordsIdx = 2;     // 2 words
+  int flashcardTodayWords() const {
+    return FC_TODAY_WORDS[flashcardTodayWordsIdx < std::size(FC_TODAY_WORDS) ? flashcardTodayWordsIdx : 2];
+  }
+  int flashcardSessionSize() const {
+    return FC_SESSION_SIZES[flashcardSessionSizeIdx < std::size(FC_SESSION_SIZES) ? flashcardSessionSizeIdx : 1];
+  }
+  int flashcardLearningLimit() const {
+    return FC_LEARNING_LIMITS[flashcardLearningLimitIdx < std::size(FC_LEARNING_LIMITS) ? flashcardLearningLimitIdx
+                                                                                        : 1];
+  }
   // Auto-sleep timeout setting (default 10 minutes). Legacy sleepTimeout enum values are migration-only.
   uint8_t sleepTimeoutMinutes = 10;
   // When on, a manual power-button sleep from the reader offers to KOReader-sync first

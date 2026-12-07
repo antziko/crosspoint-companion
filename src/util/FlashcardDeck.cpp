@@ -5,6 +5,7 @@
 #include <SdDebugLog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -108,16 +109,16 @@ bool isAllDigits(const char* p, int n) {
   return true;
 }
 
-// Parsed fields of a "word|box|dueDay|chapter|version|count|dictHash|excerpt" line. The excerpt
+// Parsed fields of a "word|box|sched|chapter|version|count|dictHash|excerpt" line. The excerpt
 // is the remainder after the last delimiter, so an embedded '|' in the excerpt is harmless to
 // the fields BEFORE it. Each optional trailing field (version, count, dictHash) is recognised
 // only when it is all-digits; the first non-numeric field ends the header and starts the
 // excerpt. That is how every older layout still parses:
-//   word|box|dueDay|chapter|version|count|excerpt   -> dictHash 0
-//   word|box|dueDay|chapter|version|excerpt         -> count 1, dictHash 0
-//   word|box|dueDay|chapter|excerpt                 -> version 0, count 1, dictHash 0
-//   word|box|dueDay|excerpt                         -> no chapter either
-// Malformed lines (fewer than three '|') degrade to box 0 / dueDay 0 / no chapter / version 0 /
+//   word|box|sched|chapter|version|count|excerpt   -> dictHash 0
+//   word|box|sched|chapter|version|excerpt         -> count 1, dictHash 0
+//   word|box|sched|chapter|excerpt                 -> version 0, count 1, dictHash 0
+//   word|box|sched|excerpt                         -> no chapter either
+// Malformed lines (fewer than three '|') degrade to the Inbox / no chapter / version 0 /
 // no excerpt, whole line = word.
 //
 // The all-digits rule is a heuristic only for lines this build did NOT write. writeCard always
@@ -131,7 +132,10 @@ bool isAllDigits(const char* p, int n) {
 struct Parsed {
   int wordLen;
   uint8_t box;
-  uint32_t dueDay;
+  uint32_t lastDay;  // see FlashcardDeck::Sched
+  uint8_t misses;
+  bool fresh;
+  bool dropped;
   const char* chapter;
   int chapterLen;
   uint32_t version;
@@ -140,10 +144,55 @@ struct Parsed {
                       // 0 = unrecorded (legacy line, or a card received from an older device)
   const char* excerpt;
   int excerptLen;
+  FlashcardDeck::Sched sched() const { return FlashcardDeck::Sched{box, lastDay, misses, fresh, dropped}; }
 };
 
+// The schedule field. Current form "r<lastDay>[f][x<misses>]"; a bare number is an older
+// build's due day, converted by working back from the interval that set it: those builds
+// scheduled box b at lastDay + REST_DAYS[b] (box 0 at +1, a missed card relearning).
+void parseSched(Parsed& r, const char* f, const int n) {
+  if (n > 0 && f[0] == 'r') {
+    int i = 1;
+    uint32_t day = 0;
+    for (; i < n && f[i] >= '0' && f[i] <= '9'; i++) day = day * 10 + static_cast<uint32_t>(f[i] - '0');
+    r.lastDay = day;
+    for (; i < n; i++) {
+      if (f[i] == 'f') {
+        r.fresh = true;
+      } else if (f[i] == 'd') {
+        r.dropped = true;
+      } else if (f[i] == 'x') {
+        uint32_t m = 0;
+        for (i++; i < n && f[i] >= '0' && f[i] <= '9'; i++) m = m * 10 + static_cast<uint32_t>(f[i] - '0');
+        r.misses = static_cast<uint8_t>(std::min<uint32_t>(m, 255));
+        i--;
+      }
+    }
+    if (r.box > FlashcardDeck::TOP_BOX && r.box != FlashcardDeck::SUSPENDED) r.box = FlashcardDeck::TOP_BOX;
+    if (r.box != FlashcardDeck::LEARNING_BOX) r.fresh = false;
+    return;
+  }
+  const uint32_t due = parseU32(f, n);
+  if (r.box == FlashcardDeck::LEGACY_RETIRED) {
+    r.box = FlashcardDeck::MASTERED_BOX;  // its due day was the day it graduated
+    r.lastDay = due;
+  } else if (r.box == FlashcardDeck::SUSPENDED) {
+    r.lastDay = 0;
+  } else if (r.box == FlashcardDeck::INBOX_BOX) {
+    if (due != 0) {  // missed and relearning: back to Learning, ready tomorrow
+      r.box = FlashcardDeck::LEARNING_BOX;
+      r.fresh = true;
+      r.lastDay = due - 1;
+    }
+  } else {
+    if (r.box > FlashcardDeck::TOP_BOX) r.box = FlashcardDeck::TOP_BOX;
+    const uint16_t rest = FlashcardDeck::REST_DAYS[r.box];
+    r.lastDay = due > rest ? due - rest : 0;
+  }
+}
+
 Parsed parseLine(const char* line, int len) {
-  Parsed r{len, 0, 0, line + len, 0, 0, 1, 0, line + len, 0};
+  Parsed r{len, 0, 0, 0, false, false, line + len, 0, 0, 1, 0, line + len, 0};
   int p0 = -1, p1 = -1, p2 = -1, p3 = -1, p4 = -1, p5 = -1, p6 = -1;
   for (int i = 0; i < len; i++) {
     if (line[i] != '|') continue;
@@ -167,9 +216,9 @@ Parsed parseLine(const char* line, int len) {
   if (p0 < 0 || p1 < 0 || p2 < 0) return r;  // malformed / legacy: whole line is the word
   r.wordLen = p0;
   r.box = static_cast<uint8_t>(parseU32(line + p0 + 1, p1 - p0 - 1));
-  r.dueDay = parseU32(line + p1 + 1, p2 - p1 - 1);
+  parseSched(r, line + p1 + 1, p2 - p1 - 1);
   if (p3 < 0) {
-    // Legacy 4-field line: no chapter, excerpt is the remainder after dueDay.
+    // Legacy 4-field line: no chapter, excerpt is the remainder after the schedule.
     r.excerpt = line + p2 + 1;
     r.excerptLen = len - (p2 + 1);
     return r;
@@ -215,12 +264,17 @@ bool writeRaw(HalFile& out, const char* p, int n) {
   return out.write(p, static_cast<size_t>(n)) == static_cast<size_t>(n);
 }
 
-// Write a full "word|box|dueDay|chapter|version|count|dictHash|excerpt\n" card line.
-bool writeCard(HalFile& out, const char* word, size_t wordLen, uint8_t box, uint32_t dueDay, const char* chapter,
+// Write a full "word|box|sched|chapter|version|count|dictHash|excerpt\n" card line.
+bool writeCard(HalFile& out, const char* word, size_t wordLen, const FlashcardDeck::Sched& sc, const char* chapter,
                int chapterLen, uint32_t version, uint32_t count, uint32_t dictHash, const char* excerpt,
                int excerptLen) {
-  char mid[24];
-  const int m = snprintf(mid, sizeof(mid), "|%u|%lu|", static_cast<unsigned>(box), static_cast<unsigned long>(dueDay));
+  char mid[40];
+  int m =
+      snprintf(mid, sizeof(mid), "|%u|r%lu%s", static_cast<unsigned>(sc.box), static_cast<unsigned long>(sc.lastDay),
+               sc.fresh && sc.box == FlashcardDeck::LEARNING_BOX ? "f" : "");
+  if (sc.dropped) m += snprintf(mid + m, sizeof(mid) - m, "d");
+  if (sc.misses > 0) m += snprintf(mid + m, sizeof(mid) - m, "x%u", static_cast<unsigned>(sc.misses));
+  m += snprintf(mid + m, sizeof(mid) - m, "|");
   bool ok = writeRaw(out, word, static_cast<int>(wordLen)) && writeRaw(out, mid, m);
   if (ok && chapterLen > 0) ok = writeRaw(out, chapter, chapterLen);
   // |version|count|dictHash| (delimits chapter from the remainder excerpt). Of these only
@@ -263,14 +317,10 @@ struct CountCtx {
   int savedExcerptLen;
   char savedChapter[FlashcardDeck::CHAPTER_MAX];  // chapter of the matched dropWord line
   int savedChapterLen;
-  uint32_t savedCount;     // lookup count of the matched dropWord line (for the re-enroll bump)
-  uint32_t savedDictHash;  // dictionary of the matched dropWord line (kept when the re-enroll
-                           // supplies none, e.g. a re-lookup from the history list)
-  uint8_t savedBox;        // Leitner box + schedule of the matched dropWord line. Carried over
-  uint32_t savedDueDay;    // for the same reason updateRemoteCard keeps them when the identical
-                           // re-enroll arrives from a peer: looking a word up again is not a
-                           // failed recall (enrollment is automatic on every lookup), and the
-                           // deliberate signal for that is grading it wrong in review.
+  uint32_t savedCount;              // lookup count of the matched dropWord line (for the re-enroll bump)
+  uint32_t savedDictHash;           // dictionary of the matched dropWord line (kept when the re-enroll
+                                    // supplies none, e.g. a re-lookup from the history list)
+  FlashcardDeck::Sched savedSched;  // schedule of the matched dropWord line, carried over
 };
 
 bool countLine(void* ctx, const char* line, int len) {
@@ -284,8 +334,7 @@ bool countLine(void* ctx, const char* line, int len) {
     if (c->savedChapterLen > 0) memcpy(c->savedChapter, p.chapter, static_cast<size_t>(c->savedChapterLen));
     c->savedCount = p.count;
     c->savedDictHash = p.dictHash;
-    c->savedBox = p.box;
-    c->savedDueDay = p.dueDay;
+    c->savedSched = p.sched();
   } else {
     c->count++;
   }
@@ -310,12 +359,16 @@ struct EnrollStamp {
 EnrollStamp enrollRing[ENROLL_RING_SLOTS];
 int enrollRingNext = 0;
 
-uint32_t enrollKey(const std::string& cachePath, const std::string& word) {
+uint32_t enrollKeyRaw(const std::string& cachePath, const char* word, const size_t len) {
   uint32_t h = 2166136261u;  // FNV-1a over cachePath + '\0' + word
   for (const char c : cachePath) h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
   h = (h ^ 0u) * 16777619u;
-  for (const char c : word) h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
+  for (size_t i = 0; i < len; i++) h = (h ^ static_cast<uint8_t>(word[i])) * 16777619u;
   return h == 0 ? 1u : h;  // 0 marks an empty slot
+}
+
+uint32_t enrollKey(const std::string& cachePath, const std::string& word) {
+  return enrollKeyRaw(cachePath, word.data(), word.size());
 }
 
 // True when this word was enrolled less than windowMs ago. Unsigned subtraction, so the
@@ -722,35 +775,74 @@ bool FlashcardDeck::rewriteDeck(const std::string& cachePath, void* ctx,
 // Leitner core
 // ---------------------------------------------------------------------------
 
-void FlashcardDeck::applyGrade(uint8_t& box, uint32_t& dueDay, bool correct, uint32_t today) {
-  // Neither sentinel is ever scheduled, so grading one means a caller bug, not a lapse.
-  // Return untouched rather than let the clamp below read 254/255 as a box number.
-  if (box == RETIRED || box == SUSPENDED) return;
-  // A deck written by the older six-box ladder can hold boxes above TOP_BOX. Treat those
-  // as top-of-ladder: the reader has already put more reps into them than the current
-  // schedule asks for, so the next correct recall should graduate them.
-  if (box > TOP_BOX) box = TOP_BOX;
-
-  if (!correct) {
-    // One step back, not a reset -- see the header. Box 0 has nowhere to fall to, and its
-    // 1-day interval is the relearn delay.
-    if (box > 0) box--;
-  } else if (box >= TOP_BOX) {
-    box = RETIRED;  // graduated; leave dueDay as-is
-    return;
-  } else if (box == 0 && dueDay == 0) {
-    // First showing of a brand-new card answered correctly: the word was already known.
-    // Skip a rung, but never straight past the top box -- graduation still costs a recall
-    // at a real interval, so a lucky first guess cannot master a word on its own.
-    box = (TOP_BOX >= 2) ? static_cast<uint8_t>(box + 2) : TOP_BOX;
-  } else {
-    box++;
-  }
-  dueDay = today + BOX_INTERVAL_DAYS[box];
+uint16_t FlashcardDeck::restDays(const Sched& s) {
+  if (s.box == LEARNING_BOX && s.fresh) return SHORT_REST_DAYS;
+  return s.box <= TOP_BOX ? REST_DAYS[s.box] : 0;
 }
 
-bool FlashcardDeck::isDue(uint8_t box, uint32_t dueDay, uint32_t today) {
-  return box != RETIRED && box != SUSPENDED && (dueDay == 0 || dueDay <= today);
+bool FlashcardDeck::isReady(const Sched& s, const uint32_t today) {
+  if (s.box < LEARNING_BOX || s.box > TOP_BOX) return false;  // Inbox and set-aside cards
+  if (today == 0 || s.lastDay == 0) return true;
+  return today > s.lastDay && today - s.lastDay >= restDays(s);
+}
+
+float FlashcardDeck::tickets(const Sched& s, const uint32_t today) {
+  if (today == 0) return 1.0f;
+  if (s.lastDay == 0 || today <= s.lastDay) return s.lastDay == 0 ? static_cast<float>(MAX_TICKETS) : 1.0f;
+  const float waited = static_cast<float>(today - s.lastDay) / static_cast<float>(std::max<uint16_t>(restDays(s), 1));
+  return std::clamp(waited, 1.0f, static_cast<float>(MAX_TICKETS));
+}
+
+void FlashcardDeck::applyAnswer(Sched& s, const bool correct, const uint32_t today) {
+  if (s.box == SUSPENDED) return;
+  if (s.box > TOP_BOX) s.box = TOP_BOX;
+  if (correct) {
+    if (s.box == INBOX_BOX || s.box == LEARNING_BOX) {
+      s.box = s.box == INBOX_BOX ? LEARNING_BOX : FAMILIAR_BOX;
+    } else {
+      const uint32_t rest = restDays(s);
+      const bool longWait =
+          today > 0 && s.lastDay > 0 && today > s.lastDay && today - s.lastDay >= rest * SKIP_AFTER_RESTS;
+      s.box = static_cast<uint8_t>(std::min<int>(TOP_BOX, s.box + (longWait ? 2 : 1)));
+    }
+    s.fresh = false;
+  } else {
+    if (s.misses < 255) s.misses++;
+    if (isMastered(s.box)) {
+      s.box = FAMILIAR_BOX;
+      s.fresh = false;
+    } else {
+      s.box = LEARNING_BOX;
+      s.fresh = true;
+    }
+  }
+  s.dropped = false;
+  s.lastDay = today;
+}
+
+bool FlashcardDeck::applyForgotLookup(Sched& s, const uint32_t today) {
+  if (s.dropped) return false;
+  if (s.box == FAMILIAR_BOX) {
+    s.box = LEARNING_BOX;
+    s.fresh = true;
+  } else if (isMastered(s.box)) {
+    s.box = FAMILIAR_BOX;
+    s.fresh = false;
+  } else {
+    return false;
+  }
+  if (s.misses < 255) s.misses++;
+  s.lastDay = today;
+  s.dropped = true;
+  return true;
+}
+
+int FlashcardDeck::newWordQuota(const int size, const int learning, const int inbox, const int limit) {
+  if (inbox <= 0 || size <= 0) return 0;
+  if (learning >= limit + limit / 2) return 0;
+  if (learning >= limit) return 1;
+  const int quota = std::max(1, size / 4);
+  return std::max(1, std::min({quota, limit - learning, inbox}));
 }
 
 // ---------------------------------------------------------------------------
@@ -758,7 +850,8 @@ bool FlashcardDeck::isDue(uint8_t box, uint32_t dueDay, uint32_t today) {
 // ---------------------------------------------------------------------------
 
 bool FlashcardDeck::enroll(const std::string& cachePath, const std::string& word, const std::string& excerpt,
-                           const std::string& chapter, uint32_t dictHash, uint32_t nowMs, uint32_t windowMs) {
+                           const std::string& chapter, uint32_t dictHash, uint32_t nowMs, uint32_t windowMs,
+                           const uint32_t today) {
   if (word.empty() || cachePath.empty()) return false;
   // Same filter, same reason, as LookupHistory::addWordIf (LookupHistory.cpp:362): a closed-class
   // function word is not study material. Enrollment is automatic on every in-book lookup, so
@@ -778,7 +871,7 @@ bool FlashcardDeck::enroll(const std::string& cachePath, const std::string& word
 
   // Pass 1: count survivors and, if the word is already present, capture its
   // existing excerpt + chapter so we can preserve them when the new ones are empty.
-  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, 0, 0};
+  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
   forEachLine(path, countLine, &cc);
 
   // stripPipe stays FALSE for the excerpt (unlike chapter). The excerpt is the line remainder
@@ -833,11 +926,14 @@ bool FlashcardDeck::enroll(const std::string& cachePath, const std::string& word
       LOG_ERR("FCD", "Failed to open for append: %s", path.c_str());
       return false;
     }
-    const bool ok = writeCard(out, word.c_str(), word.size(), 0, 0, useChapter, chapLen, version, newCount, dictHash,
+    Sched added{};
+    added.lastDay = today;  // the day it was added: a session takes it from the next day
+    const bool ok = writeCard(out, word.c_str(), word.size(), added, useChapter, chapLen, version, newCount, dictHash,
                               useExcerpt, newLen);
     out.close();
     if (!ok) LOG_ERR("FCD", "Enroll append failed: %s", path.c_str());
     if (ok) recordEnroll(throttleKey, nowMs, windowMs);
+    if (ok && today > 0 && !excerpt.empty()) noteSameDayLookup(cachePath, word, nowMs);
     return ok;
   }
 
@@ -852,9 +948,13 @@ bool FlashcardDeck::enroll(const std::string& cachePath, const std::string& word
     uint32_t version;
     uint32_t count;
     uint32_t dictHash;
-    uint8_t box;
-    uint32_t dueDay;
-  } ec{&word, useChapter, chapLen, useExcerpt, newLen, version, newCount, dictHash, cc.savedBox, cc.savedDueDay};
+    Sched sched;
+  } ec{&word, useChapter, chapLen, useExcerpt, newLen, version, newCount, dictHash, cc.savedSched};
+  // Looking a reviewed word up again in the book: it was forgotten. Only an in-book lookup
+  // counts (the history list and the definition page's Add pass no excerpt).
+  if (today > 0 && !excerpt.empty()) applyForgotLookup(ec.sched, today);
+  // An Inbox word looked up again is fresh in mind again: it waits a day like a new one.
+  if (today > 0 && ec.sched.box == INBOX_BOX) ec.sched.lastDay = today;
   const bool ok = rewriteDeck(
       cachePath, &ec,
       [](void* ctx, HalFile& out, const char* line, int len) {
@@ -864,11 +964,12 @@ bool FlashcardDeck::enroll(const std::string& cachePath, const std::string& word
       },
       [](void* ctx, HalFile& out) {
         auto* c = static_cast<EnrollCtx*>(ctx);
-        // c->box / c->dueDay, not 0 / 0: the card keeps its place in the review schedule.
-        return writeCard(out, c->word->c_str(), c->word->size(), c->box, c->dueDay, c->chapter, c->chapLen, c->version,
-                         c->count, c->dictHash, c->excerpt, c->excerptLen);
+        // The card keeps its schedule (applyForgotLookup aside).
+        return writeCard(out, c->word->c_str(), c->word->size(), c->sched, c->chapter, c->chapLen, c->version, c->count,
+                         c->dictHash, c->excerpt, c->excerptLen);
       });
   if (ok) recordEnroll(throttleKey, nowMs, windowMs);
+  if (ok && today > 0 && !excerpt.empty() && ec.sched.box == INBOX_BOX) noteSameDayLookup(cachePath, word, nowMs);
   return ok;
 }
 
@@ -877,7 +978,7 @@ bool FlashcardDeck::enroll(const std::string& cachePath, const std::string& word
 // ---------------------------------------------------------------------------
 
 int FlashcardDeck::count(const std::string& cachePath) {
-  CountCtx cc{nullptr, 0, false, {}, 0, {}, 0, 0, 0, 0, 0};
+  CountCtx cc{nullptr, 0, false, {}, 0, {}, 0, 0, 0, {}};
   forEachLine(filePath(cachePath), countLine, &cc);
   return cc.count;
 }
@@ -893,17 +994,13 @@ FlashcardDeck::Stats FlashcardDeck::computeStats(const std::string& cachePath, u
         auto* c = static_cast<StatsCtx*>(ctx);
         const Parsed p = parseLine(line, len);
         c->s.total++;
-        if (p.box == RETIRED) {
-          c->s.mastered++;
-        } else if (p.box == SUSPENDED) {
+        if (p.box == SUSPENDED) {
           c->s.suspended++;
         } else {
-          c->s.boxHist[p.box <= TOP_BOX ? p.box : TOP_BOX]++;
-          if (isDue(p.box, p.dueDay, c->today)) {
-            c->s.due++;
-          } else if (c->s.nextDueDay == 0 || p.dueDay < c->s.nextDueDay) {
-            c->s.nextDueDay = p.dueDay;  // soonest future scheduled day
-          }
+          c->s.boxHist[p.box]++;
+          if (isMastered(p.box)) c->s.mastered++;
+          if (isReady(p.sched(), c->today)) c->s.ready++;
+          if (inboxReady(p.sched(), c->today)) c->s.inboxReady++;
         }
         return true;
       },
@@ -911,7 +1008,7 @@ FlashcardDeck::Stats FlashcardDeck::computeStats(const std::string& cachePath, u
   return sc.s;
 }
 
-bool FlashcardDeck::hasDueCards(const std::string& cachePath, uint32_t today) {
+bool FlashcardDeck::hasReadyCards(const std::string& cachePath, uint32_t today) {
   struct DueCtx {
     uint32_t today;
     bool found;
@@ -921,19 +1018,107 @@ bool FlashcardDeck::hasDueCards(const std::string& cachePath, uint32_t today) {
       [](void* ctx, const char* line, int len) {
         auto* c = static_cast<DueCtx*>(ctx);
         const Parsed p = parseLine(line, len);
-        if (!isDue(p.box, p.dueDay, c->today)) return true;
+        if (!isReady(p.sched(), c->today)) return true;
         c->found = true;
-        return false;  // stop the scan at the first due card
+        return false;  // stop the scan at the first ready card
       },
       &dc);
   return dc.found;
+}
+
+namespace {
+void fillEntry(FlashcardDeck::Entry& e, const char* line, const Parsed& p, const bool wordsOnly) {
+  e.word.assign(line, static_cast<size_t>(p.wordLen));
+  e.box = p.box;
+  e.lastDay = p.lastDay;
+  e.misses = p.misses;
+  e.fresh = p.fresh;
+  e.dropped = p.dropped;
+  e.version = p.version;
+  e.count = p.count;  // kept even in wordsOnly mode so the list row can show "xN"
+  // Also kept in wordsOnly mode: the list view opens definitions straight from a row, so
+  // it needs the association without a second pass over the deck.
+  e.dictHash = p.dictHash;
+  if (wordsOnly) {
+    // List view shows word + box glyph only; skip the two string allocs.
+    e.chapter.clear();
+    e.excerpt.clear();
+  } else {
+    e.chapter.assign(p.chapter, static_cast<size_t>(p.chapterLen));
+    e.excerpt.assign(p.excerpt, static_cast<size_t>(p.excerptLen));
+  }
+}
+}  // namespace
+
+int FlashcardDeck::indicesInBox(const std::string& cachePath, const uint8_t box, std::vector<uint16_t>& out) {
+  out.clear();
+  const int total = count(cachePath);
+  if (total == 0) return 0;
+  struct BoxCtx {
+    uint8_t box;
+    int fileIdx;
+    int matches;
+    std::vector<uint16_t>* out;
+  } bc{box, 0, 0, &out};
+  // Two passes: count, then fill an exactly reserved vector (no growth reallocations).
+  const auto pass = [](void* ctx, const char* line, int len) {
+    auto* c = static_cast<BoxCtx*>(ctx);
+    const Parsed p = parseLine(line, len);
+    const bool hit = c->box == MASTERED_BOX ? isMastered(p.box) : p.box == c->box;
+    if (hit) {
+      if (c->out->capacity() > c->out->size()) c->out->push_back(static_cast<uint16_t>(c->fileIdx));
+      c->matches++;
+    }
+    c->fileIdx++;
+    return true;
+  };
+  const std::string path = filePath(cachePath);
+  forEachLine(path, pass, &bc);
+  if (bc.matches == 0) return 0;
+  out.reserve(static_cast<size_t>(bc.matches));
+  bc.fileIdx = 0;
+  bc.matches = 0;
+  forEachLine(path, pass, &bc);
+  // File order is oldest first: flip to newest-first indices, newest first.
+  std::reverse(out.begin(), out.end());
+  for (auto& v : out) v = static_cast<uint16_t>(total - 1 - v);
+  return static_cast<int>(out.size());
+}
+
+int FlashcardDeck::loadAt(const std::string& cachePath, const uint16_t* idx, const int n, Entry* out,
+                          const bool wordsOnly) {
+  if (!idx || !out || n <= 0) return 0;
+  const int total = count(cachePath);
+  struct AtCtx {
+    const uint16_t* idx;
+    int n;
+    int total;
+    int fileIdx;
+    int filled;
+    Entry* out;
+    bool wordsOnly;
+  } ac{idx, n, total, 0, 0, out, wordsOnly};
+  forEachLine(
+      filePath(cachePath),
+      [](void* ctx, const char* line, int len) {
+        auto* c = static_cast<AtCtx*>(ctx);
+        const int newest = c->total - 1 - c->fileIdx++;
+        for (int k = 0; k < c->n; k++) {
+          if (c->idx[k] != newest) continue;
+          fillEntry(c->out[k], line, parseLine(line, len), c->wordsOnly);
+          c->filled++;
+        }
+        return c->filled < c->n;
+      },
+      &ac);
+  return ac.filled;
 }
 
 int FlashcardDeck::loadWindow(const std::string& cachePath, int startNewest, int n, Entry* out, bool wordsOnly) {
   if (startNewest < 0 || n <= 0 || !out) return 0;
   const std::string path = filePath(cachePath);
 
-  CountCtx cc{nullptr, 0, false, {}, 0, {}, 0, 0, 0, 0, 0};
+  CountCtx cc{nullptr, 0, false, {}, 0, {}, 0, 0, 0, {}};
   if (!forEachLine(path, countLine, &cc) || cc.count == 0) return 0;
   const int total = cc.count;
   if (startNewest >= total) return 0;
@@ -956,24 +1141,8 @@ int FlashcardDeck::loadWindow(const std::string& cachePath, int startNewest, int
         const int idx = c->fileIdx++;
         if (idx < c->lo || idx > c->hi) return true;
         const Parsed p = parseLine(line, len);
-        Entry& e = c->out[c->hi - idx];  // newest-first offset
-        e.word.assign(line, static_cast<size_t>(p.wordLen));
-        e.box = p.box;
-        e.dueDay = p.dueDay;
-        e.version = p.version;
-        e.count = p.count;  // kept even in wordsOnly mode so the list row can show "xN"
-        // Also kept in wordsOnly mode: the list view opens definitions straight from a row, so
-        // it needs the association without a second pass over the deck.
-        e.dictHash = p.dictHash;
-        if (c->wordsOnly) {
-          // List view shows word + box glyph only; skip the two string allocs.
-          e.chapter.clear();
-          e.excerpt.clear();
-        } else {
-          e.chapter.assign(p.chapter, static_cast<size_t>(p.chapterLen));
-          e.excerpt.assign(p.excerpt, static_cast<size_t>(p.excerptLen));
-        }
-        return c->fileIdx <= c->hi;  // stop once past the window
+        fillEntry(c->out[c->hi - idx], line, p, c->wordsOnly);  // newest-first offset
+        return c->fileIdx <= c->hi;                             // stop once past the window
       },
       &wc);
   return want;
@@ -990,7 +1159,7 @@ bool FlashcardDeck::removeAt(const std::string& cachePath, int index) {
   clearEnrollCooldown();
   const std::string path = filePath(cachePath);
 
-  CountCtx cc{nullptr, 0, false, {}, 0, {}, 0, 0, 0, 0, 0};
+  CountCtx cc{nullptr, 0, false, {}, 0, {}, 0, 0, 0, {}};
   if (!forEachLine(path, countLine, &cc)) return false;
   if (index >= cc.count) return false;
 
@@ -1009,7 +1178,10 @@ bool FlashcardDeck::removeAt(const std::string& cachePath, int index) {
     return writeRaw(out, line, len) && out.write("\n", 1) == 1;
   });
   // Tombstone the dropped word so the delete propagates on sync.
-  if (ok && !rc.word.empty()) setTombstone(cachePath, rc.word, nextVersion(cachePath));
+  if (ok && !rc.word.empty()) {
+    setTombstone(cachePath, rc.word, nextVersion(cachePath));
+    forgetSameDayLookup(cachePath, rc.word);
+  }
   return ok;
 }
 
@@ -1019,7 +1191,7 @@ bool FlashcardDeck::remove(const std::string& cachePath, const std::string& word
   const std::string path = filePath(cachePath);
 
   // Scan first: skip the rewrite entirely if the word is absent.
-  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, 0, 0};
+  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
   if (!forEachLine(path, countLine, &cc) || !cc.dupSeen) return false;
 
   const bool ok =
@@ -1029,7 +1201,10 @@ bool FlashcardDeck::remove(const std::string& cachePath, const std::string& word
         return writeRaw(out, line, len) && out.write("\n", 1) == 1;
       });
   // Tombstone the dropped word so the delete propagates on sync.
-  if (ok) setTombstone(cachePath, word, nextVersion(cachePath));
+  if (ok) {
+    setTombstone(cachePath, word, nextVersion(cachePath));
+    forgetSameDayLookup(cachePath, word);
+  }
   return ok;
 }
 
@@ -1040,35 +1215,38 @@ bool FlashcardDeck::remove(const std::string& cachePath, const std::string& word
 bool FlashcardDeck::grade(const std::string& cachePath, const std::string& word, bool correct, uint32_t today) {
   if (word.empty() || cachePath.empty()) return false;
   // No clock (today == 0): refuse to record the grade at all. Every interval this would write
-  // is measured from day 0, and buildSession has already dropped the due filter for the same
-  // reason (it falls back to NonRetired at today == 0) -- so nothing would stop the same card
-  // being re-drawn and promoted a box every session until it graduated, spacing be damned.
+  // would be measured from day 0, and with no date every card is ready -- so nothing would stop
+  // the same card being re-drawn and promoted a box every session until it was mastered.
   // A drill without a date is not spaced repetition; leave the schedule exactly as it was.
   if (today == 0) return false;
   const std::string path = filePath(cachePath);
 
   // Scan first: skip the rewrite entirely if the word is absent.
-  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, 0, 0};
+  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
   if (!forEachLine(path, countLine, &cc) || !cc.dupSeen) return false;
 
   struct GradeCtx {
     const std::string* word;
     bool correct;
     uint32_t today;
-  } gc{&word, correct, today};
-  return rewriteDeck(cachePath, &gc, [](void* ctx, HalFile& out, const char* line, int len) {
+    uint8_t before;
+  } gc{&word, correct, today, INBOX_BOX};
+  const bool ok = rewriteDeck(cachePath, &gc, [](void* ctx, HalFile& out, const char* line, int len) {
     auto* c = static_cast<GradeCtx*>(ctx);
     const Parsed p = parseLine(line, len);
     if (static_cast<size_t>(p.wordLen) != c->word->size() || memcmp(line, c->word->c_str(), p.wordLen) != 0)
       return writeRaw(out, line, len) && out.write("\n", 1) == 1;  // copy verbatim
-    uint8_t box = p.box;
-    uint32_t dueDay = p.dueDay;
-    applyGrade(box, dueDay, c->correct, c->today);
+    Sched sc = p.sched();
+    applyAnswer(sc, c->correct, c->today);
+    c->before = p.box;
     // Grading is a local schedule change -- preserve the wire version, lookup count and the
     // dictionary the card was saved from.
-    return writeCard(out, line, static_cast<size_t>(p.wordLen), box, dueDay, p.chapter, p.chapterLen, p.version,
-                     p.count, p.dictHash, p.excerpt, p.excerptLen);
+    return writeCard(out, line, static_cast<size_t>(p.wordLen), sc, p.chapter, p.chapterLen, p.version, p.count,
+                     p.dictHash, p.excerpt, p.excerptLen);
   });
+  // Retention counts the cards that came back from a long rest.
+  if (ok && gc.before >= FAMILIAR_BOX && !isSuspended(gc.before)) recordRetention(cachePath, today, correct);
+  return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,35 +1255,35 @@ bool FlashcardDeck::grade(const std::string& cachePath, const std::string& word,
 // ---------------------------------------------------------------------------
 
 bool FlashcardDeck::suspend(const std::string& cachePath, const std::string& word) {
-  return setBoxForWord(cachePath, word, SUSPENDED, 0);
+  return setBoxForWord(cachePath, word, SUSPENDED);
 }
 
 bool FlashcardDeck::unsuspend(const std::string& cachePath, const std::string& word) {
-  return setBoxForWord(cachePath, word, 0, 0);
+  return setBoxForWord(cachePath, word, INBOX_BOX);
 }
 
-bool FlashcardDeck::setBoxForWord(const std::string& cachePath, const std::string& word, uint8_t box, uint32_t dueDay) {
+bool FlashcardDeck::setBoxForWord(const std::string& cachePath, const std::string& word, uint8_t box) {
   if (word.empty() || cachePath.empty()) return false;
   const std::string path = filePath(cachePath);
 
   // Scan first: skip the rewrite entirely if the word is absent.
-  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, 0, 0};
+  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
   if (!forEachLine(path, countLine, &cc) || !cc.dupSeen) return false;
 
-  // Force the matched row's box/dueDay, copying every other line verbatim.
+  // Force the matched row's box, copying every other line verbatim.
   struct SetCtx {
     const std::string* word;
     uint8_t box;
-    uint32_t dueDay;
-  } sc{&word, box, dueDay};
+  } sc{&word, box};
   return rewriteDeck(cachePath, &sc, [](void* ctx, HalFile& out, const char* line, int len) {
     auto* c = static_cast<SetCtx*>(ctx);
     const Parsed p = parseLine(line, len);
     if (static_cast<size_t>(p.wordLen) != c->word->size() || memcmp(line, c->word->c_str(), p.wordLen) != 0)
       return writeRaw(out, line, len) && out.write("\n", 1) == 1;  // copy verbatim
     // suspend/unsuspend are local schedule changes -- preserve version, count and dictHash.
-    return writeCard(out, line, static_cast<size_t>(p.wordLen), c->box, c->dueDay, p.chapter, p.chapterLen, p.version,
-                     p.count, p.dictHash, p.excerpt, p.excerptLen);
+    const Sched forced{c->box, 0, p.misses, false};
+    return writeCard(out, line, static_cast<size_t>(p.wordLen), forced, p.chapter, p.chapterLen, p.version, p.count,
+                     p.dictHash, p.excerpt, p.excerptLen);
   });
 }
 
@@ -1115,194 +1293,159 @@ bool FlashcardDeck::setBoxForWord(const std::string& cachePath, const std::strin
 
 namespace {
 
-// The due-first scope no longer selects by tier -- see selectBalanced below. What is left
-// here serves the two scopes that deliberately ignore the schedule: all-shuffled (also the
-// no-clock fallback) and the set-aside pass.
-enum class Tier { NonRetired, Suspended };
-
-bool qualifies(Tier t, uint8_t box) {
-  // The Suspended tier deliberately selects only suspended cards; NonRetired excludes both
-  // retired and suspended.
-  if (t == Tier::Suspended) return box == FlashcardDeck::SUSPENDED;
-  return box != FlashcardDeck::RETIRED && box != FlashcardDeck::SUSPENDED;
-}
-
-// Collect the newest `cap` qualifying cards' newest-first indices into out,
-// using a fixed ring of size cap over the oldest-first stream (no per-deck
-// allocation). Returns the count written (<= cap). `today` and the tier select
-// the predicate; `total` converts file index -> newest-first index.
-struct SelectCtx {
-  Tier tier;
+// The set-aside pass: the newest `cap` suspended cards, via a fixed ring over the oldest-first
+// stream (no per-deck allocation).
+struct AsideCtx {
   int total;
   int fileIdx;
   uint16_t* ring;  // size cap
   int cap;
-  int seen;  // qualifying count so far
+  int seen;
 };
 
-bool selectLine(void* ctx, const char* line, int len) {
-  auto* c = static_cast<SelectCtx*>(ctx);
+bool asideLine(void* ctx, const char* line, int len) {
+  auto* c = static_cast<AsideCtx*>(ctx);
   const int fileIdx = c->fileIdx++;
-  const Parsed p = parseLine(line, len);
-  if (!qualifies(c->tier, p.box)) return true;
-  const uint16_t newestIdx = static_cast<uint16_t>(c->total - 1 - fileIdx);
-  c->ring[c->seen % c->cap] = newestIdx;  // keep newest cap (overwrites oldest)
+  if (parseLine(line, len).box != FlashcardDeck::SUSPENDED) return true;
+  c->ring[c->seen % c->cap] = static_cast<uint16_t>(c->total - 1 - fileIdx);
   c->seen++;
   return true;
 }
 
-// Session cap is a small constant by contract (review sessions are 20-50
-// cards); a fixed ring bounds RAM regardless of deck size.
-constexpr int SESSION_RING_MAX = 64;
-
-// Run a tier selection pass over `path`, appending up to (cap-written) results
-// to out (newest-first). Returns the new total written.
-int selectTier(const std::string& path, Tier tier, int total, uint16_t* out, int written, int cap) {
-  int budget = cap - written;
-  if (budget <= 0) return written;
-  if (budget > SESSION_RING_MAX) budget = SESSION_RING_MAX;
-
-  uint16_t ring[SESSION_RING_MAX];
-  SelectCtx sc{tier, total, 0, ring, budget, 0};
-  FlashcardDeck::forEachLine(path, selectLine, &sc);
-
-  // The ring retains the newest min(seen,budget) qualifying cards. Emit them
-  // newest-first: the most recently written slot holds the smallest newestIdx.
-  const int m = std::min(sc.seen, budget);
-  for (int k = 0; k < m; k++) out[written + k] = ring[(sc.seen - 1 - k) % budget];
-  return written + m;
-}
-
-// --- Balanced due-first selection -----------------------------------------
-//
-// The plain newest-`cap` ring above answers "which cards did I look up most recently",
-// which is not a study order: a card overdue for weeks loses its slot to one looked up
-// yesterday purely because that row sits lower in the file, and once the due tier alone
-// fills the window a never-studied card can never appear at all.
-//
-// So the due-first scope fills FOUR equally weighted groups instead:
-//   most-overdue  - studied before, neglected longest   (smallest dueDay)
-//   recently-due  - studied before, looked up recently  (newest-first)
-//   oldest-new    - never studied, waiting longest      (oldest-first)
-//   newest-new    - never studied, just looked up       (newest-first)
-//
-// Each group collects up to cap/2 rather than cap/4 so an empty group hands its share to
-// the others: the two groups drawing on the same tier fill the window between them, which
-// is what keeps a fresh book (no due cards) or a finished one (no new cards) at a full
-// pool. Emission is round-robin across the groups, so truncating at `cap` leaves the pool
-// balanced instead of exhausting whichever group ran first. Selection stays deterministic
-// -- the caller shuffles for presentation.
-constexpr int GROUP_MAX = 16;  // per-group ceiling; cap/2 at the caller's 32-card window
-
-struct QuadCtx {
-  uint32_t today;
-  int total;
-  int fileIdx;
-  int k;  // per-group budget, 1..GROUP_MAX
-
-  uint16_t odIdx[GROUP_MAX];  // most overdue, kept sorted ascending by odDue
-  uint16_t odDue[GROUP_MAX];
-  int odCount;
-  uint16_t rdRing[GROUP_MAX];  // recently due: ring, retains the newest k
-  int rdSeen;
-  uint16_t onArr[GROUP_MAX];  // oldest new: the FIRST k seen, in file order
-  int onCount;
-  uint16_t nnRing[GROUP_MAX];  // newest new: ring, retains the newest k
-  int nnSeen;
+// A weighted draw without replacement in one streaming pass (Efraimidis-Spirakis): each card's
+// key is log(u) / weight for a uniform u in (0, 1], and the largest keys win. The same odds as
+// drawing tickets from a hat one at a time, each card holding `weight` tickets.
+struct TopKeys {
+  float key[FlashcardDeck::SESSION_MAX];
+  uint16_t idx[FlashcardDeck::SESSION_MAX];
+  int n;
+  int cap;
+  void offer(const float k, const uint16_t i) {
+    int j;
+    if (n < cap) {
+      j = n++;
+    } else if (cap > 0 && k > key[n - 1]) {
+      j = n - 1;
+    } else {
+      return;
+    }
+    for (; j > 0 && key[j - 1] < k; j--) {
+      key[j] = key[j - 1];
+      idx[j] = idx[j - 1];
+    }
+    key[j] = k;
+    idx[j] = i;
+  }
 };
 
-// Insertion into the ascending most-overdue list. k is small (<= 16) and this runs once
-// per due card at review start, so the shift beats carrying a heap.
-void insertOverdue(QuadCtx* c, uint16_t idx, uint16_t due) {
-  if (c->odCount == c->k && due >= c->odDue[c->odCount - 1]) return;  // no better than the worst kept
-  int pos = (c->odCount < c->k) ? c->odCount : c->k - 1;              // append, or overwrite the worst
-  if (c->odCount < c->k) c->odCount++;
-  // Strict `>` keeps equal due days in file order, i.e. oldest lookup first.
-  while (pos > 0 && c->odDue[pos - 1] > due) {
-    c->odDue[pos] = c->odDue[pos - 1];
-    c->odIdx[pos] = c->odIdx[pos - 1];
-    pos--;
-  }
-  c->odDue[pos] = due;
-  c->odIdx[pos] = idx;
+constexpr int NEW_MAX = FlashcardDeck::SESSION_MAX / 4;  // newWordQuota never exceeds this
+
+struct SessionCtx {
+  uint32_t today;
+  uint32_t rng;
+  int total;
+  int fileIdx;
+  TopKeys learning;  // ready Learning cards
+  TopKeys settled;   // ready Familiar and Mastered cards
+  int learningReady;
+  int settledReady;
+  int learningCount;        // every Learning card, ready or not (the Learning limit counts them all)
+  uint16_t inbox[NEW_MAX];  // ring of the newest Inbox cards
+  int inboxSeen;
+};
+
+float drawKey(SessionCtx* c, const float weight) {
+  c->rng ^= c->rng << 13;
+  c->rng ^= c->rng >> 17;
+  c->rng ^= c->rng << 5;
+  const float u = static_cast<float>((c->rng >> 8) + 1) / 16777217.0f;
+  return logf(u) / weight;
 }
 
-bool quadLine(void* ctx, const char* line, int len) {
-  auto* c = static_cast<QuadCtx*>(ctx);
-  const int fileIdx = c->fileIdx++;
+bool sessionLine(void* ctx, const char* line, int len) {
+  auto* c = static_cast<SessionCtx*>(ctx);
+  const auto newestIdx = static_cast<uint16_t>(c->total - 1 - c->fileIdx++);
   const Parsed p = parseLine(line, len);
-  if (p.box == FlashcardDeck::RETIRED || p.box == FlashcardDeck::SUSPENDED) return true;
-  const uint16_t idx = static_cast<uint16_t>(c->total - 1 - fileIdx);
-
-  if (p.dueDay == 0) {  // never scheduled
-    if (c->onCount < c->k) c->onArr[c->onCount++] = idx;
-    c->nnRing[c->nnSeen % c->k] = idx;
-    c->nnSeen++;
-  } else if (p.dueDay <= c->today) {  // scheduled and due
-    // dueDay is days-since-2000, so it fits uint16 until 2179. Clamp anything beyond that
-    // to "least overdue" rather than let a corrupt row truncate into the front of the queue.
-    const uint16_t due = p.dueDay > 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(p.dueDay);
-    insertOverdue(c, idx, due);
-    c->rdRing[c->rdSeen % c->k] = idx;
-    c->rdSeen++;
+  if (p.box == FlashcardDeck::INBOX_BOX) {
+    if (!FlashcardDeck::inboxReady(p.sched(), c->today)) return true;  // added today
+    c->inbox[c->inboxSeen % NEW_MAX] = newestIdx;
+    c->inboxSeen++;
+    return true;
+  }
+  if (p.box == FlashcardDeck::LEARNING_BOX) c->learningCount++;
+  const FlashcardDeck::Sched sc = p.sched();
+  if (!FlashcardDeck::isReady(sc, c->today)) return true;
+  const float key = drawKey(c, FlashcardDeck::tickets(sc, c->today));
+  if (p.box == FlashcardDeck::LEARNING_BOX) {
+    c->learningReady++;
+    c->learning.offer(key, newestIdx);
+  } else {
+    c->settledReady++;
+    c->settled.offer(key, newestIdx);
   }
   return true;
 }
 
-// Append `idx` unless it is already in out. The groups overlap whenever a tier holds fewer
-// than 2k cards (most-overdue and recently-due then name some of the same rows), so the
-// duplicate check is load-bearing, not defensive.
-void tryAdd(uint16_t* out, int& written, int cap, uint16_t idx) {
-  if (written >= cap) return;
-  for (int i = 0; i < written; i++) {
-    if (out[i] == idx) return;
-  }
-  out[written++] = idx;
-}
-
-int selectBalanced(const std::string& path, uint32_t today, int total, uint16_t* out, int cap) {
-  QuadCtx c{};
-  c.today = today;
-  c.total = total;
-  c.k = cap / 2;
-  if (c.k < 1) c.k = 1;  // cap == 1 still needs a non-zero ring modulus
-  if (c.k > GROUP_MAX) c.k = GROUP_MAX;
-  FlashcardDeck::forEachLine(path, quadLine, &c);
-
-  const int rdCount = std::min(c.rdSeen, c.k);
-  const int nnCount = std::min(c.nnSeen, c.k);
-  int written = 0;
-  // Round-robin. Group order decides only who wins the last slot of a truncated pool;
-  // most-overdue leads because it is the one starvation actually harms.
-  for (int r = 0; r < c.k && written < cap; r++) {
-    if (r < c.odCount) tryAdd(out, written, cap, c.odIdx[r]);
-    if (r < rdCount) tryAdd(out, written, cap, c.rdRing[(c.rdSeen - 1 - r) % c.k]);
-    if (r < c.onCount) tryAdd(out, written, cap, c.onArr[r]);
-    if (r < nnCount) tryAdd(out, written, cap, c.nnRing[(c.nnSeen - 1 - r) % c.k]);
-  }
-  return written;
-}
-
 }  // namespace
 
-int FlashcardDeck::buildSession(const std::string& cachePath, SessionScope scope, uint32_t today, int cap,
-                                uint16_t* out) {
-  if (cap <= 0 || !out) return 0;
+int FlashcardDeck::buildSession(const std::string& cachePath, const SessionPlan& plan, const uint32_t today,
+                                uint16_t* out, const uint32_t seed, int* outNew) {
+  if (outNew) *outNew = 0;
+  if (!out) return 0;
+  const int size = std::clamp(plan.size, 0, SESSION_MAX);
+  if (size == 0) return 0;
   const std::string path = filePath(cachePath);
-
   const int total = count(cachePath);
   if (total == 0) return 0;
 
-  // Suspended scope: a single pass over set-aside cards (no due ordering).
-  if (scope == SessionScope::Suspended) {
-    return selectTier(path, Tier::Suspended, total, out, 0, cap);
+  // ~300 B on the stack, no heap: the two draw tables are bounded by SESSION_MAX.
+  SessionCtx c{};
+  c.today = today;
+  c.rng = seed == 0 ? 1u : seed;
+  c.total = total;
+  c.learning.cap = size;
+  c.settled.cap = size;
+  forEachLine(path, sessionLine, &c);
+
+  const int inbox = c.inboxSeen;
+  const int newCount =
+      plan.allowNew ? std::min({newWordQuota(size, c.learningCount, inbox, plan.learningLimit), inbox, NEW_MAX}) : 0;
+  int written = 0;
+  for (int k = 0; k < newCount; k++) out[written++] = c.inbox[(c.inboxSeen - 1 - k) % NEW_MAX];
+
+  // The rest: in proportion to what is ready, Learning never under a third, and a group that
+  // runs short hands its slots to the other.
+  const int room = size - newCount;
+  const int learningReady = std::min(c.learningReady, c.learning.n);
+  const int settledReady = std::min(c.settledReady, c.settled.n);
+  int learningTake = learningReady;
+  int settledTake = settledReady;
+  if (learningReady + settledReady > room) {
+    const int readyTotal = c.learningReady + c.settledReady;
+    const int share = (room * c.learningReady + readyTotal / 2) / readyTotal;
+    learningTake = std::min(learningReady, std::max(share, (room + 2) / 3));
+    settledTake = std::min(settledReady, room - learningTake);
+    learningTake = std::min(learningReady, room - settledTake);
   }
+  for (int k = 0; k < learningTake; k++) out[written++] = c.learning.idx[k];
+  for (int k = 0; k < settledTake; k++) out[written++] = c.settled.idx[k];
+  if (outNew) *outNew = newCount;
+  return written;
+}
 
-  // Clock unavailable -> due ordering is meaningless; fall back to all-shuffled.
-  const bool dueFirst = (scope == SessionScope::DueFirst) && today > 0;
-
-  if (dueFirst) return selectBalanced(path, today, total, out, cap);
-  return selectTier(path, Tier::NonRetired, total, out, 0, cap);
+int FlashcardDeck::buildAsideSession(const std::string& cachePath, int cap, uint16_t* out) {
+  if (cap <= 0 || !out) return 0;
+  const int total = count(cachePath);
+  if (total == 0) return 0;
+  constexpr int ASIDE_MAX = 64;
+  cap = std::min(cap, ASIDE_MAX);
+  uint16_t ring[ASIDE_MAX];
+  AsideCtx ac{total, 0, ring, cap, 0};
+  forEachLine(filePath(cachePath), asideLine, &ac);
+  // Emit newest-first: the most recently written slot holds the newest card.
+  const int m = std::min(ac.seen, cap);
+  for (int k = 0; k < m; k++) out[k] = ring[(ac.seen - 1 - k) % cap];
+  return m;
 }
 
 // ===========================================================================
@@ -1361,7 +1504,7 @@ bool writeCounterFile(const std::string& path, uint32_t v) {
   return ok;
 }
 
-// Build the wire card payload "word|chapter|version|excerpt" (no box/dueDay)
+// Build the wire card payload "word|chapter|version|excerpt" (no schedule)
 // from a parsed deck line into buf. Returns the length, or -1 if it would not
 // fit (defensive; a payload is always shorter than its source deck line).
 int buildCardPayload(char* buf, int cap, const char* line, const Parsed& p) {
@@ -1610,7 +1753,7 @@ void FlashcardDeck::clearTombstone(const std::string& cachePath, const std::stri
 // --- Merge primitives (no version bump; the wire version is authoritative) --
 
 void FlashcardDeck::removeCardRow(const std::string& cachePath, const std::string& word) {
-  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, 0, 0};
+  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
   if (!forEachLine(filePath(cachePath), countLine, &cc) || !cc.dupSeen) return;
   rewriteDeck(cachePath, const_cast<std::string*>(&word), [](void* ctx, HalFile& out, const char* line, int len) {
     const auto* w = static_cast<const std::string*>(ctx);
@@ -1631,7 +1774,7 @@ bool FlashcardDeck::appendRemoteCard(const std::string& cachePath, const std::st
   // Remote-received card: local lookup count starts at 1 (count is not synced), and dictHash
   // starts at 0 (unrecorded) -- the peer's 'D' line, if it sent one, sets it in the later pass.
   const bool ok =
-      writeCard(out, word.c_str(), word.size(), 0, 0, chapter, chapterLen, version, 1, 0, excerpt, excerptLen);
+      writeCard(out, word.c_str(), word.size(), Sched{}, chapter, chapterLen, version, 1, 0, excerpt, excerptLen);
   out.close();
   return ok;
 }
@@ -1693,7 +1836,7 @@ bool FlashcardDeck::setCardDict(const std::string& cachePath, const std::string&
   // it is far too expensive to run unconditionally here: the rolling heal re-broadcasts a 'D'
   // for every card in its slice on every sync, and nearly all of those carry a value this device
   // already has. Without this guard a sync costs one full deck rewrite per healed card.
-  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, 0, 0};
+  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
   if (!forEachLine(filePath(cachePath), countLine, &cc) || !cc.dupSeen) return false;
   if (cc.savedDictHash == dictHash) return true;  // already correct — no I/O, no SD wear
 
@@ -1706,10 +1849,10 @@ bool FlashcardDeck::setCardDict(const std::string& cachePath, const std::string&
     const Parsed p = parseLine(line, len);
     if (static_cast<size_t>(p.wordLen) != c->word->size() || memcmp(line, c->word->c_str(), p.wordLen) != 0)
       return writeRaw(out, line, len) && out.write("\n", 1) == 1;  // copy verbatim
-    // Only the dictionary changes. box/dueDay are this device's own schedule and are never
+    // Only the dictionary changes. the box and schedule are this device's own and are never
     // synced; version/count/chapter/excerpt are whatever the 'H' pass already settled.
-    return writeCard(out, line, static_cast<size_t>(p.wordLen), p.box, p.dueDay, p.chapter, p.chapterLen, p.version,
-                     p.count, c->dictHash, p.excerpt, p.excerptLen);
+    return writeCard(out, line, static_cast<size_t>(p.wordLen), p.sched(), p.chapter, p.chapterLen, p.version, p.count,
+                     c->dictHash, p.excerpt, p.excerptLen);
   });
 }
 
@@ -1718,7 +1861,7 @@ bool FlashcardDeck::setCardDict(const std::string& cachePath, const std::string&
 bool FlashcardDeck::setCardPage(const std::string& cachePath, const std::string& word, const int page,
                                 const int pageCount) {
   if (word.empty() || cachePath.empty() || page < 1 || pageCount < page) return false;
-  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, 0, 0};
+  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
   if (!forEachLine(filePath(cachePath), countLine, &cc) || !cc.dupSeen) return false;
   int titleLen = 0;
   int oldPage = 0;
@@ -1747,7 +1890,7 @@ bool FlashcardDeck::setCardPage(const std::string& cachePath, const std::string&
     const Parsed p = parseLine(line, len);
     if (static_cast<size_t>(p.wordLen) != c->word->size() || memcmp(line, c->word->c_str(), p.wordLen) != 0)
       return writeRaw(out, line, len) && out.write("\n", 1) == 1;  // copy verbatim
-    return writeCard(out, line, static_cast<size_t>(p.wordLen), p.box, p.dueDay, c->chapter, c->chapterLen, p.version,
+    return writeCard(out, line, static_cast<size_t>(p.wordLen), p.sched(), c->chapter, c->chapterLen, p.version,
                      p.count, p.dictHash, p.excerpt, p.excerptLen);
   });
 }
@@ -1767,11 +1910,11 @@ bool FlashcardDeck::updateRemoteCard(const std::string& cachePath, const std::st
     const Parsed p = parseLine(line, len);
     if (static_cast<size_t>(p.wordLen) != c->word->size() || memcmp(line, c->word->c_str(), p.wordLen) != 0)
       return writeRaw(out, line, len) && out.write("\n", 1) == 1;  // copy verbatim
-    // Field-level: keep the local schedule (box/dueDay), local lookup count and local dictHash,
+    // Field-level: keep the local schedule, local lookup count and local dictHash,
     // take the wire content (chapter/version/excerpt). dictHash is deliberately NOT taken from
     // the card line -- it does not travel there. Its own 'D' line carries it, applied in a later
     // pass, so a peer that never sends one leaves whatever this device already knew.
-    return writeCard(out, line, static_cast<size_t>(p.wordLen), p.box, p.dueDay, c->chapter, c->chapterLen, c->version,
+    return writeCard(out, line, static_cast<size_t>(p.wordLen), p.sched(), c->chapter, c->chapterLen, c->version,
                      p.count, p.dictHash, c->excerpt, c->excerptLen);
   });
 }
@@ -2191,4 +2334,159 @@ int FlashcardDeck::mergeBlob(const std::string& cachePath, const uint8_t* blob, 
   }
   if (outDeleted) *outDeleted = deleted;
   return added;
+}
+
+// ---------------------------------------------------------------------------
+// Same-day check
+// ---------------------------------------------------------------------------
+
+namespace {
+// enrollKey of the looked-up word (per book) and when; 0 key = empty slot. 8 x 12 B of DRAM.
+struct SameDaySlot {
+  uint32_t key;
+  uint32_t ms;
+  bool checked;
+};
+SameDaySlot sameDayRing[8] = {};
+static_assert(sizeof(sameDayRing) / sizeof(sameDayRing[0]) == 8, "CheckCtx tables are sized to the ring");
+int sameDayNext = 0;
+
+bool sameDayDue(const SameDaySlot& s, const uint32_t nowMs) {
+  return s.key != 0 && !s.checked && nowMs - s.ms >= FlashcardDeck::SAME_DAY_CHECK_MS;
+}
+}  // namespace
+
+void FlashcardDeck::noteSameDayLookup(const std::string& cachePath, const std::string& word, const uint32_t nowMs) {
+  const uint32_t key = enrollKey(cachePath, word);
+  for (auto& s : sameDayRing) {
+    if (s.key == key) {
+      s.ms = nowMs;  // a fresh lookup restarts the wait
+      return;
+    }
+  }
+  sameDayRing[sameDayNext] = {key, nowMs, false};
+  sameDayNext = (sameDayNext + 1) % static_cast<int>(sizeof(sameDayRing) / sizeof(sameDayRing[0]));
+}
+
+bool FlashcardDeck::hasDueSameDayCheck(const uint32_t nowMs) {
+  for (const auto& s : sameDayRing)
+    if (sameDayDue(s, nowMs)) return true;
+  return false;
+}
+
+int FlashcardDeck::dueSameDayChecks(const std::string& cachePath, const uint32_t nowMs, uint16_t* out, const int cap) {
+  if (!out || cap <= 0 || !hasDueSameDayCheck(nowMs)) return 0;
+  const int total = count(cachePath);
+  if (total == 0) return 0;
+  struct CheckCtx {
+    const std::string* cachePath;
+    uint32_t nowMs;
+    int total;
+    int fileIdx;
+    uint16_t idx[8];
+    uint32_t ms[8];
+    int n;
+  } cc{&cachePath, nowMs, total, 0, {}, {}, 0};
+  forEachLine(
+      filePath(cachePath),
+      [](void* ctx, const char* line, int len) {
+        auto* c = static_cast<CheckCtx*>(ctx);
+        const int fileIdx = c->fileIdx++;
+        const Parsed p = parseLine(line, len);
+        const uint32_t key = enrollKeyRaw(*c->cachePath, line, static_cast<size_t>(p.wordLen));
+        for (auto& s : sameDayRing) {
+          if (s.key != key || !sameDayDue(s, c->nowMs)) continue;
+          if (p.box != INBOX_BOX) {
+            s.checked = true;  // already reviewed for real: nothing left to check
+          } else if (c->n < 8) {
+            c->idx[c->n] = static_cast<uint16_t>(c->total - 1 - fileIdx);
+            c->ms[c->n++] = s.ms;
+          }
+          break;
+        }
+        return true;
+      },
+      &cc);
+  // Oldest lookup first.
+  for (int i = 1; i < cc.n; i++)
+    for (int j = i; j > 0 && cc.ms[j] < cc.ms[j - 1]; j--) {
+      std::swap(cc.ms[j], cc.ms[j - 1]);
+      std::swap(cc.idx[j], cc.idx[j - 1]);
+    }
+  const int n = std::min(cc.n, cap);
+  for (int i = 0; i < n; i++) out[i] = cc.idx[i];
+  return n;
+}
+
+void FlashcardDeck::markSameDayChecked(const std::string& cachePath, const std::string& word) {
+  const uint32_t key = enrollKey(cachePath, word);
+  for (auto& s : sameDayRing)
+    if (s.key == key) s.checked = true;
+}
+
+void FlashcardDeck::forgetSameDayLookup(const std::string& cachePath, const std::string& word) {
+  const uint32_t key = enrollKey(cachePath, word);
+  for (auto& s : sameDayRing)
+    if (s.key == key) s = SameDaySlot{};
+}
+
+void FlashcardDeck::clearSameDayChecks() {
+  for (auto& s : sameDayRing) s = SameDaySlot{};
+  sameDayNext = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Retention
+// ---------------------------------------------------------------------------
+
+namespace {
+// RETENTION_DAYS slots indexed by day % RETENTION_DAYS; a slot whose day differs is stale.
+struct RetentionDay {
+  uint32_t day;
+  uint16_t right;
+  uint16_t total;
+};
+std::string retentionPath(const std::string& cachePath) { return cachePath + "/flashcard_retention.bin"; }
+
+bool loadRetention(const std::string& cachePath, RetentionDay* days) {
+  memset(days, 0, sizeof(RetentionDay) * FlashcardDeck::RETENTION_DAYS);
+  const std::string path = retentionPath(cachePath);
+  HalFile in;
+  if (!Storage.openFileForRead("FCD", path, in)) return false;
+  const size_t want = sizeof(RetentionDay) * FlashcardDeck::RETENTION_DAYS;
+  return in.read(reinterpret_cast<uint8_t*>(days), want) == static_cast<int>(want);
+}
+}  // namespace
+
+void FlashcardDeck::recordRetention(const std::string& cachePath, const uint32_t today, const bool right) {
+  if (today == 0) return;
+  RetentionDay days[RETENTION_DAYS];  // 240 B
+  loadRetention(cachePath, days);
+  RetentionDay& d = days[today % RETENTION_DAYS];
+  if (d.day != today) d = RetentionDay{today, 0, 0};
+  if (d.total < UINT16_MAX) {
+    d.total++;
+    if (right) d.right++;
+  }
+  HalFile out;
+  if (!Storage.openFileForWrite("FCD", retentionPath(cachePath), out)) {
+    LOG_ERR("FCD", "retention write failed");
+    return;
+  }
+  out.write(reinterpret_cast<const uint8_t*>(days), sizeof(days));
+}
+
+bool FlashcardDeck::retention(const std::string& cachePath, const uint32_t today, const int days, int& right,
+                              int& total) {
+  right = total = 0;
+  if (today == 0) return false;
+  RetentionDay all[RETENTION_DAYS];
+  if (!loadRetention(cachePath, all)) return false;
+  const uint32_t span = static_cast<uint32_t>(std::clamp(days, 1, RETENTION_DAYS));
+  for (const auto& d : all) {
+    if (d.day == 0 || d.day > today || today - d.day >= span) continue;
+    right += d.right;
+    total += d.total;
+  }
+  return total > 0;
 }

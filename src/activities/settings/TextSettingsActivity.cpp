@@ -43,9 +43,9 @@ constexpr StrId DICT_ROW_NAME_IDS[] = {
     StrId::STR_TS_PARA_SPACING,       StrId::STR_TS_OTHER_FONT_SIZE,   StrId::STR_TS_OTHER_LINE_SPACING,
     StrId::STR_TS_OTHER_CHAR_SPACING, StrId::STR_TS_OTHER_PARA_SPACING};
 constexpr StrId CARD_ROW_NAME_IDS[] = {
-    StrId::STR_TS_FONT_SIZE,       StrId::STR_LINE_SPACING,  StrId::STR_TS_LETTER_SPACING,
-    StrId::STR_TS_OTHER_FONT_SIZE, StrId::STR_TS_CARD_TYPE,  StrId::STR_TS_REVIEW_ORDER,
-    StrId::STR_TS_REVIEW_EVERY,    StrId::STR_TS_CARDS_EACH, StrId::STR_TS_RECOUNT};
+    StrId::STR_TS_FONT_SIZE,  StrId::STR_LINE_SPACING,    StrId::STR_TS_LETTER_SPACING, StrId::STR_TS_OTHER_FONT_SIZE,
+    StrId::STR_TS_CARD_TYPE,  StrId::STR_TS_SESSION_SIZE, StrId::STR_TS_LEARNING_LIMIT, StrId::STR_TS_REVIEW_EVERY,
+    StrId::STR_TS_CARDS_EACH, StrId::STR_TS_TODAY_WORDS,  StrId::STR_TS_RECOUNT};
 
 constexpr StrId LANG_ROW_NAME_IDS[] = {StrId::STR_TS_LANGUAGE,   StrId::STR_TS_VERTICAL,    StrId::STR_TS_FURIGANA,
                                        StrId::STR_TS_OTHER_SIZE, StrId::STR_TS_OTHER_LINES, StrId::STR_TS_OTHER_DICT};
@@ -1329,12 +1329,17 @@ int TextSettingsActivity::cardOptionCount(const CardRow row) const {
     case CardRow::OtherFontSize:
       return 2 + dictValueCount(DictKind::Size);
     case CardRow::CardType:
-    case CardRow::ReviewOrder:
       return 2;
+    case CardRow::SessionSize:
+      return static_cast<int>(std::size(CrossPointSettings::FC_SESSION_SIZES));
+    case CardRow::LearningLimit:
+      return static_cast<int>(std::size(CrossPointSettings::FC_LEARNING_LIMITS));
     case CardRow::ReviewWhileReading:
       return static_cast<int>(std::size(kInlineMinuteIds));
     case CardRow::CardsPerReview:
       return static_cast<int>(std::size(kInlineCardIds));
+    case CardRow::TodayWords:
+      return static_cast<int>(std::size(CrossPointSettings::FC_TODAY_WORDS));
     case CardRow::Recount:
       return kRecountOptions;
     default:
@@ -1360,13 +1365,29 @@ std::string TextSettingsActivity::cardOptionLabel(const CardRow row, const int o
     case CardRow::CardType:
       return option == CrossPointSettings::FLASHCARD_STYLE_CLOZE ? tr(STR_FLASHCARD_STYLE_CLOZE)
                                                                  : tr(STR_FLASHCARD_STYLE_WORD_CONTEXT);
-    case CardRow::ReviewOrder:
-      return option == CrossPointSettings::FLASHCARD_SCOPE_DUE_FIRST ? tr(STR_FLASHCARD_SCOPE_DUE_FIRST)
-                                                                     : tr(STR_FLASHCARD_SCOPE_ALL_SHUFFLED);
+    case CardRow::SessionSize:
+    case CardRow::LearningLimit: {
+      const bool size = row == CardRow::SessionSize;
+      const int n = size ? CrossPointSettings::FC_SESSION_SIZES[std::clamp<int>(
+                               option, 0, std::size(CrossPointSettings::FC_SESSION_SIZES) - 1)]
+                         : CrossPointSettings::FC_LEARNING_LIMITS[std::clamp<int>(
+                               option, 0, std::size(CrossPointSettings::FC_LEARNING_LIMITS) - 1)];
+      char buf[24];
+      snprintf(buf, sizeof(buf), size ? tr(STR_FC_N_CARDS) : tr(STR_FC_N_WORDS), n);
+      return buf;
+    }
     case CardRow::ReviewWhileReading:
       return I18N.get(kInlineMinuteIds[std::clamp<int>(option, 0, std::size(kInlineMinuteIds) - 1)]);
     case CardRow::CardsPerReview:
       return I18N.get(kInlineCardIds[std::clamp<int>(option, 0, std::size(kInlineCardIds) - 1)]);
+    case CardRow::TodayWords: {
+      const int n = CrossPointSettings::FC_TODAY_WORDS[std::clamp<int>(
+          option, 0, std::size(CrossPointSettings::FC_TODAY_WORDS) - 1)];
+      if (n == 0) return tr(STR_STATE_OFF);
+      char buf[24];
+      snprintf(buf, sizeof(buf), tr(STR_FC_N_WORDS), n);
+      return buf;
+    }
     case CardRow::Recount: {
       if (option <= 0) return tr(STR_STATE_OFF);
       char buf[16];
@@ -1396,12 +1417,16 @@ int TextSettingsActivity::cardCurrent(const CardRow row) const {
       return 2 + dictSizeIndex(SETTINGS.cardOtherFontPointSize);
     case CardRow::CardType:
       return SETTINGS.flashcardCardStyle == CrossPointSettings::FLASHCARD_STYLE_CLOZE ? 0 : 1;
-    case CardRow::ReviewOrder:
-      return SETTINGS.flashcardSessionScope == CrossPointSettings::FLASHCARD_SCOPE_ALL_SHUFFLED ? 1 : 0;
+    case CardRow::SessionSize:
+      return std::min<int>(SETTINGS.flashcardSessionSizeIdx, std::size(CrossPointSettings::FC_SESSION_SIZES) - 1);
+    case CardRow::LearningLimit:
+      return std::min<int>(SETTINGS.flashcardLearningLimitIdx, std::size(CrossPointSettings::FC_LEARNING_LIMITS) - 1);
     case CardRow::ReviewWhileReading:
       return std::min<int>(SETTINGS.flashcardInlineMinutesIdx, std::size(kInlineMinuteIds) - 1);
     case CardRow::CardsPerReview:
       return std::min<int>(SETTINGS.flashcardInlineCardsIdx, std::size(kInlineCardIds) - 1);
+    case CardRow::TodayWords:
+      return std::min<int>(SETTINGS.flashcardTodayWordsIdx, std::size(CrossPointSettings::FC_TODAY_WORDS) - 1);
     case CardRow::Recount:
       return std::min<int>(SETTINGS.flashcardRecountMins / CrossPointSettings::FC_RECOUNT_STEP, kRecountOptions - 1);
     default:
@@ -1443,15 +1468,20 @@ void TextSettingsActivity::setCardOption(const CardRow row, const int option) {
       SETTINGS.flashcardCardStyle =
           option == 0 ? CrossPointSettings::FLASHCARD_STYLE_CLOZE : CrossPointSettings::FLASHCARD_STYLE_WORD_CONTEXT;
       break;
-    case CardRow::ReviewOrder:
-      SETTINGS.flashcardSessionScope = option == 0 ? CrossPointSettings::FLASHCARD_SCOPE_DUE_FIRST
-                                                   : CrossPointSettings::FLASHCARD_SCOPE_ALL_SHUFFLED;
+    case CardRow::SessionSize:
+      SETTINGS.flashcardSessionSizeIdx = u8(option);
+      break;
+    case CardRow::LearningLimit:
+      SETTINGS.flashcardLearningLimitIdx = u8(option);
       break;
     case CardRow::ReviewWhileReading:
       SETTINGS.flashcardInlineMinutesIdx = u8(option);
       break;
     case CardRow::CardsPerReview:
       SETTINGS.flashcardInlineCardsIdx = u8(option);
+      break;
+    case CardRow::TodayWords:
+      SETTINGS.flashcardTodayWordsIdx = u8(option);
       break;
     case CardRow::Recount:
       SETTINGS.flashcardRecountMins = u8(option * CrossPointSettings::FC_RECOUNT_STEP);

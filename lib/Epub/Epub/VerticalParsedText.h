@@ -86,7 +86,8 @@ struct VerticalGlyph {
   uint32_t style : 7 = 0;       // EpdFontFamily::Style flags (BOLD, ITALIC, etc.)
   uint32_t renderKind : 3 = Upright;
   uint32_t emphasis : 1 = 0;  // text-emphasis (sesame dots beside character)
-  uint32_t paragraphIndex : 23 = 0;
+  uint32_t paragraphIndex : 22 = 0;
+  uint32_t heavy : 1 = 0;  // EpdFontFamily::HEAVY, which `style` has no bit for
   // CSS font-family as a bookfonts slot: 0 = the layout's font, else a publisher family.
   uint32_t fontSlot : 2 = 0;
   // CSS font-size in eighths of the body size (8 = as is), snapped as horizontal text snaps it
@@ -111,6 +112,10 @@ struct VerticalGlyph {
   uint8_t column = 0;  // 0 = rightmost column on the page
   uint8_t row = 0;     // 0 = topmost cell in the column
   static constexpr uint16_t MAX_GRID_CELLS = std::numeric_limits<uint8_t>::max();
+  void setStyle(const uint8_t s) {
+    style = s & 0x7F;
+    heavy = (s & EpdFontFamily::HEAVY) != 0;
+  }
 };
 static_assert(sizeof(VerticalGlyph) == 20, "VerticalGlyph packing");
 static_assert(VerticalGlyph::UprightRun < (1u << 3), "renderKind bit-field too narrow");

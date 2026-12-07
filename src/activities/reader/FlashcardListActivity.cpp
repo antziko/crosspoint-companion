@@ -22,15 +22,12 @@
 #include "util/ListSwipeScroll.h"
 #include "util/LookupMarks.h"
 
-const char* FlashcardListActivity::glyphFor(const FlashcardDeck::Entry& e, uint32_t today) {
-  if (FlashcardDeck::isMastered(e.box)) return "*";                            // graduated
-  if (FlashcardDeck::isSuspended(e.box)) return "~";                           // set aside
-  if (e.dueDay == 0) return "+";                                               // new (never scheduled)
-  if (today != 0 && FlashcardDeck::isDue(e.box, e.dueDay, today)) return "!";  // due now
-  // Scheduled in a Leitner box: show the box digit (0..5).
-  static char buf[2] = {0, 0};
-  buf[0] = static_cast<char>('0' + (e.box <= 5 ? e.box : 0));
-  return buf;
+const char* FlashcardListActivity::glyphFor(const FlashcardDeck::Entry& e, uint32_t /*today*/) {
+  if (FlashcardDeck::isSuspended(e.box)) return "~";        // set aside
+  if (e.misses >= FlashcardDeck::HARD_MISSES) return "?";   // hard: missed often
+  if (e.box == FlashcardDeck::INBOX_BOX) return "+";        // Inbox, not studied yet
+  if (FlashcardDeck::isMastered(e.box)) return "#";         // mastered
+  return e.box == FlashcardDeck::LEARNING_BOX ? "1" : "2";  // Learning, Familiar
 }
 
 void FlashcardListActivity::onEnter() {
@@ -60,7 +57,9 @@ void FlashcardListActivity::onEnter() {
 }
 
 void FlashcardListActivity::refreshCount() {
-  totalCount = FlashcardDeck::count(cachePath);
+  deckTotal_ = FlashcardDeck::count(cachePath);
+  totalCount = boxFilter_ >= 0 ? FlashcardDeck::indicesInBox(cachePath, static_cast<uint8_t>(boxFilter_), filtered_)
+                               : deckTotal_;
   windowStart = -1;  // invalidate cached page
   windowLen = 0;
 }
@@ -69,7 +68,12 @@ const FlashcardDeck::Entry* FlashcardListActivity::entryAt(int uiIndex) {
   if (uiIndex < 0 || uiIndex >= totalCount) return nullptr;
   if (windowStart < 0 || uiIndex < windowStart || uiIndex >= windowStart + windowLen) {
     windowStart = uiIndex;  // drawList enters each page at its first index
-    windowLen = FlashcardDeck::loadWindow(cachePath, windowStart, WINDOW_CAP, window, /*wordsOnly=*/true);
+    if (boxFilter_ >= 0) {
+      const int n = std::min(WINDOW_CAP, totalCount - uiIndex);
+      windowLen = FlashcardDeck::loadAt(cachePath, &filtered_[uiIndex], n, window, /*wordsOnly=*/true) == n ? n : 0;
+    } else {
+      windowLen = FlashcardDeck::loadWindow(cachePath, windowStart, WINDOW_CAP, window, /*wordsOnly=*/true);
+    }
   }
   const int off = uiIndex - windowStart;
   if (off < 0 || off >= windowLen) return nullptr;
@@ -79,7 +83,8 @@ const FlashcardDeck::Entry* FlashcardListActivity::entryAt(int uiIndex) {
 void FlashcardListActivity::openDetail() {
   if (selectedIndex < 0 || selectedIndex >= totalCount) return;
   // Load the selected card in full (excerpt + chapter) for the detail card face.
-  if (FlashcardDeck::loadWindow(cachePath, selectedIndex, 1, &detail, /*wordsOnly=*/false) < 1) return;
+  const auto idx = static_cast<uint16_t>(deckIndex(selectedIndex));
+  if (FlashcardDeck::loadAt(cachePath, &idx, 1, &detail, /*wordsOnly=*/false) < 1) return;
   resolveDetailPosition();
   phase = Phase::Detail;
   requestUpdate();
@@ -384,8 +389,13 @@ void FlashcardListActivity::renderList() {
   const int totalPages = std::max(1, (totalCount + pageItems - 1) / pageItems);
 
   char titleBuf[64];
-  snprintf(titleBuf, sizeof(titleBuf), tr(STR_LOOKUP_HIST_HEADER_FORMAT), tr(STR_FLASHCARDS_LIST),
-           static_cast<int>(totalCount), curPage, totalPages);
+  const char* listName = tr(STR_FLASHCARDS_LIST);
+  if (boxFilter_ == FlashcardDeck::INBOX_BOX) listName = tr(STR_FC_BOX_INBOX);
+  if (boxFilter_ == FlashcardDeck::LEARNING_BOX) listName = tr(STR_FC_BOX_LEARNING);
+  if (boxFilter_ == FlashcardDeck::FAMILIAR_BOX) listName = tr(STR_FC_BOX_FAMILIAR);
+  if (boxFilter_ == FlashcardDeck::MASTERED_BOX) listName = tr(STR_FC_BOX_MASTERED);
+  snprintf(titleBuf, sizeof(titleBuf), tr(STR_LOOKUP_HIST_HEADER_FORMAT), listName, static_cast<int>(totalCount),
+           curPage, totalPages);
   GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer), titleBuf);
 
   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
@@ -455,21 +465,35 @@ void FlashcardListActivity::renderDetail() {
                             detail.chapter,
                             /*showWord=*/true, detail.count);
 
-  // Leitner status line, in the gap between the word header and the excerpt.
-  char statusBuf[64];
-  if (FlashcardDeck::isMastered(detail.box)) {
-    snprintf(statusBuf, sizeof(statusBuf), "%s", tr(STR_FLASHCARD_SUMMARY_MASTERED));
-  } else if (FlashcardDeck::isSuspended(detail.box)) {
+  // Status line, in the gap between the word header and the excerpt: the box, when it was last
+  // reviewed, and how often it was missed.
+  char statusBuf[96];
+  if (FlashcardDeck::isSuspended(detail.box)) {
     snprintf(statusBuf, sizeof(statusBuf), "%s", tr(STR_FLASHCARD_SUMMARY_SUSPENDED));
-  } else if (detail.box == 0 && detail.dueDay == 0) {
-    snprintf(statusBuf, sizeof(statusBuf), "%s", tr(STR_FLASHCARD_STAT_NEW));
-  } else if (clockOk && FlashcardDeck::isDue(detail.box, detail.dueDay, today)) {
-    snprintf(statusBuf, sizeof(statusBuf), "%s", tr(STR_FLASHCARD_STAT_DUE_SHORT));
-  } else if (clockOk && detail.dueDay > today) {
-    snprintf(statusBuf, sizeof(statusBuf), tr(STR_FLASHCARD_LIST_SCHEDULED), detail.box,
-             static_cast<int>(detail.dueDay - today));
+  } else if (FlashcardDeck::isMastered(detail.box)) {
+    snprintf(statusBuf, sizeof(statusBuf), "%s %d", tr(STR_FC_BOX_MASTERED),
+             detail.box - FlashcardDeck::MASTERED_BOX + 1);
+  } else if (detail.box == FlashcardDeck::LEARNING_BOX) {
+    snprintf(statusBuf, sizeof(statusBuf), "%s", tr(STR_FC_BOX_LEARNING));
+  } else if (detail.box == FlashcardDeck::FAMILIAR_BOX) {
+    snprintf(statusBuf, sizeof(statusBuf), "%s", tr(STR_FC_BOX_FAMILIAR));
   } else {
-    snprintf(statusBuf, sizeof(statusBuf), tr(STR_FLASHCARD_LIST_BOX), detail.box);
+    snprintf(statusBuf, sizeof(statusBuf), "%s", tr(STR_FC_BOX_INBOX));
+  }
+  size_t used = strlen(statusBuf);
+  if (detail.box != FlashcardDeck::INBOX_BOX && clockOk && detail.lastDay > 0 && detail.lastDay <= today &&
+      used < sizeof(statusBuf)) {
+    const int ago = static_cast<int>(today - detail.lastDay);
+    used += snprintf(statusBuf + used, sizeof(statusBuf) - used, " \xC2\xB7 ");
+    if (used < sizeof(statusBuf)) {
+      used += ago == 0 ? snprintf(statusBuf + used, sizeof(statusBuf) - used, "%s", tr(STR_FC_REVIEWED_TODAY))
+                       : snprintf(statusBuf + used, sizeof(statusBuf) - used, tr(STR_FC_REVIEWED_AGO), ago);
+    }
+  }
+  if (detail.misses > 0 && used < sizeof(statusBuf)) {
+    used += snprintf(statusBuf + used, sizeof(statusBuf) - used, " \xC2\xB7 ");
+    if (used < sizeof(statusBuf))
+      snprintf(statusBuf + used, sizeof(statusBuf) - used, tr(STR_FC_MISSED_N), detail.misses);
   }
   // Box/due status sits at the very top of the content area, above the bold word
   // header (which the card face draws at contentTop + listRowHeight).

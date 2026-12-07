@@ -185,7 +185,9 @@ namespace {
 // v108: A middle dot (U+00B7, U+2027) beside a CJK character is no break opportunity.
 // v109: Lines of a Japanese book with furigana on all reserve the ruby band (BlockStyle bit 2).
 // v110: A paragraph's first line carries BlockStyle::paragraphStart (bit 4 of the same byte).
-constexpr uint8_t SECTION_FILE_VERSION = 112;
+// v115: An ordered-list number in other-language text is bold.
+// v116: That number is heavy (EpdFontFamily::HEAVY): struck twice, a pixel apart.
+constexpr uint8_t SECTION_FILE_VERSION = 116;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects

@@ -242,7 +242,7 @@ inline std::string formatSavedAt(const uint32_t savedAt) {
 }
 
 // A front-matter line naming this preamble's version: a file without it is rewritten whole.
-constexpr char PREAMBLE_MARK[] = "xl-format: 8";
+constexpr char PREAMBLE_MARK[] = "xl-format: 9";
 
 // The file's start: front matter naming the book and its language (the reader takes the
 // language from it, which makes English the other language), then a title page.

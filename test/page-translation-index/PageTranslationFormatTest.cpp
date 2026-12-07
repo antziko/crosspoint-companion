@@ -128,7 +128,7 @@ TEST(PageTranslationFormat, ReadsTheEarlierFormat) {
 TEST(PageTranslationFormat, PreambleHasLanguage) {
   const std::string p = renderPreamble("三体", "刘慈欣", "zh");
   EXPECT_EQ(p.rfind("---\ntitle: \"三体 (Translation)\"\nauthor: \"刘慈欣\"\nlanguage: zh\nheading-size: "
-                    "text\nxl-format: 8\n---\n",
+                    "text\nxl-format: 9\n---\n",
                     0),
             0u);
   EXPECT_NE(p.find("<div lang=\"en\">"), std::string::npos);

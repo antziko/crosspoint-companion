@@ -154,6 +154,11 @@ int drawGlyphs(GfxRenderer& renderer, const VerticalPage& page, int fontId, int 
     if (g.renderKind == VerticalGlyph::RotatedRun) {
       renderer.drawTextRotated90CCWScaled(drawFont, dx, dy, page.glyphText(g), sized.scale, black,
                                           static_cast<EpdFontFamily::Style>(g.style));
+      // Heavy: struck again a pixel along the line (down the column), like horizontal text.
+      if (g.heavy) {
+        renderer.drawTextRotated90CCWScaled(drawFont, dx, dy + 1, page.glyphText(g), sized.scale, black,
+                                            static_cast<EpdFontFamily::Style>(g.style));
+      }
       continue;
     }
 

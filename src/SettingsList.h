@@ -641,10 +641,9 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
     cards.inTextSettings = true;
     v.push_back(std::move(cards));
   }
-  // flashcardCardStyle + flashcardSessionScope are NOT registered here: both are
-  // chosen per-session on the FlashcardReviewActivity overview (Up/Down = card
-  // style, Left/Right = due-first / shuffled) and in Text Settings > Cards, and the
-  // picks are persisted as the defaults. Hand-persisted in CrossPointSettings::toJson/fromJson.
+  // flashcardCardStyle, flashcardSessionSizeIdx and flashcardLearningLimitIdx are NOT
+  // registered here: they are chosen on the FlashcardReviewActivity overview and in Text
+  // Settings > Cards. Hand-persisted in CrossPointSettings::toJson/fromJson.
   v.push_back(SettingInfo::Toggle(StrId::STR_DICT_FALLBACK, &CrossPointSettings::dictFallbackGroup, "dictFallbackGroup",
                                   StrId::STR_READER_DICTIONARY));
   {

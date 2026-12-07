@@ -53,13 +53,13 @@ class FlashcardReviewActivity final : public Activity {
   //   grade + advances -- the "now that I see it, grade honestly" step, only
   //   reached from a cloze front, never word+context.
   // AwaitingGrade = the definition (back face) has been viewed; pass/fail prompt.
+  // Waiting = only missed cards are left and none is due back yet: +5 cards / Show now / Finish.
   // Summary = session finished; show the tally.
-  enum class Phase { Overview, Front, Revealed, AwaitingGrade, Summary };
+  enum class Phase { Overview, Front, Revealed, AwaitingGrade, Waiting, Summary };
 
-  // Bounded selection window, reserve()'d once. Even: buildSession's due-first scope splits
-  // it across four equally weighted groups (see selectBalanced), so an odd cap would
-  // silently under-fill one of them.
-  static constexpr int SESSION_CAP = 32;
+  // The set-aside pass's window. A normal session is at most FlashcardDeck::SESSION_MAX,
+  // plus one repeat per missed card.
+  static constexpr int ASIDE_CAP = 32;
 
   std::string cachePath;
   DictionaryLookupController controller;
@@ -84,6 +84,40 @@ class FlashcardReviewActivity final : public Activity {
   // aside): cards are always shown word+context, Pass/Fail are disabled, and the
   // Up button unsuspends instead of suspending.
   bool suspendedMode = false;
+  // Holding Confirm on the overview opened the set-aside pass; its release is swallowed so
+  // it does not also start a session.
+  bool confirmHoldFired = false;
+  // Overview stepper: index into CrossPointSettings::FC_SESSION_SIZES, saved on Start.
+  uint8_t sizeIdx = 1;
+  // Parallel to `session`: which showing of its card each entry is (1 = first; 2 and 3 are
+  // repeats of a miss, never graded -- a right answer minutes after a miss proves nothing).
+  std::vector<uint8_t> showing;
+  // `showing` value of a same-day check: a word looked up earlier today, shown once ungraded
+  // in a review while reading (FlashcardDeck::SAME_DAY_CHECK_MS).
+  static constexpr uint8_t SHOWING_CHECK = 9;
+  // A missed card waits REPEAT_DELAY_MS, then goes ahead of the unseen cards. Queued in the
+  // order missed, which with one fixed delay is also the order due.
+  struct PendingRepeat {
+    uint16_t idx;     // newest-first deck index
+    uint8_t showing;  // the showing it will be (2 or 3)
+    uint32_t dueMs;   // millis() when it may come back
+  };
+  static constexpr uint32_t REPEAT_DELAY_MS = 3 * 60 * 1000;
+  std::vector<PendingRepeat> pending;
+  // The Waiting screen's "+5 cards": drawn when the wait starts, appended on the press.
+  static constexpr int EXTRA_BATCH = 5;
+  uint16_t extra[EXTRA_BATCH] = {};
+  int extraCount = 0;
+  char waitLabel[48] = "";  // "Back at 10:42 (in 3 min)", set when the wait starts
+  char addLabel[24] = "";
+  // The session came back shorter than asked: everything ready was shown.
+  bool shortSession = false;
+  // The last answer's word and box move ("cat · Familiar » Learning"), shown in the header
+  // of the next card.
+  char moveLabel[80] = "";
+  // Words missed this session, for the summary; ", "-joined, cut with an ellipsis when full.
+  char missedWords[160] = "";
+  bool missedFull = false;
 
   // Inline ("review while reading") mode: non-zero card cap set by the reader. See the
   // constructor. Zero for the menu-launched full review.
@@ -98,19 +132,46 @@ class FlashcardReviewActivity final : public Activity {
   // Session tally (rendered on the summary screen).
   int reviewed = 0;
   int correct = 0;
-  int mastered = 0;
+  int mastered = 0;   // became mastered (the reader's inline toast)
+  int movedUp = 0;    // answered right and moved up a box
+  int newWords = 0;   // Inbox words met for the first time
   int suspended = 0;  // cards set aside (or restored, in suspendedMode) this session
 
   int pagesUntilFullRefresh = 0;  // landscape ghost-scrub cadence (0 = scrub next render)
 
   bool skipLoopDelay() override { return controller.skipLoopDelay(); }
 
-  void buildAndShuffleSession(FlashcardDeck::SessionScope scope);
-  // Start a review session in `scope` (persists the choice as the new default,
-  // then builds + shuffles). No-op if the chosen scope yields no cards.
-  void startSession(FlashcardDeck::SessionScope scope);
+  void buildAndShuffleSession(bool aside);
+  // Start a review session (aside: the set-aside pass). Saves the overview's picks as the
+  // defaults, then builds + shuffles. Stays on the overview if nothing is ready.
+  void startSession(bool aside);
+  // Whether Start has anything to show: a ready card or a new word to take.
+  bool sessionAvailable() const;
+  void stepSize(int delta);
+  void noteMissed(const std::string& word);
+  // Box name for the move label and summary: Inbox, Learning, Familiar, Mastered 1-3.
+  static void boxName(uint8_t box, char* out, size_t outSize);
   bool loadCurrentCard();  // fills `card` from session[cursor]; false if exhausted
   void gradeAndAdvance(bool correctRecall);
+  // A word missed HARD_MISSES times (then every 3 more): offer to set it aside, then advance.
+  void promptSlipping(int misses);
+  // Deck stats and the retention line, re-read after anything that changes the deck.
+  void refreshStats();
+  int retRight_ = 0;
+  int retTotal_ = 0;
+  // Overview chart, button boards: holding Up/Down picks a bar (barSel_ >= 0); Confirm lists it.
+  int barSel_ = -1;
+  bool upDownHoldFired = false;
+  void openBoxList(int cell);
+  // First showings in the session, and those up to and including the cursor (the header count).
+  int firstShowings(size_t end) const;
+  // Move the oldest pending repeat (only if due, unless `force`) to the cursor.
+  bool promoteRepeat(bool force);
+  // After the cursor moved or the session changed: show the card at the cursor, wait for a
+  // pending repeat, or finish.
+  void landOnCurrent();
+  void enterWaiting();
+  void addExtraCards();
   // Advance to the next session card (or the summary if exhausted). Shared by
   // grading and the suspend/unsuspend flows; performs no grading or re-queue.
   void advanceCard();
@@ -158,9 +219,13 @@ class FlashcardReviewActivity final : public Activity {
     Prev,
     Next,
     Done,
-    StartDue,
-    StartShuffled,
-    StartSuspended
+    SizeDown,
+    Start,
+    SizeUp,
+    StartSuspended,
+    AddMore,  // Waiting: +5 cards
+    ShowNow,  // Waiting: bring the missed cards back now
+    Finish    // Waiting: end the session
   };
   static constexpr int MAX_TAP_ACTIONS = 4;
   static constexpr int TAP_BUTTON_PADDING_Y = 12;
@@ -173,9 +238,11 @@ class FlashcardReviewActivity final : public Activity {
   // render and the hit test read, so a tap can never mean something other than the label
   // it landed on. Returns the count (0 = no bar this phase).
   int buildTapActions(Tap* actions, const char** labels);
-  // "Set aside (3)": the overview's badge for that count is drawn over a button-hint slot,
-  // which a touch board has none of, so the count rides on the button label instead.
-  char tapSuspendLabel[40] = "";
+  // "Start · 10": the overview's Start button carries the session size.
+  char startLabel[40] = "";
+  const char* formatStartLabel();
+  // Whether an overview button can act now; one that cannot is drawn dimmed.
+  bool overviewActionEnabled(Tap action) const;
   // Bar geometry, recomputed identically on the render task and the loop task. Its own
   // struct rather than the theme's Rect, which this header does not pull in (BaseTheme.h).
   struct TapBarRect {
@@ -196,6 +263,13 @@ class FlashcardReviewActivity final : public Activity {
   // which is drawn as two boxes already and only had Up/Down to switch it.
   bool handleTapBar();
   bool handleStyleTap();
+  // Holding a chart bar on the overview lists that box's cards.
+  bool handleChartHold();
+  // The overview chart's bars and labels, set by renderOverview for handleChartHold.
+  int chartLeft_ = 0;
+  int chartCellW_ = 0;
+  int chartTop_ = 0;
+  int chartBottom_ = 0;
   void runTapAction(Tap action);
   // Top of the content band. Shared by render() and the overview's hit test.
   int contentTopY() const;
@@ -208,6 +282,7 @@ class FlashcardReviewActivity final : public Activity {
   void renderRevealed(int contentTop, int contentBottom, int pageWidth);
   void renderAwaitingGrade(int contentTop, int contentBottom, int pageWidth);
   void renderSummary(int contentTop, int contentBottom, int pageWidth);
+  void renderWaiting(int contentTop, int contentBottom, int pageWidth);
   // The card face (bold word header + underlined-in-context excerpt + chapter
   // footer) is rendered by the shared FlashcardCardFace::render helper, reused by
   // the deck-browser detail view. This activity passes its resident `card` fields.

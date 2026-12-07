@@ -1075,7 +1075,9 @@ void ChapterHtmlSlimParser::addTableRowSeparator() {
 // keeps its widest word and the rest of the row goes to the columns with the most text to wrap.
 // A row whose words cannot all fit keeps the equal split. The first grid row's widths are reused
 // by later rows with as many columns whose words fit them, so the column edges line up.
-void ChapterHtmlSlimParser::sizeTableColumns(const size_t columnCount, const uint16_t equalWidth,
+// Returns false, locking nothing, when the words cannot fit and the equal split is not allowed.
+bool ChapterHtmlSlimParser::sizeTableColumns(const size_t columnCount, const uint16_t equalWidth,
+                                             const bool equalSplitAllowed,
                                              std::array<uint16_t, MAX_GRID_TABLE_COLUMNS>& widths) {
   constexpr int padding = TABLE_CELL_HORIZONTAL_PADDING * 2;
   std::array<int, MAX_GRID_TABLE_COLUMNS> minWidths{};
@@ -1111,14 +1113,15 @@ void ChapterHtmlSlimParser::sizeTableColumns(const size_t columnCount, const uin
     }
     if (fits) {
       std::copy_n(tableColumnWidths.begin(), columnCount, widths.begin());
-      return;
+      return true;
     }
   }
+  if ((minTotal > viewportWidth || maxTotal == 0) && !equalSplitAllowed) return false;
   const bool lock = tableColumnCount == 0;
   if (lock) tableColumnCount = static_cast<uint8_t>(columnCount);
   if (minTotal > viewportWidth || maxTotal == 0) {
     if (lock) tableColumnWidths = widths;
-    return;
+    return true;
   }
 
   const bool allFit = maxTotal <= viewportWidth;
@@ -1134,6 +1137,7 @@ void ChapterHtmlSlimParser::sizeTableColumns(const size_t columnCount, const uin
   }
   widths[columnCount - 1] = static_cast<uint16_t>(widths[columnCount - 1] + viewportWidth - used);  // rounding
   if (lock) tableColumnWidths = widths;
+  return true;
 }
 
 void ChapterHtmlSlimParser::finishTableRow() {
@@ -1169,16 +1173,16 @@ void ChapterHtmlSlimParser::finishTableRow() {
 
   // Keep enough width for a few glyphs while allowing ordinary three-column
   // tables to remain tabular at the default font size in portrait.
+  // A narrower split still stays a grid when every column's widest word fits.
+  std::array<uint16_t, MAX_GRID_TABLE_COLUMNS> columnWidths{};
   if (columnCount < 2 || cellWidth <= TABLE_CELL_HORIZONTAL_PADDING * 2 ||
-      cellWidth < lineHeight * TABLE_MIN_CELL_WIDTH_LINE_HEIGHTS) {
+      !sizeTableColumns(columnCount, cellWidth, cellWidth >= lineHeight * TABLE_MIN_CELL_WIDTH_LINE_HEIGHTS,
+                        columnWidths)) {
     fallbackTableRowToStacked();
     addTableRowSeparator();
     tableRowStacked = false;
     return;
   }
-
-  std::array<uint16_t, MAX_GRID_TABLE_COLUMNS> columnWidths{};
-  sizeTableColumns(columnCount, cellWidth, columnWidths);
   gridRowBit ^= BlockStyle::GRID_ROW_BIT;
   for (auto& lines : tableCellLines) {
     lines.clear();
@@ -2339,7 +2343,13 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
           self->listStack.back().counter += 1;
           char marker[16];
           snprintf(marker, sizeof(marker), "%d.", self->listStack.back().counter);
-          self->currentTextBlock->addWord(marker, EpdFontFamily::REGULAR, false, false, self->visibleTextOffset);
+          // Heavy bold in other-language text, as vertical draws it: a translation's sentence numbers.
+          const BlockStyle& bs = self->currentTextBlock->getBlockStyle();
+          self->currentTextBlock->addWord(marker,
+                                          bs.otherLang || bs.langOther ? static_cast<EpdFontFamily::Style>(
+                                                                             EpdFontFamily::BOLD | EpdFontFamily::HEAVY)
+                                                                       : EpdFontFamily::REGULAR,
+                                          false, false, self->visibleTextOffset);
           self->listItemBulletOnly = true;
         } else {
           self->currentTextBlock->addWord("\xe2\x80\xa2", EpdFontFamily::REGULAR, false, false,
@@ -2354,6 +2364,10 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
         ctx.ordered = strcmp(name, "ol") == 0;
         ctx.styleNone = cssStyle.hasListStyleType() && cssStyle.listStyleType == CssListStyleType::None;
         ctx.depth = self->depth;
+        if (ctx.ordered) {
+          const char* start = getAttribute(atts, "start");
+          if (start && *start) ctx.counter = atoi(start) - 1;
+        }
         self->listStack.push_back(ctx);
       }
     }

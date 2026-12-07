@@ -2,17 +2,23 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 class HalFile;  // fwd-decl: rewriteDeck's callbacks take a HalFile& (defined in <HalStorage.h>)
 
 // Per-book spaced-repetition flashcard deck. Stored as
 // <cachePath>/dictionary_flashcards.txt, one card per line:
 //
-//     word|box|dueDay|chapter|version|excerpt
+//     word|box|sched|chapter|version|count|dictHash|excerpt
 //
 // - word    : headword/phrase (the dictionary lookup word).
-// - box     : Leitner box 0..5, or 255 (RETIRED) once graduated.
-// - dueDay  : days-since-2000 (readingHistoryDayIndex); 0 = new/never scheduled.
+// - box     : 0 Inbox, 1 Learning, 2 Familiar, 3-5 Mastered 1-3, or 254 (SUSPENDED).
+// - sched   : "r<lastDay>[f][d][x<misses>]": the day the card was last answered (days since
+//             2000, readingHistoryDayIndex; 0 = unknown) -- for an Inbox card, the day it was
+//             added --, `f` for a Learning card whose next rest is the short one, `d` once a
+//             lookup has dropped it since its last answer, `x` its lifetime miss count. A plain number is an older
+//             build's due day and is converted on read (parseLine); 255, an older build's
+//             graduated card, reads as Mastered 1.
 // - chapter : TOC chapter title the word was looked up in (pipe-stripped, may be
 //             empty). Delimited field, never the remainder, so it must not '|'.
 // - version : per-word Lamport version for cross-device sync (0 = legacy/unset).
@@ -21,9 +27,9 @@ class HalFile;  // fwd-decl: rewriteDeck's callbacks take a HalFile& (defined in
 //             The remainder of the line, so an embedded '|' here is harmless. A
 //             bilingual book appends kTranslationSep + the book's translation.
 //
-// Legacy lines upgrade cleanly: a 5-field "word|box|dueDay|chapter|excerpt" (no
+// Legacy lines upgrade cleanly: a 5-field "word|box|sched|chapter|excerpt" (no
 // version) parses with version 0 (the field between chapter and excerpt is read
-// as a version only when it is all-digits), and a 4-field "word|box|dueDay|
+// as a version only when it is all-digits), and a 4-field "word|box|sched|
 // excerpt" (no chapter) parses with empty chapter + version 0.
 //
 // The card BACK face is never stored: it is the live dictionary definition,
@@ -35,7 +41,7 @@ class HalFile;  // fwd-decl: rewriteDeck's callbacks take a HalFile& (defined in
 //
 // Cross-device sync: card CONTENT (word + chapter + excerpt) is synced via the
 // KOSync stats "fc" blob, Lamport-versioned exactly like LookupHistory's "dh".
-// The SRS SCHEDULE (box/dueDay) is never synced -- a received card is box-0/new
+// The SRS SCHEDULE (box/sched) is never synced -- a received card lands in the Inbox
 // and studied on each device's own clock. Sidecars hold the sync state:
 //   dictionary_flashcards.ver   Lamport clock (one int)
 //   dictionary_flashcards.tomb  deleted "word|VER" tombstones
@@ -53,22 +59,38 @@ class FlashcardDeck {
   // Backing-file name inside a book's cache dir.
   static constexpr char FILE_NAME[] = "dictionary_flashcards.txt";
 
-  // Leitner schedule: interval (days) applied when a card is promoted INTO each
-  // box. Box 0 is the new/relearn slot; its 1-day interval is what a lapse buys.
-  // A clean run is new -> +3d -> +7d -> mastered: three correct recalls over ten
-  // days, short enough that a word finishes while the book is still being read.
-  // Decks carrying cards in higher boxes from the older six-box ladder are handled
-  // by applyGrade's clamp -- they graduate on their next correct recall.
+  // Session-based review with no backlog: nothing is ever "due". Each box has a REST time,
+  // the days a card sits out after being answered; past it the card is READY, and a session
+  // draws ready cards at random, weighted by how many rest times they have waited. The
+  // Inbox is never reviewed on a schedule: sessions take new words from it.
   // constexpr -> flash (CLAUDE.md rule 6), integer-only.
-  static constexpr uint16_t BOX_INTERVAL_DAYS[3] = {1, 3, 7};
-  static constexpr uint8_t TOP_BOX = 2;
-  static constexpr uint8_t RETIRED = 255;    // graduated; never scheduled again.
+  static constexpr uint8_t INBOX_BOX = 0;
+  static constexpr uint8_t LEARNING_BOX = 1;
+  static constexpr uint8_t FAMILIAR_BOX = 2;  // a forgotten mastered card returns here
+  static constexpr uint8_t MASTERED_BOX = 3;  // the first mastered box
+  static constexpr uint8_t TOP_BOX = 5;
+  static constexpr uint8_t MASTERED_STEPS = TOP_BOX - MASTERED_BOX + 1;
+  static constexpr uint16_t REST_DAYS[TOP_BOX + 1] = {0, 3, 7, 20, 60, 180};
+  // A Learning card just missed rests one day only: the first review after a lapse matters most.
+  static constexpr uint16_t SHORT_REST_DAYS = 1;
+  // A ready card's draw weight is how many rest times it has waited, capped so one long-
+  // forgotten card cannot crowd out every other.
+  static constexpr int MAX_TICKETS = 5;
+  // A Familiar or Mastered card answered right after waiting at least this many rest times
+  // skips a box: remembering it across that gap shows the memory is stronger than its box.
+  static constexpr int SKIP_AFTER_RESTS = 2;
+  // Misses at which the card list marks a card as hard.
+  static constexpr uint8_t HARD_MISSES = 5;
+  // Largest session; also bounds the selection arrays.
+  static constexpr int SESSION_MAX = 20;
+  // Written by builds that retired a mastered card for good; read as Mastered 1 (parseLine).
+  static constexpr uint8_t LEGACY_RETIRED = 255;
   static constexpr uint8_t SUSPENDED = 254;  // set aside by the user; never
                                              // scheduled until explicitly
                                              // unsuspended (or cleared on PC).
 
   // Excerpt is capped so a line fits the 512-byte streaming buffer with room to
-  // spare for the word + the box/dueDay/chapter fields (~40 + CHAPTER_MAX 128 + 280).
+  // spare for the word + the box/sched/chapter fields (~40 + CHAPTER_MAX 128 + 280).
   static constexpr int EXCERPT_MAX = 280;
   // A bilingual book's excerpt is the sentence, this separator (U+2029 PARAGRAPH SEPARATOR),
   // then the book's translation of it. It survives sanitizeField (no byte below 0x20) and the
@@ -101,64 +123,87 @@ class FlashcardDeck {
   static constexpr size_t FC_SLICE_FLOOR = 2048;
   static constexpr size_t FC_SLICE_CEIL = 6144;
 
-  // DueFirst/AllShuffled are the two normal review orders. Suspended is a
-  // dedicated pass over set-aside cards (box==SUSPENDED) for unsuspending them;
-  // it is never persisted as the default scope.
-  enum class SessionScope : uint8_t { DueFirst = 0, AllShuffled = 1, Suspended = 2 };
+  // A card's local schedule (never synced).
+  struct Sched {
+    uint8_t box = INBOX_BOX;
+    uint32_t lastDay = 0;  // day last answered; 0 = unknown (counts as long rested)
+    uint8_t misses = 0;    // lifetime wrong answers, saturating
+    bool fresh = false;    // Learning only: the next rest is SHORT_REST_DAYS
+    bool dropped = false;  // a lookup dropped it a box since its last answer (one drop per answer)
+  };
 
   struct Entry {
     std::string word;
     uint8_t box = 0;
-    uint32_t dueDay = 0;
+    uint32_t lastDay = 0;
+    uint8_t misses = 0;
+    bool fresh = false;
+    bool dropped = false;
     std::string chapter;
     std::string excerpt;
     uint32_t version = 0;   // per-word Lamport version (sync); 0 for legacy lines
     uint32_t count = 1;     // local lookup count (times re-enrolled); 1 for legacy lines
     uint32_t dictHash = 0;  // dictionary the card was saved from; 0 = unrecorded -> use active
+    Sched sched() const { return Sched{box, lastDay, misses, fresh, dropped}; }
   };
 
-  // Deck-wide review stats, computed in one streaming pass (no materialization).
-  // `boxHist[b]` counts cards currently in box b (0..TOP_BOX); retired cards are in
-  // `mastered`, suspended cards in `suspended` -- neither is in the histogram. An
-  // over-range box from an older, longer ladder counts into the top bucket.
-  // `due` counts isDue() cards; `nextDueDay` is the soonest future scheduled day
-  // (> today, non-retired), 0 if none.
+  // Deck-wide stats, computed in one streaming pass (no materialization).
+  // `boxHist[b]` counts cards in box b (0 = Inbox .. TOP_BOX); `mastered` is the sum of the
+  // mastered boxes. Suspended cards are only in `suspended`. `ready` counts isReady() cards;
+  // it decides whether a session has anything to show and is never displayed.
   struct Stats {
     int total = 0;
-    int due = 0;
+    int ready = 0;
+    int inboxReady = 0;  // Inbox words a session may take today (added before today)
     int mastered = 0;
     int suspended = 0;
     int boxHist[TOP_BOX + 1] = {};
-    uint32_t nextDueDay = 0;
   };
 
-  // --- Leitner core (pure, no I/O -- directly unit-testable) ----------------
+  // --- Schedule core (pure, no I/O -- directly unit-testable) ---------------
 
-  // Apply one graded recall in place, re-scheduling dueDay to
-  // `today + BOX_INTERVAL_DAYS[box]` (untouched on graduation).
-  //   miss           -> demote ONE box (0 stays 0), not a reset: on a three-step
-  //                     ladder a full reset would make one lapse cost the whole run.
-  //   hit at TOP_BOX -> RETIRED (graduated).
-  //   hit on a card being shown for the FIRST time (box 0, never scheduled)
-  //                  -> promote TWO boxes: the reader already knew the word, so it
-  //                     should not occupy three review slots to prove it.
-  //   any other hit  -> promote one box.
-  // A box above TOP_BOX (a card left over from the older six-box ladder) is clamped
-  // to TOP_BOX first, so it graduates on its next correct recall. RETIRED/SUSPENDED
-  // are returned untouched -- neither is ever scheduled, so neither should be graded.
-  static void applyGrade(uint8_t& box, uint32_t& dueDay, bool correct, uint32_t today);
+  // Days a card in `s` rests after being answered.
+  static uint16_t restDays(const Sched& s);
+  // Ready to review: a Learning/Familiar/Mastered card whose rest has run since lastDay.
+  // Every rest is at least a day, so a card answered today is never ready (the cooldown).
+  // today == 0 (no clock): every such card is ready. lastDay 0: ready.
+  static bool isReady(const Sched& s, uint32_t today);
+  // A ready card's draw weight: rest times waited, 1..MAX_TICKETS. An unknown lastDay draws
+  // the maximum; with no clock every card draws 1.
+  static float tickets(const Sched& s, uint32_t today);
 
-  // A card is due if it is not retired and either never scheduled (dueDay==0)
-  // or its due day has arrived.
-  static bool isDue(uint8_t box, uint32_t dueDay, uint32_t today);
-  static bool isMastered(uint8_t box) { return box == RETIRED; }
+  // Apply one answer in place and stamp lastDay = today.
+  //   right: Inbox -> Learning (a word just looked up may be remembered short-term only);
+  //          Learning -> Familiar; Familiar and Mastered up one box, two when the card waited
+  //          SKIP_AFTER_RESTS rest times or more; Mastered 3 stays.
+  //   wrong: Inbox, Learning, Familiar -> Learning with the short rest; Mastered -> Familiar;
+  //          the miss count goes up.
+  // SUSPENDED is returned untouched.
+  static void applyAnswer(Sched& s, bool correct, uint32_t today);
+
+  // Looking a reviewed word up again in the book means it was forgotten: a Familiar card
+  // drops to Learning (short rest), a Mastered one to Familiar, and the miss counts. Once
+  // per answer: a card already dropped by a lookup is not dropped again until it is next
+  // answered in review. Other boxes are unchanged. Returns whether anything changed.
+  static bool applyForgotLookup(Sched& s, uint32_t today);
+  // An Inbox word may be taken as a new word from the day after it was added.
+  static bool inboxReady(const Sched& s, uint32_t today) {
+    return s.box == INBOX_BOX && (today == 0 || s.lastDay == 0 || s.lastDay < today);
+  }
+
+  // New words a session of `size` takes from an Inbox of `inbox` when Learning holds
+  // `learning` cards against `limit`: up to one per four cards while there is room, one
+  // when Learning is at or over the limit, none once it reaches 1.5x the limit.
+  static int newWordQuota(int size, int learning, int inbox, int limit);
+
+  static bool isMastered(uint8_t box) { return box >= MASTERED_BOX && box <= TOP_BOX; }
   static bool isSuspended(uint8_t box) { return box == SUSPENDED; }
 
   // --- Deck store -----------------------------------------------------------
 
-  // Enroll `word` with `excerpt` + `chapter` as a fresh box-0 / dueDay-0 (new)
-  // card. If the word is already in the deck its prior row is dropped and
-  // re-appended as newest, resetting it to box 0 / new. Each of excerpt and
+  // Enroll `word` with `excerpt` + `chapter` as a new card in the Inbox. If the word is
+  // already in the deck its prior row is dropped and re-appended as newest (which is what
+  // moves an Inbox word to the front of the Inbox). Each of excerpt and
   // chapter is overwritten only when the new value is non-empty (a re-lookup
   // from the history list passes ""), so a re-enroll without page context keeps
   // the original context. Values are control-char-stripped and capped
@@ -170,10 +215,9 @@ class FlashcardDeck {
   // excerpt/chapter it is overwritten only when non-zero, so a re-lookup from the history list
   // (which has no dictionary context) keeps the original association.
   //
-  // A re-enroll KEEPS the card's box and dueDay: enrollment is automatic on every lookup, so
-  // looking a word up again is not evidence of a failed recall (grading it wrong in review is,
-  // and that path already resets the box). This matches updateRemoteCard, which keeps the local
-  // schedule when the identical re-enroll arrives from a peer.
+  // A re-enroll keeps the card's schedule, except that an in-book lookup (a non-empty excerpt)
+  // with a clock (`today` > 0) of a Familiar or Mastered word means it was forgotten, and
+  // goes through applyForgotLookup. updateRemoteCard likewise keeps the local schedule.
   //
   // Returns false without touching the deck for a DictStopwords closed-class word, matching the
   // filter LookupHistory::addWordIf applies — the history log and the deck capture the same set.
@@ -183,7 +227,8 @@ class FlashcardDeck {
   // current). windowMs 0 disables the throttle, which is what every caller without a clock — and
   // every host test — uses. Suppressing also skips the deck rewrite a re-enroll otherwise costs.
   static bool enroll(const std::string& cachePath, const std::string& word, const std::string& excerpt,
-                     const std::string& chapter = "", uint32_t dictHash = 0, uint32_t nowMs = 0, uint32_t windowMs = 0);
+                     const std::string& chapter = "", uint32_t dictHash = 0, uint32_t nowMs = 0, uint32_t windowMs = 0,
+                     uint32_t today = 0);
 
   // Forget every recorded enroll time. Called when a card is deleted, so re-looking the word up
   // immediately re-creates it rather than being throttled against the card that no longer exists.
@@ -231,19 +276,47 @@ class FlashcardDeck {
   // Deck-wide review stats in one streaming pass (for the pre-session overview).
   static Stats computeStats(const std::string& cachePath, uint32_t today);
 
-  // True if at least one card is due. Same streaming pass as computeStats but stops at
-  // the first hit, so it does not read the whole deck when a due card is near the front.
-  // For the reader's inline-review gate, which asks per review interval rather than per
-  // page turn -- computeStats' full histogram would be wasted work there.
-  static bool hasDueCards(const std::string& cachePath, uint32_t today);
+  // True if at least one card is ready. Same streaming pass as computeStats but stops at
+  // the first hit. For the reader's inline-review gate, which asks per review interval
+  // rather than per page turn -- computeStats' full histogram would be wasted work there.
+  static bool hasReadyCards(const std::string& cachePath, uint32_t today);
 
   // Fill out[0..n) with up to `n` cards newest-first starting at newest-first
   // index `startNewest` (0 = most recently enrolled). One streaming pass.
   // Returns the number actually filled. When `wordsOnly` is true, only
-  // word/box/dueDay are populated (chapter/excerpt left empty) -- the list view
+  // word and schedule are populated (chapter/excerpt left empty) -- the list view
   // shows word + box glyph only, so skipping the two excerpt/chapter string
   // assignments per row keeps the window's heap at one allocation per row.
   static int loadWindow(const std::string& cachePath, int startNewest, int n, Entry* out, bool wordsOnly = false);
+  // Newest-first indices of the cards in `box`, newest first; MASTERED_BOX takes every
+  // Mastered level. Replaces `out`. Returns the count.
+  static int indicesInBox(const std::string& cachePath, uint8_t box, std::vector<uint16_t>& out);
+  // The cards at newest-first indices idx[0..n) into out[0..n), in one pass. Returns the
+  // number filled; an index past the deck leaves its entry untouched.
+  static int loadAt(const std::string& cachePath, const uint16_t* idx, int n, Entry* out, bool wordsOnly = false);
+
+  // --- Same-day check (RAM only: deep sleep forgets it) ---------------------------------
+  // An in-book lookup that leaves its card in the Inbox is noted with the time. From
+  // SAME_DAY_CHECK_MS later the card may be shown once, ungraded, in a review while reading;
+  // its first graded review still waits for the next day.
+  static constexpr uint32_t SAME_DAY_CHECK_MS = 10 * 60 * 1000;
+  static constexpr int SAME_DAY_CHECK_MAX = 3;  // most per review while reading (the setting's top)
+  static void noteSameDayLookup(const std::string& cachePath, const std::string& word, uint32_t nowMs);
+  // Whether any noted lookup's check is due (no file access).
+  static bool hasDueSameDayCheck(uint32_t nowMs);
+  // Newest-first indices of this deck's Inbox cards whose check is due, oldest lookup first;
+  // at most `cap`.
+  static int dueSameDayChecks(const std::string& cachePath, uint32_t nowMs, uint16_t* out, int cap);
+  static void markSameDayChecked(const std::string& cachePath, const std::string& word);
+  static void forgetSameDayLookup(const std::string& cachePath, const std::string& word);  // card deleted
+  static void clearSameDayChecks();                                                        // tests
+
+  // --- Retention: how often a card back from a long rest (Familiar, Mastered) is right ---
+  // Per-day right/total, kept for RETENTION_DAYS in the book's cache folder.
+  static constexpr int RETENTION_DAYS = 30;
+  static void recordRetention(const std::string& cachePath, uint32_t today, bool right);
+  // Totals over the last `days` days up to today. False when nothing was recorded.
+  static bool retention(const std::string& cachePath, uint32_t today, int days, int& right, int& total);
 
   // Remove the card at 0-based file index (oldest=0). Drops the row and writes a
   // version-stamped tombstone so the delete propagates on sync.
@@ -255,37 +328,47 @@ class FlashcardDeck {
   // the word is absent. Returns false on I/O failure.
   static bool remove(const std::string& cachePath, const std::string& word);
 
-  // Grade the card for `word`: load its box/dueDay, apply applyGrade(), rewrite
-  // the row in place (excerpt preserved, order unchanged). No-op if the word is
-  // absent. Returns false on I/O failure.
+  // Grade the card for `word`: load its schedule, apply applyAnswer(), rewrite the row in
+  // place (excerpt preserved, order unchanged). No-op if the word is absent. Returns false
+  // on I/O failure.
   //
-  // today == 0 (no clock) is a deliberate no-op returning false: with no date there is no
-  // schedule to write, and buildSession has already dropped the due filter for the same
-  // reason, so recording grades would let one card climb every box in a single sitting and
-  // graduate without ever being spaced. Callers should present such a session as drill-only.
+  // today == 0 (no clock) is a deliberate no-op returning false: with no date nothing can
+  // rest, so recording answers would let one card climb every box in a single sitting.
+  // Callers present such a session as practice only.
   static bool grade(const std::string& cachePath, const std::string& word, bool correct, uint32_t today);
 
-  // Set `word` aside: rewrite its row with box=SUSPENDED and dueDay=0 (excerpt,
-  // chapter and order preserved). A suspended card is skipped by every normal
-  // review session (isDue / buildSession exclude it) until unsuspend(). No-op if
+  // Set `word` aside: rewrite its row with box=SUSPENDED (excerpt, chapter, order and miss
+  // count preserved). A suspended card is skipped by every review session until
+  // unsuspend(). No-op if
   // the word is absent. Returns false on I/O failure.
   static bool suspend(const std::string& cachePath, const std::string& word);
 
-  // Reverse suspend(): rewrite `word`'s row back to a fresh card (box=0,
-  // dueDay=0). The card re-enters the new-card pool -- its pre-suspend box is not
+  // Reverse suspend(): `word` goes back to the Inbox. Its pre-suspend box is not
   // recoverable (it was overwritten by SUSPENDED). No-op if the word is absent.
   // Returns false on I/O failure.
   static bool unsuspend(const std::string& cachePath, const std::string& word);
 
-  // Select up to `cap` cards for a review session, writing their newest-first
-  // indices into out[0..cap). Returns the count selected. Pure SELECTION (no
-  // shuffle): the caller shuffles the returned window for presentation -- this
-  // keeps selection deterministic and host-testable.
-  //   DueFirst (today>0): scheduled-and-due cards newest-first, then new
-  //     (never-scheduled) cards fill any remaining budget.
-  //   AllShuffled (or today==0, clock unavailable): any non-retired cards,
-  //     newest-first, up to cap.
-  static int buildSession(const std::string& cachePath, SessionScope scope, uint32_t today, int cap, uint16_t* out);
+  // What a session asks for.
+  struct SessionPlan {
+    int size = 10;           // cards wanted, <= SESSION_MAX
+    int learningLimit = 20;  // the soft Learning cap newWordQuota works against
+    bool allowNew = true;    // false for the reader's inline review: no new words there
+  };
+
+  // Select up to plan.size cards, writing their newest-first indices into out[] (room for
+  // SESSION_MAX). Returns the count, which is short when fewer cards are ready.
+  //   1. New words: newWordQuota of the newest Inbox cards.
+  //   2. The rest split between ready Learning cards and ready Familiar/Mastered cards, in
+  //      proportion to how many of each are ready, Learning never under a third; a group
+  //      that runs short gives its slots to the other. Never a card that is not ready.
+  //   3. Within a group, a weighted random draw without replacement (tickets()).
+  // Selection only: the caller shuffles. `seed` makes the draw reproducible for tests.
+  // *outNew, when given, receives how many of the selected are Inbox cards.
+  static int buildSession(const std::string& cachePath, const SessionPlan& plan, uint32_t today, uint16_t* out,
+                          uint32_t seed, int* outNew = nullptr);
+
+  // The set-aside pass: up to `cap` suspended cards, newest first.
+  static int buildAsideSession(const std::string& cachePath, int cap, uint16_t* out);
 
   // Stream each line of `path` through `fn` (fixed 512-byte line buffer, no
   // heap). `fn` returns false to stop early. Returns false iff the file could
@@ -337,7 +420,7 @@ class FlashcardDeck {
   // Wire format (one line each, '\n'-terminated):
   //   H<word>|<chapter>|<version>|<excerpt>   a card (content only, no schedule)
   //   T<word>|<version>                       a tombstone (delete)
-  // Box/dueDay never go on the wire: a merged card is always box-0 / dueDay-0.
+  // The schedule never goes on the wire: a merged card lands in the Inbox.
 
   // Outcome of a serialize pass (for upload bookkeeping + tests).
   struct BlobStats {
@@ -384,8 +467,8 @@ class FlashcardDeck {
   static void commitUpload(const std::string& cachePath, const BlobStats& uploaded, uint32_t deviceCount);
 
   // Merge a remote "fc" blob, field-level + version-wins. A new word is appended
-  // box-0/dueDay-0 with the wire content; an existing word newer on the wire has
-  // its chapter/excerpt/version updated in place (box/dueDay/order preserved); a
+  // to the Inbox with the wire content; an existing word newer on the wire has
+  // its chapter/excerpt/version updated in place (schedule and order preserved); a
   // tombstone newer than what we know removes the card + records the delete.
   // Raises the local Lamport clock past every version seen. Returns cards added;
   // *outDeleted (if non-null) gets the deletes applied.
@@ -428,8 +511,9 @@ class FlashcardDeck {
                                int chapterLen, const char* excerpt, int excerptLen, uint32_t version);
   static void removeCardRow(const std::string& cachePath, const std::string& word);
   // Shared fixed-value row rewrite backing suspend()/unsuspend(): force `word`'s
-  // box/dueDay, copying all other rows verbatim. No-op if the word is absent.
-  static bool setBoxForWord(const std::string& cachePath, const std::string& word, uint8_t box, uint32_t dueDay);
+  // box (lastDay and fresh cleared, misses kept), copying all other rows verbatim. No-op
+  // if the word is absent.
+  static bool setBoxForWord(const std::string& cachePath, const std::string& word, uint8_t box);
 
   // Atomic streaming deck rewrite shared by enroll(dedup)/removeAt/grade/setBox.
   // Opens a temp file, streams every existing line through `lineFn` (which writes

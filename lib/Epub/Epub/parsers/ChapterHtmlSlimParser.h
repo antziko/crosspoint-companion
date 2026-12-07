@@ -148,7 +148,7 @@ class ChapterHtmlSlimParser {
   CssTextAlign effectiveTextAlign = CssTextAlign::Left;
   bool effectiveSup = false;
   bool effectiveSub = false;
-  static constexpr size_t MAX_GRID_TABLE_COLUMNS = 4;
+  static constexpr size_t MAX_GRID_TABLE_COLUMNS = 6;
   static constexpr size_t MAX_GRID_TABLE_CELL_WORDS = 32;
   static constexpr size_t MAX_GRID_TABLE_CELL_BYTES = 512;
   int tableDepth = 0;
@@ -411,7 +411,8 @@ class ChapterHtmlSlimParser {
   bool replaceLinkIconWithMarker(void* userData);
   void fallbackTableRowToStacked();
   void closeTableCell();
-  void sizeTableColumns(size_t columnCount, uint16_t equalWidth, std::array<uint16_t, MAX_GRID_TABLE_COLUMNS>& widths);
+  bool sizeTableColumns(size_t columnCount, uint16_t equalWidth, bool equalSplitAllowed,
+                        std::array<uint16_t, MAX_GRID_TABLE_COLUMNS>& widths);
   // Other-language size in table cells. Off unless the setting and the book language are set.
   bool cellLanguagesOn() const { return otherLangPercent != 0 && bookLanguage != 0; }
   void beginCellLanguage(const char* cellLang);

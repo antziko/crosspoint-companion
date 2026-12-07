@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,7 +13,7 @@
 
 namespace {
 
-using SessionScope = FlashcardDeck::SessionScope;
+using Sched = FlashcardDeck::Sched;
 
 // Per-test scratch directory acting as a book cache dir.
 class FlashcardDeckTest : public ::testing::Test {
@@ -89,128 +90,424 @@ class FlashcardDeckTest : public ::testing::Test {
 };
 
 // --------------------------------------------------------------------------
-// Leitner core (pure, no I/O)
+// Schedule core (pure, no I/O)
 // --------------------------------------------------------------------------
 
-// The full clean run for a card that was NOT known on sight: new -> +3d -> +7d -> mastered.
-// Three correct recalls over ten days.
-TEST_F(FlashcardDeckTest, GradeTablePromotesAndSchedules) {
-  uint8_t box = 0;
-  uint32_t due = 0;
-  const uint32_t today = 100;
-
-  // Missing the first showing is what puts the card on the ordinary one-rung-at-a-time
-  // path; the first-showing fast track is covered separately below.
-  FlashcardDeck::applyGrade(box, due, /*correct=*/false, today);
-  ASSERT_EQ(box, 0);
-  ASSERT_EQ(due, today + 1u);
-
-  FlashcardDeck::applyGrade(box, due, /*correct=*/true, today);
-  EXPECT_EQ(box, 1);
-  EXPECT_EQ(due, today + 3u);
-
-  FlashcardDeck::applyGrade(box, due, /*correct=*/true, today);
-  EXPECT_EQ(box, FlashcardDeck::TOP_BOX);
-  EXPECT_EQ(due, today + 7u);
-
-  // Correct at the top box graduates; dueDay left untouched.
-  const uint32_t dueBefore = due;
-  FlashcardDeck::applyGrade(box, due, true, today);
-  EXPECT_EQ(box, FlashcardDeck::RETIRED);
-  EXPECT_EQ(due, dueBefore);
-  EXPECT_TRUE(FlashcardDeck::isMastered(box));
+Sched sched(uint8_t box, uint32_t last, bool fresh = false, uint8_t misses = 0) {
+  Sched s;
+  s.box = box;
+  s.lastDay = last;
+  s.fresh = fresh;
+  s.misses = misses;
+  return s;
 }
 
-// A word the reader already knew: right on the very first showing skips a rung, so it
-// masters in two recalls instead of three. Graduation still costs a real interval.
-TEST_F(FlashcardDeckTest, FirstShowingCorrectSkipsARung) {
-  uint8_t box = 0;
-  uint32_t due = 0;  // never scheduled == first showing
-  const uint32_t today = 100;
+TEST(FlashcardSchedule, AnswerTable) {
+  constexpr uint32_t T = 100;
+  // Right answers.
+  Sched s = sched(FlashcardDeck::INBOX_BOX, 0);
+  FlashcardDeck::applyAnswer(s, true, T);
+  EXPECT_EQ(s.box, FlashcardDeck::LEARNING_BOX);
+  EXPECT_EQ(s.lastDay, T);
+  s = sched(FlashcardDeck::LEARNING_BOX, T - 3);
+  FlashcardDeck::applyAnswer(s, true, T);
+  EXPECT_EQ(s.box, FlashcardDeck::FAMILIAR_BOX);
+  s = sched(FlashcardDeck::FAMILIAR_BOX, T - 7);
+  FlashcardDeck::applyAnswer(s, true, T);
+  EXPECT_EQ(s.box, FlashcardDeck::MASTERED_BOX);
+  s = sched(FlashcardDeck::MASTERED_BOX, T - 20);
+  FlashcardDeck::applyAnswer(s, true, T);
+  EXPECT_EQ(s.box, FlashcardDeck::MASTERED_BOX + 1);
+  s = sched(FlashcardDeck::TOP_BOX, T - 180);
+  FlashcardDeck::applyAnswer(s, true, T);
+  EXPECT_EQ(s.box, FlashcardDeck::TOP_BOX);  // Mastered 3 stays
+  EXPECT_EQ(s.misses, 0);
 
-  FlashcardDeck::applyGrade(box, due, /*correct=*/true, today);
-  EXPECT_EQ(box, FlashcardDeck::TOP_BOX);
-  EXPECT_EQ(due, today + 7u);
-  EXPECT_FALSE(FlashcardDeck::isMastered(box));  // never straight to mastered
-
-  FlashcardDeck::applyGrade(box, due, /*correct=*/true, today + 7);
-  EXPECT_EQ(box, FlashcardDeck::RETIRED);
+  // Wrong answers.
+  s = sched(FlashcardDeck::INBOX_BOX, 0);
+  FlashcardDeck::applyAnswer(s, false, T);
+  EXPECT_EQ(s.box, FlashcardDeck::LEARNING_BOX);
+  EXPECT_TRUE(s.fresh);  // back tomorrow
+  EXPECT_EQ(s.misses, 1);
+  s = sched(FlashcardDeck::LEARNING_BOX, T - 3);
+  FlashcardDeck::applyAnswer(s, false, T);
+  EXPECT_EQ(s.box, FlashcardDeck::LEARNING_BOX);
+  EXPECT_TRUE(s.fresh);
+  s = sched(FlashcardDeck::FAMILIAR_BOX, T - 7);
+  FlashcardDeck::applyAnswer(s, false, T);
+  EXPECT_EQ(s.box, FlashcardDeck::LEARNING_BOX);
+  EXPECT_TRUE(s.fresh);
+  s = sched(FlashcardDeck::TOP_BOX, T - 180, false, 4);
+  FlashcardDeck::applyAnswer(s, false, T);
+  EXPECT_EQ(s.box, FlashcardDeck::FAMILIAR_BOX);
+  EXPECT_FALSE(s.fresh);
+  EXPECT_EQ(s.misses, 5);
 }
 
-// The fast track is keyed on "never scheduled", not on "box 0": a card that lapsed back to
-// box 0 has a real dueDay, and must climb one rung at a time like any other.
-TEST_F(FlashcardDeckTest, RelearningCardDoesNotGetTheFirstShowingSkip) {
-  uint8_t box = 1;
-  uint32_t due = 200;
-  const uint32_t today = 100;
-
-  FlashcardDeck::applyGrade(box, due, /*correct=*/false, today);
-  ASSERT_EQ(box, 0);
-  ASSERT_NE(due, 0u);  // scheduled, so no longer a first showing
-
-  FlashcardDeck::applyGrade(box, due, /*correct=*/true, today);
-  EXPECT_EQ(box, 1);  // one rung, not two
-  EXPECT_EQ(due, today + 3u);
+TEST(FlashcardSchedule, LongWaitSkipsABox) {
+  constexpr uint32_t T = 500;
+  Sched s = sched(FlashcardDeck::FAMILIAR_BOX, T - 14);  // 2x the 7-day rest
+  FlashcardDeck::applyAnswer(s, true, T);
+  EXPECT_EQ(s.box, FlashcardDeck::MASTERED_BOX + 1);
+  s = sched(FlashcardDeck::FAMILIAR_BOX, T - 13);  // just short of it
+  FlashcardDeck::applyAnswer(s, true, T);
+  EXPECT_EQ(s.box, FlashcardDeck::MASTERED_BOX);
+  s = sched(FlashcardDeck::MASTERED_BOX + 1, T - 200);  // capped at Mastered 3
+  FlashcardDeck::applyAnswer(s, true, T);
+  EXPECT_EQ(s.box, FlashcardDeck::TOP_BOX);
+  s = sched(FlashcardDeck::LEARNING_BOX, T - 30);  // Learning never skips
+  FlashcardDeck::applyAnswer(s, true, T);
+  EXPECT_EQ(s.box, FlashcardDeck::FAMILIAR_BOX);
 }
 
-// A miss costs one rung, not the whole run -- on a three-step ladder a reset would make a
-// single lapse as expensive as never having studied the word.
-TEST_F(FlashcardDeckTest, GradeMissDemotesOneBoxWithRelearnInterval) {
-  uint8_t box = FlashcardDeck::TOP_BOX;
-  uint32_t due = 200;
-  const uint32_t today = 100;
-
-  FlashcardDeck::applyGrade(box, due, /*correct=*/false, today);
-  EXPECT_EQ(box, FlashcardDeck::TOP_BOX - 1);
-  EXPECT_EQ(due, today + FlashcardDeck::BOX_INTERVAL_DAYS[FlashcardDeck::TOP_BOX - 1]);
-
-  // Box 0 has nowhere to fall to; the 1-day relearn interval is what a lapse there buys.
-  box = 0;
-  FlashcardDeck::applyGrade(box, due, /*correct=*/false, today);
-  EXPECT_EQ(box, 0);
-  EXPECT_EQ(due, today + FlashcardDeck::BOX_INTERVAL_DAYS[0]);  // relearn = +1
+TEST(FlashcardSchedule, ReadinessAndCooldown) {
+  EXPECT_FALSE(FlashcardDeck::isReady(sched(FlashcardDeck::INBOX_BOX, 0), 100));  // Inbox: never scheduled
+  EXPECT_FALSE(FlashcardDeck::isReady(sched(FlashcardDeck::SUSPENDED, 0), 100));
+  EXPECT_TRUE(FlashcardDeck::isReady(sched(FlashcardDeck::LEARNING_BOX, 97), 100));          // 3-day rest run
+  EXPECT_FALSE(FlashcardDeck::isReady(sched(FlashcardDeck::LEARNING_BOX, 98), 100));         // not yet
+  EXPECT_TRUE(FlashcardDeck::isReady(sched(FlashcardDeck::LEARNING_BOX, 99, true), 100));    // short rest
+  EXPECT_FALSE(FlashcardDeck::isReady(sched(FlashcardDeck::LEARNING_BOX, 100, true), 100));  // today: cooldown
+  EXPECT_TRUE(FlashcardDeck::isReady(sched(FlashcardDeck::TOP_BOX, 0), 100));                // unknown day
+  EXPECT_TRUE(FlashcardDeck::isReady(sched(FlashcardDeck::TOP_BOX, 100), 0));                // no clock
 }
 
-// Decks written by the older six-box ladder can hold boxes above TOP_BOX. Those reps are
-// already more than the current schedule asks for, so the next correct recall graduates.
-TEST_F(FlashcardDeckTest, LegacyOverRangeBoxClampsToTopOfLadder) {
-  uint8_t box = 4;  // impossible under the current ladder
-  uint32_t due = 200;
-  const uint32_t today = 100;
-
-  FlashcardDeck::applyGrade(box, due, /*correct=*/true, today);
-  EXPECT_EQ(box, FlashcardDeck::RETIRED);
-
-  box = 5;
-  FlashcardDeck::applyGrade(box, due, /*correct=*/false, today);
-  EXPECT_EQ(box, FlashcardDeck::TOP_BOX - 1);  // clamped to TOP_BOX, then demoted one
+TEST(FlashcardSchedule, TicketsGrowWithWaitAndCap) {
+  EXPECT_FLOAT_EQ(FlashcardDeck::tickets(sched(FlashcardDeck::FAMILIAR_BOX, 93), 100), 1.0f);
+  EXPECT_FLOAT_EQ(FlashcardDeck::tickets(sched(FlashcardDeck::FAMILIAR_BOX, 86), 100), 2.0f);
+  EXPECT_FLOAT_EQ(FlashcardDeck::tickets(sched(FlashcardDeck::FAMILIAR_BOX, 1), 100), 5.0f);  // capped
+  EXPECT_FLOAT_EQ(FlashcardDeck::tickets(sched(FlashcardDeck::FAMILIAR_BOX, 1), 0), 1.0f);    // no clock
 }
 
-// Neither sentinel is ever scheduled, so grading one is a caller bug. It must not be read
-// as a box number -- a clamp would silently turn 255 into a live, due card.
-TEST_F(FlashcardDeckTest, GradingASentinelBoxIsANoOp) {
-  uint32_t due = 200;
-  uint8_t box = FlashcardDeck::RETIRED;
-  FlashcardDeck::applyGrade(box, due, /*correct=*/false, 100);
-  EXPECT_EQ(box, FlashcardDeck::RETIRED);
-  EXPECT_EQ(due, 200u);
-
-  box = FlashcardDeck::SUSPENDED;
-  FlashcardDeck::applyGrade(box, due, /*correct=*/true, 100);
-  EXPECT_EQ(box, FlashcardDeck::SUSPENDED);
-  EXPECT_EQ(due, 200u);
+TEST(FlashcardSchedule, ForgotLookupDropsOneBox) {
+  Sched s = sched(FlashcardDeck::FAMILIAR_BOX, 50);
+  EXPECT_TRUE(FlashcardDeck::applyForgotLookup(s, 60));
+  EXPECT_EQ(s.box, FlashcardDeck::LEARNING_BOX);
+  EXPECT_TRUE(s.fresh);
+  EXPECT_EQ(s.misses, 1);
+  s = sched(FlashcardDeck::TOP_BOX, 50);
+  EXPECT_TRUE(FlashcardDeck::applyForgotLookup(s, 60));
+  EXPECT_EQ(s.box, FlashcardDeck::FAMILIAR_BOX);
+  s = sched(FlashcardDeck::LEARNING_BOX, 50);
+  EXPECT_FALSE(FlashcardDeck::applyForgotLookup(s, 60));
+  s = sched(FlashcardDeck::INBOX_BOX, 0);
+  EXPECT_FALSE(FlashcardDeck::applyForgotLookup(s, 60));
 }
 
-TEST_F(FlashcardDeckTest, IsDueSemantics) {
-  EXPECT_TRUE(FlashcardDeck::isDue(0, 0, 50));                        // new (dueDay==0) always due
-  EXPECT_TRUE(FlashcardDeck::isDue(2, 50, 50));                       // due today
-  EXPECT_TRUE(FlashcardDeck::isDue(2, 40, 50));                       // overdue
-  EXPECT_FALSE(FlashcardDeck::isDue(2, 60, 50));                      // future
-  EXPECT_FALSE(FlashcardDeck::isDue(FlashcardDeck::RETIRED, 0, 50));  // retired never due
+TEST(FlashcardSchedule, NewWordQuota) {
+  // One per four session cards while Learning has room.
+  EXPECT_EQ(FlashcardDeck::newWordQuota(5, 0, 100, 20), 1);
+  EXPECT_EQ(FlashcardDeck::newWordQuota(10, 0, 100, 20), 2);
+  EXPECT_EQ(FlashcardDeck::newWordQuota(15, 0, 100, 20), 3);
+  EXPECT_EQ(FlashcardDeck::newWordQuota(20, 0, 100, 20), 5);
+  EXPECT_EQ(FlashcardDeck::newWordQuota(20, 18, 100, 20), 2);  // only the room left
+  EXPECT_EQ(FlashcardDeck::newWordQuota(20, 0, 1, 20), 1);     // only what the Inbox holds
+  // Learning full: still one, until 1.5x the limit.
+  EXPECT_EQ(FlashcardDeck::newWordQuota(20, 20, 100, 20), 1);
+  EXPECT_EQ(FlashcardDeck::newWordQuota(20, 29, 100, 20), 1);
+  EXPECT_EQ(FlashcardDeck::newWordQuota(20, 30, 100, 20), 0);
+  EXPECT_EQ(FlashcardDeck::newWordQuota(20, 0, 0, 20), 0);  // empty Inbox
 }
 
 // --------------------------------------------------------------------------
-// enroll / count / dedup / excerpt
+// Deck file: schedule field and migration
+// --------------------------------------------------------------------------
+
+TEST_F(FlashcardDeckTest, ScheduleFieldRoundTrips) {
+  FlashcardDeck::enroll(cachePath, "alpha", "ctx");
+  FlashcardDeck::grade(cachePath, "alpha", false, 40);  // Learning, fresh, 1 miss
+  FlashcardDeck::Entry e = at(0);
+  EXPECT_EQ(e.box, FlashcardDeck::LEARNING_BOX);
+  EXPECT_EQ(e.lastDay, 40u);
+  EXPECT_TRUE(e.fresh);
+  EXPECT_EQ(e.misses, 1);
+  FlashcardDeck::grade(cachePath, "alpha", true, 41);
+  e = at(0);
+  EXPECT_EQ(e.box, FlashcardDeck::FAMILIAR_BOX);
+  EXPECT_FALSE(e.fresh);
+  EXPECT_EQ(e.misses, 1);  // kept
+}
+
+TEST_F(FlashcardDeckTest, LegacyDueDaysMigrate) {
+  FILE* f = std::fopen((cachePath + "/dictionary_flashcards.txt").c_str(), "wb");
+  ASSERT_NE(f, nullptr);
+  std::fputs("inbox|0|0|Ch|1|1|0|a\n", f);       // never reviewed -> Inbox
+  std::fputs("relearn|0|51|Ch|1|1|0|b\n", f);    // box 0 with a day -> Learning, ready next day
+  std::fputs("fam|2|57|Ch|1|1|0|c\n", f);        // due 57 in Familiar -> last 50
+  std::fputs("m2|4|110|Ch|1|1|0|d\n", f);        // Mastered 2 (60 d) -> last 50
+  std::fputs("retired|255|30|Ch|1|1|0|e\n", f);  // graduated -> Mastered 1, last 30
+  std::fputs("aside|254|0|Ch|1|1|0|f\n", f);
+  std::fclose(f);
+  FlashcardDeck::Entry e;
+  ASSERT_TRUE(findCard(cachePath, "inbox", e));
+  EXPECT_EQ(e.box, FlashcardDeck::INBOX_BOX);
+  ASSERT_TRUE(findCard(cachePath, "relearn", e));
+  EXPECT_EQ(e.box, FlashcardDeck::LEARNING_BOX);
+  EXPECT_TRUE(e.fresh);
+  EXPECT_EQ(e.lastDay, 50u);
+  ASSERT_TRUE(findCard(cachePath, "fam", e));
+  EXPECT_EQ(e.box, FlashcardDeck::FAMILIAR_BOX);
+  EXPECT_EQ(e.lastDay, 50u);
+  ASSERT_TRUE(findCard(cachePath, "m2", e));
+  EXPECT_EQ(e.box, 4);
+  EXPECT_EQ(e.lastDay, 50u);
+  ASSERT_TRUE(findCard(cachePath, "retired", e));
+  EXPECT_EQ(e.box, FlashcardDeck::MASTERED_BOX);
+  EXPECT_EQ(e.lastDay, 30u);
+  ASSERT_TRUE(findCard(cachePath, "aside", e));
+  EXPECT_EQ(e.box, FlashcardDeck::SUSPENDED);
+
+  // A rewrite stores the new form and reads back the same.
+  FlashcardDeck::grade(cachePath, "inbox", true, 60);
+  ASSERT_TRUE(findCard(cachePath, "fam", e));
+  EXPECT_EQ(e.box, FlashcardDeck::FAMILIAR_BOX);
+  EXPECT_EQ(e.lastDay, 50u);
+}
+
+TEST_F(FlashcardDeckTest, InBookLookupOfAKnownWordCountsAsForgotten) {
+  FlashcardDeck::enroll(cachePath, "alpha", "ctx");
+  FlashcardDeck::grade(cachePath, "alpha", true, 10);  // Learning
+  FlashcardDeck::grade(cachePath, "alpha", true, 13);  // Familiar
+  FlashcardDeck::enroll(cachePath, "alpha", "seen again", "", 0, 0, 0, /*today=*/20);
+  const FlashcardDeck::Entry e = at(0);
+  EXPECT_EQ(e.box, FlashcardDeck::LEARNING_BOX);
+  EXPECT_TRUE(e.fresh);
+  EXPECT_EQ(e.misses, 1);
+  EXPECT_EQ(e.lastDay, 20u);
+}
+
+TEST_F(FlashcardDeckTest, LookupDropsOnlyOnceUntilAnswered) {
+  FlashcardDeck::enroll(cachePath, "alpha", "ctx");
+  for (uint32_t d : {10u, 13u, 20u, 40u}) FlashcardDeck::grade(cachePath, "alpha", true, d);  // Mastered 2
+  ASSERT_EQ(at(0).box, FlashcardDeck::MASTERED_BOX + 1);
+  FlashcardDeck::enroll(cachePath, "alpha", "seen", "", 0, 0, 0, 50);
+  EXPECT_EQ(at(0).box, FlashcardDeck::FAMILIAR_BOX);
+  EXPECT_TRUE(at(0).dropped);
+  FlashcardDeck::enroll(cachePath, "alpha", "seen again", "", 0, 0, 0, 51);  // no second drop
+  EXPECT_EQ(at(0).box, FlashcardDeck::FAMILIAR_BOX);
+  EXPECT_EQ(at(0).misses, 1);
+  FlashcardDeck::grade(cachePath, "alpha", false, 60);  // answered: a lookup may drop it again
+  EXPECT_FALSE(at(0).dropped);
+}
+
+TEST_F(FlashcardDeckTest, IndicesInBoxAndLoadAt) {
+  FlashcardDeck::enroll(cachePath, "alpha", "a");
+  FlashcardDeck::enroll(cachePath, "beta", "b");
+  FlashcardDeck::enroll(cachePath, "gamma", "c");
+  FlashcardDeck::grade(cachePath, "alpha", true, 10);  // Learning
+  FlashcardDeck::grade(cachePath, "gamma", true, 10);  // Learning
+  std::vector<uint16_t> idx;
+  ASSERT_EQ(FlashcardDeck::indicesInBox(cachePath, FlashcardDeck::LEARNING_BOX, idx), 2);
+  EXPECT_EQ(idx[0], 0);  // gamma, newest
+  EXPECT_EQ(idx[1], 2);  // alpha
+  FlashcardDeck::Entry e[2];
+  ASSERT_EQ(FlashcardDeck::loadAt(cachePath, idx.data(), 2, e), 2);
+  EXPECT_EQ(e[0].word, "gamma");
+  EXPECT_EQ(e[1].word, "alpha");
+  EXPECT_EQ(FlashcardDeck::indicesInBox(cachePath, FlashcardDeck::MASTERED_BOX, idx), 0);
+}
+
+TEST_F(FlashcardDeckTest, SameDayCheckAfterTenMinutes) {
+  FlashcardDeck::clearSameDayChecks();
+  FlashcardDeck::enroll(cachePath, "alpha", "ctx", "", 0, /*nowMs=*/1000, 0, /*today=*/30);
+  FlashcardDeck::enroll(cachePath, "beta", "", "", 0, 1000, 0, 30);  // no sentence: not a reading lookup
+  uint16_t out[4];
+  const uint32_t later = 1000 + FlashcardDeck::SAME_DAY_CHECK_MS;
+  EXPECT_FALSE(FlashcardDeck::hasDueSameDayCheck(later - 1));
+  EXPECT_EQ(FlashcardDeck::dueSameDayChecks(cachePath, later - 1, out, 4), 0);
+  ASSERT_EQ(FlashcardDeck::dueSameDayChecks(cachePath, later, out, 4), 1);
+  EXPECT_EQ(out[0], 1);  // alpha is the older card
+  FlashcardDeck::markSameDayChecked(cachePath, "alpha");
+  EXPECT_EQ(FlashcardDeck::dueSameDayChecks(cachePath, later, out, 4), 0);
+  // Deleting a noted word forgets it.
+  FlashcardDeck::enroll(cachePath, "gamma", "ctx", "", 0, 2000, 0, 30);
+  FlashcardDeck::remove(cachePath, "gamma");
+  EXPECT_FALSE(FlashcardDeck::hasDueSameDayCheck(2000 + FlashcardDeck::SAME_DAY_CHECK_MS));
+  FlashcardDeck::clearSameDayChecks();
+}
+
+TEST_F(FlashcardDeckTest, RetentionCountsLongRestCardsOnly) {
+  FlashcardDeck::enroll(cachePath, "alpha", "ctx");
+  FlashcardDeck::grade(cachePath, "alpha", true, 10);   // Inbox -> Learning: not counted
+  FlashcardDeck::grade(cachePath, "alpha", true, 13);   // Learning -> Familiar: not counted
+  FlashcardDeck::grade(cachePath, "alpha", false, 20);  // Familiar: counted, wrong
+  int right = 0, total = 0;
+  ASSERT_TRUE(FlashcardDeck::retention(cachePath, 20, 30, right, total));
+  EXPECT_EQ(total, 1);
+  EXPECT_EQ(right, 0);
+  FlashcardDeck::recordRetention(cachePath, 21, true);
+  FlashcardDeck::retention(cachePath, 21, 30, right, total);
+  EXPECT_EQ(total, 2);
+  EXPECT_EQ(right, 1);
+  FlashcardDeck::retention(cachePath, 60, 30, right, total);  // all older than 30 days
+  EXPECT_EQ(total, 0);
+}
+
+TEST_F(FlashcardDeckTest, NewWordWaitsUntilTheNextDay) {
+  FlashcardDeck::enroll(cachePath, "alpha", "ctx", "", 0, 0, 0, /*today=*/30);
+  EXPECT_EQ(at(0).lastDay, 30u);
+  uint16_t out[FlashcardDeck::SESSION_MAX];
+  FlashcardDeck::SessionPlan plan;
+  EXPECT_EQ(FlashcardDeck::buildSession(cachePath, plan, 30, out, 1), 0);  // added today
+  EXPECT_EQ(FlashcardDeck::computeStats(cachePath, 30).inboxReady, 0);
+  EXPECT_EQ(FlashcardDeck::buildSession(cachePath, plan, 31, out, 1), 1);  // tomorrow
+  EXPECT_EQ(FlashcardDeck::computeStats(cachePath, 31).inboxReady, 1);
+  EXPECT_EQ(FlashcardDeck::buildSession(cachePath, plan, 0, out, 1), 1);  // no clock: no wait
+}
+
+TEST_F(FlashcardDeckTest, InboxReLookupMovesToTheFront) {
+  for (const char* w : {"aa", "b", "c"}) FlashcardDeck::enroll(cachePath, w, "x");
+  FlashcardDeck::enroll(cachePath, "aa", "again", "", 0, 0, 0, 20);
+  EXPECT_EQ(at(0).word, "aa");
+  EXPECT_EQ(at(0).box, FlashcardDeck::INBOX_BOX);
+  EXPECT_EQ(at(0).misses, 0);
+}
+
+// --------------------------------------------------------------------------
+// buildSession
+// --------------------------------------------------------------------------
+
+// Writes `n` cards named <prefix><i> straight to the deck with the given schedule field.
+void writeCards(const std::string& dir, const char* prefix, int n, int box, const char* sched) {
+  FILE* f = std::fopen((dir + "/dictionary_flashcards.txt").c_str(), "ab");
+  ASSERT_NE(f, nullptr);
+  for (int i = 0; i < n; i++) std::fprintf(f, "%s%d|%d|%s|Ch|1|1|0|ctx\n", prefix, i, box, sched);
+  std::fclose(f);
+}
+
+struct Picked {
+  int inbox = 0, learning = 0, settled = 0;
+  std::vector<std::string> words;
+};
+
+Picked pickSession(const std::string& dir, FlashcardDeck::SessionPlan plan, uint32_t today, uint32_t seed = 7,
+                   int* outNew = nullptr) {
+  uint16_t out[FlashcardDeck::SESSION_MAX];
+  const int n = FlashcardDeck::buildSession(dir, plan, today, out, seed, outNew);
+  Picked p;
+  for (int i = 0; i < n; i++) {
+    FlashcardDeck::Entry e;
+    EXPECT_EQ(FlashcardDeck::loadWindow(dir, out[i], 1, &e), 1);
+    p.words.push_back(e.word);
+    if (e.box == FlashcardDeck::INBOX_BOX) {
+      p.inbox++;
+    } else if (e.box == FlashcardDeck::LEARNING_BOX) {
+      p.learning++;
+    } else {
+      p.settled++;
+    }
+  }
+  return p;
+}
+
+TEST_F(FlashcardDeckTest, SessionMixesNewLearningAndSettled) {
+  writeCards(cachePath, "in", 50, 0, "r0");
+  writeCards(cachePath, "le", 10, 1, "r90");  // ready (rest 3)
+  writeCards(cachePath, "fa", 40, 2, "r80");  // ready (rest 7)
+  FlashcardDeck::SessionPlan plan;
+  plan.size = 20;
+  int fresh = 0;
+  const Picked p = pickSession(cachePath, plan, 100, 7, &fresh);
+  EXPECT_EQ(p.words.size(), 20u);
+  EXPECT_EQ(p.inbox, 5);  // one per four
+  EXPECT_EQ(fresh, 5);
+  EXPECT_GE(p.learning, 5);  // at least a third of the 15 left
+  EXPECT_EQ(p.learning + p.settled, 15);
+  // New words are the newest Inbox cards.
+  int newest = 0;
+  for (const auto& w : p.words)
+    if (w == "in49" || w == "in48" || w == "in47" || w == "in46" || w == "in45") newest++;
+  EXPECT_EQ(newest, 5);
+}
+
+TEST_F(FlashcardDeckTest, SessionNeverPadsWithCardsThatAreNotReady) {
+  writeCards(cachePath, "le", 3, 1, "r90");   // ready
+  writeCards(cachePath, "wa", 10, 2, "r98");  // rested 2 of 7 days
+  writeCards(cachePath, "td", 5, 1, "r100");  // reviewed today
+  FlashcardDeck::SessionPlan plan;
+  plan.size = 20;
+  const Picked p = pickSession(cachePath, plan, 100);
+  EXPECT_EQ(p.words.size(), 3u);  // short session: everything ready
+  EXPECT_EQ(p.learning, 3);
+}
+
+TEST_F(FlashcardDeckTest, ShortGroupGivesItsSlotsAway) {
+  writeCards(cachePath, "le", 1, 1, "r90");
+  writeCards(cachePath, "fa", 30, 2, "r80");
+  FlashcardDeck::SessionPlan plan;
+  plan.size = 10;
+  const Picked p = pickSession(cachePath, plan, 100);
+  EXPECT_EQ(p.learning, 1);
+  EXPECT_EQ(p.settled, 9);
+}
+
+TEST_F(FlashcardDeckTest, NewWordsStopAtTheCeilingAndNeverInline) {
+  writeCards(cachePath, "in", 10, 0, "r0");
+  writeCards(cachePath, "le", 25, 1, "r90");  // over the 20 limit, under 30
+  FlashcardDeck::SessionPlan plan;
+  plan.size = 10;
+  EXPECT_EQ(pickSession(cachePath, plan, 100).inbox, 1);  // still one
+  plan.allowNew = false;
+  EXPECT_EQ(pickSession(cachePath, plan, 100).inbox, 0);  // inline review
+  writeCards(cachePath, "lx", 5, 1, "r90");               // 30: at the ceiling
+  plan.allowNew = true;
+  EXPECT_EQ(pickSession(cachePath, plan, 100).inbox, 0);
+}
+
+TEST_F(FlashcardDeckTest, LongWaitingCardsAreDrawnMoreOften) {
+  writeCards(cachePath, "old", 5, 2, "r1");    // waited far past the rest: 5 tickets
+  writeCards(cachePath, "new", 5, 2, "r193");  // just ready: 1 ticket
+  FlashcardDeck::SessionPlan plan;
+  plan.size = 5;
+  int oldWins = 0;
+  for (uint32_t seed = 1; seed <= 200; seed++) {
+    for (const auto& w : pickSession(cachePath, plan, 200, seed * 2654435761u).words)
+      if (w.rfind("old", 0) == 0) oldWins++;
+  }
+  EXPECT_GT(oldWins, 600);  // of 1000 picks; equal odds would give ~500
+}
+
+TEST_F(FlashcardDeckTest, NoClockMakesEveryStudiedCardReady) {
+  writeCards(cachePath, "td", 4, 2, "r100");
+  FlashcardDeck::SessionPlan plan;
+  plan.size = 10;
+  EXPECT_EQ(pickSession(cachePath, plan, /*today=*/0).settled, 4);
+}
+
+TEST_F(FlashcardDeckTest, SessionEmptyDeck) {
+  uint16_t out[FlashcardDeck::SESSION_MAX];
+  FlashcardDeck::SessionPlan plan;
+  EXPECT_EQ(FlashcardDeck::buildSession(cachePath, plan, 10, out, 1), 0);
+}
+
+TEST_F(FlashcardDeckTest, AsideSessionSelectsOnlySetAsideCards) {
+  for (const char* w : {"aa", "b", "c"}) FlashcardDeck::enroll(cachePath, w, "");
+  FlashcardDeck::suspend(cachePath, "b");
+  uint16_t out[8];
+  ASSERT_EQ(FlashcardDeck::buildAsideSession(cachePath, 8, out), 1);
+  EXPECT_EQ(at(out[0]).word, "b");
+  FlashcardDeck::SessionPlan plan;
+  plan.size = 20;
+  for (const auto& w : pickSession(cachePath, plan, 10).words) EXPECT_NE(w, "b");
+}
+
+TEST_F(FlashcardDeckTest, StatsAndReadyGate) {
+  writeCards(cachePath, "in", 2, 0, "r0");
+  writeCards(cachePath, "le", 1, 1, "r99");  // not ready yet
+  writeCards(cachePath, "m", 1, 3, "r10");   // ready
+  writeCards(cachePath, "s", 1, 254, "r0");
+  const FlashcardDeck::Stats st = FlashcardDeck::computeStats(cachePath, 100);
+  EXPECT_EQ(st.total, 5);
+  EXPECT_EQ(st.boxHist[0], 2);
+  EXPECT_EQ(st.boxHist[1], 1);
+  EXPECT_EQ(st.mastered, 1);
+  EXPECT_EQ(st.suspended, 1);
+  EXPECT_EQ(st.ready, 1);
+  EXPECT_TRUE(FlashcardDeck::hasReadyCards(cachePath, 100));
+  EXPECT_FALSE(FlashcardDeck::hasReadyCards(cachePath, 11));  // the mastered card rests 20 d
+}
+
+// --------------------------------------------------------------------------
+// enroll
 // --------------------------------------------------------------------------
 
 TEST_F(FlashcardDeckTest, EnrollAppendsAndCounts) {
@@ -221,8 +518,8 @@ TEST_F(FlashcardDeckTest, EnrollAppendsAndCounts) {
 
   FlashcardDeck::Entry e = at(0);  // newest = beta
   EXPECT_EQ(e.word, "beta");
-  EXPECT_EQ(e.box, 0);
-  EXPECT_EQ(e.dueDay, 0u);
+  EXPECT_EQ(e.box, FlashcardDeck::INBOX_BOX);
+  EXPECT_EQ(e.lastDay, 0u);
   EXPECT_EQ(e.excerpt, "a beta test");
 }
 
@@ -253,25 +550,25 @@ TEST_F(FlashcardDeckTest, LookupCountIncrementsOnReEnroll) {
   EXPECT_EQ(at(0).excerpt, "second ctx");  // empty excerpt preserved old, count still bumped
 }
 
-// Enrollment is automatic on every lookup, so a re-lookup is not a failed recall: the card
-// keeps its box and due day. Only grading it wrong in review demotes a card. Matches what
-// updateRemoteCard already does when the same re-enroll arrives from a peer.
+// Without a clock (or with no excerpt: the history list, the definition page's Add) a re-lookup
+// keeps the card's schedule. Matches updateRemoteCard for the same re-enroll from a peer.
 TEST_F(FlashcardDeckTest, ReEnrollKeepsTheReviewSchedule) {
   FlashcardDeck::enroll(cachePath, "alpha", "first ctx");
-  // One correct recall on the first showing puts the card on the top box with a real due
-  // day -- mid-ladder, not graduated, which is what this test needs to survive a re-enroll.
-  FlashcardDeck::grade(cachePath, "alpha", /*correct=*/true, /*today=*/10);
+  FlashcardDeck::grade(cachePath, "alpha", /*correct=*/true, /*today=*/10);  // Learning
+  FlashcardDeck::grade(cachePath, "alpha", /*correct=*/true, /*today=*/13);  // Familiar
   FlashcardDeck::Entry before;
   ASSERT_TRUE(findCard(cachePath, "alpha", before));
-  ASSERT_EQ(before.box, FlashcardDeck::TOP_BOX);
-  ASSERT_GT(before.dueDay, 0u);
+  ASSERT_EQ(before.box, FlashcardDeck::FAMILIAR_BOX);
+  ASSERT_EQ(before.lastDay, 13u);
 
-  FlashcardDeck::enroll(cachePath, "alpha", "second ctx");
+  FlashcardDeck::enroll(cachePath, "alpha", "second ctx");                   // no clock
+  FlashcardDeck::enroll(cachePath, "alpha", "", "", 0, 0, 0, /*today=*/20);  // no excerpt
   FlashcardDeck::Entry after;
   ASSERT_TRUE(findCard(cachePath, "alpha", after));
   EXPECT_EQ(after.box, before.box);  // schedule survives
-  EXPECT_EQ(after.dueDay, before.dueDay);
-  EXPECT_EQ(after.count, 2u);                // the lookup is still recorded
+  EXPECT_EQ(after.lastDay, before.lastDay);
+  EXPECT_EQ(after.misses, 0);
+  EXPECT_EQ(after.count, 3u);                // the lookups are still recorded
   EXPECT_GT(after.version, before.version);  // and still propagates
   EXPECT_EQ(after.excerpt, "second ctx");
 }
@@ -422,11 +719,11 @@ TEST_F(FlashcardDeckTest, GradePreservesChapter) {
   FlashcardDeck::enroll(cachePath, "alpha", "ctx", "Chapter 5");
   EXPECT_TRUE(FlashcardDeck::grade(cachePath, "alpha", true, 100));
   EXPECT_EQ(at(0).chapter, "Chapter 5");
-  EXPECT_EQ(at(0).box, FlashcardDeck::TOP_BOX);
+  EXPECT_EQ(at(0).box, FlashcardDeck::LEARNING_BOX);
 }
 
 TEST_F(FlashcardDeckTest, LegacyFourFieldLineUpgradesCleanly) {
-  // A pre-chapter deck line: word|box|dueDay|excerpt (three pipes).
+  // A pre-chapter deck line: word|box|dueDay|excerpt (three pipes), due day 55 in Familiar.
   FILE* f = std::fopen((cachePath + "/dictionary_flashcards.txt").c_str(), "wb");
   ASSERT_NE(f, nullptr);
   std::fputs("alpha|2|55|an old sentence\n", f);
@@ -435,7 +732,7 @@ TEST_F(FlashcardDeckTest, LegacyFourFieldLineUpgradesCleanly) {
   FlashcardDeck::Entry e = at(0);
   EXPECT_EQ(e.word, "alpha");
   EXPECT_EQ(e.box, 2);
-  EXPECT_EQ(e.dueDay, 55u);
+  EXPECT_EQ(e.lastDay, 55u - FlashcardDeck::REST_DAYS[2]);
   EXPECT_EQ(e.chapter, "");                 // no chapter in legacy line
   EXPECT_EQ(e.excerpt, "an old sentence");  // excerpt preserved as the remainder
 }
@@ -468,7 +765,7 @@ TEST_F(FlashcardDeckTest, LoadWindowWordsOnlySkipsExcerptAndChapter) {
   EXPECT_EQ(full[0].excerpt, "a beta sentence");
   EXPECT_EQ(full[0].chapter, "Chapter 2");
 
-  // Word-only load fills word/box/dueDay but leaves excerpt/chapter empty (the
+  // Word-only load fills word and schedule but leaves excerpt/chapter empty (the
   // list-view fast path that avoids two string allocations per row).
   FlashcardDeck::Entry words[2];
   EXPECT_EQ(FlashcardDeck::loadWindow(cachePath, 0, 2, words, /*wordsOnly=*/true), 2);
@@ -513,28 +810,25 @@ TEST_F(FlashcardDeckTest, GradeMutatesRowPreservesExcerptAndOrder) {
   FlashcardDeck::enroll(cachePath, "beta", "beta ctx");
   EXPECT_TRUE(FlashcardDeck::grade(cachePath, "alpha", /*correct=*/true, /*today=*/100));
 
-  // Order unchanged: alpha still oldest, beta still newest. A first-showing hit skips a
-  // rung, so alpha lands on the top box rather than box 1.
+  // Order unchanged: alpha still oldest, beta still newest.
   EXPECT_EQ(at(1).word, "alpha");
-  EXPECT_EQ(at(1).box, FlashcardDeck::TOP_BOX);
-  EXPECT_EQ(at(1).dueDay, 100u + FlashcardDeck::BOX_INTERVAL_DAYS[FlashcardDeck::TOP_BOX]);
+  EXPECT_EQ(at(1).box, FlashcardDeck::LEARNING_BOX);
+  EXPECT_EQ(at(1).lastDay, 100u);
   EXPECT_EQ(at(1).excerpt, "alpha ctx");  // excerpt preserved
   EXPECT_EQ(at(0).word, "beta");
   EXPECT_EQ(at(0).box, 0);  // untouched
 }
 
-// Grading with no clock (today == 0) must not touch the deck. buildSession drops the due
-// filter at today == 0, so a recorded grade would let the same card be re-drawn and promoted
-// every session until it graduated without ever being spaced.
+// Grading with no clock (today == 0) must not touch the deck: with no date every card is ready,
+// so a recorded answer would let one card climb every box in a single sitting.
 TEST_F(FlashcardDeckTest, GradeWithoutClockIsNoOp) {
   FlashcardDeck::enroll(cachePath, "alpha", "ctx");
-  FlashcardDeck::grade(cachePath, "alpha", true, 10);  // first showing -> top box, due 10 + 7
-  ASSERT_EQ(at(0).box, FlashcardDeck::TOP_BOX);
-  ASSERT_EQ(at(0).dueDay, 17u);
+  FlashcardDeck::grade(cachePath, "alpha", true, 10);
+  ASSERT_EQ(at(0).box, FlashcardDeck::LEARNING_BOX);
 
   EXPECT_FALSE(FlashcardDeck::grade(cachePath, "alpha", true, 0));
-  EXPECT_EQ(at(0).box, FlashcardDeck::TOP_BOX);  // unchanged -- no promotion
-  EXPECT_EQ(at(0).dueDay, 17u);                  // unchanged -- no epoch-relative date written
+  EXPECT_EQ(at(0).box, FlashcardDeck::LEARNING_BOX);  // unchanged -- no promotion
+  EXPECT_EQ(at(0).lastDay, 10u);                      // unchanged
 }
 
 TEST_F(FlashcardDeckTest, GradeWithoutClockCannotGraduateACard) {
@@ -552,216 +846,19 @@ TEST_F(FlashcardDeckTest, GradeAbsentWordIsNoOp) {
 }
 
 // --------------------------------------------------------------------------
-// buildSession
-// --------------------------------------------------------------------------
-
-// Membership helper: the due-first scope interleaves four groups, so which cards were
-// selected is the contract -- the caller shuffles, so their order in `out` is not.
-static bool selected(const uint16_t* out, int n, uint16_t idx) {
-  for (int i = 0; i < n; i++) {
-    if (out[i] == idx) return true;
-  }
-  return false;
-}
-
-TEST_F(FlashcardDeckTest, BuildSessionAllNewSelectsEveryCard) {
-  for (const char* w : {"aa", "b", "c", "d"}) FlashcardDeck::enroll(cachePath, w, "");
-  uint16_t out[8];
-  // All cards are new (dueDay==0), so both due groups are empty and the two new-card
-  // groups fill the window between them. newest-first indices: d=0, c=1, b=2, a=3.
-  const int n = FlashcardDeck::buildSession(cachePath, SessionScope::DueFirst, /*today=*/10, 8, out);
-  EXPECT_EQ(n, 4);
-  for (uint16_t i = 0; i < 4; i++) EXPECT_TRUE(selected(out, n, i));
-}
-
-// The regression this design exists to prevent: due cards used to fill the whole window
-// first, so on a deck with enough due cards a never-studied card could never appear.
-TEST_F(FlashcardDeckTest, BuildSessionGivesDueAndNewCardsBothASlot) {
-  for (const char* w : {"aa", "b", "c", "d"}) FlashcardDeck::enroll(cachePath, w, "");
-  // Schedule b and c as due (graded at day 5 -> due day 12). a and d stay new.
-  FlashcardDeck::grade(cachePath, "b", true, 5);
-  FlashcardDeck::grade(cachePath, "c", true, 5);
-
-  // newest-first indices: d=0, c=1, b=2, a=3.
-  uint16_t out[8];
-  const int n = FlashcardDeck::buildSession(cachePath, SessionScope::DueFirst, /*today=*/12, 8, out);
-  EXPECT_EQ(n, 4);
-  EXPECT_TRUE(selected(out, n, 1));  // c, due
-  EXPECT_TRUE(selected(out, n, 2));  // b, due
-  EXPECT_TRUE(selected(out, n, 0));  // d, new
-  EXPECT_TRUE(selected(out, n, 3));  // a, new
-}
-
-// A window too small for one card per group is spent on the group starvation actually
-// harms: the card whose due day passed longest ago.
-TEST_F(FlashcardDeckTest, BuildSessionRespectsCap) {
-  for (const char* w : {"aa", "b", "c", "d"}) FlashcardDeck::enroll(cachePath, w, "");
-  FlashcardDeck::grade(cachePath, "b", true, 5);  // due 12
-  FlashcardDeck::grade(cachePath, "c", true, 9);  // due 16
-  uint16_t out[1];
-  EXPECT_EQ(FlashcardDeck::buildSession(cachePath, SessionScope::DueFirst, 16, 1, out), 1);
-  EXPECT_EQ(out[0], 2);  // b -- due 12, overdue longer than c
-}
-
-// The most-neglected card gets in even when newer lookups outnumber it, and a recently
-// looked-up card still gets its own slot rather than the pool going all-overdue.
-TEST_F(FlashcardDeckTest, BuildSessionPairsTheMostOverdueWithTheMostRecent) {
-  for (const char* w : {"aa", "b", "c", "d"}) FlashcardDeck::enroll(cachePath, w, "");
-  FlashcardDeck::grade(cachePath, "aa", true, 1);  // due 8   (most overdue)
-  FlashcardDeck::grade(cachePath, "b", true, 5);   // due 12
-  FlashcardDeck::grade(cachePath, "c", true, 9);   // due 16
-  FlashcardDeck::grade(cachePath, "d", true, 12);  // due 19  (most recently looked up)
-
-  uint16_t out[2];
-  const int n = FlashcardDeck::buildSession(cachePath, SessionScope::DueFirst, /*today=*/20, 2, out);
-  EXPECT_EQ(n, 2);
-  EXPECT_TRUE(selected(out, n, 3));  // aa, longest overdue
-  EXPECT_TRUE(selected(out, n, 0));  // d, most recent
-}
-
-// The groups overlap whenever a tier holds fewer cards than two group budgets -- the same
-// row is then both "oldest new" and "newest new". It must occupy one slot, not two.
-TEST_F(FlashcardDeckTest, BuildSessionNeverSelectsACardTwice) {
-  for (const char* w : {"aa", "b", "c"}) FlashcardDeck::enroll(cachePath, w, "");
-  uint16_t out[8];
-  const int n = FlashcardDeck::buildSession(cachePath, SessionScope::DueFirst, /*today=*/10, 8, out);
-  ASSERT_EQ(n, 3);
-  for (int i = 0; i < n; i++) {
-    for (int j = i + 1; j < n; j++) EXPECT_NE(out[i], out[j]);
-  }
-}
-
-// An empty group hands its share to the others: with no due cards at all, the two
-// new-card groups must still fill the whole window, not half of it.
-TEST_F(FlashcardDeckTest, BuildSessionEmptyGroupsGiveTheirSlotsAway) {
-  char w[8];
-  for (int i = 0; i < 12; i++) {
-    snprintf(w, sizeof(w), "w%d", i);
-    FlashcardDeck::enroll(cachePath, w, "");
-  }
-  uint16_t out[8];
-  const int n = FlashcardDeck::buildSession(cachePath, SessionScope::DueFirst, /*today=*/10, 8, out);
-  EXPECT_EQ(n, 8);  // full window, not the 4 one group could supply alone
-  for (int i = 0; i < n; i++) {
-    for (int j = i + 1; j < n; j++) EXPECT_NE(out[i], out[j]);
-  }
-}
-
-TEST_F(FlashcardDeckTest, BuildSessionExcludesRetired) {
-  for (const char* w : {"aa", "b"}) FlashcardDeck::enroll(cachePath, w, "");
-  // Graduate "aa": 6 consecutive correct.
-  for (int i = 0; i < 6; i++) FlashcardDeck::grade(cachePath, "aa", true, 1);
-  EXPECT_TRUE(FlashcardDeck::isMastered(at(1).box));
-
-  uint16_t out[8];
-  const int n = FlashcardDeck::buildSession(cachePath, SessionScope::AllShuffled, 0, 8, out);
-  EXPECT_EQ(n, 1);       // only "b" remains schedulable
-  EXPECT_EQ(out[0], 0);  // b is newest
-}
-
-TEST_F(FlashcardDeckTest, BuildSessionClockUnavailableFallsBackToAll) {
-  for (const char* w : {"aa", "b", "c"}) FlashcardDeck::enroll(cachePath, w, "");
-  FlashcardDeck::grade(cachePath, "b", true, 5);  // schedules b
-  uint16_t out[8];
-  // today==0 (clock unavailable): DueFirst falls back to non-retired newest-first.
-  const int n = FlashcardDeck::buildSession(cachePath, SessionScope::DueFirst, 0, 8, out);
-  EXPECT_EQ(n, 3);
-  EXPECT_EQ(out[0], 0);  // c
-  EXPECT_EQ(out[1], 1);  // b
-  EXPECT_EQ(out[2], 2);  // a
-}
-
-// --------------------------------------------------------------------------
-// computeStats
-// --------------------------------------------------------------------------
-
-TEST_F(FlashcardDeckTest, ComputeStatsTalliesBoxesDueMastered) {
-  for (const char* w : {"aa", "b", "c", "d", "e", "f"}) FlashcardDeck::enroll(cachePath, w, "");
-  // First hit fast-tracks aa to the top box, second graduates it.
-  FlashcardDeck::grade(cachePath, "aa", true, 1);
-  FlashcardDeck::grade(cachePath, "aa", true, 1);
-  FlashcardDeck::grade(cachePath, "b", true, 5);   // top box, due 12
-  FlashcardDeck::grade(cachePath, "d", true, 5);   // top box, due 12
-  FlashcardDeck::grade(cachePath, "f", true, 10);  // top box, due 17 (future)
-  // c, e remain new (box0, due0).
-
-  const FlashcardDeck::Stats s = FlashcardDeck::computeStats(cachePath, /*today=*/12);
-  EXPECT_EQ(s.total, 6);
-  EXPECT_EQ(s.mastered, 1);
-  EXPECT_EQ(s.boxHist[0], 2);                       // c, e new
-  EXPECT_EQ(s.boxHist[FlashcardDeck::TOP_BOX], 3);  // b, d, f
-  EXPECT_EQ(s.due, 4);                              // c, e (new) + b, d (due 12 <= 12)
-  EXPECT_EQ(s.nextDueDay, 17u);                     // f is the only future-scheduled card
-}
-
-TEST_F(FlashcardDeckTest, ComputeStatsEmptyDeck) {
-  const FlashcardDeck::Stats s = FlashcardDeck::computeStats(cachePath, 10);
-  EXPECT_EQ(s.total, 0);
-  EXPECT_EQ(s.due, 0);
-  EXPECT_EQ(s.mastered, 0);
-  EXPECT_EQ(s.nextDueDay, 0u);
-}
-
-TEST_F(FlashcardDeckTest, BuildSessionEmptyDeck) {
-  uint16_t out[8];
-  EXPECT_EQ(FlashcardDeck::buildSession(cachePath, SessionScope::DueFirst, 10, 8, out), 0);
-}
-
-// --------------------------------------------------------------------------
-// hasDueCards -- the reader's inline-review gate. Must agree with computeStats().due > 0
-// while stopping at the first hit instead of reading the whole deck.
-// --------------------------------------------------------------------------
-
-TEST_F(FlashcardDeckTest, HasDueCardsMissingFile) { EXPECT_FALSE(FlashcardDeck::hasDueCards(cachePath, 10)); }
-
-TEST_F(FlashcardDeckTest, HasDueCardsTrueForNewCard) {
-  FlashcardDeck::enroll(cachePath, "alpha", "ctx");  // new: dueDay 0 counts as due
-  EXPECT_TRUE(FlashcardDeck::hasDueCards(cachePath, 10));
-}
-
-TEST_F(FlashcardDeckTest, HasDueCardsFalseWhenAllScheduledAhead) {
-  for (const char* w : {"aa", "b"}) FlashcardDeck::enroll(cachePath, w, "");
-  FlashcardDeck::grade(cachePath, "aa", true, 10);  // first showing -> top box, due 17
-  FlashcardDeck::grade(cachePath, "b", true, 10);   // first showing -> top box, due 17
-  EXPECT_FALSE(FlashcardDeck::hasDueCards(cachePath, 16));
-  EXPECT_TRUE(FlashcardDeck::hasDueCards(cachePath, 17));  // due day arrives
-}
-
-TEST_F(FlashcardDeckTest, HasDueCardsFalseWhenAllRetiredOrSuspended) {
-  for (const char* w : {"aa", "b"}) FlashcardDeck::enroll(cachePath, w, "");
-  for (int i = 0; i < 6; i++) FlashcardDeck::grade(cachePath, "aa", true, 1);  // graduate -> RETIRED
-  FlashcardDeck::suspend(cachePath, "b");
-  EXPECT_FALSE(FlashcardDeck::hasDueCards(cachePath, 10));
-}
-
-TEST_F(FlashcardDeckTest, HasDueCardsAgreesWithComputeStats) {
-  for (const char* w : {"aa", "b", "c", "d", "e", "f"}) FlashcardDeck::enroll(cachePath, w, "");
-  for (int i = 0; i < 6; i++) FlashcardDeck::grade(cachePath, "aa", true, 1);
-  FlashcardDeck::grade(cachePath, "b", true, 5);
-  FlashcardDeck::grade(cachePath, "c", true, 5);
-  FlashcardDeck::grade(cachePath, "d", true, 5);
-  FlashcardDeck::grade(cachePath, "e", true, 5);
-  FlashcardDeck::grade(cachePath, "f", true, 5);
-  // Every non-retired card is now scheduled to day 7.
-  for (uint32_t today : {6u, 7u, 8u}) {
-    const bool expected = FlashcardDeck::computeStats(cachePath, today).due > 0;
-    EXPECT_EQ(FlashcardDeck::hasDueCards(cachePath, today), expected) << "today=" << today;
-  }
-}
-
-// --------------------------------------------------------------------------
 // suspend / unsuspend
 // --------------------------------------------------------------------------
 
 TEST_F(FlashcardDeckTest, SuspendSetsSentinelAndPreservesContext) {
   FlashcardDeck::enroll(cachePath, "alpha", "the alpha wolf", "Chapter 3");
-  FlashcardDeck::grade(cachePath, "alpha", true, 5);  // box1, dueDay set
+  FlashcardDeck::grade(cachePath, "alpha", false, 5);  // Learning, one miss
   EXPECT_TRUE(FlashcardDeck::suspend(cachePath, "alpha"));
 
   const FlashcardDeck::Entry e = at(0);
   EXPECT_EQ(e.box, FlashcardDeck::SUSPENDED);
   EXPECT_TRUE(FlashcardDeck::isSuspended(e.box));
-  EXPECT_EQ(e.dueDay, 0u);
+  EXPECT_EQ(e.lastDay, 0u);
+  EXPECT_EQ(e.misses, 1);                  // the miss count is kept
   EXPECT_EQ(e.excerpt, "the alpha wolf");  // context preserved
   EXPECT_EQ(e.chapter, "Chapter 3");
 }
@@ -788,49 +885,10 @@ TEST_F(FlashcardDeckTest, UnsuspendRestoresAsNewCard) {
   EXPECT_TRUE(FlashcardDeck::unsuspend(cachePath, "alpha"));
 
   const FlashcardDeck::Entry e = at(0);
-  EXPECT_EQ(e.box, 0u);  // back in the new pool
-  EXPECT_EQ(e.dueDay, 0u);
+  EXPECT_EQ(e.box, FlashcardDeck::INBOX_BOX);  // back in the Inbox
+  EXPECT_EQ(e.lastDay, 0u);
   EXPECT_EQ(e.excerpt, "ctx");  // context still preserved
   EXPECT_EQ(e.chapter, "Ch1");
-}
-
-TEST_F(FlashcardDeckTest, SuspendedCardIsNotDue) {
-  EXPECT_FALSE(FlashcardDeck::isDue(FlashcardDeck::SUSPENDED, 0, 100));
-  EXPECT_FALSE(FlashcardDeck::isDue(FlashcardDeck::SUSPENDED, 50, 100));
-}
-
-TEST_F(FlashcardDeckTest, ComputeStatsCountsSuspendedSeparately) {
-  for (const char* w : {"aa", "b", "c"}) FlashcardDeck::enroll(cachePath, w, "");
-  FlashcardDeck::suspend(cachePath, "b");
-
-  const FlashcardDeck::Stats s = FlashcardDeck::computeStats(cachePath, /*today=*/10);
-  EXPECT_EQ(s.total, 3);
-  EXPECT_EQ(s.suspended, 1);
-  EXPECT_EQ(s.mastered, 0);
-  EXPECT_EQ(s.boxHist[0], 2);  // a, c -- suspended b not in the histogram
-  EXPECT_EQ(s.due, 2);         // only a, c are due
-}
-
-TEST_F(FlashcardDeckTest, BuildSessionExcludesSuspended) {
-  for (const char* w : {"aa", "b", "c"}) FlashcardDeck::enroll(cachePath, w, "");
-  FlashcardDeck::suspend(cachePath, "b");
-  uint16_t out[8];
-  // newest-first: c=0, b=1, a=2. Suspended b is dropped from normal scopes.
-  const int n = FlashcardDeck::buildSession(cachePath, SessionScope::AllShuffled, 0, 8, out);
-  EXPECT_EQ(n, 2);
-  EXPECT_EQ(out[0], 0);  // c
-  EXPECT_EQ(out[1], 2);  // a
-}
-
-TEST_F(FlashcardDeckTest, BuildSessionSuspendedScopeSelectsOnlySuspended) {
-  for (const char* w : {"aa", "b", "c", "d"}) FlashcardDeck::enroll(cachePath, w, "");
-  FlashcardDeck::suspend(cachePath, "b");
-  FlashcardDeck::suspend(cachePath, "d");  // newest-first: d=0, c=1, b=2, a=3
-  uint16_t out[8];
-  const int n = FlashcardDeck::buildSession(cachePath, SessionScope::Suspended, /*today=*/10, 8, out);
-  EXPECT_EQ(n, 2);
-  EXPECT_EQ(out[0], 0);  // d (newest suspended)
-  EXPECT_EQ(out[1], 2);  // b
 }
 
 // --------------------------------------------------------------------------
@@ -851,7 +909,7 @@ TEST_F(FlashcardDeckTest, EnrollBumpsVersionScheduleChangesPreserveIt) {
   FlashcardDeck::Entry cat;
   ASSERT_TRUE(findCard(cachePath, "cat", cat));
   EXPECT_EQ(cat.version, catV);
-  EXPECT_EQ(cat.box, FlashcardDeck::TOP_BOX);
+  EXPECT_EQ(cat.box, FlashcardDeck::LEARNING_BOX);
 
   // Suspend likewise preserves the version.
   FlashcardDeck::suspend(cachePath, "cat");
@@ -870,8 +928,8 @@ TEST_F(FlashcardDeckTest, RoundTripCardContent) {
   ASSERT_TRUE(findCard(B, "cat", e));
   EXPECT_EQ(e.chapter, "Ch1");
   EXPECT_EQ(e.excerpt, "the cat sat");
-  EXPECT_EQ(e.box, 0);  // received card is always new
-  EXPECT_EQ(e.dueDay, 0u);
+  EXPECT_EQ(e.box, FlashcardDeck::INBOX_BOX);  // a received card lands in the Inbox
+  EXPECT_EQ(e.lastDay, 0u);
   EXPECT_EQ(e.version, at(0).version);  // same Lamport version as the source
 }
 
@@ -937,17 +995,17 @@ TEST_F(FlashcardDeckTest, FieldLevelMergePreservesSchedule) {
   FlashcardDeck::grade(B, "cat", /*correct=*/true, /*today=*/10);
   FlashcardDeck::Entry e;
   ASSERT_TRUE(findCard(B, "cat", e));
-  ASSERT_EQ(e.box, FlashcardDeck::TOP_BOX);
-  const uint32_t dueBefore = e.dueDay;
+  ASSERT_EQ(e.box, FlashcardDeck::LEARNING_BOX);
+  const uint32_t lastBefore = e.lastDay;
 
   // A re-enrolls "cat" with new content (higher version) and syncs to B.
   FlashcardDeck::enroll(cachePath, "cat", "updated ctx", "Ch9");
   syncRound(cachePath, B);
 
   ASSERT_TRUE(findCard(B, "cat", e));
-  EXPECT_EQ(e.box, FlashcardDeck::TOP_BOX);  // schedule preserved
-  EXPECT_EQ(e.dueDay, dueBefore);            // schedule preserved
-  EXPECT_EQ(e.excerpt, "updated ctx");       // content updated
+  EXPECT_EQ(e.box, FlashcardDeck::LEARNING_BOX);  // schedule preserved
+  EXPECT_EQ(e.lastDay, lastBefore);               // schedule preserved
+  EXPECT_EQ(e.excerpt, "updated ctx");            // content updated
   EXPECT_EQ(e.chapter, "Ch9");
 }
 
@@ -1092,8 +1150,8 @@ TEST_F(FlashcardDeckTest, AdaptiveSliceCapSizing) {
 
 // Legacy deck lines (no inline version) parse as version 0 with content intact.
 TEST_F(FlashcardDeckTest, LegacyLinesParseAsVersionZero) {
-  // Hand-write a legacy 5-field line (word|box|dueDay|chapter|excerpt) and a
-  // legacy 4-field line (word|box|dueDay|excerpt) -- neither has a version field.
+  // Hand-write a legacy 5-field line (word|box|due|chapter|excerpt) and a
+  // legacy 4-field line (word|box|due|excerpt) -- neither has a version field.
   const std::string path = cachePath + "/dictionary_flashcards.txt";
   std::FILE* f = std::fopen(path.c_str(), "wb");
   ASSERT_NE(f, nullptr);
@@ -1104,7 +1162,7 @@ TEST_F(FlashcardDeckTest, LegacyLinesParseAsVersionZero) {
   FlashcardDeck::Entry e;
   ASSERT_TRUE(findCard(cachePath, "old5", e));
   EXPECT_EQ(e.box, 2);
-  EXPECT_EQ(e.dueDay, 40u);
+  EXPECT_EQ(e.lastDay, 40u - FlashcardDeck::REST_DAYS[2]);
   EXPECT_EQ(e.chapter, "ChA");
   EXPECT_EQ(e.excerpt, "five field excerpt");
   EXPECT_EQ(e.version, 0u);
@@ -1170,7 +1228,7 @@ TEST_F(FlashcardDeckTest, DictHashSurvivesGradeAndScheduleSurvivesDictHash) {
   FlashcardDeck::Entry e;
   ASSERT_TRUE(findCard(cachePath, "alpha", e));
   EXPECT_EQ(e.dictHash, 777u);
-  EXPECT_EQ(e.box, FlashcardDeck::TOP_BOX);
+  EXPECT_EQ(e.box, FlashcardDeck::LEARNING_BOX);
 }
 
 // A card written before dictHash existed: 7 fields, no hash. Must parse with dictHash 0 and an
@@ -1341,7 +1399,7 @@ TEST_F(FlashcardDeckTest, DictLineDoesNotDisturbLocalSchedule) {
   ASSERT_TRUE(findCard(peer, "alpha", after));
   EXPECT_EQ(after.dictHash, 8080u);
   EXPECT_EQ(after.box, before.box);
-  EXPECT_EQ(after.dueDay, before.dueDay);
+  EXPECT_EQ(after.lastDay, before.lastDay);
   EXPECT_EQ(after.excerpt, before.excerpt);
 }
 

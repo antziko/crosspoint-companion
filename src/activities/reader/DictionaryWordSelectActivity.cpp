@@ -5,6 +5,7 @@
 #include <DictIndex.h>
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
+#include <HalClock.h>
 #include <I18n.h>
 #include <Memory.h>
 #include <SdCardFont.h>  // getStats() on the reader font, for the render instrumentation
@@ -23,6 +24,7 @@
 #include "CrossPointSettings.h"
 #include "DictionaryDefinitionActivity.h"
 #include "MappedInputManager.h"
+#include "ReadingTimeHistory.h"  // readingHistoryDayIndex
 #include "SdCardFontSystem.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -1924,11 +1926,18 @@ void DictionaryWordSelectActivity::loop() {
           // over this value there, by FlashcardDeck::setCardDict.
           // The last two arguments are the re-count window: the same word looked up again
           // within it leaves its card untouched (no count bump, no deck rewrite). This is the
-          // only enroll call site with a clock, and the only one that passes a window.
+          // only enroll call site with a clock, and the only one that passes a window. `today`
+          // lets a lookup of a Familiar or Mastered word count as forgetting it.
           const std::string excerpt = buildLookupExcerpt();
+          uint8_t dow = 0, day = 0, month = 0, hour = 0, minute = 0;
+          uint16_t year = 0;
+          const uint32_t today =
+              halClock.isAvailable() && halClock.getLocalDateTime(dow, day, month, year, hour, minute)
+                  ? readingHistoryDayIndex(year, month, day)
+                  : 0;
           FlashcardDeck::enroll(cachePath, controller.getLookupWord(), excerpt, chapterTitle_,
                                 DictUtils::activeDictHash(cachePath.c_str()), millis(),
-                                static_cast<uint32_t>(SETTINGS.flashcardRecountMins) * 60000UL);
+                                static_cast<uint32_t>(SETTINGS.flashcardRecountMins) * 60000UL, today);
           addLookupMark(controller.getLookupWord(), excerpt);
         }
         // Nothrow because this push runs on the most stressed heap in the firmware: the popup

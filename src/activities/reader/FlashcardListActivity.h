@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "../Activity.h"
 #include "activities/ListTouchTarget.h"
@@ -19,7 +20,7 @@ class Epub;
 // Leitner status + a re-lookup button reusing DictionaryLookupController);
 // long-press Confirm deletes the card.
 //
-// The list window loads word + box/dueDay ONLY (wordsOnly), so each row costs one
+// The list window loads word + schedule ONLY (wordsOnly), so each row costs one
 // string allocation, not three -- the excerpt/chapter are read on demand for the
 // single resident Detail card. Detail is a Phase, not a second Activity, so the
 // one DictionaryLookupController member is shared by both list-lookup and
@@ -28,14 +29,17 @@ class FlashcardListActivity final : public Activity {
  public:
   // `book` resolves a card's chapter to a reader position for Go to page; null hides the action.
   // `openCard` (a list index) opens on that card's face when it still holds `openWord`: the
-  // reader's Back after Go to page.
+  // reader's Back after Go to page. `boxFilter` >= 0 lists only that box (MASTERED_BOX: every
+  // Mastered level): the review overview's chart bars.
   explicit FlashcardListActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string bookCachePath,
-                                 const Epub* book = nullptr, const int openCard = -1, std::string openWord = {})
+                                 const Epub* book = nullptr, const int openCard = -1, std::string openWord = {},
+                                 const int boxFilter = -1)
       : Activity("FlashcardList", renderer, mappedInput),
         book(book),
         cachePath(std::move(bookCachePath)),
         openCard_(openCard),
         openWord_(std::move(openWord)),
+        boxFilter_(boxFilter),
         controller(renderer, mappedInput, *this, cachePath) {}
 
   void onEnter() override;
@@ -66,6 +70,11 @@ class FlashcardListActivity final : public Activity {
   int selectedIndex = 0;
   int openCard_ = -1;
   std::string openWord_;
+  // A box-filtered list: list row i is the card at newest-first deck index filtered_[i].
+  int boxFilter_ = -1;
+  std::vector<uint16_t> filtered_;
+  int deckTotal_ = 0;
+  int deckIndex(int uiIndex) const { return boxFilter_ >= 0 ? filtered_[uiIndex] : uiIndex; }
   bool deleteConfirmMode = false;
   bool confirmReleaseConsumed = false;
   int pagesUntilFullRefresh = 0;  // landscape ghost-scrub cadence (0 = scrub next render)
@@ -86,7 +95,7 @@ class FlashcardListActivity final : public Activity {
   bool skipLoopDelay() override { return controller.skipLoopDelay(); }
 
   // Convert UI index (0 = most recent) to 0-based file index (0 = oldest).
-  int fileIndexOf(int uiIndex) const { return totalCount - 1 - uiIndex; }
+  int fileIndexOf(int uiIndex) const { return deckTotal_ - 1 - deckIndex(uiIndex); }
 
   void displayList();                                // push with the list refresh policy (FAST + landscape scrub)
   void refreshCount();                               // refresh totalCount from SD; invalidate cached window

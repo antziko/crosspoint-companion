@@ -4946,8 +4946,8 @@ bool EpubReaderActivity::maybeStartInlineReview() {
   if (automaticPageTurnActive) return false;  // hands-free reading is not interrupted
   if (!epub || !section || pendingPageJump.has_value()) return false;
   if (RenderLock::peek()) return false;
-  // No clock means no schedule: dueDay comparisons are meaningless and grading would write
-  // a year-2000 due date. Leave the deck alone and let the reader-menu review handle it.
+  // No clock means no schedule: nothing could be saved. Leave the deck alone and let the
+  // reader-menu review run it as practice.
   if (!halClock.isAvailable()) return false;
   if (!inlineReviewThresholdReached()) return false;
 
@@ -4956,9 +4956,13 @@ bool EpubReaderActivity::maybeStartInlineReview() {
   if (!halClock.getLocalDateTime(dayOfWeek, day, month, year, hour, minute)) return false;
   const uint32_t today = readingHistoryDayIndex(year, month, day);
 
-  if (!FlashcardDeck::hasDueCards(epub->getCachePath(), today)) {
-    // Nothing to review. Restart the clock anyway, otherwise this re-reads the deck file on
-    // every subsequent page turn for as long as the deck stays empty of due cards. Not a skip:
+  // A same-day check (a word looked up a while ago today) can carry a review on its own.
+  uint16_t dueCheck = 0;
+  const bool checkDue = SETTINGS.flashcardTodayWords() > 0 && FlashcardDeck::hasDueSameDayCheck(millis()) &&
+                        FlashcardDeck::dueSameDayChecks(epub->getCachePath(), millis(), &dueCheck, 1) > 0;
+  if (!checkDue && !FlashcardDeck::hasReadyCards(epub->getCachePath(), today)) {
+    // Nothing ready. Restart the clock anyway, otherwise this re-reads the deck file on
+    // every subsequent page turn for as long as no card is ready. Not a skip:
     // the user declined nothing, so the interval must not stretch.
     recordInlineReview(/*skipped=*/false);
     return false;

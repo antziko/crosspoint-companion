@@ -181,9 +181,11 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["otherLangPercent"] = s.otherLangPercent;
   doc["otherLangLineSpacingIdx"] = s.otherLangLineSpacingIdx;
 
-  // Flashcard style + session scope — chosen on the review overview, not in SettingsList.
+  // Flashcard style, session size, Learning limit — not in SettingsList.
   doc["flashcardCardStyle"] = s.flashcardCardStyle;
-  doc["flashcardSessionScope"] = s.flashcardSessionScope;
+  doc["flashcardSessionSizeIdx"] = s.flashcardSessionSizeIdx;
+  doc["flashcardLearningLimitIdx"] = s.flashcardLearningLimitIdx;
+  doc["flashcardTodayWordsIdx"] = s.flashcardTodayWordsIdx;
 
   // Language — managed by LanguageSelectActivity, not in SettingsList. Stored as ISO code
   // string ("EN", "DE", ...) for stability across enum reorders.
@@ -410,11 +412,15 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   s.otherLangLineSpacingIdx =
       clamp(doc["otherLangLineSpacingIdx"] | s.otherLangLineSpacingIdx, S::LINE_COMPRESSION_COUNT + 1, 0);
 
-  // Flashcard style + session scope — chosen on the review overview, not in SettingsList.
+  // Flashcard style, session size, Learning limit — not in SettingsList.
   s.flashcardCardStyle =
       clamp(doc["flashcardCardStyle"] | s.flashcardCardStyle, S::FLASHCARD_CARD_STYLE_COUNT, s.flashcardCardStyle);
-  s.flashcardSessionScope = clamp(doc["flashcardSessionScope"] | s.flashcardSessionScope,
-                                  S::FLASHCARD_SESSION_SCOPE_COUNT, s.flashcardSessionScope);
+  s.flashcardSessionSizeIdx = clamp(doc["flashcardSessionSizeIdx"] | s.flashcardSessionSizeIdx,
+                                    std::size(S::FC_SESSION_SIZES), s.flashcardSessionSizeIdx);
+  s.flashcardLearningLimitIdx = clamp(doc["flashcardLearningLimitIdx"] | s.flashcardLearningLimitIdx,
+                                      std::size(S::FC_LEARNING_LIMITS), s.flashcardLearningLimitIdx);
+  s.flashcardTodayWordsIdx = clamp(doc["flashcardTodayWordsIdx"] | s.flashcardTodayWordsIdx,
+                                   std::size(S::FC_TODAY_WORDS), s.flashcardTodayWordsIdx);
 
   // Language — stored as code string for stability across enum reorders.
   if (doc["language"].is<const char*>()) {

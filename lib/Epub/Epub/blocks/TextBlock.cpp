@@ -315,6 +315,11 @@ void TextBlock::render(const GfxRenderer& renderer, const int sectionFontId, con
       renderer.drawText(fontId, drawX, wordY, boldBuf, true, boldStyle, baseDir, tracking);
       const int suffixX = drawX + focusSuffixXArr[i];
       renderer.drawText(fontId, suffixX, wordY, word + boldLen, true, currentStyle, baseDir, tracking);
+    } else if ((currentStyle & EpdFontFamily::HEAVY) != 0) {
+      // Heavier than the face's bold: struck twice, a pixel apart.
+      const auto drawStyle = static_cast<EpdFontFamily::Style>(currentStyle & ~EpdFontFamily::HEAVY);
+      renderer.drawText(fontId, drawX, wordY, word, true, drawStyle, baseDir, tracking);
+      renderer.drawText(fontId, drawX + 1, wordY, word, true, drawStyle, baseDir, tracking);
     } else {
       renderer.drawText(fontId, drawX, wordY, word, true, currentStyle, baseDir, tracking);
     }

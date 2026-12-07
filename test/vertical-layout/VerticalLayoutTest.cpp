@@ -434,3 +434,68 @@ TEST(VerticalLayout, DigitPairStaysOnItsColumnWhenColumnsNarrow) {
   }
   EXPECT_GT(pairs, 0);
 }
+
+// Other-language columns at a smaller size fill the page to the left edge: the page closes only
+// when not even one of them fits, and body text that follows one still never runs off the edge.
+TEST(VerticalLayout, NarrowOtherLanguageColumnsFillThePage) {
+  GfxRenderer renderer;
+  VerticalParsedText text(renderer, kFont, kWidth, kHeight);
+  text.setOtherColumnGap(1, 1);
+  for (int r = 0; r < 60; r++) {
+    std::vector<VerticalParsedText::RubyRun> en(1);
+    en[0].baseText = "Mrs. Dursley was thin and blonde";
+    en[0].scale8 = 4;
+    en[0].otherLang = true;
+    text.addAnnotatedParagraph(en);
+    if (r % 7 == 6) {
+      std::vector<VerticalParsedText::RubyRun> zh(1);
+      zh[0].baseText = "伤害十天";
+      text.addAnnotatedParagraph(zh);
+    }
+  }
+  auto pages = text.layoutPages(nullptr, nullptr, true);
+  VerticalPage last;
+  if (text.finalizePendingPage(last)) pages.push_back(last);
+  ASSERT_GT(pages.size(), 2u);
+  int filled = 0;
+  for (size_t p = 0; p < pages.size(); p++) {
+    int minX = kWidth;
+    bool lastColumnOther = true;
+    uint16_t lastColumn = 0;
+    for (const VerticalGlyph& g : pages[p].glyphs) {
+      EXPECT_GE(g.x, 0) << "page " << p << " codepoint " << g.codepoint;
+      minX = std::min<int>(minX, g.x);
+      if (g.column > lastColumn) {
+        lastColumn = g.column;
+        lastColumnOther = true;
+      }
+      if (g.column == lastColumn && g.renderKind == VerticalGlyph::Upright) lastColumnOther = false;
+    }
+    if (p + 1 < pages.size() && lastColumnOther) {
+      filled++;
+      EXPECT_LT(minX, text.columnAdvancePx() / 2 + 2) << "page " << p;
+    }
+  }
+  EXPECT_GT(filled, 0);
+}
+
+// A "7. " list mark that ends a layout batch turns with the English item it leads, which only the
+// next batch holds. Placed at once, it saw no Latin after it and stood upright.
+TEST(VerticalLayout, ListMarkEndingABatchTurnsWithItsItem) {
+  GfxRenderer renderer;
+  VerticalParsedText text(renderer, kFont, kWidth, kHeight);
+  std::vector<VerticalPage> pages;
+  text.addAnnotatedParagraph({VerticalParsedText::RubyRun{"7. ", {}, 1, false, 0}});
+  auto first = text.layoutPages(nullptr, nullptr, /*isFinalFlush=*/false);
+  pages.insert(pages.end(), first.begin(), first.end());
+  text.reset();
+  text.addAnnotatedParagraph({VerticalParsedText::RubyRun{"Mrs. Potter was a Dursley", {}, 0, false, 3}},
+                             /*continuesPreviousParagraph=*/true);
+  auto rest = text.layoutPages(nullptr, nullptr, /*isFinalFlush=*/true);
+  pages.insert(pages.end(), rest.begin(), rest.end());
+  ASSERT_EQ(pages.size(), 1u);
+  ASSERT_FALSE(pages[0].glyphs.empty());
+  for (const VerticalGlyph& g : pages[0].glyphs) {
+    EXPECT_EQ(g.renderKind, VerticalGlyph::RotatedRun) << "codepoint " << g.codepoint;
+  }
+}

@@ -93,9 +93,11 @@ class TextSettingsActivity final : public UiTabListActivity {
     CharSpacing,
     OtherFontSize,  // card text in another language than the book's
     CardType,
-    ReviewOrder,
+    SessionSize,
+    LearningLimit,
     ReviewWhileReading,
     CardsPerReview,
+    TodayWords,  // today's looked-up words added to each review while reading
     Recount,
     Count
   };

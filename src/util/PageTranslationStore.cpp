@@ -263,9 +263,24 @@ bool rewriteMd(const std::string& md, const std::vector<Located>& located, const
     ok = ok && writeAll(out, page_translation::renderPreamble(title, author, lang));
     std::string chapter;
     bool firstEntry = true;
-    const auto put = [&](const page_translation::EntryData& d) {
+    // A chapter's pictures go with its first entry only: a later page's walk back to the chapter
+    // start finds the same ones when that page was translated first.
+    uint16_t picturesSpine = UINT16_MAX;
+    std::vector<std::string> shownPictures;
+    const auto put = [&](page_translation::EntryData d) {
+      if (d.range.spine != picturesSpine) {
+        picturesSpine = d.range.spine;
+        shownPictures.clear();
+      }
+      d.images.erase(std::remove_if(d.images.begin(), d.images.end(),
+                                    [&](const std::string& image) {
+                                      return std::find(shownPictures.begin(), shownPictures.end(), image) !=
+                                             shownPictures.end();
+                                    }),
+                     d.images.end());
+      shownPictures.insert(shownPictures.end(), d.images.begin(), d.images.end());
       // An entry without a heading of its own is in the chapter of the one before it.
-      const std::string& its = d.chapter.empty() ? chapter : d.chapter;
+      const std::string its = d.chapter.empty() ? chapter : d.chapter;
       ok = ok && writeAll(out, page_translation::renderEntry(d, firstEntry || its != chapter, lang));
       chapter = its;
       firstEntry = false;
@@ -446,7 +461,9 @@ bool PageTranslationStore::save(const PageTranslationAnchor& anchor, const std::
       LOG_ERR("XLS", "Could not write %s", md.c_str());
       return false;
     }
-  } else if (!anyReplaced && sortsLast && info.frontMatter && !info.oldFormat) {
+  } else if (!anyReplaced && sortsLast && info.frontMatter && !info.oldFormat &&
+             (added.images.empty() ||
+              std::none_of(located.begin(), located.end(), [&](const Located& l) { return l.e.spine == n.spine; }))) {
     HalFile f;
     if (!Storage.openFileForAppend("XLS", md.c_str(), f) ||
         !writeAll(f, page_translation::renderEntry(added, added.chapter != info.lastChapter, lang))) {
