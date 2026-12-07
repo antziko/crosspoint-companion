@@ -1,5 +1,6 @@
 #include "Page.h"
 
+#include <BoardConfig.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
 #include <Serialization.h>
@@ -197,7 +198,11 @@ void drawBorderEdge(const GfxRenderer& renderer, const int x, const int y, const
 void PageBorderBox::render(GfxRenderer& renderer, const int, const int xOffset, const int yOffset) {
   const int x = xPos + xOffset;
   const int y = yPos + yOffset;
-  if (shaded) renderer.fillRectDither(x, y, width, height, Color::LightGray);
+  // An overlay gray pass would turn the dither's black dots gray: the B/W base already holds the
+  // fill. The EEGO A4 shows its gray planes as the whole frame, so they keep it.
+  if (shaded && (renderer.getRenderMode() == GfxRenderer::BW || BoardConfig::isEegoA4())) {
+    renderer.fillRectDither(x, y, width, height, Color::LightGray);
+  }
   const CssBorderSide& top = sides[0];
   const CssBorderSide& right = sides[1];
   const CssBorderSide& bottom = sides[2];
