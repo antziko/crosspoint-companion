@@ -6,6 +6,7 @@
 #include <GfxRenderer.h>
 #include <HalDisplay.h>
 #include <HalGPIO.h>
+#include <HalMemory.h>
 #include <HalTiltSensor.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -492,15 +493,46 @@ inline bool oneBitImagePanel(const GfxRenderer& renderer) {
   return renderer.isX3() || BoardConfig::isX4Pro() || BoardConfig::isEegoA4();
 }
 
+#ifdef BOARD_HAS_PSRAM
+// Both full gray planes, allocated on first use and kept: PSRAM only, never internal RAM.
+inline HalMemory::PsramBuffer& grayPairPlanes() {
+  static HalMemory::PsramBuffer planes;
+  return planes;
+}
+#endif
+
 // Adds the 4-level gray of a frame whose B/W base is already on the panel: `draw` repaints the
 // frame's content once per plane. A strip panel streams each plane in bands and keeps the B/W
 // framebuffer; any other parks it and restores it. False when the memory for either is not there,
-// leaving the frame B/W.
-inline bool paintGrayPlanes(GfxRenderer& renderer, void (*draw)(void*), void* ctx) {
+// leaving the frame B/W. textOnly: no images in the frame, so a PSRAM board can draw both planes
+// in one pass (image writers decode per plane and are not paired).
+inline bool paintGrayPlanes(GfxRenderer& renderer, void (*draw)(void*), void* ctx, const bool textOnly = false) {
   if (renderer.supportsStripGrayscale()) {
     constexpr int kStripRows = 80;
     const int gh = renderer.getDisplayHeight();
     const int gwBytes = renderer.getDisplayWidthBytes();
+#ifdef BOARD_HAS_PSRAM
+    if (textOnly) {
+      const size_t planeBytes = static_cast<size_t>(gwBytes) * gh;
+      auto& planes = grayPairPlanes();
+      if (!planes) planes = HalMemory::allocatePsram(2 * planeBytes);
+      if (planes) {
+        uint8_t* lsb = planes.get();
+        uint8_t* msb = planes.get() + planeBytes;
+        renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
+        renderer.beginGrayPairTarget(lsb, msb, gh);
+        renderer.clearScreen(0x00);
+        draw(ctx);
+        renderer.endStripTarget();
+        renderer.writeGrayscalePlaneStrip(true, lsb, 0, gh);
+        renderer.writeGrayscalePlaneStrip(false, msb, 0, gh);
+        renderer.setRenderMode(GfxRenderer::BW);
+        renderer.displayGrayBuffer();
+        renderer.cleanupGrayscaleWithFrameBuffer();
+        return true;
+      }
+    }
+#endif
     auto scratch = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(gwBytes) * kStripRows);
     if (!scratch) {
       LOG_ERR("RDR", "OOM: grayscale strip scratch (%d bytes)", gwBytes * kStripRows);

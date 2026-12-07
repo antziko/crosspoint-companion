@@ -5408,7 +5408,8 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     } fullToneScope;
     display.setOverlayFullTone(grayImages);
     const bool painted = ReaderUtils::paintGrayPlanes(
-        renderer, [](void* ctx) { (*static_cast<decltype(renderGrayscalePass)*>(ctx))(); }, &renderGrayscalePass);
+        renderer, [](void* ctx) { (*static_cast<decltype(renderGrayscalePass)*>(ctx))(); }, &renderGrayscalePass,
+        /*textOnly=*/!page->hasImages());
     // The combined base is still deferred when the planes could not be painted: flush it so the
     // page reaches the panel in B/W.
     if (!painted && combinedGrayscaleBase) renderer.cleanupGrayscaleWithFrameBuffer();

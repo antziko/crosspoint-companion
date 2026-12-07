@@ -326,7 +326,7 @@ void EpubReaderActivity::presentVerticalPage(const VerticalPage& vpage, const bo
             const auto* c = static_cast<PlaneCtx*>(ctx);
             c->self->renderVerticalPageBody(*c->vpage, /*glyphsAlreadyWarm=*/true, c->imagesOnly, /*marks=*/false);
           },
-          &planeCtx)) {
+          &planeCtx, /*textOnly=*/!hasImages)) {
     LOG_ERR("ERS", "Vertical page stays B/W: no memory for the gray planes");
   }
 }

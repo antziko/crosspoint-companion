@@ -1,6 +1,9 @@
 #pragma once
 
 #include <HalStorage.h>  // HalFile, held open across glyph misses (see glyphFile_)
+#ifdef BOARD_HAS_PSRAM
+#include <HalMemory.h>
+#endif
 
 #include <cstdint>
 #include <deque>
@@ -187,6 +190,11 @@ class SdCardFont {
   uint32_t contentHash() const { return contentHash_; }
 
  private:
+#ifdef BOARD_HAS_PSRAM
+  // Prewarm reads nearby glyph bitmaps in one SD read through this window.
+  static constexpr size_t BITMAP_READ_BYTES = 16 * 1024;
+  HalMemory::PsramBuffer bitmapReadBuffer_;
+#endif
   // Per-style metadata (parsed from file header/TOC)
   struct CpFontHeader {
     uint32_t intervalCount = 0;
