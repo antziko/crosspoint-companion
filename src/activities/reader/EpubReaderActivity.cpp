@@ -61,6 +61,7 @@
 #include "MappedInputManager.h"
 #include "ProgressMapper.h"
 #include "QrDisplayActivity.h"
+#include "QueuedTurns.h"
 #include "ReaderFontSizes.h"
 #include "ReaderLineSpacing.h"
 #include "ReaderOptionsActivity.h"
@@ -1973,14 +1974,27 @@ void EpubReaderActivity::loop() {
   const bool turnGuardActive = RenderLock::peek() || (millis() - lastPageTurnTime) < kMinManualTurnGapMs;
   if (pendingManualTurn != 0 && !turnGuardActive) {
     if (!hasPage()) {
-      // The section was dropped after the latch (re-layout, build failure,
-      // bookmark jump): the queued turn no longer names a page.
-      pendingManualTurn = 0;
+      // Turns carried past a chapter edge wait briefly for the next chapter; otherwise the
+      // section was dropped (re-layout, build failure, bookmark jump) and they name no page.
+      if (millis() - lastPageTurnTime >= kQueuedTurnsSectionWaitMs) pendingManualTurn = 0;
+      if (pendingManualTurn != 0) requestUpdate();
       return;
     }
+    // Queued presses collapse into one refresh on the final page: the extra turns skip built
+    // pages silently, the last one is a normal turn. A run that reaches the chapter edge carries
+    // the rest into the next chapter once it has loaded.
     const bool forward = pendingManualTurn > 0;
+    const int count = forward ? pendingManualTurn : -pendingManualTurn;
     pendingManualTurn = 0;
+    const int carried = count - 1 - skipQueuedPages(forward, count - 1);
+    const int spineBefore = currentSpineIndex;
+    const int pageBefore = currentPageIndexForQueue();
     pageTurn(forward);
+    // Carry only past a real move: an inline review or the book's first page ends the run.
+    const bool moved = currentSpineIndex != spineBefore || currentPageIndexForQueue() != pageBefore;
+    if (carried > 0 && moved && currentSpineIndex >= 0 && currentSpineIndex < epub->getSpineItemsCount()) {
+      pendingManualTurn = static_cast<int8_t>(forward ? carried : -carried);
+    }
     return;
   }
 
@@ -2081,8 +2095,10 @@ void EpubReaderActivity::loop() {
     return;
   }
 
-  // No current section, attempt to rerender the book
+  // No current section, attempt to rerender the book. Presses while it loads adjust turns carried
+  // over from the previous chapter.
   if (!hasPage()) {
+    if (pendingManualTurn != 0) pendingManualTurn = queueTurn(pendingManualTurn, !prevTriggered);
     requestUpdate();
     return;
   }
@@ -2098,11 +2114,10 @@ void EpubReaderActivity::loop() {
   // through there, which is what still triggered after slow image pages. The
   // lastPageTurnTime gap bridges that startup latency; after it, peek() takes
   // over for the rest of the (variable-length) render. The press is latched, not
-  // dropped: the consume block above runs it on the first idle tick, so one
-  // eager tap during a slow render still turns the page. Latching (assign, not
-  // increment) means mashing collapses to a single queued turn.
+  // dropped: the consume block above runs it on the first idle tick. Presses
+  // count up to kMaxQueuedTurns either way and land as one refresh.
   if (turnGuardActive) {
-    pendingManualTurn = prevTriggered ? -1 : 1;
+    pendingManualTurn = queueTurn(pendingManualTurn, !prevTriggered);
     return;
   }
 
@@ -3858,6 +3873,27 @@ void EpubReaderActivity::pageTurn(bool isForwardTurn) {
   notePageTurn(isForwardTurn, moved);
   lastPageTurnTime = millis();
   requestUpdate();
+}
+
+int EpubReaderActivity::currentPageIndexForQueue() const {
+  if (verticalSection) return verticalSection->currentPage;
+  return section ? section->currentPage : -1;
+}
+
+int EpubReaderActivity::skipQueuedPages(const bool forward, int count) {
+  RenderLock lock(*this);
+  int skipped = 0;
+  // Built pages only. The run's last turn is pageTurn()'s, with its chapter edge, reading stats
+  // and inline review. The pages skipped here were never shown.
+  while (count-- > 0) {
+    int& page = verticalSection ? verticalSection->currentPage : section->currentPage;
+    const int pageCount = verticalSection ? verticalSection->pageCount : section->pageCount;
+    if (forward ? page + 1 >= pageCount : page <= 0) break;
+    page += forward ? 1 : -1;
+    ++skipped;
+  }
+  if (skipped) readerSession.noteTurn(forward, true);
+  return skipped;
 }
 
 void EpubReaderActivity::notePageTurn(const bool forward, const bool succeeded) {

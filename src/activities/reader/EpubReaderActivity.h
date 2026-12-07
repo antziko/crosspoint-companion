@@ -880,6 +880,10 @@ class EpubReaderActivity final : public Activity {
   void saveOrientation() const;
   void toggleAutoPageTurn(uint8_t selectedPageTurnOption);
   void pageTurn(bool isForwardTurn);
+  // Steps up to count built pages without drawing them, up to the chapter edge. Returns the
+  // pages stepped.
+  int skipQueuedPages(bool forward, int count);
+  int currentPageIndexForQueue() const;
   // Idle-page-cap excess (seconds) for a given visible dwell. Returns 0 when the cap is Off
   // or the dwell is within PAGE_IDLE_THRESHOLD_SECONDS. Pure — used both to account on page
   // leave and to compute the live reduction for the "This session" display.
