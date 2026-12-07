@@ -22,10 +22,12 @@ class LineReader {
   bool failed() const { return readError; }
 
   // Returns false at end of input. `bytes` is the source length consumed, newline included.
+  // Invalid UTF-8 comes back as U+FFFD.
   bool next(std::string& line, bool& partial, size_t& bytes);
 
  private:
   bool fill();
+  bool nextRaw(std::string& line, bool& partial, size_t& bytes);
 
   Source& src;
   std::unique_ptr<uint8_t[]> buf;
@@ -34,6 +36,7 @@ class LineReader {
   bool eof = false;
   bool readError = false;
   bool started = false;
+  std::string carry;  // start of a character split by the previous piece's size cut
 };
 
 void appendEscaped(std::string& out, std::string_view text);

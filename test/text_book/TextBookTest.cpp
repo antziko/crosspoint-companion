@@ -141,6 +141,22 @@ TEST(TextBookTxt, OverlongLineStaysOneParagraph) {
   EXPECT_EQ(body, "<p>" + std::string(40000, 'b') + "</p>\n");
 }
 
+TEST(TextBookTxt, InvalidUtf8BecomesReplacementCharacter) {
+  // Latin-1 byte, truncated sequence, overlong form, surrogate, U+FFFE; valid text kept.
+  auto c = txt("caf\xE9 \xE2\x82 x \xC0\xAF \xED\xA0\x80 \xEF\xBF\xBE \xC3\xA9\n");
+  EXPECT_EQ(bodyOf(c.sink.parts[0]),
+            "<p>caf\xEF\xBF\xBD \xEF\xBF\xBD\xEF\xBF\xBD x \xEF\xBF\xBD\xEF\xBF\xBD "
+            "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD \xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD \xC3\xA9</p>\n");
+}
+
+TEST(TextBookTxt, OverlongLineIsNotCutInsideACharacter) {
+  // 16383 ASCII bytes, then a 2-byte character straddling the 16 KB piece limit.
+  auto c = txt(std::string(16383, 'b') + "\xC3\xA9" + "end");
+  const std::string body = bodyOf(c.sink.parts[0]);
+  EXPECT_EQ(body.find("\xEF\xBF\xBD"), std::string::npos);
+  EXPECT_NE(body.find("\xC3\xA9"), std::string::npos);
+}
+
 TEST(TextBookTxt, EmptyFileGetsOnePart) {
   auto c = txt("");
   EXPECT_EQ(c.sink.parts.size(), 1u);

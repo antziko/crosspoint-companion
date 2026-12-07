@@ -10,7 +10,7 @@
 namespace textbook {
 
 // Bumped whenever the generated XHTML changes, so cached parts are rebuilt.
-constexpr uint8_t CONVERTER_VERSION = 1;
+constexpr uint8_t CONVERTER_VERSION = 2;  // v2: invalid UTF-8 repaired to U+FFFD
 
 // A part closes at the first block boundary after this many source bytes, so even a
 // multi-megabyte TXT never becomes one giant section.

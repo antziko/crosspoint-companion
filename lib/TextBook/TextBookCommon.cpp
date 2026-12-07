@@ -38,7 +38,76 @@ bool LineReader::fill() {
   return true;
 }
 
+namespace {
+// Length of the valid UTF-8 sequence at text[i] that is also an XML character, or 0.
+size_t validSequenceAt(const std::string& text, const size_t i) {
+  const auto b = static_cast<uint8_t>(text[i]);
+  if (b < 0x80) return 1;
+  if (b < 0xC2 || b > 0xF4) return 0;
+  const size_t need = b <= 0xDF ? 2 : b <= 0xEF ? 3 : 4;
+  if (i + need > text.size()) return 0;
+  uint32_t cp = b & (need == 2 ? 0x1F : need == 3 ? 0x0F : 0x07);
+  for (size_t k = 1; k < need; k++) {
+    const auto c = static_cast<uint8_t>(text[i + k]);
+    if ((c & 0xC0) != 0x80) return 0;
+    cp = (cp << 6) | (c & 0x3F);
+  }
+  const uint32_t minimum = need == 2 ? 0x80 : need == 3 ? 0x800 : 0x10000;
+  const bool valid =
+      cp >= minimum && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF) && cp != 0xFFFE && cp != 0xFFFF;
+  return valid ? need : 0;
+}
+
+// The parts are declared UTF-8 and expat stops at the first invalid byte, so every byte that
+// does not start a complete, valid sequence becomes U+FFFD. A valid line is left untouched.
+void repairUtf8(std::string& line) {
+  size_t i = 0;
+  size_t n = 0;
+  while (i < line.size() && (n = validSequenceAt(line, i)) != 0) i += n;
+  if (i == line.size()) return;
+  std::string repaired;
+  repaired.reserve(line.size() + 8);
+  repaired.append(line, 0, i);
+  while (i < line.size()) {
+    n = validSequenceAt(line, i);
+    if (n == 0) {
+      repaired += "\xEF\xBF\xBD";
+      i++;
+    } else {
+      repaired.append(line, i, n);
+      i += n;
+    }
+  }
+  line.swap(repaired);
+}
+}  // namespace
+
 bool LineReader::next(std::string& line, bool& partial, size_t& bytes) {
+  const bool got = nextRaw(line, partial, bytes);
+  if (!carry.empty()) {
+    line.insert(0, carry);
+    carry.clear();
+  }
+  if (!got) return !line.empty();
+  if (partial) {
+    // A piece cut at the size limit can end inside a character: hand its start to the next piece.
+    const size_t size = line.size();
+    for (size_t back = 1; back <= 3 && back <= size; back++) {
+      const auto b = static_cast<uint8_t>(line[size - back]);
+      if ((b & 0xC0) == 0x80) continue;
+      const size_t need = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+      if (need > back) {
+        carry.assign(line, size - back, back);
+        line.resize(size - back);
+      }
+      break;
+    }
+  }
+  repairUtf8(line);
+  return true;
+}
+
+bool LineReader::nextRaw(std::string& line, bool& partial, size_t& bytes) {
   line.clear();
   partial = false;
   bytes = 0;
@@ -49,7 +118,7 @@ bool LineReader::next(std::string& line, bool& partial, size_t& bytes) {
     const auto* start = buf.get() + pos;
     const auto* nl = static_cast<const uint8_t*>(memchr(start, '\n', len - pos));
     const size_t take = nl ? static_cast<size_t>(nl - start) : len - pos;
-    size_t room = MAX_LINE_BYTES - line.size();
+    const size_t room = MAX_LINE_BYTES - line.size();
     if (take > room) {
       line.append(reinterpret_cast<const char*>(start), room);
       pos += room;
