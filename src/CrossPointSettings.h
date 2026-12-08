@@ -426,6 +426,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     uint8_t characterSpacing = 2;  // CHARACTER_SPACING_OFFSET-based, 0..CHARACTER_SPACING_MAX
     uint8_t textWeight = 3;        // TEXT_WEIGHT_OFFSET-based, 0..TEXT_WEIGHT_MAX
     uint8_t embeddedStyle = 1;     // use the book's CSS
+    uint8_t publisherFonts = 1;    // PUBLISHER_FONTS enum
     uint8_t textAntiAliasing = 1;  // TEXT_AA enum
     uint8_t focusReadingEnabled = 0;
     uint8_t inlineGlossEnabled = 0;  // word-select gloss box; defaults to dictInlineGlossEnabled
@@ -678,6 +679,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   static constexpr uint8_t TEXT_WEIGHT_OFFSET = 3;
   static constexpr uint8_t TEXT_WEIGHT_MAX = 6;
   uint8_t textWeight = TEXT_WEIGHT_OFFSET;
+
+  // Fonts the book embeds (@font-face), PSRAM builds only: none, all but the book's body font
+  // (headings, titles, letters in their own face), or all.
+  enum PUBLISHER_FONTS : uint8_t { PUBLISHER_FONTS_OFF = 0, PUBLISHER_FONTS_ACCENTS = 1, PUBLISHER_FONTS_ALL = 2 };
+  static constexpr uint8_t PUBLISHER_FONTS_MAX = PUBLISHER_FONTS_ALL;
+  uint8_t publisherFonts = PUBLISHER_FONTS_ACCENTS;
 
   // Reader screen margin (px inside the bezel clearance). Choices: SCREEN_MARGIN_MIN, a tight
   // edge for reading straight on, then SCREEN_MARGIN_RAMP_START..MAX in SCREEN_MARGIN_STEP steps.
@@ -976,6 +983,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   int8_t getDefinitionCharacterSpacing(bool otherDict = false) const;
   int8_t getReaderTextWeight() const;
   uint8_t getReaderEmbeddedStyle() const;
+  // PUBLISHER_FONTS; always OFF on builds without vector fonts.
+  uint8_t getReaderPublisherFonts() const;
   uint8_t getReaderTextAntiAliasing() const;
   uint8_t getReaderFocusReading() const;
   uint8_t getReaderInlineGloss() const;

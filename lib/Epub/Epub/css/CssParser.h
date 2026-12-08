@@ -28,8 +28,21 @@
  *   - Descendant/child selectors
  *   - Pseudo-classes and pseudo-elements
  *   - Media queries (content is skipped)
- *   - @import, @font-face, etc.
+ *   - @import and other at-rules
+ *
+ * @font-face rules are collected into fontFaces() (family, weight, style, source path) on
+ * builds with vector fonts.
  */
+
+// One @font-face rule. href is the src url joined to the stylesheet's directory inside the
+// EPUB, not yet normalised (it may contain "../" or %-escapes).
+struct CssFontFace {
+  uint32_t family = 0;  // CssParser::hashFontFamily of the declared name
+  bool bold = false;
+  bool italic = false;
+  std::string href;
+};
+
 class CssParser {
  public:
   // Bump when CSS cache format or rules change; section caches are invalidated when this changes
@@ -41,7 +54,17 @@ class CssParser {
   //      grew by one byte (upstream #3500)
   // v11: font-weight 600 is bold (the rule cache stores the interpreted weight)
   // v12: font-weight/font-style `inherit` is stored as its own value
-  static constexpr uint8_t CSS_CACHE_VERSION = 15;
+  // v16: font-family (defined bit 27) and its hash end each style record. Vector-font builds use
+  //      a different number, so a card moved between boards re-parses with or without families.
+  // (BOARD_HAS_PSRAM is the gate VectorFontSupport.h derives CROSSPOINT_VECTOR_FONTS from; host
+  // tests set CSS_PARSE_FONT_FAMILIES.)
+#if defined(BOARD_HAS_PSRAM) || defined(CSS_PARSE_FONT_FAMILIES)
+  static constexpr bool PARSES_FONT_FAMILIES = true;
+  static constexpr uint8_t CSS_CACHE_VERSION = 116;
+#else
+  static constexpr bool PARSES_FONT_FAMILIES = false;
+  static constexpr uint8_t CSS_CACHE_VERSION = 16;
+#endif
   // Per-rule border record in the cache: width + style for 4 sides, declared masks, shade.
   static constexpr size_t BORDER_RECORD_BYTES = 10;
 
@@ -133,7 +156,24 @@ class CssParser {
    * @param source Open file handle to read from
    * @return true if parsing completed (even if no rules found)
    */
-  bool loadFromStream(HalFile& source);
+  bool loadFromStream(HalFile& source, std::string_view baseDir = {});
+
+  /** @font-face rules collected by loadFromStream, in source order. */
+  [[nodiscard]] const std::vector<CssFontFace>& fontFaces() const { return fontFaces_; }
+
+  /** Case-insensitive font-family identity; never 0. */
+  [[nodiscard]] static uint32_t hashFontFamily(std::string_view name) {
+    return blockSelectorHash(name.data(), name.size());
+  }
+
+  /** Clear font-family from rules whose family the book does not embed; drop rules left empty. */
+  void dropUnembeddedFamilies();
+
+  /** Write fontFaces() next to the rule cache. An empty list removes the file. */
+  bool saveFontFaces() const;
+
+  /** Read the faces saveFontFaces() wrote for the book cached at cachePath. */
+  static bool loadFontFaces(const std::string& cachePath, std::vector<CssFontFace>& out);
 
   /**
    * Look up the style for an HTML element, considering tag name and class attributes.
@@ -168,6 +208,7 @@ class CssParser {
   void clear() {
     rulesBySelector_.clear();
     stylePool_.clear();
+    fontFaces_.clear();
     // Reset the bail latch with the store it guards. Without this a low-heap bail on one section
     // permanently silenced processRuleBlockWithStyle(), so every later inline <style> block was
     // discarded too -- loadFromCache() calls clear() at entry, so the latch outlived its cause.
@@ -241,8 +282,10 @@ class CssParser {
   [[nodiscard]] const CssStyle* findRule(const std::string& key) const;
 
   std::string cachePath;
+  std::vector<CssFontFace> fontFaces_;
 
   // Internal parsing helpers
+  void parseFontFace(const std::string& declBlock, std::string_view baseDir);
   void processRuleBlockWithStyle(const std::string& selectorGroup, const CssStyle& style);
   static CssStyle parseDeclarations(const std::string& declBlock);
   static void parseDeclarationIntoStyle(const std::string& decl, CssStyle& style, std::string& propNameBuf,

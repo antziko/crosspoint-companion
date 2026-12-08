@@ -9,6 +9,7 @@
 #include "Epub.h"
 #include "ReaderRenderSpec.h"
 #include "blocks/BookFontSizes.h"
+#include "blocks/EmbeddedFonts.h"
 
 class Page;
 class GfxRenderer;
@@ -72,6 +73,7 @@ class Section {
   // Reader-font sizes the lines use (BlockStyle::fontPt), 0-padded: read from the header on load,
   // taken from the parser on commit. The reader loads them before drawing (BookFontSizes::ensure).
   uint8_t fontPts_[BookFontSizes::MAX_VECTOR_SIZES] = {};
+  EmbeddedFonts::Use embeddedUses_[EmbeddedFonts::MAX_SECTION_FONTS] = {};
   bool finalizeBuild();
   // Write the LUTs/anchor map (and, for a partial, the watermark trailer), patch the
   // header, stamp the version byte, and swap the tmp .bin over filePath.
@@ -120,6 +122,8 @@ class Section {
   // The reader-font sizes this section's lines are laid out at, 0-padded (BookFontSizes).
   // During a build, the sizes laid out so far.
   const uint8_t* fontPts() const;
+  // The book-embedded fonts its lines use, MAX_SECTION_FONTS entries, unused ones zero.
+  const EmbeddedFonts::Use* embeddedFonts() const;
   bool clearCache() const;
   bool createSectionFile(const ReaderRenderSpec& spec, const std::function<void()>& popupFn = nullptr,
                          BuildFailure* outFailure = nullptr);

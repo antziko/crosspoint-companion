@@ -209,6 +209,118 @@ bool isTableStructuralTag(const char* name) {
 
 namespace {
 bool hasPositiveLength(const bool defined, const CssLength& length) { return defined && length.value > 0.0f; }
+// The chapter's body font, from a scan of its first bytes before layout: the family on html/body,
+// else the family carrying most plain paragraph text. "Ignore Body Font" keeps it in the reader font.
+constexpr size_t BODY_FONT_SCAN_BYTES = 64 * 1024;
+
+class BodyFontProbe {
+  static constexpr size_t MAX_DEPTH = 24;
+  static constexpr size_t MAX_FAMILIES = 16;
+  struct Frame {
+    uint32_t family = 0;
+    uint32_t paragraphFamily = 0;
+    bool centered = false;
+    bool inBody = false;
+    bool inParagraph = false;
+    bool ignored = false;
+  };
+  struct Usage {
+    uint32_t family = 0;
+    uint32_t bytes = 0;
+  };
+  const CssParser& css;
+  std::array<Frame, MAX_DEPTH> frames{};
+  std::array<Usage, MAX_FAMILIES> usage{};
+  size_t depth = 0;
+  uint32_t rootFamily = 0;
+  bool rootDefined = false;
+  std::string classes;
+  std::string inlineStyle;
+
+  static void XMLCALL start(void* context, const XML_Char* name, const XML_Char** attrs) {
+    auto& self = *static_cast<BodyFontProbe*>(context);
+    const size_t index = self.depth++;
+    if (index >= MAX_DEPTH) return;
+    self.classes.clear();
+    self.inlineStyle.clear();
+    bool hidden = false;
+    for (size_t i = 0; attrs && attrs[i]; i += 2) {
+      if (strcmp(attrs[i], "class") == 0) self.classes = attrs[i + 1];
+      if (strcmp(attrs[i], "style") == 0) self.inlineStyle = attrs[i + 1];
+      if (strcmp(attrs[i], "hidden") == 0) hidden = true;
+    }
+    CssStyle style = self.css.resolveStyle(name, self.classes);
+    if (!self.inlineStyle.empty()) style.applyOver(CssParser::parseInlineStyle(self.inlineStyle));
+    Frame& frame = self.frames[index];
+    frame = index == 0 ? Frame{} : self.frames[index - 1];
+    if (style.defined.fontFamily) frame.family = style.fontFamily;
+    if (style.hasTextAlign()) {
+      frame.centered = style.textAlign == CssTextAlign::Center || style.textAlign == CssTextAlign::Right;
+    }
+    const bool root = strcmp(name, "html") == 0 || strcmp(name, "body") == 0;
+    if (root && style.defined.fontFamily) {
+      self.rootFamily = style.fontFamily;
+      self.rootDefined = true;
+    }
+    if (strcmp(name, "body") == 0) frame.inBody = true;
+    frame.ignored = frame.ignored || hidden || style.display == CssDisplay::None ||
+                    VisibleTextUtils::isNonVisibleElement(name) || matches(name, HEADER_TAGS, std::size(HEADER_TAGS)) ||
+                    strcmp(name, "blockquote") == 0 || strcmp(name, "table") == 0 || strcmp(name, "pre") == 0 ||
+                    strcmp(name, "rt") == 0;
+    if (strcmp(name, "p") == 0) {
+      frame.inParagraph = true;
+      frame.paragraphFamily = frame.family;
+      frame.ignored = frame.ignored || frame.centered;
+    }
+  }
+
+  static void XMLCALL entity(void* context, const XML_Char* text, const int length) {
+    if (length >= 3 && text[0] == '&' && text[length - 1] == ';') BodyFontProbe::text(context, "x", 1);
+  }
+
+  static void XMLCALL end(void* context, const XML_Char*) {
+    auto& self = *static_cast<BodyFontProbe*>(context);
+    if (self.depth > 0) --self.depth;
+  }
+
+  static void XMLCALL text(void* context, const XML_Char* text, const int length) {
+    auto& self = *static_cast<BodyFontProbe*>(context);
+    if (self.depth == 0 || self.depth > MAX_DEPTH) return;
+    const Frame& frame = self.frames[self.depth - 1];
+    if (!frame.inBody || !frame.inParagraph || frame.ignored) return;
+    uint32_t bytes = 0;
+    for (int i = 0; i < length; ++i) {
+      if (!isWhitespace(text[i])) ++bytes;
+    }
+    if (bytes == 0) return;
+    for (Usage& candidate : self.usage) {
+      if (candidate.bytes == 0 || candidate.family == frame.paragraphFamily) {
+        candidate.family = frame.paragraphFamily;
+        candidate.bytes += bytes;
+        return;
+      }
+    }
+  }
+
+ public:
+  explicit BodyFontProbe(const CssParser& css) : css(css) {}
+
+  void attach(XML_Parser parser) {
+    XML_SetUserData(parser, this);
+    XML_SetElementHandler(parser, start, end);
+    XML_SetCharacterDataHandler(parser, text);
+    // HTML entities (&nbsp;) a DTD-less chapter uses would otherwise end the scan.
+    XML_SetDefaultHandlerExpand(parser, entity);
+  }
+
+  uint32_t family() const {
+    if (rootDefined) return rootFamily;
+    const auto best =
+        std::max_element(usage.begin(), usage.end(), [](const Usage& a, const Usage& b) { return a.bytes < b.bytes; });
+    return best->family;
+  }
+};
+
 }  // namespace
 
 void ChapterHtmlSlimParser::applyDirectionToEntry(StyleStackEntry& entry, const CssStyle& css) {
@@ -2249,6 +2361,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     self->headingDepth = std::min(self->headingDepth, self->depth);
     headerBlockStyle.keepWithNext = true;
     self->applyBlockFontScale(headerBlockStyle, cssStyle, name, langAttr);
+    self->applyBlockFontFamily(headerBlockStyle, cssStyle, name);
     if (self->embeddedStyle) self->openBoxScope(headerBlockStyle, cssStyle);
     const auto accumulated =
         self->blockStyleStack.back().getCombinedBlockStyle(headerBlockStyle, BlockStyle::CombineAxis::Horizontal);
@@ -2291,6 +2404,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
       self->currentCssStyle = cssStyle;
       auto ownBlockStyle = userAlignmentBlockStyle;
       self->applyBlockFontScale(ownBlockStyle, cssStyle, name, langAttr);
+      self->applyBlockFontFamily(ownBlockStyle, cssStyle, name);
       if (self->embeddedStyle && strcmp(name, "pre") != 0) self->openBoxScope(ownBlockStyle, cssStyle);
       const auto accumulated =
           self->blockStyleStack.back().getCombinedBlockStyle(ownBlockStyle, BlockStyle::CombineAxis::Horizontal);
@@ -3048,6 +3162,38 @@ void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* n
 
 ChapterHtmlSlimParser::~ChapterHtmlSlimParser() { abortParse(); }
 
+bool ChapterHtmlSlimParser::detectBodyFont() {
+  // The probe's frame table is too big for the build task's stack.
+  auto probe = makeUniqueNoThrow<BodyFontProbe>(*cssParser);
+  if (!probe) {
+    LOG_ERR("EHP", "OOM: body font probe");
+    return false;
+  }
+  probe->attach(xmlParser_);
+  size_t consumed = 0;
+  while (parseFile_.available() > 0 && consumed < BODY_FONT_SCAN_BYTES) {
+    void* const buffer = XML_GetBuffer(xmlParser_, PARSE_BUFFER_SIZE);
+    if (!buffer) {
+      LOG_ERR("EHP", "OOM: body font scan buffer");
+      return false;
+    }
+    const size_t length = parseFile_.read(buffer, PARSE_BUFFER_SIZE);
+    if (length == 0) break;
+    consumed += length;
+    // Malformed XML is reported by the layout pass.
+    if (XML_ParseBuffer(xmlParser_, static_cast<int>(length), parseFile_.available() == 0) == XML_STATUS_ERROR) break;
+  }
+  bodyFontFamily = probe->family();
+  LOG_DBG("EHP", "Body font %08x from %u bytes", static_cast<unsigned>(bodyFontFamily),
+          static_cast<unsigned>(consumed));
+  if (!XML_ParserReset(xmlParser_, nullptr) || !parseFile_.seek(0)) {
+    LOG_ERR("EHP", "Failed to rewind after body font scan");
+    return false;
+  }
+  bodyFontDetected = true;
+  return true;
+}
+
 bool ChapterHtmlSlimParser::beginParse() {
   htmlEnded_ = false;
   // Initialize block style stack with a root entry representing "no ancestor block elements".
@@ -3102,6 +3248,21 @@ bool ChapterHtmlSlimParser::beginParse() {
   // Get file size to decide whether to show indexing popup.
   if (popupFn && parseFile_.size() >= MIN_SIZE_FOR_POPUP) {
     popupFn();
+  }
+
+  bodyFontFamily = 0;
+  bodyFontDetected = false;
+  usedEmbeddedCount = 0;
+  std::fill(std::begin(usedEmbedded), std::end(usedEmbedded), EmbeddedFonts::Use{});
+  if (publisherFonts == 1 && embeddedStyle && cssParser && EmbeddedFonts::active()) {
+    if (!detectBodyFont()) {
+      parseFile_.close();
+      destroyXmlParser(xmlParser_);
+      xmlParser_ = nullptr;
+      return false;
+    }
+    // XML_ParserReset dropped the handlers.
+    XML_SetDefaultHandlerExpand(xmlParser_, defaultHandlerExpand);
   }
 
   XML_SetUserData(xmlParser_, this);
@@ -3585,6 +3746,47 @@ void ChapterHtmlSlimParser::applyBlockFontScale(BlockStyle& ownStyle, const CssS
   ownStyle.fontScaleDefined = true;
 }
 
+void ChapterHtmlSlimParser::applyBlockFontFamily(BlockStyle& ownStyle, const CssStyle& cssStyle, const char* tagName) {
+  if (publisherFonts == 0 || !embeddedStyle || !cssStyle.defined.fontFamily) return;
+  ownStyle.fontFamily = cssStyle.fontFamily;
+  ownStyle.fontFamilyDefined = true;
+  // A family on the root elements is the book's body font.
+  if (!bodyFontDetected && (strcmp(tagName, "html") == 0 || strcmp(tagName, "body") == 0)) {
+    bodyFontFamily = cssStyle.fontFamily;
+  }
+}
+
+int ChapterHtmlSlimParser::embeddedFontFor(ParsedText& block, BlockStyle& style, const bool eligible) {
+  style.embeddedFamily = 0;
+  style.embeddedPt = 0;
+  const uint32_t family = style.fontFamily;
+  if (!eligible || family == 0 || publisherFonts == 0 || !EmbeddedFonts::active()) return 0;
+  if (publisherFonts == 1 && family == bodyFontFamily) return 0;
+  const uint8_t pt = EmbeddedFonts::targetPt(style.fontScale);
+  bool listed = false;
+  for (uint8_t i = 0; i < usedEmbeddedCount; ++i) {
+    listed = listed || (usedEmbedded[i].family == family && usedEmbedded[i].pt == pt);
+  }
+  // The section header lists every font its lines need.
+  if (!listed && usedEmbeddedCount >= EmbeddedFonts::MAX_SECTION_FONTS) return 0;
+  const int id = EmbeddedFonts::ensure(family, pt);
+  if (id == 0) return 0;
+  // Subset fonts hold only the publisher's own text: a block they cannot draw keeps the reader font.
+  for (size_t i = 0; i < block.size(); ++i) {
+    const std::string_view word = block.wordAt(i);
+    const auto* p = reinterpret_cast<const unsigned char*>(word.data());
+    const auto* end = p + word.size();
+    while (p < end && *p) {
+      const uint32_t cp = utf8NextCodepoint(&p);
+      if (cp > 0x20 && cp != 0xA0 && cp != 0xAD && cp != 0x200B && !EmbeddedFonts::covers(id, cp)) return 0;
+    }
+  }
+  if (!listed) usedEmbedded[usedEmbeddedCount++] = {family, pt};
+  style.embeddedFamily = family;
+  style.embeddedPt = pt;
+  return id;
+}
+
 int ChapterHtmlSlimParser::layoutFontFor(ParsedText& block) {
   BlockStyle& style = block.getBlockStyle();
   // Tables and <pre> keep the section font, and so does everything when neither book styles nor
@@ -3596,6 +3798,11 @@ int ChapterHtmlSlimParser::layoutFontFor(ParsedText& block) {
   // Saved with the line: word select skips the other language's lines in a lookup.
   style.otherLang = langSized;
   const bool inTable = tableDepth > 0 || insideTableCell;
+  // The other-language size keeps the reader font: it is the user's, sized for their font.
+  if (const int embedded = embeddedFontFor(block, style, !inTable && !insidePre() && !langSized)) {
+    style.fontPt = 0;
+    return embedded;
+  }
   style.fontPt = (embeddedStyle || otherLangPercent != 0) && (!inTable || langSized) && !insidePre()
                      ? BookFontSizes::layoutPt(fontId, style.fontScale, /*fromCss=*/!langSized)
                      : 0;

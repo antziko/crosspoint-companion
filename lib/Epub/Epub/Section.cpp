@@ -187,7 +187,7 @@ namespace {
 // v110: A paragraph's first line carries BlockStyle::paragraphStart (bit 4 of the same byte).
 // v115: An ordered-list number in other-language text is bold.
 // v116: That number is heavy (EpdFontFamily::HEAVY): struck twice, a pixel apart.
-constexpr uint8_t SECTION_FILE_VERSION = 116;
+constexpr uint8_t SECTION_FILE_VERSION = 117;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects
@@ -205,15 +205,18 @@ constexpr uint8_t SECTION_FILE_INCOMPLETE_VERSION = 0;
 // only fails (noisily, via the block-decode error path) when a page is loaded.
 // Derived so the pairing can't be forgotten: 0xFE for v28, 0xFD for v29, ...
 constexpr uint8_t SECTION_FILE_PARTIAL_VERSION = 0xFE - (SECTION_FILE_VERSION - 28);
-constexpr uint32_t HEADER_SIZE = sizeof(uint8_t) + sizeof(int) + sizeof(float) + sizeof(bool) + sizeof(uint8_t) +
-                                 sizeof(uint16_t) + sizeof(uint16_t) + sizeof(uint16_t) + sizeof(bool) + sizeof(bool) +
-                                 sizeof(uint8_t) + sizeof(bool) + sizeof(int8_t) + sizeof(uint8_t) + sizeof(uint8_t) +
-                                 sizeof(uint8_t) + sizeof(bool) + sizeof(uint8_t) + sizeof(uint16_t) + sizeof(float) +
-                                 BookFontSizes::MAX_VECTOR_SIZES + sizeof(uint32_t) + sizeof(uint32_t) +
-                                 sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
-// The reader-font sizes the section's lines use sit right before the page count, patched at commit.
+// Embedded fonts used: family hash + point size each.
+constexpr uint32_t EMBEDDED_USES_BYTES = EmbeddedFonts::MAX_SECTION_FONTS * (sizeof(uint32_t) + sizeof(uint8_t));
+constexpr uint32_t HEADER_SIZE =
+    sizeof(uint8_t) + sizeof(int) + sizeof(float) + sizeof(bool) + sizeof(uint8_t) + sizeof(uint16_t) +
+    sizeof(uint16_t) + sizeof(uint16_t) + sizeof(bool) + sizeof(bool) + sizeof(uint8_t) + sizeof(bool) +
+    sizeof(int8_t) + sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint8_t) + sizeof(bool) + sizeof(uint8_t) +
+    sizeof(uint16_t) + sizeof(float) + sizeof(uint8_t) + BookFontSizes::MAX_VECTOR_SIZES + EMBEDDED_USES_BYTES +
+    sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
+// The reader-font sizes and embedded fonts the section's lines use sit right before the page count,
+// patched at commit.
 constexpr uint32_t FONT_PTS_OFFSET =
-    HEADER_SIZE - sizeof(uint32_t) * 5 - sizeof(uint16_t) - BookFontSizes::MAX_VECTOR_SIZES;
+    HEADER_SIZE - sizeof(uint32_t) * 5 - sizeof(uint16_t) - EMBEDDED_USES_BYTES - BookFontSizes::MAX_VECTOR_SIZES;
 }  // namespace
 
 // Out-of-line so the unique_ptr<ChapterHtmlSlimParser> in BuildContext can be
@@ -265,8 +268,8 @@ void Section::writeSectionFileHeader(const ReaderRenderSpec& spec) {
                          sizeof(spec.characterSpacing) + sizeof(spec.wordSpacingPercent) + sizeof(spec.imageBleed) +
                          sizeof(spec.paragraphIndent) + sizeof(spec.furiganaEnabled) + sizeof(spec.otherLangPercent) +
                          sizeof(spec.bookLanguage) + sizeof(spec.otherLangLineCompression) +
-                         BookFontSizes::MAX_VECTOR_SIZES + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) +
-                         sizeof(uint32_t) + sizeof(uint32_t),
+                         sizeof(spec.publisherFonts) + BookFontSizes::MAX_VECTOR_SIZES + EMBEDDED_USES_BYTES +
+                         sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t),
       "Header size mismatch");
   // Written as the incomplete sentinel; finalizeBuild() patches it to
   // SECTION_FILE_VERSION as the last step, committing the file.
@@ -289,8 +292,12 @@ void Section::writeSectionFileHeader(const ReaderRenderSpec& spec) {
   serialization::writePod(file, spec.otherLangPercent);
   serialization::writePod(file, spec.bookLanguage);
   serialization::writePod(file, spec.otherLangLineCompression);
+  serialization::writePod(file, spec.publisherFonts);
   for (int i = 0; i < BookFontSizes::MAX_VECTOR_SIZES; ++i) {
     serialization::writePod(file, static_cast<uint8_t>(0));  // font sizes used (patched at commit)
+  }
+  for (uint32_t i = 0; i < EMBEDDED_USES_BYTES; ++i) {
+    serialization::writePod(file, static_cast<uint8_t>(0));  // embedded fonts used (patched at commit)
   }
   serialization::writePod(file, pageCount);  // Placeholder for page count (will be initially 0, patched later)
   serialization::writePod(file, static_cast<uint32_t>(0));  // Placeholder for LUT offset (patched later)
@@ -336,6 +343,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     uint8_t fileOtherLangPercent;
     uint16_t fileBookLanguage;
     float fileOtherLangLineCompression;
+    uint8_t filePublisherFonts;
     serialization::readPod(file, fileFontId);
     serialization::readPod(file, fileLineCompression);
     serialization::readPod(file, fileParagraphSpacing);
@@ -354,7 +362,12 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     serialization::readPod(file, fileOtherLangPercent);
     serialization::readPod(file, fileBookLanguage);
     serialization::readPod(file, fileOtherLangLineCompression);
+    serialization::readPod(file, filePublisherFonts);
     for (uint8_t& pt : fontPts_) serialization::readPod(file, pt);
+    for (EmbeddedFonts::Use& use : embeddedUses_) {
+      serialization::readPod(file, use.family);
+      serialization::readPod(file, use.pt);
+    }
 
     if (spec.fontId != fileFontId || spec.lineCompression != fileLineCompression ||
         spec.paragraphSpacing != fileParagraphSpacing || spec.paragraphAlignment != fileParagraphAlignment ||
@@ -364,7 +377,8 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
         spec.characterSpacing != fileCharacterSpacing || spec.wordSpacingPercent != fileWordSpacingPercent ||
         spec.imageBleed != fileImageBleed || spec.paragraphIndent != fileParagraphIndent ||
         spec.furiganaEnabled != fileFuriganaEnabled || spec.otherLangPercent != fileOtherLangPercent ||
-        spec.bookLanguage != fileBookLanguage || spec.otherLangLineCompression != fileOtherLangLineCompression) {
+        spec.bookLanguage != fileBookLanguage || spec.otherLangLineCompression != fileOtherLangLineCompression ||
+        spec.publisherFonts != filePublisherFonts) {
       file.close();
       LOG_ERR("SCT", "Deserialization failed: Parameters do not match");
       clearCache();
@@ -409,6 +423,11 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
 const uint8_t* Section::fontPts() const {
   if (build_ && build_->parser) return build_->parser->usedFontPts();
   return fontPts_;
+}
+
+const EmbeddedFonts::Use* Section::embeddedFonts() const {
+  if (build_ && build_->parser) return build_->parser->usedEmbeddedFonts();
+  return embeddedUses_;
 }
 
 // Your updated class method (assuming you are using the 'SD' object, which is a wrapper for a specific filesystem)
@@ -722,6 +741,7 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   ctx->parser->setFuriganaEnabled(spec.furiganaEnabled);
   ctx->parser->setOtherLanguageSize(spec.otherLangPercent, spec.bookLanguage);
   ctx->parser->setOtherLanguageLineCompression(spec.otherLangLineCompression);
+  ctx->parser->setPublisherFonts(spec.publisherFonts);
   SdDebugLog::log("SCT", "other-lang spine=%d pct=%u bookLang=%u lang='%s' vector=%d readerPt=%u reserved=%u sizes=%d",
                   spineIndex, spec.otherLangPercent, spec.bookLanguage, epub->getLanguage().c_str(),
                   BookFontSizes::vectorActive(spec.fontId) ? 1 : 0, BookFontSizes::vectorReaderPt(),
@@ -958,6 +978,8 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
   if (build_ && build_->parser) {
     const uint8_t* used = build_->parser->usedFontPts();
     std::copy(used, used + BookFontSizes::MAX_VECTOR_SIZES, fontPts_);
+    const EmbeddedFonts::Use* embedded = build_->parser->usedEmbeddedFonts();
+    std::copy(embedded, embedded + EmbeddedFonts::MAX_SECTION_FONTS, embeddedUses_);
   }
 
   const auto failCommit = [this]() {
@@ -1026,6 +1048,10 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
   file.seek(FONT_PTS_OFFSET);
   for (int i = 0; i < BookFontSizes::MAX_VECTOR_SIZES; ++i) {
     serialization::writePod(file, fontPts_[i]);
+  }
+  for (const EmbeddedFonts::Use& use : embeddedUses_) {
+    serialization::writePod(file, use.family);
+    serialization::writePod(file, use.pt);
   }
   file.seek(HEADER_SIZE - sizeof(uint32_t) * 5 - sizeof(builtPageCount_));
   serialization::writePod(file, builtPageCount_);

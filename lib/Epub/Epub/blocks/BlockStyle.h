@@ -52,6 +52,13 @@ struct BlockStyle {
   float fontScale = 1.0f;
   bool fontScaleDefined = false;
   uint8_t fontPt = 0;
+  // CSS font-family hash (CssParser::hashFontFamily) resolved down the block stack, 0 = the reader
+  // font; layout only. embeddedFamily/embeddedPt are the book-embedded font a cached line was laid
+  // out in (EmbeddedFonts), 0 = none.
+  uint32_t fontFamily = 0;
+  bool fontFamilyDefined = false;
+  uint32_t embeddedFamily = 0;
+  uint8_t embeddedPt = 0;
   // The block is in a language other than the book's (its own or an ancestor's lang attribute),
   // so it takes the other-language size. Defined = this element set it. A cached line keeps
   // otherLang, set only while the other-language size is on.
@@ -129,6 +136,10 @@ struct BlockStyle {
       if (!child.fontScaleDefined) {
         result.fontScale = fontScale;
         result.fontScaleDefined = fontScaleDefined;
+      }
+      if (!child.fontFamilyDefined) {
+        result.fontFamily = fontFamily;
+        result.fontFamilyDefined = fontFamilyDefined;
       }
       if (!child.otherLangDefined) {
         result.otherLang = otherLang;

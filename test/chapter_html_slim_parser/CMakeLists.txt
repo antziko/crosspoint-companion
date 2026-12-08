@@ -25,6 +25,9 @@ target_include_directories(ChapterHtmlSlimParserTest PRIVATE
   ${REPO_ROOT}/lib/XmlParserUtils
 )
 
+# Embedded-font layout reads CSS font-family, parsed on PSRAM builds only.
+target_compile_definitions(ChapterHtmlSlimParserTest PRIVATE CSS_PARSE_FONT_FAMILIES)
+
 target_link_libraries(ChapterHtmlSlimParserTest PRIVATE
   crosspoint_test_common
   GTest::gtest_main

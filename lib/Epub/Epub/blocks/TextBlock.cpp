@@ -441,6 +441,8 @@ bool TextBlock::serialize(HalFile& file) const {
   serialization::writePod(file, blockStyle.directionDefined);
   serialization::writePod(file, blockStyle.characterSpacing);
   serialization::writePod(file, blockStyle.fontPt);
+  serialization::writePod(file, blockStyle.embeddedFamily);
+  serialization::writePod(file, blockStyle.embeddedPt);
   serialization::writePod(file,
                           static_cast<uint8_t>((blockStyle.otherLang ? 1 : 0) | (blockStyle.reserveRuby ? 2 : 0) |
                                                (blockStyle.paragraphStart ? 4 : 0) | (blockStyle.langOther ? 8 : 0)));
@@ -549,6 +551,13 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
   if (blockStyle.fontPt != 0 && BuiltinFontSizes::fontIdForPt(blockStyle.fontPt) == 0 &&
       (blockStyle.fontPt < BookFontSizes::MIN_VECTOR_PT || blockStyle.fontPt > BookFontSizes::MAX_VECTOR_PT)) {
     blockStyle.fontPt = 0;
+  }
+  serialization::readPod(file, blockStyle.embeddedFamily);
+  serialization::readPod(file, blockStyle.embeddedPt);
+  if (blockStyle.embeddedFamily == 0 || blockStyle.embeddedPt < EmbeddedFonts::MIN_PT ||
+      blockStyle.embeddedPt > EmbeddedFonts::MAX_PT) {
+    blockStyle.embeddedFamily = 0;
+    blockStyle.embeddedPt = 0;
   }
   uint8_t otherLang = 0;
   serialization::readPod(file, otherLang);

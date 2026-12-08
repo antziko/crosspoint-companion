@@ -44,7 +44,8 @@ namespace {
 //      the globals. dictLineSpacing 0xFF now means the global dictionary spacing, whose default is
 //      the text's spacing (what 0xFF meant before), and 0xFE is an explicit "same as text".
 // v21: appended dictParaSpacing, otherDictParaSpacing; older files use the globals.
-constexpr uint8_t READER_SETTINGS_FILE_VERSION = 21;
+// v22: appended publisherFonts; older files take the global.
+constexpr uint8_t READER_SETTINGS_FILE_VERSION = 22;
 constexpr size_t LEGACY_SD_FONT_FAMILY_NAME_SIZE = 32;
 // Oldest layout load() still understands; everything from here up is read field by field.
 constexpr uint8_t READER_SETTINGS_MIN_READABLE_VERSION = 5;
@@ -201,6 +202,11 @@ bool load(const std::string& cachePath, CrossPointSettings::ReaderOverride& out)
       out.otherDictParaSpacing = RO::OTHER_DICT_GLOBAL;
     }
   }
+  out.publisherFonts = SETTINGS.publisherFonts;
+  if (version >= 22) {
+    serialization::readPod(f, out.publisherFonts);
+    if (out.publisherFonts > CrossPointSettings::PUBLISHER_FONTS_MAX) out.publisherFonts = SETTINGS.publisherFonts;
+  }
   if (version < 16) {
     if (out.fontFamily == 0 && out.sdFontFamilyName[0] == '\0') {
       strncpy(out.sdFontFamilyName, "NotoSerif", sizeof(out.sdFontFamilyName) - 1);
@@ -246,6 +252,7 @@ bool write(const std::string& cachePath, const CrossPointSettings::ReaderOverrid
   serialization::writePod(f, ov.otherDictCharSpacing);
   serialization::writePod(f, ov.dictParaSpacing);
   serialization::writePod(f, ov.otherDictParaSpacing);
+  serialization::writePod(f, ov.publisherFonts);
   return true;
 }
 

@@ -41,6 +41,50 @@ struct StackBuffer {
 // Buffer size for reading CSS files
 constexpr size_t READ_BUFFER_SIZE = 512;
 
+// @font-face rules kept per book; each holds a short source path.
+constexpr size_t MAX_FONT_FACES = 32;
+constexpr size_t MAX_FONT_FACE_HREF = 255;
+
+// Strip surrounding whitespace and one pair of matching quotes.
+std::string_view unquoteCss(std::string_view s) {
+  const auto trim = [](std::string_view v) {
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '\n' || v.front() == '\r')) {
+      v.remove_prefix(1);
+    }
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\n' || v.back() == '\r')) {
+      v.remove_suffix(1);
+    }
+    return v;
+  };
+  s = trim(s);
+  if (s.size() >= 2 && (s.front() == '"' || s.front() == '\'') && s.back() == s.front()) {
+    s = trim(s.substr(1, s.size() - 2));
+  }
+  return s;
+}
+
+// Hash of the first family in a lowercased font-family list; 0 for a generic family or keyword,
+// which leaves the text in the reader font.
+uint32_t firstFontFamily(const std::string_view value) {
+  const size_t comma = value.find(',');
+  const std::string_view name = unquoteCss(comma == std::string_view::npos ? value : value.substr(0, comma));
+  constexpr std::string_view GENERIC[] = {"serif",   "sans-serif", "monospace", "cursive",  "fantasy",
+                                          "inherit", "initial",    "unset",     "system-ui"};
+  if (name.empty()) return 0;
+  for (const std::string_view generic : GENERIC) {
+    if (name == generic) return 0;
+  }
+  return CssParser::hashFontFamily(name);
+}
+
+bool endsWithIgnoringCase(const std::string_view s, const std::string_view suffix) {
+  if (s.size() < suffix.size()) return false;
+  for (size_t i = 0; i < suffix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(s[s.size() - suffix.size() + i])) != suffix[i]) return false;
+  }
+  return true;
+}
+
 // Maximum number of CSS rules to store in the selector map
 // Prevents unbounded memory growth from pathological CSS files
 constexpr size_t MAX_RULES = 1500;
@@ -561,7 +605,10 @@ void CssParser::parseDeclarationIntoStyle(const std::string& decl, CssStyle& sty
   if (stripped.size() != propValueBuf.size()) propValueBuf.resize(stripped.size());
   if (propValueBuf.empty()) return;
 
-  if (propNameBuf == "text-align") {
+  if (PARSES_FONT_FAMILIES && propNameBuf == "font-family") {
+    style.fontFamily = firstFontFamily(propValueBuf);
+    style.defined.fontFamily = 1;
+  } else if (propNameBuf == "text-align") {
     style.textAlign = interpretAlignment(propValueBuf);
     style.defined.textAlign = 1;
   } else if (propNameBuf == "font-style") {
@@ -852,7 +899,7 @@ void CssParser::processRuleBlockWithStyle(const std::string& selectorGroup, cons
 
 // Main parsing entry point
 
-bool CssParser::loadFromStream(HalFile& source) {
+bool CssParser::loadFromStream(HalFile& source, const std::string_view baseDir) {
   if (!source) {
     LOG_ERR("CSS", "Cannot read from invalid file");
     return false;
@@ -873,6 +920,12 @@ bool CssParser::loadFromStream(HalFile& source) {
 
   bool inAtRule = false;
   int atDepth = 0;
+  // The at-rule's keyword ("font-face", "media", ...) and whether its body is being collected
+  // into declBuffer as an @font-face.
+  char atKeyword[16];
+  size_t atKeywordLen = 0;
+  bool atKeywordDone = false;
+  bool inFontFace = false;
 
   int bodyDepth = 0;
   bool skippingRule = false;
@@ -882,11 +935,30 @@ bool CssParser::loadFromStream(HalFile& source) {
     if (inAtRule) {
       if (c == '{') {
         ++atDepth;
+        if (PARSES_FONT_FAMILIES && atDepth == 1 && std::string_view(atKeyword, atKeywordLen) == "font-face") {
+          inFontFace = true;
+          declBuffer.clear();
+        }
       } else if (c == '}') {
         if (atDepth > 0) --atDepth;
-        if (atDepth == 0) inAtRule = false;
+        if (atDepth == 0) {
+          // A full buffer means a truncated rule: its src may be cut, so it is dropped.
+          if (inFontFace && declBuffer.size() < StackBuffer::CAPACITY - 1) parseFontFace(declBuffer.str(), baseDir);
+          inFontFace = false;
+          declBuffer.clear();
+          inAtRule = false;
+        }
       } else if (c == ';' && atDepth == 0) {
         inAtRule = false;
+      } else if (atDepth == 0 && !atKeywordDone) {
+        const bool identChar = std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_';
+        if (identChar && atKeywordLen < sizeof(atKeyword)) {
+          atKeyword[atKeywordLen++] = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        } else {
+          atKeywordDone = true;
+        }
+      } else if (inFontFace && atDepth == 1) {
+        declBuffer.push_back(c);
       }
       return;
     }
@@ -898,6 +970,8 @@ bool CssParser::loadFromStream(HalFile& source) {
       if (c == '@' && selector.empty()) {
         inAtRule = true;
         atDepth = 0;
+        atKeywordLen = 0;
+        atKeywordDone = false;
         return;
       }
       if (c == '{') {
@@ -1243,11 +1317,182 @@ CssStyle CssParser::parseInlineStyle(const std::string& styleValue) { return par
 
 // Cache file name (version is CssParser::CSS_CACHE_VERSION)
 constexpr char rulesCache[] = "/css_rules.cache";
+constexpr char fontFacesCache[] = "/css_fonts.cache";
 
 bool CssParser::hasCache() const { return Storage.exists((cachePath + rulesCache).c_str()); }
 
 void CssParser::deleteCache() const {
   if (hasCache()) Storage.remove((cachePath + rulesCache).c_str());
+  if (Storage.exists((cachePath + fontFacesCache).c_str())) Storage.remove((cachePath + fontFacesCache).c_str());
+}
+
+void CssParser::parseFontFace(const std::string& declBlock, const std::string_view baseDir) {
+  CssFontFace face;
+  std::string src;
+  std::string name;
+  std::string value;
+  // Split on ';' outside quotes and parentheses: a data: URL holds one, and src paths keep their case.
+  std::vector<std::string> decls;
+  {
+    size_t start = 0;
+    int parens = 0;
+    char quote = 0;
+    for (size_t i = 0; i <= declBlock.size(); ++i) {
+      const char c = i < declBlock.size() ? declBlock[i] : ';';
+      if (quote) {
+        if (c == quote) quote = 0;
+      } else if (c == '"' || c == '\'') {
+        quote = c;
+      } else if (c == '(') {
+        ++parens;
+      } else if (c == ')' && parens > 0) {
+        --parens;
+      } else if (c == ';' && parens == 0) {
+        if (i > start) decls.push_back(declBlock.substr(start, i - start));
+        start = i + 1;
+      }
+    }
+  }
+  for (const std::string& decl : decls) {
+    const size_t colon = decl.find(':');
+    if (colon == std::string::npos) continue;
+    normalizedInto(decl.substr(0, colon), name);
+    if (name == "font-family") {
+      normalizedInto(decl.substr(colon + 1), value);
+      const std::string_view family = unquoteCss(value);
+      if (!family.empty()) face.family = hashFontFamily(family);
+    } else if (name == "font-weight") {
+      normalizedInto(decl.substr(colon + 1), value);
+      face.bold = interpretFontWeight(value) == CssFontWeight::Bold;
+    } else if (name == "font-style") {
+      normalizedInto(decl.substr(colon + 1), value);
+      face.italic = value != "normal";
+    } else if (name == "src") {
+      src = decl.substr(colon + 1);  // paths are case-sensitive: not normalized
+    }
+  }
+  if (face.family == 0) return;
+
+  // The first url() FreeType reads without gzip: .woff/.woff2 and .svg files are skipped.
+  const std::string_view srcView(src);
+  for (size_t pos = 0; (pos = srcView.find("url(", pos)) != std::string_view::npos;) {
+    const size_t close = srcView.find(')', pos);
+    if (close == std::string_view::npos) break;
+    const std::string_view url = unquoteCss(srcView.substr(pos + 4, close - pos - 4));
+    const bool skipped = url.empty() || url.substr(0, 5) == "data:" || endsWithIgnoringCase(url, ".woff") ||
+                         endsWithIgnoringCase(url, ".woff2") || endsWithIgnoringCase(url, ".svg");
+    if (!skipped) {
+      if (baseDir.size() + url.size() > MAX_FONT_FACE_HREF) {
+        LOG_ERR("CSS", "Ignoring @font-face with long src (%zu bytes)", baseDir.size() + url.size());
+        return;
+      }
+      if (fontFaces_.size() >= MAX_FONT_FACES) {
+        LOG_ERR("CSS", "Ignoring @font-face past %zu faces", MAX_FONT_FACES);
+        return;
+      }
+      if (fontFaces_.empty()) fontFaces_.reserve(8);
+      face.href.reserve(baseDir.size() + url.size());
+      face.href.assign(baseDir.data(), baseDir.size());
+      face.href.append(url.data(), url.size());
+      fontFaces_.push_back(std::move(face));
+      return;
+    }
+    pos = close;
+  }
+}
+
+void CssParser::dropUnembeddedFamilies() {
+  const auto embedded = [this](const uint32_t family) {
+    return std::any_of(fontFaces_.begin(), fontFaces_.end(),
+                       [family](const CssFontFace& face) { return face.family == family; });
+  };
+  // With embedded fonts, another named family is the reader font again (0, still defined); without,
+  // no family selects anything and the property goes.
+  const bool anyFaces = !fontFaces_.empty();
+  bool anyEmptied = false;
+  for (CssStyle& style : stylePool_) {
+    if (!style.defined.fontFamily) continue;
+    if (anyFaces && (style.fontFamily == 0 || embedded(style.fontFamily))) continue;
+    style.fontFamily = 0;
+    if (anyFaces) continue;
+    style.defined.fontFamily = 0;
+    anyEmptied = anyEmptied || !style.defined.anySet();
+  }
+  if (!anyEmptied) return;
+  // Pool entries stay (indices are shared); only selectors pointing at an emptied style go.
+  rulesBySelector_.erase(std::remove_if(rulesBySelector_.begin(), rulesBySelector_.end(),
+                                        [this](const std::pair<std::string, uint16_t>& rule) {
+                                          return rule.second < stylePool_.size() &&
+                                                 !stylePool_[rule.second].defined.anySet();
+                                        }),
+                         rulesBySelector_.end());
+}
+
+// Layout: version, face count, then per face: family hash, flags (bit 0 bold, bit 1 italic),
+// href length, href bytes.
+bool CssParser::saveFontFaces() const {
+  if (cachePath.empty()) return false;
+  const std::string path = cachePath + fontFacesCache;
+  if (Storage.exists(path.c_str())) Storage.remove(path.c_str());
+  if (fontFaces_.empty()) return true;
+
+  HalFile file;
+  if (!Storage.openFileForWrite("CSS", path, file)) return false;
+  bool ok = true;
+  const auto put = [&file, &ok](const void* data, const size_t size) {
+    ok = ok && file.write(static_cast<const uint8_t*>(data), size) == size;
+  };
+  const uint8_t header[] = {CSS_CACHE_VERSION, static_cast<uint8_t>(fontFaces_.size())};
+  put(header, sizeof(header));
+  for (const CssFontFace& face : fontFaces_) {
+    const uint8_t flags = (face.bold ? 1 : 0) | (face.italic ? 2 : 0);
+    const auto len = static_cast<uint8_t>(std::min(face.href.size(), MAX_FONT_FACE_HREF));
+    put(&face.family, sizeof(face.family));
+    put(&flags, sizeof(flags));
+    put(&len, sizeof(len));
+    put(face.href.data(), len);
+  }
+  if (!ok || !file.close()) {
+    LOG_ERR("CSS", "Failed to write font faces");
+    file.close();
+    Storage.remove(path.c_str());
+    return false;
+  }
+  return true;
+}
+
+bool CssParser::loadFontFaces(const std::string& cachePath, std::vector<CssFontFace>& out) {
+  out.clear();
+  HalFile file;
+  if (!Storage.exists((cachePath + fontFacesCache).c_str()) ||
+      !Storage.openFileForRead("CSS", cachePath + fontFacesCache, file)) {
+    return false;
+  }
+  uint8_t header[2];
+  if (file.read(header, sizeof(header)) != sizeof(header) || header[0] != CSS_CACHE_VERSION ||
+      header[1] > MAX_FONT_FACES) {
+    return false;
+  }
+  out.reserve(header[1]);
+  for (uint8_t i = 0; i < header[1]; ++i) {
+    CssFontFace face;
+    uint8_t flags = 0;
+    uint8_t len = 0;
+    if (file.read(&face.family, sizeof(face.family)) != sizeof(face.family) ||
+        file.read(&flags, sizeof(flags)) != sizeof(flags) || file.read(&len, sizeof(len)) != sizeof(len)) {
+      out.clear();
+      return false;
+    }
+    face.bold = (flags & 1) != 0;
+    face.italic = (flags & 2) != 0;
+    face.href.resize(len);
+    if (file.read(face.href.data(), len) != len) {
+      out.clear();
+      return false;
+    }
+    out.push_back(std::move(face));
+  }
+  return true;
 }
 
 bool CssParser::saveToCache() const {
@@ -1334,6 +1579,7 @@ bool CssParser::saveToCache() const {
     if (style.defined.borderLeft) definedBits |= 1 << 24;
     if (style.defined.shaded) definedBits |= 1 << 25;
     if (style.defined.fontSize) definedBits |= 1 << 26;
+    if (style.defined.fontFamily) definedBits |= 1 << 27;
     file.write(reinterpret_cast<const uint8_t*>(&definedBits), sizeof(definedBits));
 
     // Borders: width + style per side (top, right, bottom, left), the declared-part masks, shade.
@@ -1347,6 +1593,7 @@ bool CssParser::saveToCache() const {
     border[at++] = style.shaded ? 1 : 0;
     file.write(border, sizeof(border));
     writeLength(style.fontSize);
+    file.write(reinterpret_cast<const uint8_t*>(&style.fontFamily), sizeof(style.fontFamily));
   }
 
   LOG_DBG("CSS", "Saved %u rules to cache", ruleCount);
@@ -1572,6 +1819,7 @@ bool CssParser::loadFromCache(const SelectorSet* only) {
     style.defined.borderLeft = (definedBits & 1 << 24) != 0;
     style.defined.shaded = (definedBits & 1 << 25) != 0;
     style.defined.fontSize = (definedBits & 1 << 26) != 0;
+    style.defined.fontFamily = (definedBits & 1 << 27) != 0;
 
     uint8_t border[BORDER_RECORD_BYTES];
     if (file.read(border, sizeof(border)) != sizeof(border)) {
@@ -1603,6 +1851,10 @@ bool CssParser::loadFromCache(const SelectorSet* only) {
         return false;
       }
       style.fontSize.unit = static_cast<CssUnit>(unit);
+    }
+    if (file.read(&style.fontFamily, sizeof(style.fontFamily)) != sizeof(style.fontFamily)) {
+      rulesBySelector_.clear();
+      return false;
     }
 
     // Defend against caches that still carry empty rules (see store-time note):
@@ -1757,7 +2009,8 @@ size_t CssParser::collectVerticalStyles(std::vector<VerticalBlockRule>& out, con
         file.read(&definedBits, sizeof(definedBits)) != sizeof(definedBits) ||
         file.read(border, sizeof(border)) != sizeof(border) ||
         file.read(&css.fontSize.value, sizeof(float)) != sizeof(float) || file.read(&fontSizeUnit, 1) != 1 ||
-        fontSizeUnit > static_cast<uint8_t>(CssUnit::Percent)) {
+        fontSizeUnit > static_cast<uint8_t>(CssUnit::Percent) ||
+        file.read(&css.fontFamily, sizeof(css.fontFamily)) != sizeof(css.fontFamily)) {
       break;
     }
     css.fontSize.unit = static_cast<CssUnit>(fontSizeUnit);

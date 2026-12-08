@@ -453,7 +453,10 @@ bool Epub::parseCssFiles() const {
       resourceSkip = true;
       continue;
     }
-    cssParser->loadFromStream(tempCssFile);
+    const size_t cssDirEnd = cssPath.find_last_of('/');
+    const std::string_view cssDir =
+        cssDirEnd == std::string::npos ? std::string_view{} : std::string_view(cssPath).substr(0, cssDirEnd + 1);
+    cssParser->loadFromStream(tempCssFile, cssDir);
     // Explicitly close() file before calling Storage.remove()
     tempCssFile.close();
     Storage.remove(tmpCssPath.c_str());
@@ -469,6 +472,12 @@ bool Epub::parseCssFiles() const {
     LOG_ERR("EBP", "No CSS rules parsed and stylesheets were skipped - not caching");
     cssParser->clear();
     return false;
+  }
+
+  // Families the book does not embed select nothing: their rules would only cost heap.
+  cssParser->dropUnembeddedFamilies();
+  if (!cssParser->saveFontFaces()) {
+    LOG_ERR("EBP", "Failed to save @font-face rules");
   }
 
   // Save to cache for next time

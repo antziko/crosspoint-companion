@@ -62,6 +62,9 @@ struct ReaderRenderSpec {
   // The margin right of the text area, bezel inset included: the first column's ruby is drawn
   // there. 0 reserves the full ruby width.
   uint16_t rightMarginPx = 0;
+  // Book-embedded @font-face fonts (CrossPointSettings::PUBLISHER_FONTS): 0 off, 1 all but the
+  // body font, 2 all. PSRAM boards only; always 0 elsewhere.
+  uint8_t publisherFonts = 0;
   // Publisher fonts loaded for the book (matcha's BookFonts); we load none, so always 0.
   uint32_t bookFontsSignature = 0;
 

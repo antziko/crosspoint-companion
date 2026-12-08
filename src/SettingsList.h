@@ -555,6 +555,13 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
   v.push_back(SettingInfo::Toggle(StrId::STR_EMBEDDED_STYLE, &CrossPointSettings::embeddedStyle, "embeddedStyle",
                                   StrId::STR_READER_TEXT)
                   .withTextSettings());
+#ifdef BOARD_HAS_PSRAM  // CROSSPOINT_VECTOR_FONTS: embedded fonts load through FreeType
+  v.push_back(
+      SettingInfo::Enum(StrId::STR_PUBLISHER_FONTS, &CrossPointSettings::publisherFonts,
+                        {StrId::STR_STATE_OFF, StrId::STR_PUBLISHER_FONTS_ACCENTS, StrId::STR_PUBLISHER_FONTS_ALL},
+                        "publisherFonts", StrId::STR_READER_TEXT)
+          .withTextSettings());
+#endif
   v.push_back(SettingInfo::Toggle(StrId::STR_FOCUS_READING, &CrossPointSettings::focusReadingEnabled,
                                   "focusReadingEnabled", StrId::STR_READER_TEXT)
                   .withTextSettings());

@@ -300,10 +300,13 @@ void DictionaryWordSelectActivity::onEnter() {
     const int bodyFont = SETTINGS.getReaderFontId();
     uint8_t sizedHeights[BookFontSizes::MAX_SIZE_INDEX] = {};
     for (uint8_t i = 0; i < BookFontSizes::MAX_SIZE_INDEX; ++i) {
-      const int id = BookFontSizes::fontIdForSizeIndex(bodyFont, static_cast<uint8_t>(i + 1));
-      if (id != bodyFont) sizedHeights[i] = static_cast<uint8_t>(std::min(255, renderer.getLineHeight(id)));
+      const int id = i + 1 >= WordSelectNavigator::FIRST_EMBEDDED_INDEX
+                         ? embeddedFontIds_[i + 1 - WordSelectNavigator::FIRST_EMBEDDED_INDEX]
+                         : BookFontSizes::fontIdForSizeIndex(bodyFont, static_cast<uint8_t>(i + 1));
+      if (id != 0 && id != bodyFont) sizedHeights[i] = static_cast<uint8_t>(std::min(255, renderer.getLineHeight(id)));
     }
     navigator.setSizedLineHeights(sizedHeights);
+    navigator.setEmbeddedFonts(embeddedFontIds_);
   }
   // A quote is saved verbatim, so highlight selection has to reach "the" and "of" like any
   // other word; a lookup never wants them, so there the cursor walks past them.
@@ -510,10 +513,19 @@ void DictionaryWordSelectActivity::countTokens(size_t& outWords, size_t& outPool
   }
 }
 
+uint8_t DictionaryWordSelectActivity::embeddedSizeIndex(const int fontId) {
+  for (int i = 0; i < WordSelectNavigator::MAX_EMBEDDED; ++i) {
+    if (embeddedFontIds_[i] == 0) embeddedFontIds_[i] = fontId;
+    if (embeddedFontIds_[i] == fontId) return static_cast<uint8_t>(WordSelectNavigator::FIRST_EMBEDDED_INDEX + i);
+  }
+  return 0;  // more embedded fonts than indexes on one page: measured in the body font
+}
+
 void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator::WordInfo>& words,
                                                 std::vector<WordSelectNavigator::Row>& rows, std::string& textPool) {
   words.clear();
   rows.clear();
+  std::fill(std::begin(embeddedFontIds_), std::end(embeddedFontIds_), 0);
   skipChars_[0] = {};
   skipCharCount_ = 0;
   orderCharCount_ = 0;
@@ -597,11 +609,14 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
     const int8_t tracking = block->getBlockStyle().characterSpacing;
     // A line the book sized apart (a heading) is measured in its own font.
     const int lineFont = block->blockFontId(SETTINGS.getReaderFontId());
-    const uint8_t lineFontPt = lineFont == SETTINGS.getReaderFontId() ? 0 : block->getBlockStyle().fontPt;
-    const uint8_t lineSizeIndex = WordSelectNavigator::sizeIndexForPt(SETTINGS.getReaderFontId(), lineFontPt);
+    const bool sizedLine = lineFont != SETTINGS.getReaderFontId();
+    const uint8_t lineFontPt = sizedLine ? block->getBlockStyle().fontPt : 0;
+    const uint8_t lineSizeIndex = sizedLine && block->getBlockStyle().embeddedFamily != 0
+                                      ? embeddedSizeIndex(lineFont)
+                                      : WordSelectNavigator::sizeIndexForPt(SETTINGS.getReaderFontId(), lineFontPt);
     const int16_t lineSpaceWidth =
-        lineFontPt ? static_cast<int16_t>(renderer.getTextAdvanceX(lineFont, " ", EpdFontFamily::REGULAR))
-                   : naturalSpaceWidth;
+        sizedLine ? static_cast<int16_t>(renderer.getTextAdvanceX(lineFont, " ", EpdFontFamily::REGULAR))
+                  : naturalSpaceWidth;
 
     // Flat per-word storage (TextBlock stores words back-to-back in a single
     // NUL-terminated arena; wordText(i) is a stable const char*, wordTextLen(i)

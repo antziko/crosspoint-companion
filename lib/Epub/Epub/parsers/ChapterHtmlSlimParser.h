@@ -103,6 +103,16 @@ class ChapterHtmlSlimParser {
   // Sizes of the reader font the laid-out lines use (BlockStyle::fontPt), for the section header.
   uint8_t usedPts[BookFontSizes::MAX_VECTOR_SIZES] = {};
   uint8_t usedPtCount = 0;
+  // Book-embedded fonts the laid-out lines use (BlockStyle::embeddedFamily), for the section header.
+  EmbeddedFonts::Use usedEmbedded[EmbeddedFonts::MAX_SECTION_FONTS] = {};
+  uint8_t usedEmbeddedCount = 0;
+  // ReaderRenderSpec::publisherFonts, and the body font mode 1 keeps in the reader font.
+  uint8_t publisherFonts = 0;
+  uint32_t bodyFontFamily = 0;
+  bool bodyFontDetected = false;
+  bool detectBodyFont();
+  // The embedded font `block` is laid out in, recording it as used; 0 = none.
+  int embeddedFontFor(ParsedText& block, BlockStyle& style, bool eligible);
   // The spacing the last laid-out block left below itself (bottom margin + paragraph gap), the
   // page it is on, and whether it was in the other language; see applyBlockTopSpacing.
   struct BlockGap {
@@ -443,6 +453,7 @@ class ChapterHtmlSlimParser {
   // CSS font-size and heading defaults (book styles only), then the other-language size for an
   // element whose `lang` (attribute value, may be null) is not the book's, onto its own block style.
   void applyBlockFontScale(BlockStyle& ownStyle, const CssStyle& cssStyle, const char* tagName, const char* lang) const;
+  void applyBlockFontFamily(BlockStyle& ownStyle, const CssStyle& cssStyle, const char* tagName);
   // Font to lay the current text block out in; records its size on the block.
   int layoutFontFor(ParsedText& block);
   bool insidePre() const { return preDepth != INT_MAX && tableDepth == 0; }
@@ -520,6 +531,8 @@ class ChapterHtmlSlimParser {
   void setOtherLanguageLineCompression(const float compression) { otherLangLineCompression = compression; }
   // The reader-font sizes the lines laid out so far use; 0-terminated when fewer than the max.
   const uint8_t* usedFontPts() const { return usedPts; }
+  void setPublisherFonts(const uint8_t mode) { publisherFonts = mode; }
+  const EmbeddedFonts::Use* usedEmbeddedFonts() const { return usedEmbedded; }
   bool parseAndBuildPages();
 
   // Resumable parse, for the incremental section builder. Drive as:

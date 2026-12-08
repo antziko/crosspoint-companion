@@ -68,7 +68,7 @@ class TextSettingsActivity final : public UiTabListActivity {
     ScreenMargin,
     Count
   };
-  enum class StyleRow { FocusReading, Hyphenation, EmbeddedStyle, AntiAliasing, TextWeight, Count };
+  enum class StyleRow { FocusReading, Hyphenation, EmbeddedStyle, PublisherFonts, AntiAliasing, TextWeight, Count };
   enum class DictRow {
     GlossBox,
     SelectButtons,
@@ -237,6 +237,7 @@ class TextSettingsActivity final : public UiTabListActivity {
     uint8_t* embeddedStyle;
     uint8_t* textAntiAliasing;
     uint8_t* focusReadingEnabled;
+    uint8_t* publisherFonts;
   } f_{};
   std::array<Tab, static_cast<size_t>(Tab::Count)> visibleTabs_{};
   int visibleTabCount_ = 0;

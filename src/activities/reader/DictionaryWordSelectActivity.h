@@ -825,6 +825,9 @@ class DictionaryWordSelectActivity final : public Activity {
   // tokens, which are bounded high.
   void countTokens(size_t& outWords, size_t& outPoolBytes, size_t& outRows) const;
 
+  // The page's book-embedded fonts, by size index - WordSelectNavigator::FIRST_EMBEDDED_INDEX.
+  int embeddedFontIds_[WordSelectNavigator::MAX_EMBEDDED] = {};
+  uint8_t embeddedSizeIndex(int fontId);
   void extractWords(std::vector<WordSelectNavigator::WordInfo>& words, std::vector<WordSelectNavigator::Row>& rows,
                     std::string& textPool);
   void mergeHyphenatedWords(std::vector<WordSelectNavigator::WordInfo>& words,

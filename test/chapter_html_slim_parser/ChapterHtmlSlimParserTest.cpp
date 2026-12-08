@@ -623,6 +623,7 @@ struct PageParse {
   std::vector<int> linePts;              // each line's own built-in size, 0 = the section font
   std::vector<bool> lineOtherLang;       // each line is in the other language (saved for word select)
   std::vector<int> lineGridCells;        // each line's BlockStyle::gridCell
+  std::vector<uint32_t> lineFamilies;    // each line's BlockStyle::embeddedFamily
   std::vector<std::vector<int>> lineYs;  // per page, each line's y
   bool boxFirst = true;
   std::unique_ptr<ChapterHtmlSlimParser> parser;
@@ -631,7 +632,7 @@ struct PageParse {
   // otherLangPercent / bookLanguage: setOtherLanguageSize (bookLanguage as a tag, "" = none).
   PageParse(const std::string& body, const int lines, const int fontId = 0, const bool embeddedStyle = true,
             const uint8_t paragraphSpacing = 0, const int heightPx = 0, const uint8_t otherLangPercent = 0,
-            const char* bookLanguage = "") {
+            const char* bookLanguage = "", const uint8_t publisherFonts = 0) {
     parser = std::make_unique<ChapterHtmlSlimParser>(
         nullptr, path, renderer, fontId, 1.0f, paragraphSpacing, 0, static_cast<uint16_t>(renderer.getScreenWidth()),
         static_cast<uint16_t>(heightPx > 0 ? heightPx : lines * 16), false, false,
@@ -659,6 +660,7 @@ struct PageParse {
             linePts.push_back(lineStyle.fontPt);
             lineOtherLang.push_back(lineStyle.otherLang);
             lineGridCells.push_back(lineStyle.gridCell);
+            lineFamilies.push_back(lineStyle.embeddedFamily);
             const auto align = lineStyle.alignment;
             tags += align == CssTextAlign::Center ? 'C' : 'L';
           }
@@ -668,6 +670,7 @@ struct PageParse {
         },
         embeddedStyle, "", "", 0, std::vector<std::string>{}, nullptr, &css);
     parser->setOtherLanguageSize(otherLangPercent, OtherLanguage::code(bookLanguage));
+    parser->setPublisherFonts(publisherFonts);
     const std::string html = "<html><body>" + body + "</body></html>";
     parser->beginParse();
     XML_Parser xml = XML_ParserCreate(nullptr);
@@ -985,6 +988,64 @@ TEST(ChapterHtmlSlimParserFontSizes, NestedSizesMultiply) {
               NOTOSANS_14_FONT_ID);
   ASSERT_EQ(p.linePts.size(), 1u);
   EXPECT_EQ(p.linePts[0], 0);
+}
+
+// ---- Book-embedded fonts ----
+namespace {
+constexpr int EMBEDDED_FONT_ID = 7777;
+uint32_t displayFamily() { return CssParser::hashFontFamily("display"); }
+int fakeEmbeddedLoad(void*, const uint32_t family, uint8_t) { return family == displayFamily() ? EMBEDDED_FONT_ID : 0; }
+// The fake font lacks 'q', as a subset font lacks what the publisher never set in it.
+bool fakeEmbeddedCovers(void*, int, const uint32_t cp) { return cp != 'q'; }
+
+struct EmbeddedFontsScope {
+  EmbeddedFontsScope() { EmbeddedFonts::install({nullptr, &fakeEmbeddedLoad, &fakeEmbeddedCovers}, 14); }
+  ~EmbeddedFontsScope() { EmbeddedFonts::clear(); }
+};
+}  // namespace
+
+TEST(ChapterHtmlSlimParserEmbeddedFonts, BlockFamilySelectsTheEmbeddedFont) {
+  EmbeddedFontsScope fonts;
+  PageParse p("<h1 style=\"font-family: Display\">Title</h1><p>body</p>", 12, 0, true, 0, 0, 0, "", 2);
+  ASSERT_EQ(p.lineFamilies.size(), 2u);
+  EXPECT_EQ(p.lineFamilies[0], displayFamily());
+  EXPECT_EQ(p.linePts[0], 0);  // the embedded font carries the heading's size itself
+  EXPECT_EQ(p.lineFamilies[1], 0u);
+}
+
+TEST(ChapterHtmlSlimParserEmbeddedFonts, FamilyInheritsDownTheBlockStack) {
+  EmbeddedFontsScope fonts;
+  PageParse p("<div style=\"font-family: Display\"><p>one</p><p style=\"font-family: serif\">two</p></div>", 12, 0,
+              true, 0, 0, 0, "", 2);
+  ASSERT_EQ(p.lineFamilies.size(), 2u);
+  EXPECT_EQ(p.lineFamilies[0], displayFamily());
+  EXPECT_EQ(p.lineFamilies[1], 0u);  // a generic family is the reader font again
+}
+
+TEST(ChapterHtmlSlimParserEmbeddedFonts, MissingGlyphKeepsTheReaderFont) {
+  EmbeddedFontsScope fonts;
+  PageParse p("<p style=\"font-family: Display\">quick</p>", 12, 0, true, 0, 0, 0, "", 2);
+  ASSERT_EQ(p.lineFamilies.size(), 1u);
+  EXPECT_EQ(p.lineFamilies[0], 0u);
+}
+
+TEST(ChapterHtmlSlimParserEmbeddedFonts, OffOrWithoutFontsKeepsTheReaderFont) {
+  {
+    EmbeddedFontsScope fonts;
+    PageParse off("<p style=\"font-family: Display\">one</p>", 12, 0, true, 0, 0, 0, "", 0);
+    ASSERT_EQ(off.lineFamilies.size(), 1u);
+    EXPECT_EQ(off.lineFamilies[0], 0u);
+  }
+  PageParse unloaded("<p style=\"font-family: Display\">one</p>", 12, 0, true, 0, 0, 0, "", 2);
+  ASSERT_EQ(unloaded.lineFamilies.size(), 1u);
+  EXPECT_EQ(unloaded.lineFamilies[0], 0u);
+}
+
+TEST(ChapterHtmlSlimParserEmbeddedFonts, TablesKeepTheReaderFont) {
+  EmbeddedFontsScope fonts;
+  PageParse p("<table><tr><td><p style=\"font-family: Display\">cell</p></td></tr></table>", 12, 0, true, 0, 0, 0, "",
+              2);
+  for (const uint32_t family : p.lineFamilies) EXPECT_EQ(family, 0u);
 }
 
 // ---- Other-language size ----

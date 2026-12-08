@@ -109,6 +109,7 @@ add_subdirectory(plugin_manifest_classification)
 add_subdirectory(plugin_picker_layout)
 add_subdirectory(protected_paths)
 add_subdirectory(css-selector-set)
+add_subdirectory(css-font-face)
 add_subdirectory(xtc_parser)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)

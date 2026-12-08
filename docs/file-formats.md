@@ -106,6 +106,24 @@ root-relative SD paths.
 
 ## `section.bin`
 
+### Version 117
+
+Fonts a book embeds through `@font-face` (PSRAM builds, Text Settings > Publisher Fonts).
+The header gains `u8 publisherFonts` (0 Off, 1 Ignore Body Font, 2 All) after
+`otherLangLineCompression`, and four `{u32 family, u8 pt}` records after the three
+reader-font sizes, before `pageCount`: the embedded fonts the section's lines use, family as
+`CssParser::hashFontFamily` of the declared name, zero when unused. They are patched at
+commit like the sizes. Each text block appends `u32 embeddedFamily, u8 embeddedPt` after
+`fontPt`; zero = the reader font.
+
+## CSS caches
+
+`css_rules.cache` style records end with a `u32` font-family hash (defined bit 27).
+`CSS_CACHE_VERSION` is 16 on builds without PSRAM and 116 with it, so a card moved between
+boards re-parses. `css_fonts.cache` holds the book's `@font-face` table: `u8 version` (the
+same number), `u8 count`, then per face `u32 family, u8 flags (bit 0 bold, bit 1 italic),
+u8 hrefLength, href bytes` (container path, unresolved).
+
 ### Version 69
 
 `<pre>` content lays out as one block per source line (newlines are hard breaks, leading

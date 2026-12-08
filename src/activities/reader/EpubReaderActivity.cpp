@@ -38,6 +38,7 @@
 
 #include "../settings/DictionarySelectActivity.h"
 #include "../settings/TextSettingsActivity.h"
+#include "BookFontSystem.h"
 #include "BookStatsActivity.h"
 #include "BookmarkStore.h"
 #include "CrossPointSettings.h"
@@ -501,6 +502,7 @@ void EpubReaderActivity::onEnter() {
       bookOverride.characterSpacing = SETTINGS.characterSpacing;
       bookOverride.textWeight = SETTINGS.textWeight;
       bookOverride.embeddedStyle = SETTINGS.embeddedStyle;
+      bookOverride.publisherFonts = SETTINGS.publisherFonts;
       bookOverride.textAntiAliasing = SETTINGS.textAntiAliasing;
       bookOverride.focusReadingEnabled = SETTINGS.focusReadingEnabled;
       bookOverride.inlineGlossEnabled = SETTINGS.dictInlineGlossEnabled;
@@ -527,6 +529,9 @@ void EpubReaderActivity::onEnter() {
   // Reload any SD-card font at this book's (override) size before the first layout,
   // so SD/CJK fonts honor the per-book font size like built-in fonts do.
   sdFontSystem.ensureLoaded(renderer);
+#if CROSSPOINT_VECTOR_FONTS
+  bookFontSystem.sync(epub, renderer);
+#endif
 
   bool progressLoaded = false;
   HalFile f;
@@ -687,6 +692,9 @@ void EpubReaderActivity::onExit() {
 
   // Restore global render settings view for home screen / settings / TXT reader.
   SETTINGS.clearReaderOverride();
+#if CROSSPOINT_VECTOR_FONTS
+  bookFontSystem.close();
+#endif
   // Reload any SD-card font back to the global size so the home/library UI (which
   // does not re-sync the SD font itself) matches the global font size again.
   sdFontSystem.ensureLoaded(renderer);
@@ -2636,6 +2644,14 @@ bool EpubReaderActivity::ensureSectionFontSizes(const Section& sec) {
       return false;
     }
   }
+  const EmbeddedFonts::Use* embedded = sec.embeddedFonts();
+  for (int i = 0; i < EmbeddedFonts::MAX_SECTION_FONTS && embedded[i].family != 0; ++i) {
+    if (EmbeddedFonts::ensure(embedded[i].family, embedded[i].pt) == 0) {
+      LOG_ERR("ERS", "Chapter %d needs embedded font %08x at %upt, which did not load", currentSpineIndex,
+              static_cast<unsigned>(embedded[i].family), embedded[i].pt);
+      return false;
+    }
+  }
   return true;
 }
 
@@ -3504,6 +3520,9 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
         // Reload any SD-card font at the new (override) size first; the
         // size-encoded font ID then forces the section cache to rebuild.
         sdFontSystem.ensureLoaded(renderer);
+#if CROSSPOINT_VECTOR_FONTS
+        bookFontSystem.sync(epub, renderer);
+#endif
         resetSections();
         // The options screen exits on a Back press; swallow the matching
         // release so it doesn't bubble up to the reader's onGoHome().
@@ -5683,6 +5702,7 @@ void EpubReaderActivity::syncBookOverrideFromGlobals() {
   ov.characterSpacing = SETTINGS.characterSpacing;
   ov.textWeight = SETTINGS.textWeight;
   ov.embeddedStyle = SETTINGS.embeddedStyle;
+  ov.publisherFonts = SETTINGS.publisherFonts;
   ov.textAntiAliasing = SETTINGS.textAntiAliasing;
   ov.focusReadingEnabled = SETTINGS.focusReadingEnabled;
   ov.inlineGlossEnabled = SETTINGS.dictInlineGlossEnabled;
@@ -6353,6 +6373,9 @@ void EpubReaderActivity::applyReaderTextSettings() {
   // Locked because the render task can load or unload SD font variants too.
   RenderLock lock;
   sdFontSystem.ensureLoaded(renderer);
+#if CROSSPOINT_VECTOR_FONTS
+  bookFontSystem.sync(epub, renderer);
+#endif
 }
 
 // The More panel carries everything the classic list menu offers except the

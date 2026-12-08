@@ -129,6 +129,8 @@ inline constexpr PersistedU8 kPersistedSettings[] = {
     persisted::ranged("dictCharacterSpacing", &CrossPointSettings::dictCharacterSpacing, 0,
                       CrossPointSettings::CHARACTER_SPACING_MAX),
     persisted::ranged("textWeight", &CrossPointSettings::textWeight, 0, CrossPointSettings::TEXT_WEIGHT_MAX),
+    persisted::ranged("publisherFonts", &CrossPointSettings::publisherFonts, 0,
+                      CrossPointSettings::PUBLISHER_FONTS_MAX),
     persisted::enumerated("orientation", &CrossPointSettings::orientation, CrossPointSettings::ORIENTATION_COUNT - 1),
     persisted::enumerated("paragraphSpacing", &CrossPointSettings::paragraphSpacing,
                           CrossPointSettings::PARAGRAPH_SPACING_COUNT - 1),

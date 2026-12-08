@@ -165,8 +165,21 @@ class WordSelectNavigator {
   void setTracking(const int8_t tracking) { tracking_ = tracking; }
   int fontIdFor(const WordInfo& w) const {
     if (w.isIpa) return ipaFontId_;
+    if (w.sizeIndex >= FIRST_EMBEDDED_INDEX) {
+      const int id = embeddedFontIds_[w.sizeIndex - FIRST_EMBEDDED_INDEX];
+      return id != 0 ? id : bodyFontId_;
+    }
     return BookFontSizes::fontIdForSizeIndex(bodyFontId_, w.sizeIndex);
   }
+  // Size indexes from here up are the page's book-embedded fonts (EmbeddedFonts), in the order
+  // setEmbeddedFonts lists them; below, the reader font's sizes (BookFontSizes).
+  static constexpr uint8_t FIRST_EMBEDDED_INDEX = 5;
+  static constexpr int MAX_EMBEDDED = BookFontSizes::MAX_SIZE_INDEX - FIRST_EMBEDDED_INDEX + 1;
+  static_assert(BookFontSizes::MAX_VECTOR_SIZES < FIRST_EMBEDDED_INDEX &&
+                    std::size(BuiltinFontSizes::POINTS) < FIRST_EMBEDDED_INDEX,
+                "embedded fonts take the size indexes the reader font's sizes leave free");
+  // Call before load(); 0 = unused.
+  void setEmbeddedFonts(const int (&ids)[MAX_EMBEDDED]) { std::copy(std::begin(ids), std::end(ids), embeddedFontIds_); }
   // The word's line height: its own size's, else the caller's (the body font's).
   int lineHeightFor(const WordInfo& w, const int lineHeight) const {
     return w.sizeIndex && sizedLineHeights_[w.sizeIndex - 1] ? sizedLineHeights_[w.sizeIndex - 1] : lineHeight;
@@ -475,6 +488,7 @@ class WordSelectNavigator {
   int ipaDy_ = 0;
   int8_t tracking_ = 0;
   uint8_t sizedLineHeights_[BookFontSizes::MAX_SIZE_INDEX] = {};
+  int embeddedFontIds_[MAX_EMBEDDED] = {};
   bool skipStopwords_ = true;
   bool hanStopwordsActive_ = false;
   bool skipNumbers_ = false;

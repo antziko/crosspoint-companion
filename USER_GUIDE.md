@@ -252,6 +252,11 @@ The Settings screen lists six groups: **System**, **Display**, **Reader**, **Con
 - **Reader Paragraph Alignment**: Set the alignment of paragraphs; options are "Justified" (default), "Left", "Center", or "Right".
 
 - **Embedded Style**: Whether to use the EPUB file's embedded HTML and CSS stylisation and formatting; options are "ON" or "OFF".
+- **Publisher Fonts** (X4 Pro and EEGO A4 only): Fonts the book carries inside it (`@font-face`).
+  - "Ignore Body Font" (default): headings, titles, letters and other set-apart text use the book's fonts; the main text stays in your reader font.
+  - "All": the main text uses the book's font too.
+  - "Off": everything uses your reader font.
+  A whole paragraph takes the book's font; a single word set in another font inside a paragraph stays in the paragraph's font. Text the book's font cannot draw, tables and vertical text keep the reader font. Needs Embedded Style on.
 
 - **Hyphenation**: Whether to hyphenate text in Reading Mode; options are "ON" or "OFF". Korean text wraps only at spaces when "OFF"; when "ON", a Korean word may also wrap at the end of a line between syllables or where it meets digits, Latin letters, or brackets (no hyphen is drawn).
 

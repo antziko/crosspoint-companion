@@ -5,6 +5,7 @@
 #include <I18n.h>
 #include <Logging.h>
 #include <SdDebugLog.h>
+#include <VectorFontSupport.h>
 
 #include <algorithm>
 #include <cstring>
@@ -808,6 +809,15 @@ uint8_t CrossPointSettings::getReaderEmbeddedStyle() const {
   return readerOverride.active ? readerOverride.embeddedStyle : embeddedStyle;
 }
 
+uint8_t CrossPointSettings::getReaderPublisherFonts() const {
+#if CROSSPOINT_VECTOR_FONTS
+  const uint8_t v = readerOverride.active ? readerOverride.publisherFonts : publisherFonts;
+  return v <= PUBLISHER_FONTS_MAX ? v : PUBLISHER_FONTS_ACCENTS;
+#else
+  return PUBLISHER_FONTS_OFF;
+#endif
+}
+
 uint8_t CrossPointSettings::getReaderTextAntiAliasing() const {
   return readerOverride.active ? readerOverride.textAntiAliasing : textAntiAliasing;
 }
@@ -838,6 +848,7 @@ ReaderRenderSpec CrossPointSettings::readerRenderSpec(const uint16_t viewportWid
   spec.viewportHeight = viewportHeight;
   spec.hyphenationEnabled = getReaderHyphenationEnabled() != 0;
   spec.embeddedStyle = getReaderEmbeddedStyle() != 0;
+  spec.publisherFonts = getReaderPublisherFonts();
   // No per-book counterpart: the global value is the resolved one.
   // Same layout as Display, so switching between them keeps the section cache.
   spec.imageRendering = imageRendering == IMAGES_DISPLAY_BW ? static_cast<uint8_t>(IMAGES_DISPLAY) : imageRendering;

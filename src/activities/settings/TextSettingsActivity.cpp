@@ -35,7 +35,8 @@ constexpr StrId TAB_NAME_IDS[] = {StrId::STR_FONT,        StrId::STR_SIZE,      
 constexpr StrId LAYOUT_ROW_NAME_IDS[] = {
     StrId::STR_LINE_SPACING, StrId::STR_WORD_SPACING, StrId::STR_TS_LETTER_SPACING, StrId::STR_TS_PARA_SPACING,
     StrId::STR_TS_INDENT,    StrId::STR_ALIGNMENT,    StrId::STR_TS_MARGIN};
-constexpr StrId STYLE_ROW_NAME_IDS[] = {StrId::STR_FOCUS_READING, StrId::STR_TS_HYPHENS, StrId::STR_TS_BOOK_STYLE,
+constexpr StrId STYLE_ROW_NAME_IDS[] = {StrId::STR_FOCUS_READING,    StrId::STR_TS_HYPHENS,
+                                        StrId::STR_TS_BOOK_STYLE,    StrId::STR_PUBLISHER_FONTS,
                                         StrId::STR_TS_ANTI_ALIASING, StrId::STR_TS_TEXT_WEIGHT};
 constexpr StrId DICT_ROW_NAME_IDS[] = {
     StrId::STR_TS_GLOSS_BOX,          StrId::STR_TS_SELECT_BUTTONS,    StrId::STR_TS_FONT_FAMILY,
@@ -98,6 +99,10 @@ constexpr StrId ALIGNMENT_IDS[] = {StrId::STR_JUSTIFY, StrId::STR_ALIGN_LEFT, St
                                    StrId::STR_BOOK_S_STYLE};
 // textAntiAliasing is a TEXT_AA enum (Off / Antialiased / Sharp), not a bool — indices must line up
 // with the enum values so the picker index maps straight onto the stored value.
+constexpr StrId PUBLISHER_FONTS_IDS[] = {StrId::STR_STATE_OFF, StrId::STR_PUBLISHER_FONTS_ACCENTS,
+                                         StrId::STR_PUBLISHER_FONTS_ALL};
+static_assert(std::size(PUBLISHER_FONTS_IDS) == CrossPointSettings::PUBLISHER_FONTS_MAX + 1,
+              "PUBLISHER_FONTS_IDS must cover every stored mode");
 constexpr StrId TEXT_AA_IDS[] = {StrId::STR_TEXT_AA_OFF, StrId::STR_TEXT_AA_ANTIALIASED, StrId::STR_TEXT_AA_SHARP};
 static_assert(std::size(TEXT_AA_IDS) == CrossPointSettings::TEXT_AA_COUNT, "TEXT_AA_IDS must cover every TEXT_AA mode");
 constexpr int WORD_SPACING_MIN = CrossPointSettings::WORD_SPACING_MIN;
@@ -144,7 +149,7 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
   for (int r = 0; r < static_cast<int>(StyleRow::Count); r++) {
     const auto row = static_cast<StyleRow>(r);
     // Only vector (TTF/OTF) fonts can change weight, and only PSRAM builds load them.
-    if (!CROSSPOINT_VECTOR_FONTS && row == StyleRow::TextWeight) continue;
+    if (!CROSSPOINT_VECTOR_FONTS && (row == StyleRow::TextWeight || row == StyleRow::PublisherFonts)) continue;
     addStyle(row);
   }
   // A book's dictionary rows: the family is global only, and the other-language rows apply only
@@ -172,16 +177,17 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
 
   if (bookMode()) {
     book_ = SETTINGS.getReaderOverride();
-    f_ = {&book_.fontFamily,       &book_.fontPointSize,    &book_.lineSpacing,        &book_.paragraphAlignment,
-          &book_.paragraphSpacing, &book_.paragraphIndent,  &book_.screenMargin,       &book_.hyphenationEnabled,
-          book_.sdFontFamilyName,  &book_.wordSpacing,      &book_.characterSpacing,   &book_.textWeight,
-          &book_.embeddedStyle,    &book_.textAntiAliasing, &book_.focusReadingEnabled};
+    f_ = {&book_.fontFamily,       &book_.fontPointSize,    &book_.lineSpacing,         &book_.paragraphAlignment,
+          &book_.paragraphSpacing, &book_.paragraphIndent,  &book_.screenMargin,        &book_.hyphenationEnabled,
+          book_.sdFontFamilyName,  &book_.wordSpacing,      &book_.characterSpacing,    &book_.textWeight,
+          &book_.embeddedStyle,    &book_.textAntiAliasing, &book_.focusReadingEnabled, &book_.publisherFonts};
   } else {
     f_ = {&SETTINGS.fontFamily,         &SETTINGS.fontPointSize,      &SETTINGS.lineSpacing,
           &SETTINGS.paragraphAlignment, &SETTINGS.paragraphSpacing,   &SETTINGS.paragraphIndent,
           &SETTINGS.screenMargin,       &SETTINGS.hyphenationEnabled, SETTINGS.sdFontFamilyName,
           &SETTINGS.wordSpacing,        &SETTINGS.characterSpacing,   &SETTINGS.textWeight,
-          &SETTINGS.embeddedStyle,      &SETTINGS.textAntiAliasing,   &SETTINGS.focusReadingEnabled};
+          &SETTINGS.embeddedStyle,      &SETTINGS.textAntiAliasing,   &SETTINGS.focusReadingEnabled,
+          &SETTINGS.publisherFonts};
   }
 }
 
@@ -644,7 +650,10 @@ const char* TextSettingsActivity::confirmLabelText() const {
       return tr(STR_SELECT);
     case Tab::Style:
       // Anti-aliasing opens a tri-state picker; the rest toggle
-      return styleRowAt(ringPos() - 1) == static_cast<int>(StyleRow::AntiAliasing) ? tr(STR_SELECT) : tr(STR_TOGGLE);
+      return styleRowAt(ringPos() - 1) == static_cast<int>(StyleRow::AntiAliasing) ||
+                     styleRowAt(ringPos() - 1) == static_cast<int>(StyleRow::PublisherFonts)
+                 ? tr(STR_SELECT)
+                 : tr(STR_TOGGLE);
     case Tab::Dictionary: {
       const auto row = static_cast<DictRow>(dictRowAt(ringPos() - 1));
       return row == DictRow::GlossBox || row == DictRow::SelectButtons ? tr(STR_TOGGLE) : tr(STR_SELECT);
@@ -926,6 +935,14 @@ void TextSettingsActivity::confirmStyleRow(int row) {
     case StyleRow::EmbeddedStyle:
       *f_.embeddedStyle = !*f_.embeddedStyle;
       break;
+    case StyleRow::PublisherFonts:
+      optionPopup_.show(StrId::STR_PUBLISHER_FONTS, PUBLISHER_FONTS_IDS,
+                        static_cast<int>(std::size(PUBLISHER_FONTS_IDS)), *f_.publisherFonts, [this](int idx) {
+                          *f_.publisherFonts = static_cast<uint8_t>(idx);
+                          persist();  // persist immediately (#2806)
+                        });
+      requestUpdate();
+      return;
     case StyleRow::AntiAliasing:
       // Tri-state picker, not a toggle: negating it made Sharp unreachable (!2 == 0).
       optionPopup_.show(StrId::STR_TS_ANTI_ALIASING, TEXT_AA_IDS, static_cast<int>(std::size(TEXT_AA_IDS)),
@@ -960,6 +977,11 @@ void TextSettingsActivity::confirmStyleRow(int row) {
 
 std::string TextSettingsActivity::styleValueText(int row) const {
   switch (static_cast<StyleRow>(row)) {
+    case StyleRow::PublisherFonts: {
+      const uint8_t v = *f_.publisherFonts;
+      return v < std::size(PUBLISHER_FONTS_IDS) ? I18N.get(PUBLISHER_FONTS_IDS[v])
+                                                : I18N.get(StrId::STR_PUBLISHER_FONTS_ACCENTS);
+    }
     case StyleRow::AntiAliasing: {
       const uint8_t v = *f_.textAntiAliasing;
       return v < std::size(TEXT_AA_IDS) ? I18N.get(TEXT_AA_IDS[v]) : I18N.get(StrId::STR_TEXT_AA_ANTIALIASED);
@@ -1511,7 +1533,8 @@ bool TextSettingsActivity::focusedRowHasNoPreview() const {
   if (tab_ == Tab::Dictionary || tab_ == Tab::Cards || tab_ == Tab::Language) return true;
   if (tab_ != Tab::Style) return false;
   const StyleRow row = static_cast<StyleRow>(styleRowAt(ringPos() - 1));
-  return row == StyleRow::Hyphenation || row == StyleRow::EmbeddedStyle || row == StyleRow::AntiAliasing;
+  return row == StyleRow::Hyphenation || row == StyleRow::EmbeddedStyle || row == StyleRow::PublisherFonts ||
+         row == StyleRow::AntiAliasing;
 }
 
 void TextSettingsActivity::switchTab(int direction) {

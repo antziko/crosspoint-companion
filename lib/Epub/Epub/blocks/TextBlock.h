@@ -10,6 +10,7 @@
 #include "Block.h"
 #include "BlockStyle.h"
 #include "BookFontSizes.h"
+#include "EmbeddedFonts.h"
 #include "Epub/FootnoteEntry.h"
 
 // Represents a line of text on a page.
@@ -125,6 +126,9 @@ class TextBlock final : public Block {
 
   // The font this line was laid out in: its own size of the reader font, else the section font.
   int blockFontId(const int sectionFontId) const {
+    if (const int embedded = EmbeddedFonts::fontIdFor(blockStyle.embeddedFamily, blockStyle.embeddedPt)) {
+      return embedded;
+    }
     const int sized = BookFontSizes::fontIdForPt(sectionFontId, blockStyle.fontPt);
     return sized ? sized : sectionFontId;
   }
