@@ -1,6 +1,7 @@
 #include "SdDebugLog.h"
 
 #include <Arduino.h>
+#include <BoardConfig.h>
 #include <HalGPIO.h>
 #include <HalStorage.h>
 #include <Logging.h>
@@ -78,11 +79,10 @@ void log(const char* tag, const char* fmt, ...) {
   vsnprintf(msg, sizeof(msg), fmt, args);
   va_end(args);
 
-  // Device tag (X3/X4) on every line so a mixed-device trace stays separable —
-  // the HTTPS heap behaviour differs between the X3 (96KB dual framebuffer) and
-  // X4 (48KB single). gpio is initialised at boot; all network logging is runtime.
+  // Board tag on every line ("xteink_x4", "eego_a4", ...) so a mixed-device trace stays
+  // separable. gpio is initialised at boot; all network logging is runtime.
   const bool isX4 = gpio.deviceIsX4();
-  const char* model = isX4 ? "X4" : "X3";
+  const char* model = BoardConfig::ACTIVE.name != nullptr ? BoardConfig::ACTIVE.name : (isX4 ? "X4" : "X3");
 
   // Serial mirror is X4-only: the X3 is USB-locked (no usable serial), so only the
   // X4 emits the live trace. SD logging below is unconditional and runs on BOTH

@@ -176,6 +176,12 @@ size_t stripMarkup(char* buf, size_t len);
 // and fit() all see the compacted text.
 size_t compactEntry(char* buf, size_t len);
 
+// Puts `note` ("(negative · past)", "Grammar") at the start of the entry's body: the first
+// non-empty line after the header line, followed by a space; on its own line when the entry is
+// one line. buf holds len bytes in a cap-byte buffer; text pushed past the end is cut at a
+// character boundary. Returns the new length; buf stays NUL-terminated.
+size_t insertNote(char* buf, size_t len, size_t cap, const char* note);
+
 // How the entry's fields are distributed across the rows. Both flags exist for the enlarged-
 // character layout, where the headword field is drawn as its own column and the reading can be
 // drawn above the character. A default-constructed FitOptions reproduces the flowed layout

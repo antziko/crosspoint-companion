@@ -46,6 +46,7 @@ class ImageViewerActivity final : public Activity {
   void layoutCurrent();
   void step(int delta);
   static void drawThunk(void* ctx);
+  void drawCounter() const;  // "n/total" in the top corner, when there is more than one image
 
   std::vector<ViewerImage> images_;
   int index_ = 0;

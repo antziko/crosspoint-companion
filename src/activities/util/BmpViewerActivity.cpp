@@ -1,6 +1,7 @@
 #include "BmpViewerActivity.h"
 
 #include <Bitmap.h>
+#include <BitmapHelpers.h>
 #include <BitmapRenderUtils.h>
 #include <Epub/converters/PngToFramebufferConverter.h>
 #include <FsHelpers.h>
@@ -8,6 +9,7 @@
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Memory.h>
+#include <SdDebugLog.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -116,6 +118,7 @@ bool BmpViewerActivity::renderPngImage(const int pageWidth, const int pageHeight
   config.useExactDimensions = true;                          // dimensions already fitted above
 
   PngToFramebufferConverter converter;
+  const ScopedPixelTone tone(SETTINGS.imageToneGammaX100());  // Image Tone
   return converter.decodeToFramebuffer(filePath, renderer, config);
 }
 
@@ -172,8 +175,14 @@ void BmpViewerActivity::renderImage() {
 
     // 2. Parse headers to get dimensions
     if (bitmap.parseHeaders() == BmpReaderError::Ok) {
+      // Same placement and enlargement as the sleep screen, so a Fill wallpaper smaller than
+      // the panel fills it here too.
       const auto place = BitmapRenderUtils::centeredPlacement(bitmap.getWidth(), bitmap.getHeight(), pageWidth,
-                                                              pageHeight, sleepImageCrops());
+                                                              pageHeight, sleepImageCrops(), sleepImageUpscales());
+      const SleepUpscaleScope upscaleScope(renderer);
+      SdDebugLog::log("BMPV", "bitmap %dx%d screen %dx%d at %d,%d crop=%d,%d fill=%d", bitmap.getWidth(),
+                      bitmap.getHeight(), pageWidth, pageHeight, place.x, place.y, static_cast<int>(place.cropX * 100),
+                      static_cast<int>(place.cropY * 100), sleepImageCrops() ? 1 : 0);
       const int x = place.x;
       const int y = place.y;
 
@@ -192,7 +201,7 @@ void BmpViewerActivity::renderImage() {
       // X4 (4-level grayscale) needs the multi-pass grayscale render to actually
       // show grays; X3 produces a 1-bit halftone (0/3) so a single BW pass is
       // correct. Without this, X4 BMPs showed only the 1-bit BW plane — too dark,
-      // and the dithered grays were invisible. A cover filter suppresses the gray
+      // and the dithered grays were invisible. A dot Wallpaper Image suppresses the gray
       // planes, which is why the answer comes from the wallpaper pipeline and not
       // from the board alone.
       const bool hasGreyscale = bitmap.hasGreyscale() && sleepImageUsesGrayscale(renderer);
@@ -214,13 +223,29 @@ void BmpViewerActivity::renderImage() {
       GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
       layoutActionBar(hasPrevious, hasNext, confirmLabel);
       actionBar_.draw(renderer, UI_10_FONT_ID, barLabels_);
-      renderer.displayBuffer(hasGreyscale ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+      // EEGO A4 paints the wallpaper as absolute gray planes (see beginSleepGray), which carry the
+      // whole screen: the hints and the bar are drawn into each plane as well.
+      const bool absolute = hasGreyscale && sleepGrayIsAbsolute(renderer) && beginSleepGray(renderer);
+      if (!absolute) renderer.displayBuffer(hasGreyscale ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
 
       if (hasGreyscale) {
         // Overlay the 4-level grayscale planes, then drive the panel with the
         // combined gray frame — same sequence as the sleep cover.
+        struct Controls {
+          BmpViewerActivity* self;
+          const MappedInputManager::Labels* hints;
+        } controls{this, &labels};
+        BitmapRenderUtils::PlaneHook hook;
+        if (absolute) {
+          hook.ctx = &controls;
+          hook.fn = [](void* ctx, const GfxRenderer&) {
+            const auto* c = static_cast<Controls*>(ctx);
+            GUI.drawButtonHints(c->self->renderer, c->hints->btn1, c->hints->btn2, c->hints->btn3, c->hints->btn4);
+            c->self->actionBar_.draw(c->self->renderer, UI_10_FONT_ID, c->self->barLabels_);
+          };
+        }
         BitmapRenderUtils::applyGrayscaleOverlay(renderer, bitmap, x, y, pageWidth, pageHeight, place.cropX,
-                                                 place.cropY);
+                                                 place.cropY, hook);
       }
 
     } else {

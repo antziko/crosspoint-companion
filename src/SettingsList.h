@@ -217,7 +217,7 @@ inline SettingInfo buildBookFontSetting(const SdCardFontRegistry* registry, cons
   s.type = SettingType::ENUM;
   s.enumStringValues = std::move(options);
   s.key = CrossPointSettings::BOOK_FONT_JSON_KEYS[slot];
-  s.category = StrId::STR_CAT_READER;
+  // No category: on the device these live on the Default Book Font screen; the web keeps the rows.
 
   s.dyn = std::make_shared<SettingInfo::DynamicAccessors>();
   s.dyn->valueGetter = [keys, slot]() -> uint8_t {
@@ -325,7 +325,11 @@ inline bool finalizeSetting(SettingInfo& s, const SdCardFontRegistry* registry,
   const StrId id = s.nameId;
   // Tilt page turn needs the QMI8658 IMU (X3).
   if (id == StrId::STR_TILT_PAGE_TURN && !halTiltSensor.isAvailable()) return false;
-  if ((id == StrId::STR_DBL_CLICK_PWR || id == StrId::STR_DBL_CLICK_BACK) && BoardConfig::hasHomeKey()) return false;
+  // Frontlight boards (X4 Pro, EEGO A4) keep the power double click: its frontlight toggle lives there.
+  if (id == StrId::STR_DBL_CLICK_PWR && BoardConfig::hasHomeKey() && !BoardConfig::isEegoA4() &&
+      !BoardConfig::isX4Pro())
+    return false;
+  if (id == StrId::STR_DBL_CLICK_BACK && BoardConfig::hasHomeKey()) return false;
   // Japanese and Chinese rows show only when that group has a dictionary installed; the English
   // row stays so a card with no dictionaries still shows where they go.
   if (const int lang = dictLangForRow(id); lang >= 0 && dictRegistry) {
@@ -338,6 +342,8 @@ inline bool finalizeSetting(SettingInfo& s, const SdCardFontRegistry* registry,
   // I2C probe result from Frontlight.begin(). UI-only: persistence walks kPersistedSettings,
   // so the probe never drops a saved key.
   if (id == StrId::STR_RESTORE_LIGHT_ON_WAKE && !Frontlight.present()) return false;
+  if ((id == StrId::STR_BRIGHTNESS || id == StrId::STR_FRONTLIGHT) && !Frontlight.present()) return false;
+  if (id == StrId::STR_WARMTH && (!Frontlight.present() || !Frontlight.hasColorTemperature())) return false;
   if (id == StrId::STR_FONT_FAMILY && registry && registry->getFamilyCount() > 0) {
     s = buildFontFamilySetting(registry);
   }
@@ -356,6 +362,10 @@ inline bool finalizeSetting(SettingInfo& s, const SdCardFontRegistry* registry,
   // bottom edge is Home, so the row is hidden and resolveShowReaderMenu()
   // treats a stored Swipe Up as Tap.
   if (id == StrId::STR_SHOW_READER_MENU && !BoardConfig::hasHomeKey()) return false;
+  if (id == StrId::STR_PANEL_TILE_WARMTH && (!Frontlight.present() || !Frontlight.hasColorTemperature())) return false;
+  if (id == StrId::STR_NIGHT_HELD_DRIVE && !BoardConfig::isEegoA4()) return false;
+  if (id == StrId::STR_GRAY_COVERS && !BoardConfig::isEegoA4() && !BoardConfig::isX4Pro()) return false;
+  if (id == StrId::STR_CLEAN_REFRESH_TEST && !BoardConfig::isEegoA4()) return false;
   // Touch-vs-button setting visibility (#2481, corrected per #2689). Non-touch boards (X3/X4)
   // hide the touch-only control; touch boards hide the front-button orientation follow, having no
   // front buttons to orient.
@@ -369,7 +379,8 @@ inline bool finalizeSetting(SettingInfo& s, const SdCardFontRegistry* registry,
   if (!BoardConfig::hasTouch()) {
     if (id == StrId::STR_TOUCH_READER_CONTROLS || id == StrId::STR_NEXT_PAGE_GESTURE ||
         id == StrId::STR_PREV_PAGE_GESTURE || id == StrId::STR_PANEL_TILE_1 || id == StrId::STR_PANEL_TILE_2 ||
-        id == StrId::STR_PANEL_TILE_3 || id == StrId::STR_PANEL_TILE_4) {
+        id == StrId::STR_PANEL_TILE_3 || id == StrId::STR_PANEL_TILE_4 || id == StrId::STR_PANEL_TILE_5 ||
+        id == StrId::STR_PANEL_TILE_WARMTH) {
       return false;
     }
   } else if (id == StrId::STR_FRONT_BTN_FOLLOW_ORIENTATION) {
@@ -430,20 +441,70 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
                                   "reviewSleepImageOnWake", StrId::STR_DISP_SLEEP));
   v.push_back(SettingInfo::Enum(StrId::STR_SLEEP_COVER_MODE, &CrossPointSettings::sleepScreenCoverMode,
                                 {StrId::STR_FIT, StrId::STR_CROP}, "sleepScreenCoverMode", StrId::STR_DISP_SLEEP));
-  v.push_back(SettingInfo::Enum(StrId::STR_SLEEP_COVER_FILTER, &CrossPointSettings::sleepScreenCoverFilter,
-                                {StrId::STR_NONE_OPT, StrId::STR_FILTER_CONTRAST, StrId::STR_INVERTED},
-                                "sleepScreenCoverFilter", StrId::STR_DISP_SLEEP));
+  // Display > Images: everything about how pictures are drawn. Shared rows first, then one
+  // row per place a picture appears.
   v.push_back(SettingInfo::Enum(StrId::STR_WALLPAPER_TONE, &CrossPointSettings::wallpaperTone,
                                 {StrId::STR_TONE_DARKEST, StrId::STR_TONE_DARKER, StrId::STR_TONE_NORMAL,
                                  StrId::STR_TONE_LIGHTER, StrId::STR_TONE_LIGHTEST},
-                                "wallpaperTone", StrId::STR_DISP_SLEEP));
-  v.push_back(SettingInfo::Enum(StrId::STR_QUICK_RESUME_TIMEOUT, &CrossPointSettings::quickResumeSleepScreen,
-                                {StrId::STR_STATE_OFF, StrId::STR_STATE_ON}, "quickResumeSleepScreen",
-                                StrId::STR_DISP_SLEEP));
+                                "wallpaperTone", StrId::STR_DISP_IMAGES));
   v.push_back(
       SettingInfo::Enum(StrId::STR_IMAGE_DITHER, &CrossPointSettings::imageDither,
                         {StrId::STR_DITHER_BLUE_NOISE, StrId::STR_DITHER_BAYER, StrId::STR_DITHER_ERROR_DIFFUSION},
-                        "imageDither", StrId::STR_DISP_EINK));
+                        "imageDither", StrId::STR_DISP_IMAGES));
+  {
+    // Boards that draw pictures only as dots name the first option for what it shows.
+    const bool grayOption = CrossPointSettings::imagesBwDiffers();
+    std::vector<StrId> imageOptions = {grayOption ? StrId::STR_IMAGES_DISPLAY : StrId::STR_IMAGES_DISPLAY_BW,
+                                       StrId::STR_IMAGES_PLACEHOLDER, StrId::STR_IMAGES_SUPPRESS};
+    if (grayOption) imageOptions.push_back(StrId::STR_IMAGES_DISPLAY_BW);
+    v.push_back(SettingInfo::Enum(StrId::STR_IMAGES, &CrossPointSettings::imageRendering, std::move(imageOptions),
+                                  "imageRendering", StrId::STR_DISP_IMAGES));
+  }
+  // Covers on Home and Library: only panels with the 4-gray image waveform draw them gray. Gray is
+  // listed first, as on the other rows; stored 0 = dots, 1 = gray, 2 = same as Book Pictures.
+  if (BoardConfig::isX4Pro() || BoardConfig::isEegoA4()) {
+    v.push_back(SettingInfo::DynamicEnum(
+        StrId::STR_GRAY_COVERS,
+        {StrId::STR_IMAGES_DISPLAY, StrId::STR_IMAGES_DISPLAY_BW, StrId::STR_WALLPAPER_SAME_AS_IMAGES},
+        [] {
+          switch (SETTINGS.grayCovers) {
+            case CrossPointSettings::COVERS_GRAY:
+              return static_cast<uint8_t>(0);
+            case CrossPointSettings::COVERS_SAME_AS_IMAGES:
+              return static_cast<uint8_t>(2);
+            default:
+              return static_cast<uint8_t>(1);
+          }
+        },
+        [](uint8_t v) {
+          SETTINGS.grayCovers = v == 0   ? CrossPointSettings::COVERS_GRAY
+                                : v == 2 ? CrossPointSettings::COVERS_SAME_AS_IMAGES
+                                         : CrossPointSettings::COVERS_DOTS;
+        },
+        "grayCovers", StrId::STR_DISP_IMAGES));
+  }
+  if (CrossPointSettings::imagesBwDiffers()) {
+    v.push_back(SettingInfo::Enum(StrId::STR_SLEEP_COVER_FILTER, &CrossPointSettings::sleepScreenCoverFilter,
+                                  {StrId::STR_IMAGES_DISPLAY, StrId::STR_IMAGES_DISPLAY_BW, StrId::STR_INVERTED_DOTS,
+                                   StrId::STR_WALLPAPER_SAME_AS_IMAGES},
+                                  "sleepScreenCoverFilter", StrId::STR_DISP_IMAGES));
+  } else {
+    // No gray on this panel, so only the two dot options are offered (stored 1 and 2).
+    v.push_back(SettingInfo::DynamicEnum(
+        StrId::STR_SLEEP_COVER_FILTER, {StrId::STR_IMAGES_DISPLAY_BW, StrId::STR_INVERTED_DOTS},
+        [] {
+          return static_cast<uint8_t>(SETTINGS.sleepScreenCoverFilter ==
+                                      CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE);
+        },
+        [](uint8_t v) {
+          SETTINGS.sleepScreenCoverFilter = v ? CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE
+                                              : CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::BLACK_AND_WHITE;
+        },
+        "sleepScreenCoverFilter", StrId::STR_DISP_IMAGES));
+  }
+  v.push_back(SettingInfo::Enum(StrId::STR_QUICK_RESUME_TIMEOUT, &CrossPointSettings::quickResumeSleepScreen,
+                                {StrId::STR_STATE_OFF, StrId::STR_STATE_ON}, "quickResumeSleepScreen",
+                                StrId::STR_DISP_SLEEP));
   v.push_back(SettingInfo::Enum(StrId::STR_REFRESH_FREQ, &CrossPointSettings::refreshFrequency,
                                 {StrId::STR_PAGES_1, StrId::STR_PAGES_5, StrId::STR_PAGES_10, StrId::STR_PAGES_15,
                                  StrId::STR_PAGES_30, StrId::STR_PAGES_60, StrId::STR_PAGES_NEVER},
@@ -453,6 +514,18 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
                                 {StrId::STR_SAME_AS_REFRESH, StrId::STR_PAGES_1, StrId::STR_PAGES_3, StrId::STR_PAGES_5,
                                  StrId::STR_PAGES_10, StrId::STR_PAGES_15},
                                 "nightRefreshFrequency", StrId::STR_DISP_EINK));
+  // EEGO A4 diagnostic (temporary): fast-page drive and cleanup variants.
+  v.push_back(SettingInfo::Enum(
+      StrId::STR_NIGHT_HELD_DRIVE, &CrossPointSettings::nightHeldDrive,
+      {StrId::STR_NHD_A, StrId::STR_NHD_B, StrId::STR_NHD_C, StrId::STR_NHD_D, StrId::STR_NHD_E, StrId::STR_NHD_F},
+      "diagNightHeldDrive", StrId::STR_DISP_EINK));
+  v.push_back(
+      SettingInfo::Enum(StrId::STR_CLEAN_REFRESH_TEST, &CrossPointSettings::cleanRefreshTest,
+                        {StrId::STR_CRT_A, StrId::STR_CRT_B, StrId::STR_CRT_C, StrId::STR_CRT_D, StrId::STR_CRT_E},
+                        "diagCleanRefresh", StrId::STR_DISP_EINK));
+  v.push_back(SettingInfo::Enum(StrId::STR_FAST_SPEED_TEST, &CrossPointSettings::fastSpeedTest,
+                                {StrId::STR_FST_A, StrId::STR_FST_B, StrId::STR_FST_C, StrId::STR_FST_D},
+                                "diagFastSpeed", StrId::STR_DISP_EINK));
   v.push_back(SettingInfo::Enum(StrId::STR_SCREEN_CHANGE_CLEAN, &CrossPointSettings::screenChangeClean,
                                 {StrId::STR_STATE_OFF, StrId::STR_NIGHT_ONLY, StrId::STR_ALWAYS}, "screenChangeClean",
                                 StrId::STR_DISP_EINK));
@@ -477,10 +550,6 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
 #if FREEINK_CAP_FRONTLIGHT
   v.push_back(SettingInfo::Toggle(StrId::STR_RESTORE_LIGHT_ON_WAKE, &CrossPointSettings::frontlightRestoreOnWake,
                                   "frontlightRestoreOnWake", StrId::STR_CAT_DISPLAY));
-  // The gesture itself is X4 Pro / EEGO A4 only (MappedInputManager::powerLightDoubleClickEnabled);
-  // the row is offered wherever a frontlight exists, like the rest of this block.
-  v.push_back(SettingInfo::Toggle(StrId::STR_DBL_CLICK_PWR_LIGHT, &CrossPointSettings::doubleClickPwrLight,
-                                  "doubleClickPwrLight", StrId::STR_CAT_DISPLAY));
 #endif
 
   // --- Reader ---
@@ -587,10 +656,6 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
                                 {StrId::STR_TEXT_AA_OFF, StrId::STR_TEXT_AA_ANTIALIASED, StrId::STR_TEXT_AA_SHARP},
                                 "textAntiAliasing", StrId::STR_READER_TEXT)
                   .withTextSettings());
-  v.push_back(SettingInfo::Enum(StrId::STR_IMAGES, &CrossPointSettings::imageRendering,
-                                {StrId::STR_IMAGES_DISPLAY, StrId::STR_IMAGES_PLACEHOLDER, StrId::STR_IMAGES_SUPPRESS,
-                                 StrId::STR_IMAGES_DISPLAY_BW},
-                                "imageRendering", StrId::STR_READER_TEXT));
   // Toolbar is a touch-first overlay (tap targets, a drag scrub bar), so the
   // row is offered only where those work; button boards stay on the list.
   if (BoardConfig::hasTouch()) {
@@ -609,6 +674,11 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
   // word was actually looked up.
   v.push_back(SettingInfo::Toggle(StrId::STR_LOOKUP_UNDERLINE, &CrossPointSettings::lookupUnderline, "lookupUnderline",
                                   StrId::STR_READER_TEXT));
+  v.push_back(SettingInfo::Toggle(StrId::STR_READING_SUMMARY, &CrossPointSettings::readingSummary, "readingSummary",
+                                  StrId::STR_CAT_READER));
+  v.push_back(SettingInfo::Value(StrId::STR_JUMP_BACK_PAGES, &CrossPointSettings::jumpBackPages,
+                                 {CrossPointSettings::JUMP_BACK_PAGES_MIN, CrossPointSettings::JUMP_BACK_PAGES_MAX, 1},
+                                 "jumpBackPages", StrId::STR_CAT_READER));
   // Night mode = inverted output polarity for the whole UI (ActivityManager resolves
   // the polarity per render). It lives with the reader settings because reading in the
   // dark is what it is for, not because its scope is reader-only.
@@ -751,7 +821,7 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
                                  StrId::STR_FOOTNOTES, StrId::STR_GO_HOME_BUTTON},
                                 "shortPwrBtn", StrId::STR_CAT_CONTROLS));
 #endif
-  // Erased below on Home-key boards, whose key has its own double tap.
+  // Erased below on Home-key boards other than X4 Pro and EEGO A4, whose key has its own double tap.
   v.push_back(SettingInfo::Enum(
       StrId::STR_DBL_CLICK_PWR, &CrossPointSettings::powerDoubleClickAction,
       std::vector<StrId>(std::begin(home_button::ACTION_LABELS), std::end(home_button::ACTION_LABELS)),
@@ -763,18 +833,22 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
       "backDoubleClickAction", StrId::STR_CAT_CONTROLS));
   // Control Center tiles; erased below on boards without touch, where the panel has no grid.
   {
+    // The warmth tile needs a warmth slider (erased below without one).
     static constexpr StrId kPanelTileRows[] = {StrId::STR_PANEL_TILE_1, StrId::STR_PANEL_TILE_2,
-                                               StrId::STR_PANEL_TILE_3, StrId::STR_PANEL_TILE_4};
+                                               StrId::STR_PANEL_TILE_3, StrId::STR_PANEL_TILE_4,
+                                               StrId::STR_PANEL_TILE_5, StrId::STR_PANEL_TILE_WARMTH};
     static constexpr uint8_t CrossPointSettings::* kPanelTileFields[] = {
         &CrossPointSettings::panelTile1, &CrossPointSettings::panelTile2, &CrossPointSettings::panelTile3,
-        &CrossPointSettings::panelTile4};
-    static constexpr const char* kPanelTileKeys[] = {"panelTile1", "panelTile2", "panelTile3", "panelTile4"};
-    for (unsigned i = 0; i < 4; ++i) {
+        &CrossPointSettings::panelTile4, &CrossPointSettings::panelTile5, &CrossPointSettings::panelTileWarmth};
+    static constexpr const char* kPanelTileKeys[] = {"panelTile1", "panelTile2", "panelTile3",
+                                                     "panelTile4", "panelTile5", "panelTileWarmth"};
+    for (unsigned i = 0; i < std::size(kPanelTileRows); ++i) {
       v.push_back(SettingInfo::Enum(
           kPanelTileRows[i], kPanelTileFields[i],
           {StrId::STR_NIGHT_MODE, StrId::STR_FORCE_REFRESH, StrId::STR_ORIENTATION, StrId::STR_TOUCH_TOGGLE,
            StrId::STR_FOOTNOTES, StrId::STR_BOOKMARK_OPTION, StrId::STR_DICTIONARY, StrId::STR_KOSYNC,
-           StrId::STR_HOLD_CONFIRM_READER_MENU, StrId::STR_TOGGLE_STATUS_BAR, StrId::STR_HOME_SHORTCUT},
+           StrId::STR_HOLD_CONFIRM_READER_MENU, StrId::STR_TOGGLE_STATUS_BAR, StrId::STR_HOME_SHORTCUT,
+           StrId::STR_TOGGLE_TOP_BAR, StrId::STR_NONE_OPT},
           kPanelTileKeys[i], StrId::STR_CAT_CONTROLS));
     }
   }
@@ -784,8 +858,6 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
   v.push_back(SettingInfo::Enum(StrId::STR_TILT_PAGE_TURN, &CrossPointSettings::tiltPageTurn,
                                 {StrId::STR_STATE_OFF, StrId::STR_NORMAL, StrId::STR_INVERTED}, "tiltPageTurn",
                                 StrId::STR_CAT_CONTROLS));
-  v.push_back(SettingInfo::Toggle(StrId::STR_PWR_BTN_FOOTNOTE_BACK, &CrossPointSettings::pwrBtnFootnoteBack,
-                                  "pwrBtnFootnoteBack", StrId::STR_CAT_CONTROLS));
   v.push_back(SettingInfo::Toggle(StrId::STR_BACK_SHORT_TO_FILE_BROWSER, &CrossPointSettings::backShortToFileBrowser,
                                   "backShortToFileBrowser", StrId::STR_CAT_CONTROLS));
 
@@ -808,6 +880,8 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
   // --- Library & Storage section (category STR_SYS_LIBRARY; + Clear Cache action) ---
   v.push_back(SettingInfo::Toggle(StrId::STR_SHOW_HIDDEN_FILES, &CrossPointSettings::showHiddenFiles, "showHiddenFiles",
                                   StrId::STR_SYS_LIBRARY));
+  v.push_back(SettingInfo::Toggle(StrId::STR_SHOW_FILE_EXTENSIONS, &CrossPointSettings::showFileExtensions,
+                                  "showFileExtensions", StrId::STR_SYS_LIBRARY));
   v.push_back(SettingInfo::Toggle(StrId::STR_REMOVE_READ_FROM_RECENTS, &CrossPointSettings::removeReadBooksFromRecents,
                                   "removeReadBooksFromRecents", StrId::STR_SYS_LIBRARY));
   v.push_back(SettingInfo::Enum(StrId::STR_RECENT_BOOKS_VIEW, &CrossPointSettings::recentBooksView,
@@ -876,30 +950,11 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
       "koSyncBehavior", StrId::STR_KOREADER_SYNC));
 
   // --- Status Bar Settings (web-only, uses StatusBarSettingsActivity) ---
-  v.push_back(SettingInfo::Toggle(StrId::STR_CHAPTER_PAGE_COUNT, &CrossPointSettings::statusBarChapterPageCount,
-                                  "statusBarChapterPageCount", StrId::STR_CUSTOMISE_STATUS_BAR));
-  v.push_back(SettingInfo::Toggle(StrId::STR_BOOK_PROGRESS_PERCENTAGE,
-                                  &CrossPointSettings::statusBarBookProgressPercentage,
-                                  "statusBarBookProgressPercentage", StrId::STR_CUSTOMISE_STATUS_BAR));
-  v.push_back(SettingInfo::Enum(StrId::STR_PROGRESS_BAR, &CrossPointSettings::statusBarProgressBar,
-                                {StrId::STR_BOOK, StrId::STR_CHAPTER, StrId::STR_HIDE}, "statusBarProgressBar",
-                                StrId::STR_CUSTOMISE_STATUS_BAR));
-  v.push_back(
-      SettingInfo::Enum(StrId::STR_PROGRESS_BAR_THICKNESS, &CrossPointSettings::statusBarProgressBarThickness,
-                        {StrId::STR_PROGRESS_BAR_THIN, StrId::STR_PROGRESS_BAR_MEDIUM, StrId::STR_PROGRESS_BAR_THICK},
-                        "statusBarProgressBarThickness", StrId::STR_CUSTOMISE_STATUS_BAR));
-  v.push_back(SettingInfo::Enum(StrId::STR_TITLE, &CrossPointSettings::statusBarTitle,
-                                {StrId::STR_BOOK, StrId::STR_CHAPTER, StrId::STR_HIDE}, "statusBarTitle",
-                                StrId::STR_CUSTOMISE_STATUS_BAR));
-  v.push_back(SettingInfo::Toggle(StrId::STR_BATTERY, &CrossPointSettings::statusBarBattery, "statusBarBattery",
-                                  StrId::STR_CUSTOMISE_STATUS_BAR));
   v.push_back(SettingInfo::Enum(StrId::STR_XTC_STATUS_BAR, &CrossPointSettings::xtcStatusBarMode,
                                 {StrId::STR_HIDE, StrId::STR_BOTTOM, StrId::STR_TOP}, "xtcStatusBarMode",
                                 StrId::STR_CUSTOMISE_STATUS_BAR));
   // Clock entries (persistence + web settings; the device UI is ClockSettingsActivity
   // under System settings).
-  v.push_back(SettingInfo::Toggle(StrId::STR_CLOCK, &CrossPointSettings::statusBarClock, "statusBarClock",
-                                  StrId::STR_CUSTOMISE_STATUS_BAR));
   // LEGACY: retired quarter-hour UTC offset (biased by 48). Persisted so
   // timezones::activeIndex() can migrate it into clockTimezone.
   v.push_back(SettingInfo::Value(StrId::STR_CLOCK, &CrossPointSettings::clockUtcOffsetQ, {0, 104, 1}, "clockUtcOffsetQ",
@@ -907,14 +962,16 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
   v.push_back(SettingInfo::Enum(StrId::STR_CLOCK_FORMAT, &CrossPointSettings::clockFormat,
                                 {StrId::STR_CLOCK_FORMAT_24H, StrId::STR_CLOCK_FORMAT_12H}, "clockFormat",
                                 StrId::STR_CUSTOMISE_STATUS_BAR));
+  v.push_back(SettingInfo::Enum(
+      StrId::STR_CLOCK_SEPARATOR, &CrossPointSettings::clockSeparator,
+      {StrId::STR_CLOCK_SEPARATOR_NONE, StrId::STR_CLOCK_SEPARATOR_THIN, StrId::STR_CLOCK_SEPARATOR_SPACE},
+      "clockSeparator", StrId::STR_CUSTOMISE_STATUS_BAR));
   // Index into the append-only table in src/util/Timezones.cpp; 255 = unset.
   v.push_back(SettingInfo::Value(StrId::STR_TIMEZONE, &CrossPointSettings::clockTimezone, {0, 255, 1}, "clockTimezone",
                                  StrId::STR_CUSTOMISE_STATUS_BAR));
   v.push_back(SettingInfo::Enum(StrId::STR_CLOCK_DST, &CrossPointSettings::clockDst,
                                 {StrId::STR_CLOCK_DST_AUTO, StrId::STR_STATE_ON, StrId::STR_STATE_OFF}, "clockDst",
                                 StrId::STR_CUSTOMISE_STATUS_BAR));
-  v.push_back(SettingInfo::Toggle(StrId::STR_CLOCK_IN_HEADER, &CrossPointSettings::clockShowInHeader, "clockShowHeader",
-                                  StrId::STR_CUSTOMISE_STATUS_BAR));
   // Persistence flag for NTP debounce. Resetting from the web UI forces a re-sync
   // on next WiFi connect, which is useful when crossing time zones.
   v.push_back(SettingInfo::Toggle(StrId::STR_CLOCK_SYNCED, &CrossPointSettings::clockHasBeenSynced,
@@ -927,17 +984,11 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
       {StrId::STR_CLOCK_RESYNC_1D, StrId::STR_CLOCK_RESYNC_3D, StrId::STR_CLOCK_RESYNC_7D, StrId::STR_CLOCK_RESYNC_15D},
       "clockResyncDays", StrId::STR_CUSTOMISE_STATUS_BAR));
   // Date display (needs a clock: X3 DS3231 RTC, or X4 NTP over WiFi)
-  v.push_back(SettingInfo::Toggle(StrId::STR_DATE, &CrossPointSettings::statusBarDate, "statusBarDate",
-                                  StrId::STR_CUSTOMISE_STATUS_BAR));
   v.push_back(
       SettingInfo::Enum(StrId::STR_DATE_FORMAT, &CrossPointSettings::dateFormat,
                         {StrId::STR_DATE_FMT_0, StrId::STR_DATE_FMT_1, StrId::STR_DATE_FMT_2, StrId::STR_DATE_FMT_3},
                         "dateFormat", StrId::STR_CUSTOMISE_STATUS_BAR));
   // Home top bar clock/date (independent from reader status bar)
-  v.push_back(SettingInfo::Toggle(StrId::STR_CLOCK, &CrossPointSettings::homeTopBarClock, "homeTopBarClock",
-                                  StrId::STR_CUSTOMISE_TOP_BAR));
-  v.push_back(SettingInfo::Toggle(StrId::STR_DATE, &CrossPointSettings::homeTopBarDate, "homeTopBarDate",
-                                  StrId::STR_CUSTOMISE_TOP_BAR));
   v.push_back(
       SettingInfo::Enum(StrId::STR_DATE_FORMAT, &CrossPointSettings::homeTopBarDateFormat,
                         {StrId::STR_DATE_FMT_0, StrId::STR_DATE_FMT_1, StrId::STR_DATE_FMT_2, StrId::STR_DATE_FMT_3},
@@ -947,17 +998,17 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
                                   "topBarOtherScreens", StrId::STR_CUSTOMISE_TOP_BAR));
 
 #if FREEINK_CAP_FRONTLIGHT
-  // Frontlight quick-panel state: persisted and web-exposed, but deliberately
-  // category-less so it stays out of the on-device Settings screen — the swipe
-  // panel owns these. SettingsActivity only buckets rows carrying one of the
-  // four top-level categories.
+  // Frontlight quick-panel state: the swipe panel owns it on the device. Its category is a
+  // web card only; SettingsActivity buckets just the top-level categories, so the device
+  // Settings screen leaves it out.
   v.push_back(SettingInfo::Value(StrId::STR_BRIGHTNESS, &CrossPointSettings::frontlightBrightness, {0, 100, 5},
-                                 "frontlightBrightness"));
+                                 "frontlightBrightness", StrId::STR_FRONTLIGHT));
 #if FREEINK_CAP_WARMLIGHT
-  v.push_back(
-      SettingInfo::Value(StrId::STR_WARMTH, &CrossPointSettings::frontlightWarmth, {0, 100, 5}, "frontlightWarmth"));
+  v.push_back(SettingInfo::Value(StrId::STR_WARMTH, &CrossPointSettings::frontlightWarmth, {0, 100, 5},
+                                 "frontlightWarmth", StrId::STR_FRONTLIGHT));
 #endif
-  v.push_back(SettingInfo::Toggle(StrId::STR_FRONTLIGHT, &CrossPointSettings::frontlightOn, "frontlightOn"));
+  v.push_back(SettingInfo::Toggle(StrId::STR_FRONTLIGHT, &CrossPointSettings::frontlightOn, "frontlightOn",
+                                  StrId::STR_FRONTLIGHT));
 #endif
 
   // Home-key gestures. Built with this fork's vector-backed Enum rather than upstream's
@@ -986,9 +1037,9 @@ inline std::vector<SettingInfo> getSettingsList(const SdCardFontRegistry* regist
   // allocation is what aborted (and rebooted the device) when settings were saved at low heap;
   // see SettingsPersistence.h. Keep headroom above the real count.
   //
-  // Derived, not guessed: 112 push_back sites in forEachSetting. One is the Home-key loop
-  // (3 rows), one the 4-row Control Center tile loop, and the two shortPwrBtn branches never
-  // both compile, plus the 3-row book-font loop, so at most 119 rows. 124 keeps headroom.
+  // Derived, not guessed: 108 push_back sites in forEachSetting. One is the Home-key loop
+  // (3 rows), one the 6-row Control Center tile loop, and the two shortPwrBtn branches never
+  // both compile, plus the 3-row book-font loop, so at most 117 rows. 124 keeps headroom.
   constexpr size_t kSettingCount = 124;
   v.reserve(kSettingCount);
   forEachSetting(registry, dictRegistry,

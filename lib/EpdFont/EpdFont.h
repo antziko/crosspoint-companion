@@ -22,12 +22,15 @@ class EpdFont {
   /// penOrigin + minX for width maxX - minX).
   void getInkExtents(const char* string, int* minX, int* maxX) const;
 
-  const EpdGlyph* getGlyph(uint32_t cp) const;
+  /// Built-in compact records are expanded into `scratch`, so the result is valid while
+  /// `scratch` is and until the next lookup into the same scratch. SD and TTF glyphs are
+  /// returned from their caches. `index` receives the glyph number, or GLYPH_INDEX_NONE for
+  /// a cache glyph; bitmap lookups on built-in faces need it.
+  const EpdGlyph* getGlyph(uint32_t cp, EpdGlyph& scratch, uint32_t* index = nullptr) const;
 
-  /// Like getGlyph(), but supplies metrics for missing solid block symbols.
-  /// If the returned pointer is &solidFallback, draw a filled rectangle;
-  /// it has no bitmap. The caller owns the fallback storage.
-  const EpdGlyph* getGlyphMetrics(uint32_t cp, EpdGlyph& solidFallback) const;
+  /// Like getGlyph(), but supplies metrics for missing solid block symbols: those report
+  /// GLYPH_INDEX_SOLID through `index` and have no bitmap; draw a filled rectangle.
+  const EpdGlyph* getGlyphMetrics(uint32_t cp, EpdGlyph& scratch, uint32_t* index = nullptr) const;
 
   /// Returns true if this font covers `cp`: either via its in-RAM interval
   /// table or, for SD card fonts, via the coverageHandler that consults the
@@ -51,7 +54,7 @@ class EpdFont {
 
  private:
   // The font's own glyph for `cp` (loading it on demand), with no fallback.
-  const EpdGlyph* findGlyph(uint32_t cp) const;
+  const EpdGlyph* findGlyph(uint32_t cp, EpdGlyph& scratch, uint32_t* index) const;
   // Adds `cp` to MissingGlyphLog, classified on the task that owns the font right now.
   void recordMissing(uint32_t cp) const;
 };

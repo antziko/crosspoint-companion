@@ -151,6 +151,16 @@ typedef struct {
   uint32_t dataOffset;  ///< Pointer into EpdFont->bitmap (or within-group offset for compressed fonts)
 } EpdGlyph;
 
+/// Compact glyph record for firmware built-in faces (share_builtin_tables.py). dataLength is
+/// derived from width, height and is2Bit. SD and TTF fonts keep EpdGlyph.
+struct EpdBuiltinGlyph {
+  uint8_t width, height;
+  uint16_t advanceX;
+  int8_t left, top;
+  uint16_t dataOffset;
+};
+static_assert(sizeof(EpdBuiltinGlyph) == 8, "EpdBuiltinGlyph must stay 8 bytes");
+
 /// Compressed font group: a DEFLATE-compressed block of glyph bitmaps
 typedef struct {
   uint32_t compressedOffset;  ///< Byte offset into compressed data array
@@ -186,7 +196,7 @@ typedef struct {
 EPD_PACKED_END
 
 /// Data stored for FONT AS A WHOLE
-typedef struct {
+struct EpdFontData {
   const uint8_t* bitmap;                ///< Glyph bitmaps, concatenated
   const EpdGlyph* glyph;                ///< Glyph array
   const EpdUnicodeInterval* intervals;  ///< Valid unicode intervals for this font
@@ -268,7 +278,31 @@ typedef struct {
   /// none). Shares glyphMissCtx. nullptr for built-in and SD fonts, whose
   /// kerning is baked into the tables above (all fonts zero-init this).
   int8_t (*kernHandler)(void* ctx, uint32_t leftCp, uint32_t rightCp);
-} EpdFontData;
+
+  /// Compact records replacing `glyph` on built-in faces; nullptr elsewhere.
+  const EpdBuiltinGlyph* builtinGlyphs = nullptr;
+
+  /// The glyph record at `index`. Compact records are expanded into `decoded`, so the result
+  /// is valid while `decoded` is; full records are returned in place.
+  const EpdGlyph& glyphAt(uint32_t index, EpdGlyph& decoded) const {
+    if (!builtinGlyphs) return glyph[index];
+    const EpdBuiltinGlyph& g = builtinGlyphs[index];
+    const unsigned pixels = unsigned(g.width) * g.height;
+    const auto length = static_cast<uint16_t>(is2Bit ? (pixels + 3) / 4 : (pixels + 7) / 8);
+    decoded = {g.width, g.height, g.advanceX, g.left, g.top, length, g.dataOffset};
+    return decoded;
+  }
+};
+
+constexpr EpdFontData withBuiltinGlyphs(EpdFontData font, const EpdBuiltinGlyph* glyphs) {
+  font.builtinGlyphs = glyphs;
+  return font;
+}
+
+/// Glyph-number results from EpdFont lookups. A glyph from an on-demand cache (SD, TTF) has
+/// no number; a synthetic solid block has metrics only and is drawn as a rectangle.
+constexpr uint32_t GLYPH_INDEX_NONE = UINT32_MAX;
+constexpr uint32_t GLYPH_INDEX_SOLID = UINT32_MAX - 1;
 
 // Solid Unicode symbols can be drawn as rectangles when the font lacks them.
 namespace syntheticGlyph {
@@ -280,10 +314,15 @@ constexpr bool isSolid(uint32_t cp) { return cp == FULL_BLOCK || cp == BLACK_SQU
 constexpr bool isInvisible(uint32_t cp) {
   return (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x2060 && cp <= 0x2064) || cp == 0xFEFF;
 }
+// The codepoint whose glyph draws `cp`. Laid-out text keeps a soft hyphen only where a line
+// broke inside a word, so it is always the visible hyphen there.
+constexpr uint32_t drawnAs(uint32_t cp) { return cp == 0x00AD ? '-' : cp; }
 // The next look-alike to try when a font lacks `cp`, or 0: large black circles fall back to the
-// bullet, the bullet to the middle dot.
+// bullet, the bullet to the middle dot, the thin space to a space.
 constexpr uint32_t lookAlike(uint32_t cp) {
   switch (cp) {
+    case 0x2009:  // THIN SPACE
+      return ' ';
     case 0x25CF:  // BLACK CIRCLE
     case 0x26AB:  // MEDIUM BLACK CIRCLE
     case 0x2B24:  // BLACK LARGE CIRCLE

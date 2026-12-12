@@ -180,3 +180,39 @@ TEST(ParagraphIndent, HangingIndentSurvivesEveryChoice) {
   EXPECT_EQ(firstLineX(true, OFF, -10), firstLineX(true, BOOK, -10));
   EXPECT_EQ(firstLineX(true, SPACES(3), -10), firstLineX(true, BOOK, -10));
 }
+
+TEST(InlineImage, TakesAWordSlotAsWideAsTheImage) {
+  GfxRenderer renderer;
+  BlockStyle style;
+  style.alignment = CssTextAlign::Left;
+  style.textIndentDefined = true;
+  ParsedText text(false, false, false, style);
+  text.addWord("ab", EpdFontFamily::REGULAR);
+  text.addInlineImage(std::make_shared<ImageBlock>("img", "src", 20, 10), 3, false, 0);
+  text.addWord("cd", EpdFontFamily::REGULAR);
+  std::vector<std::shared_ptr<TextBlock>> lines;
+  text.layoutAndExtractLines(
+      renderer, 0, 300, [&](std::shared_ptr<TextBlock> block, auto) { lines.push_back(std::move(block)); }, true);
+  ASSERT_EQ(lines.size(), 1u);
+  const auto& line = *lines[0];
+  ASSERT_EQ(line.wordCount(), 3u);
+  EXPECT_STREQ(line.wordText(1), "");
+  ASSERT_TRUE(line.hasInlineImages());
+  const int gap = line.wordXpos(1) - line.wordXpos(0) - 16;  // "ab" is two 8 px glyphs
+  EXPECT_EQ(line.wordXpos(2) - line.wordXpos(1), 20 + gap);
+}
+
+TEST(InlineImage, ImageWordIsNeverHyphenated) {
+  GfxRenderer renderer;
+  BlockStyle style;
+  style.alignment = CssTextAlign::Left;
+  ParsedText text(false, true, false, style);
+  text.addWord("aaaa", EpdFontFamily::REGULAR);
+  text.addInlineImage(std::make_shared<ImageBlock>("img", "src", 40, 10), 0, false, 0);
+  std::vector<std::shared_ptr<TextBlock>> lines;
+  text.layoutAndExtractLines(
+      renderer, 0, 50, [&](std::shared_ptr<TextBlock> block, auto) { lines.push_back(std::move(block)); }, true);
+  ASSERT_EQ(lines.size(), 2u);
+  EXPECT_TRUE(lines[1]->hasInlineImages());
+  EXPECT_FALSE(lines[0]->hasInlineImages());
+}

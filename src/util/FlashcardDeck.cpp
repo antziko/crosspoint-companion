@@ -2,14 +2,21 @@
 
 #include <HalStorage.h>
 #include <Logging.h>
+#include <Memory.h>
 #include <SdDebugLog.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
 #include "DictStopwords.h"
+#include "SessionTally.h"
+
+#ifdef BOARD_HAS_PSRAM
+#include <HalMemory.h>
+#endif
 
 #ifdef ARDUINO
 #include <Arduino.h>
@@ -71,6 +78,12 @@ std::string FlashcardDeck::filePath(const std::string& cachePath) { return cache
 
 std::string FlashcardDeck::tmpFilePath(const std::string& cachePath) {
   return cachePath + "/dictionary_flashcards.tmp";
+}
+
+std::string FlashcardDeck::placesFilePath(const std::string& cachePath) { return cachePath + "/" + PLACES_FILE_NAME; }
+
+std::string FlashcardDeck::placesVerFilePath(const std::string& cachePath) {
+  return cachePath + "/" + PLACES_VER_FILE_NAME;
 }
 
 std::string FlashcardDeck::verFilePath(const std::string& cachePath) {
@@ -144,8 +157,26 @@ struct Parsed {
                       // 0 = unrecorded (legacy line, or a card received from an older device)
   const char* excerpt;
   int excerptLen;
-  FlashcardDeck::Sched sched() const { return FlashcardDeck::Sched{box, lastDay, misses, fresh, dropped}; }
+  uint32_t schedVer = 0;  // schedule stamp and the stamp it replaced (see FlashcardDeck::Sched)
+  uint16_t schedTag = 0;
+  uint32_t baseVer = 0;
+  uint16_t baseTag = 0;
+  FlashcardDeck::Sched sched() const {
+    return FlashcardDeck::Sched{box, lastDay, misses, fresh, dropped, schedVer, schedTag, baseVer, baseTag};
+  }
 };
+
+// "<ver>.<tag>" starting at f[i]; returns the index past it.
+int parseStampAt(const char* f, const int n, int i, uint32_t& ver, uint16_t& tag) {
+  uint32_t v = 0;
+  uint32_t t = 0;
+  for (; i < n && f[i] >= '0' && f[i] <= '9'; i++) v = v * 10 + static_cast<uint32_t>(f[i] - '0');
+  if (i < n && f[i] == '.')
+    for (i++; i < n && f[i] >= '0' && f[i] <= '9'; i++) t = t * 10 + static_cast<uint32_t>(f[i] - '0');
+  ver = v;
+  tag = static_cast<uint16_t>(std::min<uint32_t>(t, UINT16_MAX));
+  return i;
+}
 
 // The schedule field. Current form "r<lastDay>[f][x<misses>]"; a bare number is an older
 // build's due day, converted by working back from the interval that set it: those builds
@@ -166,6 +197,10 @@ void parseSched(Parsed& r, const char* f, const int n) {
         for (i++; i < n && f[i] >= '0' && f[i] <= '9'; i++) m = m * 10 + static_cast<uint32_t>(f[i] - '0');
         r.misses = static_cast<uint8_t>(std::min<uint32_t>(m, 255));
         i--;
+      } else if (f[i] == 'v') {
+        i = parseStampAt(f, n, i + 1, r.schedVer, r.schedTag) - 1;
+      } else if (f[i] == 'b') {
+        i = parseStampAt(f, n, i + 1, r.baseVer, r.baseTag) - 1;
       }
     }
     if (r.box > FlashcardDeck::TOP_BOX && r.box != FlashcardDeck::SUSPENDED) r.box = FlashcardDeck::TOP_BOX;
@@ -264,17 +299,29 @@ bool writeRaw(HalFile& out, const char* p, int n) {
   return out.write(p, static_cast<size_t>(n)) == static_cast<size_t>(n);
 }
 
+// The schedule token "r<lastDay>[f][d][x<misses>]", plus the stamps when `withStamp`.
+int formatSched(char* buf, const size_t cap, const FlashcardDeck::Sched& sc, const bool withStamp) {
+  int m = snprintf(buf, cap, "r%lu%s%s", static_cast<unsigned long>(sc.lastDay),
+                   sc.fresh && sc.box == FlashcardDeck::LEARNING_BOX ? "f" : "", sc.dropped ? "d" : "");
+  if (sc.misses > 0) m += snprintf(buf + m, cap - m, "x%u", static_cast<unsigned>(sc.misses));
+  if (withStamp && sc.schedVer > 0) {
+    m += snprintf(buf + m, cap - m, "v%lu.%u", static_cast<unsigned long>(sc.schedVer),
+                  static_cast<unsigned>(sc.schedTag));
+    if (sc.baseVer > 0)
+      m += snprintf(buf + m, cap - m, "b%lu.%u", static_cast<unsigned long>(sc.baseVer),
+                    static_cast<unsigned>(sc.baseTag));
+  }
+  return m;
+}
+
 // Write a full "word|box|sched|chapter|version|count|dictHash|excerpt\n" card line.
 bool writeCard(HalFile& out, const char* word, size_t wordLen, const FlashcardDeck::Sched& sc, const char* chapter,
                int chapterLen, uint32_t version, uint32_t count, uint32_t dictHash, const char* excerpt,
                int excerptLen) {
-  char mid[40];
-  int m =
-      snprintf(mid, sizeof(mid), "|%u|r%lu%s", static_cast<unsigned>(sc.box), static_cast<unsigned long>(sc.lastDay),
-               sc.fresh && sc.box == FlashcardDeck::LEARNING_BOX ? "f" : "");
-  if (sc.dropped) m += snprintf(mid + m, sizeof(mid) - m, "d");
-  if (sc.misses > 0) m += snprintf(mid + m, sizeof(mid) - m, "x%u", static_cast<unsigned>(sc.misses));
-  m += snprintf(mid + m, sizeof(mid) - m, "|");
+  char mid[80];
+  int m = snprintf(mid, sizeof(mid), "|%u|", static_cast<unsigned>(sc.box));
+  m += formatSched(mid + m, sizeof(mid) - m - 1, sc, true);
+  mid[m++] = '|';
   bool ok = writeRaw(out, word, static_cast<int>(wordLen)) && writeRaw(out, mid, m);
   if (ok && chapterLen > 0) ok = writeRaw(out, chapter, chapterLen);
   // |version|count|dictHash| (delimits chapter from the remainder excerpt). Of these only
@@ -449,6 +496,14 @@ bool FlashcardDeck::forEachLine(const std::string& path, bool (*fn)(void* ctx, c
   return true;
 }
 
+size_t FlashcardDeck::chapterTitleKeep(const char* title, const size_t len) {
+  constexpr size_t kMax = CHAPTER_MAX - CHAPTER_TOKEN_MAX;
+  if (!title || len <= kMax) return title ? len : 0;
+  size_t keep = kMax;
+  while (keep > 0 && (static_cast<unsigned char>(title[keep]) & 0xC0) == 0x80) keep--;
+  return keep;
+}
+
 bool FlashcardDeck::parseChapterPage(const char* chapter, const int len, int* outTitleLen, int* outPage,
                                      int* outPageCount) {
   if (!chapter || len <= 0) return false;
@@ -587,6 +642,46 @@ bool anchorLine(void* vc, const char* line, int len) {
   return c->fn(c->ctx, line, p.wordLen, p.chapter, titleLen, page, pageCount, p.excerpt, p.excerptLen);
 }
 
+// A "word|chapter|excerpt" line of the places file. The excerpt is the remainder.
+struct PlaceLine {
+  bool ok;
+  int wordLen;
+  const char* chapter;
+  int chapterLen;
+  const char* excerpt;
+  int excerptLen;
+};
+
+PlaceLine parsePlace(const char* line, const int len) {
+  PlaceLine p{false, 0, nullptr, 0, nullptr, 0};
+  const char* end = line + len;
+  const auto* a = static_cast<const char*>(memchr(line, '|', static_cast<size_t>(len)));
+  if (!a) return p;
+  const auto* b = static_cast<const char*>(memchr(a + 1, '|', static_cast<size_t>(end - (a + 1))));
+  if (!b) return p;
+  p.ok = true;
+  p.wordLen = static_cast<int>(a - line);
+  p.chapter = a + 1;
+  p.chapterLen = static_cast<int>(b - (a + 1));
+  p.excerpt = b + 1;
+  p.excerptLen = static_cast<int>(end - (b + 1));
+  return p;
+}
+
+bool placeOf(const PlaceLine& p, const char* line, const std::string& word) {
+  return p.ok && static_cast<size_t>(p.wordLen) == word.size() && memcmp(line, word.data(), word.size()) == 0;
+}
+
+bool placeAnchorLine(void* vc, const char* line, int len) {
+  auto* c = static_cast<AnchorCtx*>(vc);
+  const PlaceLine p = parsePlace(line, len);
+  if (!p.ok) return true;
+  int titleLen = p.chapterLen;
+  int page = 0, pageCount = 0;
+  FlashcardDeck::parseChapterPage(p.chapter, p.chapterLen, &titleLen, &page, &pageCount);
+  return c->fn(c->ctx, line, p.wordLen, p.chapter, titleLen, page, pageCount, p.excerpt, p.excerptLen);
+}
+
 }  // namespace
 
 int FlashcardDeck::sourceLength(const char* excerpt, const int len) {
@@ -702,7 +797,9 @@ bool FlashcardDeck::forEachCardAnchor(const std::string& cachePath,
                                       void* ctx) {
   if (!fn) return false;
   AnchorCtx c{fn, ctx};
-  return forEachLine(filePath(cachePath), anchorLine, &c);
+  if (!forEachLine(filePath(cachePath), anchorLine, &c)) return false;
+  forEachLine(placesFilePath(cachePath), placeAnchorLine, &c);
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -735,9 +832,12 @@ bool rewriteAdapterLine(void* a, const char* line, int len) {
 bool FlashcardDeck::rewriteDeck(const std::string& cachePath, void* ctx,
                                 bool (*lineFn)(void* ctx, HalFile& out, const char* line, int len),
                                 bool (*tailFn)(void* ctx, HalFile& out)) {
-  const std::string path = filePath(cachePath);
-  const std::string tmpPath = tmpFilePath(cachePath);
+  return rewriteFile(filePath(cachePath), tmpFilePath(cachePath), ctx, lineFn, tailFn);
+}
 
+bool FlashcardDeck::rewriteFile(const std::string& path, const std::string& tmpPath, void* ctx,
+                                bool (*lineFn)(void* ctx, HalFile& out, const char* line, int len),
+                                bool (*tailFn)(void* ctx, HalFile& out)) {
   s_rewriteCount++;
   if (s_rewriteLogged < 4) {
     s_rewriteLogged++;
@@ -837,6 +937,64 @@ bool FlashcardDeck::applyForgotLookup(Sched& s, const uint32_t today) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Schedule sync stamps
+// ---------------------------------------------------------------------------
+
+namespace {
+uint16_t s_deviceTag = 0;
+
+// A local schedule change: the old stamp becomes the base, the new one is (v, this device).
+void restamp(FlashcardDeck::Sched& s, const uint32_t v) {
+  s.baseVer = s.schedVer;
+  s.baseTag = s.schedTag;
+  s.schedVer = v;
+  s.schedTag = FlashcardDeck::deviceTag();
+}
+
+int boxRank(const uint8_t box) { return box == FlashcardDeck::SUSPENDED ? 0 : box + 1; }
+}  // namespace
+
+uint16_t FlashcardDeck::deviceTagFor(const uint64_t chipId) {
+  uint32_t h = 2166136261u;
+  for (int i = 0; i < 8; i++) {
+    h ^= static_cast<uint8_t>(chipId >> (i * 8));
+    h *= 16777619u;
+  }
+  const auto tag = static_cast<uint16_t>((h >> 16) ^ (h & 0xFFFF));
+  return tag == 0 ? 1 : tag;
+}
+
+void FlashcardDeck::setDeviceTag(const uint16_t tag) { s_deviceTag = tag == 0 ? 1 : tag; }
+
+uint16_t FlashcardDeck::deviceTag() {
+#ifdef ARDUINO
+  if (s_deviceTag == 0) s_deviceTag = deviceTagFor(ESP.getEfuseMac());
+#endif
+  return s_deviceTag == 0 ? 1 : s_deviceTag;
+}
+
+bool FlashcardDeck::takeIncomingSched(const Sched& local, const Sched& in) {
+  if (in.schedVer == 0) return false;
+  if (local.schedVer == 0) return true;
+  if (in.schedVer == local.schedVer && in.schedTag == local.schedTag) return false;
+  // Made on top of the other one: causal order decides.
+  if ((in.baseVer == local.schedVer && in.baseTag == local.schedTag) ||
+      (in.schedTag == local.schedTag && in.schedVer > local.schedVer)) {
+    return true;
+  }
+  if ((local.baseVer == in.schedVer && local.baseTag == in.schedTag) ||
+      (in.schedTag == local.schedTag && in.schedVer < local.schedVer)) {
+    return false;
+  }
+  // Made without seeing each other: keep the later review, else the more cautious result.
+  if (in.lastDay != 0 && local.lastDay != 0 && in.lastDay != local.lastDay) return in.lastDay > local.lastDay;
+  if (boxRank(in.box) != boxRank(local.box)) return boxRank(in.box) < boxRank(local.box);
+  if (in.misses != local.misses) return in.misses > local.misses;
+  if (in.schedVer != local.schedVer) return in.schedVer > local.schedVer;
+  return in.schedTag > local.schedTag;
+}
+
 int FlashcardDeck::newWordQuota(const int size, const int learning, const int inbox, const int limit) {
   if (inbox <= 0 || size <= 0) return 0;
   if (learning >= limit + limit / 2) return 0;
@@ -908,6 +1066,14 @@ bool FlashcardDeck::enroll(const std::string& cachePath, const std::string& word
     useChapter = cc.savedChapter;
     chapLen = cc.savedChapterLen;
   }
+  // A card already anchored to a page keeps it: another page becomes a place only through
+  // addPlace. A card with no page takes the new one.
+  if (cc.dupSeen && parseChapterPage(cc.savedChapter, cc.savedChapterLen, nullptr, nullptr, nullptr)) {
+    useChapter = cc.savedChapter;
+    chapLen = cc.savedChapterLen;
+    useExcerpt = cc.savedExcerpt;
+    newLen = cc.savedExcerptLen;
+  }
 
   // Enroll is new content to propagate: stamp a fresh Lamport version and drop
   // any tombstone for this word so a stale remote delete can't resurrect over
@@ -933,6 +1099,7 @@ bool FlashcardDeck::enroll(const std::string& cachePath, const std::string& word
     out.close();
     if (!ok) LOG_ERR("FCD", "Enroll append failed: %s", path.c_str());
     if (ok) recordEnroll(throttleKey, nowMs, windowMs);
+    if (ok) SessionTally::bump(SessionTally::get().cardsAdded);
     if (ok && today > 0 && !excerpt.empty()) noteSameDayLookup(cachePath, word, nowMs);
     return ok;
   }
@@ -952,7 +1119,7 @@ bool FlashcardDeck::enroll(const std::string& cachePath, const std::string& word
   } ec{&word, useChapter, chapLen, useExcerpt, newLen, version, newCount, dictHash, cc.savedSched};
   // Looking a reviewed word up again in the book: it was forgotten. Only an in-book lookup
   // counts (the history list and the definition page's Add pass no excerpt).
-  if (today > 0 && !excerpt.empty()) applyForgotLookup(ec.sched, today);
+  if (today > 0 && !excerpt.empty() && applyForgotLookup(ec.sched, today)) restamp(ec.sched, nextVersion(cachePath));
   // An Inbox word looked up again is fresh in mind again: it waits a day like a new one.
   if (today > 0 && ec.sched.box == INBOX_BOX) ec.sched.lastDay = today;
   const bool ok = rewriteDeck(
@@ -1181,6 +1348,7 @@ bool FlashcardDeck::removeAt(const std::string& cachePath, int index) {
   if (ok && !rc.word.empty()) {
     setTombstone(cachePath, rc.word, nextVersion(cachePath));
     forgetSameDayLookup(cachePath, rc.word);
+    dropPlaces(cachePath, rc.word);
   }
   return ok;
 }
@@ -1204,6 +1372,7 @@ bool FlashcardDeck::remove(const std::string& cachePath, const std::string& word
   if (ok) {
     setTombstone(cachePath, word, nextVersion(cachePath));
     forgetSameDayLookup(cachePath, word);
+    dropPlaces(cachePath, word);
   }
   return ok;
 }
@@ -1230,7 +1399,8 @@ bool FlashcardDeck::grade(const std::string& cachePath, const std::string& word,
     bool correct;
     uint32_t today;
     uint8_t before;
-  } gc{&word, correct, today, INBOX_BOX};
+    uint32_t stamp;
+  } gc{&word, correct, today, INBOX_BOX, nextVersion(cachePath)};
   const bool ok = rewriteDeck(cachePath, &gc, [](void* ctx, HalFile& out, const char* line, int len) {
     auto* c = static_cast<GradeCtx*>(ctx);
     const Parsed p = parseLine(line, len);
@@ -1238,9 +1408,10 @@ bool FlashcardDeck::grade(const std::string& cachePath, const std::string& word,
       return writeRaw(out, line, len) && out.write("\n", 1) == 1;  // copy verbatim
     Sched sc = p.sched();
     applyAnswer(sc, c->correct, c->today);
+    restamp(sc, c->stamp);
     c->before = p.box;
-    // Grading is a local schedule change -- preserve the wire version, lookup count and the
-    // dictionary the card was saved from.
+    // The schedule carries its own stamp: the card's content version, lookup count and
+    // dictionary are kept.
     return writeCard(out, line, static_cast<size_t>(p.wordLen), sc, p.chapter, p.chapterLen, p.version, p.count,
                      p.dictHash, p.excerpt, p.excerptLen);
   });
@@ -1274,14 +1445,20 @@ bool FlashcardDeck::setBoxForWord(const std::string& cachePath, const std::strin
   struct SetCtx {
     const std::string* word;
     uint8_t box;
-  } sc{&word, box};
+    uint32_t stamp;
+  } sc{&word, box, nextVersion(cachePath)};
   return rewriteDeck(cachePath, &sc, [](void* ctx, HalFile& out, const char* line, int len) {
     auto* c = static_cast<SetCtx*>(ctx);
     const Parsed p = parseLine(line, len);
     if (static_cast<size_t>(p.wordLen) != c->word->size() || memcmp(line, c->word->c_str(), p.wordLen) != 0)
       return writeRaw(out, line, len) && out.write("\n", 1) == 1;  // copy verbatim
-    // suspend/unsuspend are local schedule changes -- preserve version, count and dictHash.
-    const Sched forced{c->box, 0, p.misses, false};
+    // suspend/unsuspend change the schedule only: version, count and dictHash are kept.
+    Sched forced = p.sched();
+    forced.box = c->box;
+    forced.lastDay = 0;
+    forced.fresh = false;
+    forced.dropped = false;
+    restamp(forced, c->stamp);
     return writeCard(out, line, static_cast<size_t>(p.wordLen), forced, p.chapter, p.chapterLen, p.version, p.count,
                      p.dictHash, p.excerpt, p.excerptLen);
   });
@@ -1480,6 +1657,90 @@ bool tombLineWordEquals(const char* line, int len, const std::string& word) {
   return static_cast<size_t>(wl) == word.size() && memcmp(line, word.c_str(), static_cast<size_t>(wl)) == 0;
 }
 
+// A "word|VER[.TAG]" line: the version and tag after the last '|'.
+uint32_t parseWordStamp(const char* line, const int len, int* wordLen, uint16_t* tag) {
+  const uint32_t v = parseTomb(line, len, wordLen);
+  uint32_t ver = 0;
+  uint16_t t = 0;
+  if (*wordLen < len) parseStampAt(line, len, *wordLen + 1, ver, t);
+  if (tag) *tag = t;
+  return v;
+}
+
+struct WordLineCtx {
+  const std::string* word;
+  HalFile* out;
+  bool ok;
+  bool found;
+  uint32_t ver;
+  uint16_t tag;
+};
+
+bool wordLineCopyOthers(void* ctx, const char* line, int len) {
+  auto* c = static_cast<WordLineCtx*>(ctx);
+  if (tombLineWordEquals(line, len, *c->word)) {
+    c->found = true;
+    return true;
+  }
+  c->ok = c->ok && writeRaw(*c->out, line, len) && c->out->write("\n", 1) == 1;
+  return c->ok;
+}
+
+bool wordLineFind(void* ctx, const char* line, int len) {
+  auto* c = static_cast<WordLineCtx*>(ctx);
+  if (!tombLineWordEquals(line, len, *c->word)) return true;
+  int wl = 0;
+  c->ver = parseWordStamp(line, len, &wl, &c->tag);
+  c->found = true;
+  return false;
+}
+
+// Stamp of `word` in a "word|VER[.TAG]" file; false when it has no line.
+bool wordLineStamp(const std::string& path, const std::string& word, uint32_t* ver, uint16_t* tag) {
+  WordLineCtx c{&word, nullptr, true, false, 0, 0};
+  FlashcardDeck::forEachLine(path, wordLineFind, &c);
+  if (ver) *ver = c.ver;
+  if (tag) *tag = c.tag;
+  return c.found;
+}
+
+// Replace `word`'s line with word + tail ("|VER[.TAG]") and move it last.
+void upsertWordLine(const std::string& path, const std::string& tmp, const std::string& word, const char* tail,
+                    const int tailLen) {
+  HalFile out;
+  if (!Storage.openFileForWrite("FCD", tmp, out)) {
+    LOG_ERR("FCD", "Failed to open temp: %s", tmp.c_str());
+    return;
+  }
+  WordLineCtx c{&word, &out, true, false, 0, 0};
+  FlashcardDeck::forEachLine(path, wordLineCopyOthers, &c);
+  c.ok = c.ok && out.write(word.c_str(), word.size()) == word.size() && writeRaw(out, tail, tailLen) &&
+         out.write("\n", 1) == 1;
+  out.close();
+  if (!c.ok) {
+    LOG_ERR("FCD", "Word line write failed: %s", tmp.c_str());
+    Storage.remove(tmp.c_str());
+    return;
+  }
+  Storage.remove(path.c_str());
+  Storage.rename(tmp.c_str(), path.c_str());
+}
+
+void removeWordLine(const std::string& path, const std::string& tmp, const std::string& word) {
+  if (!wordLineStamp(path, word, nullptr, nullptr)) return;  // the common case: nothing to drop
+  HalFile out;
+  if (!Storage.openFileForWrite("FCD", tmp, out)) return;
+  WordLineCtx c{&word, &out, true, false, 0, 0};
+  FlashcardDeck::forEachLine(path, wordLineCopyOthers, &c);
+  out.close();
+  if (!c.ok) {
+    Storage.remove(tmp.c_str());
+    return;
+  }
+  Storage.remove(path.c_str());
+  Storage.rename(tmp.c_str(), path.c_str());
+}
+
 // Single-number Lamport counter file IO (dictionary_flashcards.ver).
 uint32_t readCounterFile(const std::string& path) {
   HalFile f;
@@ -1546,6 +1807,10 @@ struct FcUploadCtx {
   uint32_t tombCursorStart = 0;  // tomb rolling resume index (tomb file index)
   int nextTombCursor = 0;        // index after the last rolling tomb emitted
   int phase = 0;                 // rolling sub-pass: 1 = [cursorStart, N), 2 = [0, cursorStart)
+  int schedCount = 0;            // schedule-only lines
+  int placeGroupCount = 0;       // place groups emitted
+  const std::string* cachePath = nullptr;
+  std::string pverPath;  // places stamps, for the rolling records
 };
 
 // Append "tag<payload>\n" if it fits; set truncated + return false otherwise.
@@ -1567,6 +1832,22 @@ int buildDictPayload(char* buf, int cap, const char* line, const Parsed& p) {
   return p.wordLen + nlen;
 }
 
+// "word|ver.tag|base.btag|box|sched|count" for an 'S' line.
+int buildSchedPayload(char* buf, int cap, const char* line, const Parsed& p) {
+  const FlashcardDeck::Sched sc = p.sched();
+  char sched[48];
+  formatSched(sched, sizeof(sched), sc, false);
+  char nums[112];
+  const int nlen = snprintf(nums, sizeof(nums), "|%lu.%u|%lu.%u|%u|%s|%lu", static_cast<unsigned long>(sc.schedVer),
+                            static_cast<unsigned>(sc.schedTag), static_cast<unsigned long>(sc.baseVer),
+                            static_cast<unsigned>(sc.baseTag), static_cast<unsigned>(sc.box), sched,
+                            static_cast<unsigned long>(p.count));
+  if (nlen <= 0 || p.wordLen + nlen > cap) return -1;
+  memcpy(buf, line, static_cast<size_t>(p.wordLen));
+  memcpy(buf + p.wordLen, nums, static_cast<size_t>(nlen));
+  return p.wordLen + nlen;
+}
+
 bool fcEmit(FcUploadCtx* c, char tag, const char* payload, int plen) {
   const size_t need = 1 + static_cast<size_t>(plen) + 1;
   if (c->used + need > c->cap) {
@@ -1578,6 +1859,25 @@ bool fcEmit(FcUploadCtx* c, char tag, const char* payload, int plen) {
   c->used += static_cast<size_t>(plen);
   c->out[c->used++] = static_cast<uint8_t>('\n');
   return true;
+}
+
+// One card's H, D and S lines, all or nothing. False when they did not fit (nothing written).
+bool emitCardRecord(FcUploadCtx* c, const char* line, const Parsed& p) {
+  const size_t start = c->used;
+  char buf[512];
+  const int n = buildCardPayload(buf, sizeof(buf), line, p);
+  if (n < 0) return true;  // pathological oversize; skip
+  bool ok = fcEmit(c, 'H', buf, n);
+  if (ok && p.dictHash != 0) {
+    const int dn = buildDictPayload(buf, sizeof(buf), line, p);
+    ok = dn < 0 || fcEmit(c, 'D', buf, dn);
+  }
+  if (ok && (p.schedVer > 0 || p.count > 1)) {
+    const int sn = buildSchedPayload(buf, sizeof(buf), line, p);
+    ok = sn < 0 || fcEmit(c, 'S', buf, sn);
+  }
+  if (!ok) c->used = start;
+  return ok;
 }
 
 }  // namespace
@@ -1628,25 +1928,6 @@ void FlashcardDeck::observeVersion(const std::string& cachePath, uint32_t v) {
 
 // --- Per-word version lookups ----------------------------------------------
 
-int FlashcardDeck::cardVersionOf(const std::string& cachePath, const std::string& word) {
-  struct C {
-    const std::string* word;
-    int ver;  // -1 = absent
-  } c{&word, -1};
-  forEachLine(
-      filePath(cachePath),
-      [](void* ctx, const char* line, int len) {
-        auto* c = static_cast<C*>(ctx);
-        if (lineWordEquals(line, len, *c->word)) {
-          const int v = static_cast<int>(parseLine(line, len).version);
-          if (v > c->ver) c->ver = v;
-        }
-        return true;
-      },
-      &c);
-  return c.ver;
-}
-
 uint32_t FlashcardDeck::tombstoneVersionOf(const std::string& cachePath, const std::string& word) {
   struct C {
     const std::string* word;
@@ -1670,114 +1951,26 @@ uint32_t FlashcardDeck::tombstoneVersionOf(const std::string& cachePath, const s
 // --- Tombstone file (dictionary_flashcards.tomb) ---------------------------
 
 void FlashcardDeck::setTombstone(const std::string& cachePath, const std::string& word, uint32_t version) {
-  const std::string tomb = tombFilePath(cachePath);
-  const std::string tmp = cachePath + "/dictionary_flashcards.tomb.tmp";
-  HalFile out;
-  if (!Storage.openFileForWrite("FCD", tmp, out)) {
-    LOG_ERR("FCD", "Failed to open tomb temp: %s", tmp.c_str());
-    return;
-  }
-  struct C {
-    const std::string* word;
-    HalFile* out;
-    bool ok;
-  } wc{&word, &out, true};
-  forEachLine(
-      tomb,
-      [](void* ctx, const char* line, int len) {
-        auto* c = static_cast<C*>(ctx);
-        if (!tombLineWordEquals(line, len, *c->word))
-          c->ok = c->ok && writeRaw(*c->out, line, len) && c->out->write("\n", 1) == 1;
-        return c->ok;
-      },
-      &wc);
   char tail[16];
-  const int n = snprintf(tail, sizeof(tail), "|%lu\n", static_cast<unsigned long>(version));
-  wc.ok = wc.ok && out.write(word.c_str(), word.size()) == word.size() && writeRaw(out, tail, n);
-  out.close();
-  if (!wc.ok) {
-    LOG_ERR("FCD", "Tombstone write failed: %s", tmp.c_str());
-    Storage.remove(tmp.c_str());
-    return;
-  }
-  Storage.remove(tomb.c_str());
-  Storage.rename(tmp.c_str(), tomb.c_str());
+  const int n = snprintf(tail, sizeof(tail), "|%lu", static_cast<unsigned long>(version));
+  upsertWordLine(tombFilePath(cachePath), cachePath + "/dictionary_flashcards.tomb.tmp", word, tail, n);
 }
 
 void FlashcardDeck::clearTombstone(const std::string& cachePath, const std::string& word) {
-  const std::string tomb = tombFilePath(cachePath);
-  // Scan first: skip the rewrite when there's no tombstone (the common case).
-  struct P {
-    const std::string* word;
-    bool found;
-  } pc{&word, false};
-  forEachLine(
-      tomb,
-      [](void* ctx, const char* line, int len) {
-        auto* c = static_cast<P*>(ctx);
-        if (tombLineWordEquals(line, len, *c->word)) {
-          c->found = true;
-          return false;
-        }
-        return true;
-      },
-      &pc);
-  if (!pc.found) return;
+  removeWordLine(tombFilePath(cachePath), cachePath + "/dictionary_flashcards.tomb.tmp", word);
+}
 
-  const std::string tmp = cachePath + "/dictionary_flashcards.tomb.tmp";
-  HalFile out;
-  if (!Storage.openFileForWrite("FCD", tmp, out)) return;
-  struct C {
-    const std::string* word;
-    HalFile* out;
-    bool ok;
-  } wc{&word, &out, true};
-  forEachLine(
-      tomb,
-      [](void* ctx, const char* line, int len) {
-        auto* c = static_cast<C*>(ctx);
-        if (!tombLineWordEquals(line, len, *c->word))
-          c->ok = c->ok && writeRaw(*c->out, line, len) && c->out->write("\n", 1) == 1;
-        return c->ok;
-      },
-      &wc);
-  out.close();
-  if (!wc.ok) {
-    Storage.remove(tmp.c_str());
-    return;
-  }
-  Storage.remove(tomb.c_str());
-  Storage.rename(tmp.c_str(), tomb.c_str());
+// --- Places stamps (dictionary_flashcards.pver) ------------------------------
+
+void FlashcardDeck::bumpPlacesVer(const std::string& cachePath, const std::string& word) {
+  char tail[24];
+  const int n = snprintf(tail, sizeof(tail), "|%lu.%u", static_cast<unsigned long>(nextVersion(cachePath)),
+                         static_cast<unsigned>(deviceTag()));
+  const std::string path = placesVerFilePath(cachePath);
+  upsertWordLine(path, path + ".tmp", word, tail, n);
 }
 
 // --- Merge primitives (no version bump; the wire version is authoritative) --
-
-void FlashcardDeck::removeCardRow(const std::string& cachePath, const std::string& word) {
-  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
-  if (!forEachLine(filePath(cachePath), countLine, &cc) || !cc.dupSeen) return;
-  rewriteDeck(cachePath, const_cast<std::string*>(&word), [](void* ctx, HalFile& out, const char* line, int len) {
-    const auto* w = static_cast<const std::string*>(ctx);
-    if (lineWordEquals(line, len, *w)) return true;  // drop the matching row
-    return writeRaw(out, line, len) && out.write("\n", 1) == 1;
-  });
-}
-
-bool FlashcardDeck::appendRemoteCard(const std::string& cachePath, const std::string& word, const char* chapter,
-                                     int chapterLen, const char* excerpt, int excerptLen, uint32_t version) {
-  clearTombstone(cachePath, word);  // a newer add beats an old tombstone
-  HalFile out;
-  const std::string path = filePath(cachePath);
-  if (!Storage.openFileForAppend("FCD", path.c_str(), out)) {
-    LOG_ERR("FCD", "Failed to append remote card: %s", path.c_str());
-    return false;
-  }
-  // Remote-received card: local lookup count starts at 1 (count is not synced), and dictHash
-  // starts at 0 (unrecorded) -- the peer's 'D' line, if it sent one, sets it in the later pass.
-  const bool ok =
-      writeCard(out, word.c_str(), word.size(), Sched{}, chapter, chapterLen, version, 1, 0, excerpt, excerptLen);
-  out.close();
-  return ok;
-}
 
 bool FlashcardDeck::forEachCardDict(const std::string& cachePath,
                                     bool (*fn)(void* ctx, const char* word, int wordLen, uint32_t dictHash),
@@ -1829,7 +2022,7 @@ bool FlashcardDeck::cardDict(const std::string& cachePath, const std::string& wo
 }
 
 // Apply a 'D' line: set the dictionary a card was saved from, leaving every other field alone.
-// Separate from updateRemoteCard because the association travels on its own line and may arrive
+// Separate from the content because the association travels on its own line and may arrive
 // for a card this device already had (no content change) as well as one that just landed.
 bool FlashcardDeck::setCardDict(const std::string& cachePath, const std::string& word, uint32_t dictHash) {
   // Scan before rewriting. rewriteDeck reads the whole deck, writes a temp copy and renames, so
@@ -1856,6 +2049,345 @@ bool FlashcardDeck::setCardDict(const std::string& cachePath, const std::string&
   });
 }
 
+// ---------------------------------------------------------------------------
+// Places
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The same page: the same chapter field with its page token, or the same sentence (the page
+// numbers move when the layout changes, the sentence does not).
+bool samePlace(const char* chA, const int chALen, const char* exA, const int exALen, const char* chB, const int chBLen,
+               const char* exB, const int exBLen) {
+  if (chALen > 0 && chALen == chBLen && memcmp(chA, chB, static_cast<size_t>(chALen)) == 0 &&
+      FlashcardDeck::parseChapterPage(chA, chALen, nullptr, nullptr, nullptr)) {
+    return true;
+  }
+  const int a = FlashcardDeck::sourceLength(exA, exALen);
+  const int b = FlashcardDeck::sourceLength(exB, exBLen);
+  return a > 0 && a == b && memcmp(exA, exB, static_cast<size_t>(a)) == 0;
+}
+
+bool writePlace(HalFile& out, const std::string& word, const char* chapter, const int chapterLen, const char* excerpt,
+                const int excerptLen) {
+  bool ok = writeRaw(out, word.data(), static_cast<int>(word.size())) && writeRaw(out, "|", 1);
+  if (ok && chapterLen > 0) ok = writeRaw(out, chapter, chapterLen);
+  ok = ok && writeRaw(out, "|", 1);
+  if (ok && excerptLen > 0) ok = writeRaw(out, excerpt, excerptLen);
+  return ok && writeRaw(out, "\n", 1);
+}
+
+// "<title> page/pageCount" from `chapter` (its own token replaced, or appended when it has none)
+// into out[0..CHAPTER_MAX]. Returns the length, or -1 when it would not fit beside the title or
+// already says that page.
+int retokenChapter(const char* chapter, const int len, const int page, const int pageCount, char* out) {
+  int titleLen = len;
+  int oldPage = 0, oldCount = 0;
+  if (FlashcardDeck::parseChapterPage(chapter, len, &titleLen, &oldPage, &oldCount) && oldPage == page &&
+      oldCount == pageCount) {
+    return -1;
+  }
+  if (titleLen > 0) memcpy(out, chapter, static_cast<size_t>(titleLen));
+  const int tokenLen = snprintf(out + titleLen, static_cast<size_t>(FlashcardDeck::CHAPTER_MAX + 1 - titleLen),
+                                " %d/%d", page, pageCount);
+  if (tokenLen <= 0 || titleLen + tokenLen > FlashcardDeck::CHAPTER_MAX) return -1;
+  return titleLen + tokenLen;
+}
+
+// One word's extra places, streamed: counts them, and copies out the `want`-th (1-based) or
+// notes whether any matches `match*`.
+struct PlaceScan {
+  const std::string* word;
+  int count;
+  int want;
+  char chapter[FlashcardDeck::CHAPTER_MAX];
+  int chapterLen;
+  char excerpt[FlashcardDeck::EXCERPT_MAX];
+  int excerptLen;
+  const char* matchChapter;
+  int matchChapterLen;
+  const char* matchExcerpt;
+  int matchExcerptLen;
+  bool matched;
+  int matchedAt;  // 1-based index of the first extra whose excerpt is exactly matchExcerpt
+};
+
+bool placeScanLine(void* vc, const char* line, int len) {
+  auto* c = static_cast<PlaceScan*>(vc);
+  const PlaceLine p = parsePlace(line, len);
+  if (!placeOf(p, line, *c->word)) return true;
+  c->count++;
+  if (c->count == c->want) {
+    c->chapterLen = std::min(p.chapterLen, FlashcardDeck::CHAPTER_MAX);
+    if (c->chapterLen > 0) memcpy(c->chapter, p.chapter, static_cast<size_t>(c->chapterLen));
+    c->excerptLen = std::min(p.excerptLen, FlashcardDeck::EXCERPT_MAX);
+    if (c->excerptLen > 0) memcpy(c->excerpt, p.excerpt, static_cast<size_t>(c->excerptLen));
+  }
+  if (c->matchChapter && !c->matched &&
+      samePlace(c->matchChapter, c->matchChapterLen, c->matchExcerpt, c->matchExcerptLen, p.chapter, p.chapterLen,
+                p.excerpt, p.excerptLen)) {
+    c->matched = true;
+  }
+  if (c->matchExcerpt && c->matchedAt == 0 && p.excerptLen == c->matchExcerptLen &&
+      memcmp(p.excerpt, c->matchExcerpt, static_cast<size_t>(p.excerptLen)) == 0) {
+    c->matchedAt = c->count;
+  }
+  return true;
+}
+
+// Rewrites the places file without one word's `skip`-th extra (1-based; 0 = every one), then
+// appends `add*` for it when given; `replace*` instead rewrites the skip-th line in place.
+struct PlaceEdit {
+  const std::string* word;
+  int seen;
+  int skip;
+  const char* replaceChapter;
+  int replaceChapterLen;
+  const char* addChapter;
+  int addChapterLen;
+  const char* addExcerpt;
+  int addExcerptLen;
+  bool add;
+};
+
+bool placeEditLine(void* vc, HalFile& out, const char* line, int len) {
+  auto* c = static_cast<PlaceEdit*>(vc);
+  const PlaceLine p = parsePlace(line, len);
+  if (placeOf(p, line, *c->word)) {
+    c->seen++;
+    if (c->skip == 0 || c->seen == c->skip) {
+      if (c->replaceChapter) {
+        return writePlace(out, *c->word, c->replaceChapter, c->replaceChapterLen, p.excerpt, p.excerptLen);
+      }
+      return true;  // dropped
+    }
+  }
+  return writeRaw(out, line, len) && writeRaw(out, "\n", 1);
+}
+
+bool placeEditTail(void* vc, HalFile& out) {
+  auto* c = static_cast<PlaceEdit*>(vc);
+  if (!c->add) return true;
+  return writePlace(out, *c->word, c->addChapter, c->addChapterLen, c->addExcerpt, c->addExcerptLen);
+}
+
+PlaceScan placeScanFor(const std::string& word) {
+  PlaceScan scan;
+  scan.word = &word;
+  scan.count = 0;
+  scan.want = 0;
+  scan.chapterLen = 0;
+  scan.excerptLen = 0;
+  scan.matchChapter = nullptr;
+  scan.matchChapterLen = 0;
+  scan.matchExcerpt = nullptr;
+  scan.matchExcerptLen = 0;
+  scan.matched = false;
+  scan.matchedAt = 0;
+  return scan;
+}
+
+PlaceEdit placeEditFor(const std::string& word, const int skip) {
+  return PlaceEdit{&word, 0, skip, nullptr, 0, nullptr, 0, nullptr, 0, false};
+}
+
+}  // namespace
+
+bool FlashcardDeck::replaceCardContext(const std::string& cachePath, const std::string& word, const char* chapter,
+                                       const int chapterLen, const char* excerpt, const int excerptLen) {
+  // New content: a new version, so the context reaches other devices.
+  struct R {
+    const std::string* word;
+    const char* chapter;
+    int chapterLen;
+    const char* excerpt;
+    int excerptLen;
+    uint32_t version;
+  } r{&word, chapter, chapterLen, excerpt, excerptLen, nextVersion(cachePath)};
+  return rewriteDeck(cachePath, &r, [](void* ctx, HalFile& out, const char* line, int len) {
+    auto* c = static_cast<R*>(ctx);
+    if (!lineWordEquals(line, len, *c->word)) return writeRaw(out, line, len) && out.write("\n", 1) == 1;
+    const Parsed p = parseLine(line, len);
+    return writeCard(out, line, static_cast<size_t>(p.wordLen), p.sched(), c->chapter, c->chapterLen, c->version,
+                     p.count, p.dictHash, c->excerpt, c->excerptLen);
+  });
+}
+
+void FlashcardDeck::dropPlaces(const std::string& cachePath, const std::string& word) {
+  const std::string verPath = placesVerFilePath(cachePath);
+  removeWordLine(verPath, verPath + ".tmp", word);
+  PlaceScan scan = placeScanFor(word);
+  const std::string path = placesFilePath(cachePath);
+  if (!forEachLine(path, placeScanLine, &scan) || scan.count == 0) return;
+  PlaceEdit edit = placeEditFor(word, 0);
+  rewriteFile(path, path + ".tmp", &edit, placeEditLine, nullptr);
+}
+
+int FlashcardDeck::placeCount(const std::string& cachePath, const std::string& word) {
+  if (word.empty() || cachePath.empty()) return 0;
+  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
+  if (!forEachLine(filePath(cachePath), countLine, &cc) || !cc.dupSeen) return 0;
+  PlaceScan scan = placeScanFor(word);
+  forEachLine(placesFilePath(cachePath), placeScanLine, &scan);
+  return 1 + std::min(scan.count, MAX_PLACES - 1);
+}
+
+namespace {
+struct PlaceCountCtx {
+  const FlashcardDeck::Entry* entries;
+  int n;
+  uint8_t* places;
+};
+
+bool placeCountLine(void* vc, const char* line, const int len) {
+  auto* c = static_cast<PlaceCountCtx*>(vc);
+  const PlaceLine p = parsePlace(line, len);
+  if (!p.ok) return true;
+  for (int i = 0; i < c->n; i++) {
+    if (placeOf(p, line, c->entries[i].word)) {
+      if (c->places[i] < FlashcardDeck::MAX_PLACES) c->places[i]++;
+      break;
+    }
+  }
+  return true;
+}
+}  // namespace
+
+void FlashcardDeck::placeCounts(const std::string& cachePath, const Entry* entries, const int n, uint8_t* places) {
+  if (!entries || !places || n <= 0) return;
+  for (int i = 0; i < n; i++) places[i] = 1;
+  if (cachePath.empty()) return;
+  PlaceCountCtx c{entries, n, places};
+  forEachLine(placesFilePath(cachePath), placeCountLine, &c);
+}
+
+bool FlashcardDeck::loadPlace(const std::string& cachePath, const std::string& word, const int index, Entry& out) {
+  if (word.empty() || cachePath.empty() || index < 0) return false;
+  if (index == 0) {
+    CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
+    if (!forEachLine(filePath(cachePath), countLine, &cc) || !cc.dupSeen) return false;
+    out.chapter.assign(cc.savedChapter, static_cast<size_t>(cc.savedChapterLen));
+    out.excerpt.assign(cc.savedExcerpt, static_cast<size_t>(cc.savedExcerptLen));
+    return true;
+  }
+  PlaceScan scan = placeScanFor(word);
+  scan.want = index;
+  if (!forEachLine(placesFilePath(cachePath), placeScanLine, &scan) || scan.count < index) return false;
+  out.chapter.assign(scan.chapter, static_cast<size_t>(scan.chapterLen));
+  out.excerpt.assign(scan.excerpt, static_cast<size_t>(scan.excerptLen));
+  return true;
+}
+
+bool FlashcardDeck::hasPlace(const std::string& cachePath, const std::string& word, const std::string& excerpt,
+                             const std::string& chapter) {
+  if (word.empty() || cachePath.empty()) return false;
+  char ex[EXCERPT_MAX];
+  const int exLen = sanitizeField(excerpt, ex, EXCERPT_MAX, /*stripPipe=*/false);
+  char ch[CHAPTER_MAX];
+  const int chLen = sanitizeField(chapter, ch, CHAPTER_MAX, /*stripPipe=*/true);
+  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
+  if (!forEachLine(filePath(cachePath), countLine, &cc) || !cc.dupSeen) return false;
+  if (samePlace(cc.savedChapter, cc.savedChapterLen, cc.savedExcerpt, cc.savedExcerptLen, ch, chLen, ex, exLen)) {
+    return true;
+  }
+  PlaceScan scan = placeScanFor(word);
+  scan.matchChapter = ch;
+  scan.matchChapterLen = chLen;
+  scan.matchExcerpt = ex;
+  scan.matchExcerptLen = exLen;
+  forEachLine(placesFilePath(cachePath), placeScanLine, &scan);
+  return scan.matched;
+}
+
+FlashcardDeck::AddPlaceResult FlashcardDeck::addPlace(const std::string& cachePath, const std::string& word,
+                                                      const std::string& excerpt, const std::string& chapter) {
+  if (word.empty() || cachePath.empty()) return AddPlaceResult::NoCard;
+  char ex[EXCERPT_MAX];
+  const int exLen = sanitizeField(excerpt, ex, EXCERPT_MAX, /*stripPipe=*/false);
+  char ch[CHAPTER_MAX];
+  const int chLen = sanitizeField(chapter, ch, CHAPTER_MAX, /*stripPipe=*/true);
+  if (exLen == 0 && chLen == 0) return AddPlaceResult::Failed;
+  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
+  if (!forEachLine(filePath(cachePath), countLine, &cc) || !cc.dupSeen) return AddPlaceResult::NoCard;
+  // A card with no page yet: this page becomes its own.
+  if (!parseChapterPage(cc.savedChapter, cc.savedChapterLen, nullptr, nullptr, nullptr)) {
+    if (!replaceCardContext(cachePath, word, ch, chLen, ex, exLen)) return AddPlaceResult::Failed;
+    SdDebugLog::log("FCD", "place: '%s' card anchored chapterBytes=%d", word.c_str(), chLen);
+    return AddPlaceResult::Added;
+  }
+  if (samePlace(cc.savedChapter, cc.savedChapterLen, cc.savedExcerpt, cc.savedExcerptLen, ch, chLen, ex, exLen)) {
+    return AddPlaceResult::AlreadySaved;
+  }
+  const std::string path = placesFilePath(cachePath);
+  PlaceScan scan = placeScanFor(word);
+  scan.matchChapter = ch;
+  scan.matchChapterLen = chLen;
+  scan.matchExcerpt = ex;
+  scan.matchExcerptLen = exLen;
+  forEachLine(path, placeScanLine, &scan);
+  if (scan.matched) return AddPlaceResult::AlreadySaved;
+  // Full: the oldest extra place goes; the card's own place always stays.
+  PlaceEdit edit = placeEditFor(word, scan.count >= MAX_PLACES - 1 ? 1 : -1);
+  edit.add = true;
+  edit.addChapter = ch;
+  edit.addChapterLen = chLen;
+  edit.addExcerpt = ex;
+  edit.addExcerptLen = exLen;
+  if (!rewriteFile(path, path + ".tmp", &edit, placeEditLine, placeEditTail)) return AddPlaceResult::Failed;
+  bumpPlacesVer(cachePath, word);
+  SdDebugLog::log("FCD", "place: '%s' added places=%d", word.c_str(), 1 + std::min(scan.count + 1, MAX_PLACES - 1));
+  return AddPlaceResult::Added;
+}
+
+int FlashcardDeck::placeIndexOf(const std::string& cachePath, const std::string& word, const char* excerpt,
+                                const int excerptLen) {
+  if (word.empty() || cachePath.empty() || !excerpt) return -1;
+  CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
+  if (!forEachLine(filePath(cachePath), countLine, &cc) || !cc.dupSeen) return -1;
+  if (cc.savedExcerptLen == excerptLen && memcmp(cc.savedExcerpt, excerpt, static_cast<size_t>(excerptLen)) == 0) {
+    return 0;
+  }
+  PlaceScan scan = placeScanFor(word);
+  scan.matchExcerpt = excerpt;
+  scan.matchExcerptLen = excerptLen;
+  forEachLine(placesFilePath(cachePath), placeScanLine, &scan);
+  return scan.matchedAt > 0 ? scan.matchedAt : -1;
+}
+
+bool FlashcardDeck::removePlace(const std::string& cachePath, const std::string& word, const int index) {
+  if (word.empty() || cachePath.empty() || index < 0) return false;
+  const std::string path = placesFilePath(cachePath);
+  PlaceScan scan = placeScanFor(word);
+  scan.want = 1;  // the first extra: what place 0 is replaced by
+  if (!forEachLine(path, placeScanLine, &scan) || scan.count == 0 || index > scan.count) return false;
+  if (index == 0 &&
+      !replaceCardContext(cachePath, word, scan.chapter, scan.chapterLen, scan.excerpt, scan.excerptLen)) {
+    return false;
+  }
+  PlaceEdit edit = placeEditFor(word, index == 0 ? 1 : index);
+  const bool ok = rewriteFile(path, path + ".tmp", &edit, placeEditLine, nullptr);
+  if (ok) bumpPlacesVer(cachePath, word);
+  SdDebugLog::log("FCD", "place: '%s' removed #%d of %d ok=%d", word.c_str(), index, scan.count + 1, ok ? 1 : 0);
+  return ok;
+}
+
+bool FlashcardDeck::setPlacePage(const std::string& cachePath, const std::string& word, const int index, const int page,
+                                 const int pageCount) {
+  if (index <= 0) return setCardPage(cachePath, word, page, pageCount);
+  if (word.empty() || cachePath.empty() || page < 1 || pageCount < page) return false;
+  const std::string path = placesFilePath(cachePath);
+  PlaceScan scan = placeScanFor(word);
+  scan.want = index;
+  if (!forEachLine(path, placeScanLine, &scan) || scan.count < index) return false;
+  char chapter[CHAPTER_MAX + 1];
+  const int chapterLen = retokenChapter(scan.chapter, scan.chapterLen, page, pageCount, chapter);
+  if (chapterLen < 0) return false;
+  PlaceEdit edit = placeEditFor(word, index);
+  edit.replaceChapter = chapter;
+  edit.replaceChapterLen = chapterLen;
+  return rewriteFile(path, path + ".tmp", &edit, placeEditLine, nullptr);
+}
+
 // The version is kept, so the correction stays on this device: a peer's page counts its own
 // layout, and an incoming update may bring it back until the next jump corrects it again.
 bool FlashcardDeck::setCardPage(const std::string& cachePath, const std::string& word, const int page,
@@ -1863,28 +2395,17 @@ bool FlashcardDeck::setCardPage(const std::string& cachePath, const std::string&
   if (word.empty() || cachePath.empty() || page < 1 || pageCount < page) return false;
   CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
   if (!forEachLine(filePath(cachePath), countLine, &cc) || !cc.dupSeen) return false;
-  int titleLen = 0;
-  int oldPage = 0;
-  int oldCount = 0;
-  if (!parseChapterPage(cc.savedChapter, cc.savedChapterLen, &titleLen, &oldPage, &oldCount)) {
-    // No token yet (a card saved without a page, or from a peer): the whole field is the title.
-    // A title cut by the chapter cap fills it, so the token-fits check below refuses exactly
-    // those -- appending to a cut title would leave a title the chapter hash no longer matches.
-    titleLen = cc.savedChapterLen;
-  } else if (oldPage == page && oldCount == pageCount) {
-    return false;
-  }
-
+  // A title cut by the chapter cap fills the field, so the token does not fit and the card is left
+  // as it is: appending to a cut title would leave a title the chapter hash no longer matches.
   char chapter[CHAPTER_MAX + 1];
-  memcpy(chapter, cc.savedChapter, static_cast<size_t>(titleLen));
-  const int tokenLen = snprintf(chapter + titleLen, sizeof(chapter) - titleLen, " %d/%d", page, pageCount);
-  if (tokenLen <= 0 || titleLen + tokenLen > CHAPTER_MAX) return false;
+  const int chapterLen = retokenChapter(cc.savedChapter, cc.savedChapterLen, page, pageCount, chapter);
+  if (chapterLen < 0) return false;
 
   struct P {
     const std::string* word;
     const char* chapter;
     int chapterLen;
-  } pc{&word, chapter, titleLen + tokenLen};
+  } pc{&word, chapter, chapterLen};
   return rewriteDeck(cachePath, &pc, [](void* ctx, HalFile& out, const char* line, int len) {
     auto* c = static_cast<P*>(ctx);
     const Parsed p = parseLine(line, len);
@@ -1892,30 +2413,6 @@ bool FlashcardDeck::setCardPage(const std::string& cachePath, const std::string&
       return writeRaw(out, line, len) && out.write("\n", 1) == 1;  // copy verbatim
     return writeCard(out, line, static_cast<size_t>(p.wordLen), p.sched(), c->chapter, c->chapterLen, p.version,
                      p.count, p.dictHash, p.excerpt, p.excerptLen);
-  });
-}
-
-bool FlashcardDeck::updateRemoteCard(const std::string& cachePath, const std::string& word, const char* chapter,
-                                     int chapterLen, const char* excerpt, int excerptLen, uint32_t version) {
-  struct U {
-    const std::string* word;
-    const char* chapter;
-    int chapterLen;
-    const char* excerpt;
-    int excerptLen;
-    uint32_t version;
-  } u{&word, chapter, chapterLen, excerpt, excerptLen, version};
-  return rewriteDeck(cachePath, &u, [](void* ctx, HalFile& out, const char* line, int len) {
-    auto* c = static_cast<U*>(ctx);
-    const Parsed p = parseLine(line, len);
-    if (static_cast<size_t>(p.wordLen) != c->word->size() || memcmp(line, c->word->c_str(), p.wordLen) != 0)
-      return writeRaw(out, line, len) && out.write("\n", 1) == 1;  // copy verbatim
-    // Field-level: keep the local schedule, local lookup count and local dictHash,
-    // take the wire content (chapter/version/excerpt). dictHash is deliberately NOT taken from
-    // the card line -- it does not travel there. Its own 'D' line carries it, applied in a later
-    // pass, so a peer that never sends one leaves whatever this device already knew.
-    return writeCard(out, line, static_cast<size_t>(p.wordLen), p.sched(), c->chapter, c->chapterLen, c->version,
-                     p.count, p.dictHash, c->excerpt, c->excerptLen);
   });
 }
 
@@ -1991,9 +2488,190 @@ size_t FlashcardDeck::adaptiveSliceCap(uint32_t freeHeap, uint32_t deviceCount) 
 
 // --- Serialize (tombstones + delta cards + rolling slice) ------------------
 
+namespace {
+// Streams one word's place group into the upload buffer: pass 1 counts the lines and bytes,
+// pass 2 writes "P<word>|<ver>.<tag>|<i>|<n>|<chapter>|<excerpt>" straight into the buffer.
+struct GroupCtx {
+  const std::string* word;
+  FcUploadCtx* up;
+  char head[32];  // "|<ver>.<tag>|"
+  int headLen;
+  int n;
+  int i;
+  size_t bytes;
+  bool ok;
+};
+
+size_t placeLineBytes(const GroupCtx* g, const int wordLen, const int chapterLen, const int excerptLen, int i, int n) {
+  char nums[24];
+  const int numLen = snprintf(nums, sizeof(nums), "%d|%d|", i, n);
+  return 1 + static_cast<size_t>(wordLen) + static_cast<size_t>(g->headLen) + static_cast<size_t>(numLen) +
+         static_cast<size_t>(chapterLen) + 1 + static_cast<size_t>(excerptLen) + 1;
+}
+
+void putBytes(FcUploadCtx* c, const char* p, const int n) {
+  if (n > 0) memcpy(c->out + c->used, p, static_cast<size_t>(n));
+  c->used += static_cast<size_t>(n);
+}
+
+// Writes one P line; the caller has checked it fits.
+void putPlaceLine(GroupCtx* g, const char* chapter, const int chapterLen, const char* excerpt, const int excerptLen,
+                  const int i, const int n) {
+  FcUploadCtx* c = g->up;
+  char nums[24];
+  const int numLen = snprintf(nums, sizeof(nums), "%d|%d|", i, n);
+  c->out[c->used++] = 'P';
+  putBytes(c, g->word->data(), static_cast<int>(g->word->size()));
+  putBytes(c, g->head, g->headLen);
+  putBytes(c, nums, numLen);
+  putBytes(c, chapter, chapterLen);
+  c->out[c->used++] = '|';
+  putBytes(c, excerpt, excerptLen);
+  c->out[c->used++] = '\n';
+}
+
+bool groupCountLine(void* vc, const char* line, int len) {
+  auto* g = static_cast<GroupCtx*>(vc);
+  const PlaceLine p = parsePlace(line, len);
+  if (!placeOf(p, line, *g->word) || g->n >= FlashcardDeck::MAX_PLACES - 1) return true;
+  g->n++;
+  g->bytes += placeLineBytes(g, static_cast<int>(g->word->size()), p.chapterLen, p.excerptLen, 9, 9);
+  return true;
+}
+
+bool groupEmitLine(void* vc, const char* line, int len) {
+  auto* g = static_cast<GroupCtx*>(vc);
+  const PlaceLine p = parsePlace(line, len);
+  if (!placeOf(p, line, *g->word) || g->i >= g->n) return true;
+  g->i++;
+  putPlaceLine(g, p.chapter, p.chapterLen, p.excerpt, p.excerptLen, g->i, g->n);
+  return true;
+}
+
+bool isDefaultSched(const Parsed& p) { return p.box == FlashcardDeck::INBOX_BOX && p.misses == 0; }
+}  // namespace
+
+bool FlashcardDeck::emitPlaceGroup(const std::string& cachePath, void* uploadCtx, const char* word, const int wordLen,
+                                   const uint32_t ver, const uint16_t tag) {
+  auto* c = static_cast<FcUploadCtx*>(uploadCtx);
+  const std::string w{word, static_cast<size_t>(wordLen)};
+  GroupCtx g{&w, c, {}, 0, 0, 0, 0, true};
+  g.headLen = snprintf(g.head, sizeof(g.head), "|%lu.%u|", static_cast<unsigned long>(ver), static_cast<unsigned>(tag));
+  const std::string path = placesFilePath(cachePath);
+  forEachLine(path, groupCountLine, &g);
+  // Bytes counted with one-digit indices: exact, as n <= MAX_PLACES - 1.
+  const size_t need = g.n == 0 ? placeLineBytes(&g, wordLen, 0, 0, 0, 0) : g.bytes;
+  if (need > c->cap) {
+    // Larger than a whole slice: it can only travel on the full-deck channel.
+    SdDebugLog::log("FCD", "place group '%.*s' skipped bytes=%u cap=%u", wordLen, word, static_cast<unsigned>(need),
+                    static_cast<unsigned>(c->cap));
+    return true;
+  }
+  if (c->used + need > c->cap) {
+    c->truncated = true;
+    return false;
+  }
+  if (g.n == 0) {
+    putPlaceLine(&g, "", 0, "", 0, 0, 0);
+  } else {
+    forEachLine(path, groupEmitLine, &g);
+  }
+  c->placeGroupCount++;
+  return true;
+}
+
+void FlashcardDeck::stampLegacy(const std::string& cachePath) {
+  // Schedules written before they were synced: one shared stamp, based on nothing.
+  int unstamped = 0;
+  forEachLine(
+      filePath(cachePath),
+      [](void* ctx, const char* line, int len) {
+        const Parsed p = parseLine(line, len);
+        if (p.schedVer == 0 && !isDefaultSched(p)) ++*static_cast<int*>(ctx);
+        return true;
+      },
+      &unstamped);
+  if (unstamped > 0) {
+    struct L {
+      uint32_t v;
+    } l{nextVersion(cachePath)};
+    rewriteDeck(cachePath, &l, [](void* ctx, HalFile& out, const char* line, int len) {
+      const Parsed p = parseLine(line, len);
+      if (p.schedVer != 0 || isDefaultSched(p)) return writeRaw(out, line, len) && out.write("\n", 1) == 1;
+      Sched sc = p.sched();
+      sc.schedVer = static_cast<L*>(ctx)->v;
+      sc.schedTag = deviceTag();
+      return writeCard(out, line, static_cast<size_t>(p.wordLen), sc, p.chapter, p.chapterLen, p.version, p.count,
+                       p.dictHash, p.excerpt, p.excerptLen);
+    });
+    SdDebugLog::log("FCD", "stamped %d legacy schedules", unstamped);
+  }
+
+  // Place lists saved before they were synced: no stamps file yet.
+  const std::string verPath = placesVerFilePath(cachePath);
+  {
+    HalFile probe;
+    if (Storage.openFileForRead("FCD", verPath, probe)) return;
+  }
+  struct W {
+    const std::string* placesPath;
+    HalFile* out;
+    char tail[24];
+    int tailLen;
+    int idx;
+    int words;
+  };
+  HalFile out;
+  const std::string placesPath = placesFilePath(cachePath);
+  {
+    HalFile probe;
+    if (!Storage.openFileForRead("FCD", placesPath, probe)) return;
+  }
+  if (!Storage.openFileForWrite("FCD", verPath, out)) return;
+  W w{&placesPath, &out, {}, 0, 0, 0};
+  w.tailLen = snprintf(w.tail, sizeof(w.tail), "|%lu.%u\n", static_cast<unsigned long>(nextVersion(cachePath)),
+                       static_cast<unsigned>(deviceTag()));
+  forEachLine(
+      placesPath,
+      [](void* ctx, const char* line, int len) {
+        auto* w = static_cast<W*>(ctx);
+        const int idx = w->idx++;
+        const PlaceLine p = parsePlace(line, len);
+        if (!p.ok) return true;
+        // First line of this word only.
+        struct Seen {
+          const char* word;
+          int wordLen;
+          int stop;
+          int at;
+          bool seen;
+        } seen{line, p.wordLen, idx, 0, false};
+        forEachLine(
+            *w->placesPath,
+            [](void* sc, const char* l2, int n2) {
+              auto* s = static_cast<Seen*>(sc);
+              if (s->at++ >= s->stop) return false;
+              const PlaceLine q = parsePlace(l2, n2);
+              if (q.ok && q.wordLen == s->wordLen && memcmp(l2, s->word, static_cast<size_t>(q.wordLen)) == 0) {
+                s->seen = true;
+                return false;
+              }
+              return true;
+            },
+            &seen);
+        if (seen.seen) return true;
+        w->words++;
+        return writeRaw(*w->out, line, p.wordLen) && writeRaw(*w->out, w->tail, w->tailLen);
+      },
+      &w);
+  out.close();
+  if (w.words > 0) SdDebugLog::log("FCD", "stamped %d legacy place lists", w.words);
+}
+
 size_t FlashcardDeck::serializeForUpload(const std::string& cachePath, uint8_t* out, size_t cap, BlobStats* outStats) {
   if (outStats) *outStats = BlobStats{};
   if (!out || cap == 0) return 0;
+  stampLegacy(cachePath);
 
   const SyncWatermark wm = loadWatermark(cachePath);
   const std::string deckPath = filePath(cachePath);
@@ -2013,6 +2691,8 @@ size_t FlashcardDeck::serializeForUpload(const std::string& cachePath, uint8_t* 
   c.nextCursor = static_cast<int>(wm.cursorIndex);
   c.tombCursorStart = wm.tombCursorIndex;
   c.nextTombCursor = static_cast<int>(wm.tombCursorIndex);
+  c.cachePath = &cachePath;
+  c.pverPath = placesVerFilePath(cachePath);
 
   const std::string tombPath = tombFilePath(cachePath);
 
@@ -2034,37 +2714,65 @@ size_t FlashcardDeck::serializeForUpload(const std::string& cachePath, uint8_t* 
       },
       &c);
 
-  // 2) Changed cards (version > watermark) -- low-latency new-enrollment push.
+  // 2) Changed cards (version > watermark) -- low-latency new-enrollment push, with their
+  //    dictionary and schedule lines. A record cut by the budget heals through the rolling pass.
   forEachLine(
       deckPath,
       [](void* ctx, const char* line, int len) {
         auto* c = static_cast<FcUploadCtx*>(ctx);
         const Parsed p = parseLine(line, len);
         if (p.version <= c->lastVer) return true;  // not new since last upload
-        char buf[512];
-        const int n = buildCardPayload(buf, sizeof(buf), line, p);
-        if (n < 0) return true;  // pathological oversize; skip
-        if (!fcEmit(c, 'H', buf, n)) return false;
+        if (!emitCardRecord(c, line, p)) return false;
         c->histCount++;
         if (p.version > c->maxVer) c->maxVer = p.version;
-        // The dictionary association rides its own line, emitted only when there is one. If the
-        // budget runs out between the two, the card still lands on the peer with correct front
-        // content and no association; the rolling heal below re-sends it on a later sync.
-        if (p.dictHash != 0) {
-          const int dn = buildDictPayload(buf, sizeof(buf), line, p);
-          if (dn >= 0 && !fcEmit(c, 'D', buf, dn)) return false;
-        }
+        if (p.schedVer > c->maxVer) c->maxVer = p.schedVer;
         return true;
       },
       &c);
 
-  // 3) Rolling tomb slice: older tombstones (version <= watermark) from the tomb cursor,
+  // 3) Changed schedules of cards whose content was not sent above.
+  if (!c.truncated) {
+    forEachLine(
+        deckPath,
+        [](void* ctx, const char* line, int len) {
+          auto* c = static_cast<FcUploadCtx*>(ctx);
+          const Parsed p = parseLine(line, len);
+          if (p.schedVer <= c->lastVer || p.version > c->lastVer) return true;
+          char buf[160];
+          const int n = buildSchedPayload(buf, sizeof(buf), line, p);
+          if (n < 0) return true;
+          if (!fcEmit(c, 'S', buf, n)) return false;
+          c->schedCount++;
+          if (p.schedVer > c->maxVer) c->maxVer = p.schedVer;
+          return true;
+        },
+        &c);
+  }
+
+  // 4) Changed place lists.
+  if (!c.truncated) {
+    forEachLine(
+        c.pverPath,
+        [](void* ctx, const char* line, int len) {
+          auto* c = static_cast<FcUploadCtx*>(ctx);
+          int wl = 0;
+          uint16_t tag = 0;
+          const uint32_t v = parseWordStamp(line, len, &wl, &tag);
+          if (v <= c->lastVer || wl <= 0) return true;
+          if (!emitPlaceGroup(*c->cachePath, c, line, wl, v, tag)) return false;
+          if (v > c->maxVer) c->maxVer = v;
+          return true;
+        },
+        &c);
+  }
+
+  // 5) Rolling tomb slice: older tombstones (version <= watermark) from the tomb cursor,
   //    wrapping, to heal a fresh device's delete set over successive syncs. Bounds the
   //    per-sync tomb cost to the budget instead of re-sending all tombs every time.
   //    Runs BEFORE the card heal so a large deck can't starve delete propagation (the
   //    tomb set is small, so it completes a full pass quickly). Two sub-passes over the
   //    tomb file: [tombCursorStart, M) then [0, tombCursorStart).
-  for (int phase = 1; phase <= 2; phase++) {
+  for (int phase = 1; phase <= 2 && !c.truncated; phase++) {
     c.tombFileIdx = 0;
     c.phase = phase;
     forEachLine(
@@ -2083,13 +2791,12 @@ size_t FlashcardDeck::serializeForUpload(const std::string& cachePath, uint8_t* 
           return true;
         },
         &c);
-    if (c.truncated) break;  // no budget left for the wrap pass
   }
 
-  // 4) Rolling card slice: older cards (version <= watermark) from the card cursor,
-  //    wrapping, to heal a fresh device over successive syncs. Two sub-passes over the
-  //    deck file: [cursorStart, N) then [0, cursorStart).
-  for (int phase = 1; phase <= 2; phase++) {
+  // 6) Rolling card slice: older cards (version <= watermark) from the card cursor, wrapping,
+  //    each with its dictionary, schedule and place lines, to heal a fresh device over
+  //    successive syncs. Two sub-passes over the deck file: [cursorStart, N) then [0, cursorStart).
+  for (int phase = 1; phase <= 2 && !c.truncated; phase++) {
     c.fileIdx = 0;
     c.phase = phase;
     forEachLine(
@@ -2101,20 +2808,20 @@ size_t FlashcardDeck::serializeForUpload(const std::string& cachePath, uint8_t* 
           if (c->phase == 2 && idx >= static_cast<int>(c->cursorStart)) return false;  // past the wrap region
           const Parsed p = parseLine(line, len);
           if (p.version > c->lastVer) return true;  // a delta card already covered it
-          char buf[512];
-          const int n = buildCardPayload(buf, sizeof(buf), line, p);
-          if (n < 0) return true;
-          if (!fcEmit(c, 'H', buf, n)) return false;  // budget full -> stop rolling
-          c->rollCount++;                             // re-broadcast heal, not a new delta
-          if (p.dictHash != 0) {
-            const int dn = buildDictPayload(buf, sizeof(buf), line, p);
-            if (dn >= 0 && !fcEmit(c, 'D', buf, dn)) return false;
+          const size_t start = c->used;
+          if (!emitCardRecord(c, line, p)) return false;  // budget full -> stop rolling
+          const std::string w{line, static_cast<size_t>(p.wordLen)};
+          uint32_t pv = 0;
+          uint16_t pt = 0;
+          if (wordLineStamp(c->pverPath, w, &pv, &pt) && !emitPlaceGroup(*c->cachePath, c, line, p.wordLen, pv, pt)) {
+            c->used = start;  // the card and its places travel together
+            return false;
           }
+          c->rollCount++;           // re-broadcast heal, not a new delta
           c->nextCursor = idx + 1;  // resume after this card next sync
           return true;
         },
         &c);
-    if (c.truncated) break;  // no budget left for the wrap pass
   }
 
   if (outStats) {
@@ -2122,12 +2829,62 @@ size_t FlashcardDeck::serializeForUpload(const std::string& cachePath, uint8_t* 
     outStats->rollCount = c.rollCount;
     outStats->tombCount = c.tombCount;
     outStats->tombRollCount = c.tombRollCount;
+    outStats->schedCount = c.schedCount;
+    outStats->placeGroupCount = c.placeGroupCount;
     outStats->maxVer = c.maxVer;
     outStats->nextCursor = static_cast<uint32_t>(c.nextCursor);
     outStats->nextTombCursor = static_cast<uint32_t>(c.nextTombCursor);
     outStats->truncated = c.truncated;
   }
   return c.used;
+}
+
+size_t FlashcardDeck::serializeFull(const std::string& cachePath, uint8_t* out, const size_t cap, bool* outOverflow) {
+  if (outOverflow) *outOverflow = false;
+  if (!out || cap == 0) return 0;
+  stampLegacy(cachePath);
+  FcUploadCtx c;
+  c.out = out;
+  c.cap = cap;
+  c.cachePath = &cachePath;
+  c.pverPath = placesVerFilePath(cachePath);
+  forEachLine(
+      tombFilePath(cachePath),
+      [](void* ctx, const char* line, int len) { return fcEmit(static_cast<FcUploadCtx*>(ctx), 'T', line, len); }, &c);
+  if (!c.truncated) {
+    forEachLine(
+        filePath(cachePath),
+        [](void* ctx, const char* line, int len) {
+          auto* c = static_cast<FcUploadCtx*>(ctx);
+          return emitCardRecord(c, line, parseLine(line, len)) || (c->truncated = true, false);
+        },
+        &c);
+  }
+  if (!c.truncated) {
+    forEachLine(
+        c.pverPath,
+        [](void* ctx, const char* line, int len) {
+          auto* c = static_cast<FcUploadCtx*>(ctx);
+          int wl = 0;
+          uint16_t tag = 0;
+          const uint32_t v = parseWordStamp(line, len, &wl, &tag);
+          return wl <= 0 || emitPlaceGroup(*c->cachePath, c, line, wl, v, tag);
+        },
+        &c);
+  }
+  if (c.truncated) {
+    if (outOverflow) *outOverflow = true;
+    return 0;
+  }
+  return c.used;
+}
+
+uint32_t FlashcardDeck::lastFullHash(const std::string& cachePath) {
+  return readCounterFile(cachePath + "/dictionary_flashcards.full");
+}
+
+void FlashcardDeck::storeFullHash(const std::string& cachePath, const uint32_t hash) {
+  writeCounterFile(cachePath + "/dictionary_flashcards.full", hash);
 }
 
 void FlashcardDeck::commitUpload(const std::string& cachePath, const BlobStats& uploaded, uint32_t deviceCount) {
@@ -2142,10 +2899,12 @@ void FlashcardDeck::commitUpload(const std::string& cachePath, const BlobStats& 
   // If "new:+N" persists across syncs while lastVer stops advancing here, the cards
   // keep re-uploading because this commit was skipped (failed PUT) or didn't progress.
   SdDebugLog::log("FCD",
-                  "commitUpload: lastVer %lu->%lu cursor->%lu tombCursor->%lu hist=%d tomb=%d roll=%d tombRoll=%d",
+                  "commitUpload: lastVer %lu->%lu cursor->%lu tombCursor->%lu hist=%d tomb=%d roll=%d tombRoll=%d "
+                  "sched=%d places=%d",
                   static_cast<unsigned long>(prevVer), static_cast<unsigned long>(wm.lastVer),
                   static_cast<unsigned long>(wm.cursorIndex), static_cast<unsigned long>(wm.tombCursorIndex),
-                  uploaded.histCount, uploaded.tombCount, uploaded.rollCount, uploaded.tombRollCount);
+                  uploaded.histCount, uploaded.tombCount, uploaded.rollCount, uploaded.tombRollCount,
+                  uploaded.schedCount, uploaded.placeGroupCount);
 }
 
 // --- Merge -----------------------------------------------------------------
@@ -2154,6 +2913,452 @@ namespace {
 // Liveness pump — see FlashcardDeck::setMergeProgressHook.
 void (*s_mergePumpFn)(void* ctx, size_t done, size_t total) = nullptr;
 void* s_mergePumpCtx = nullptr;
+
+void mergePump(const size_t done, const size_t total) {
+  if (s_mergePumpFn) s_mergePumpFn(s_mergePumpCtx, done, total);
+}
+
+size_t lineLenAt(const uint8_t* blob, const size_t len, const size_t i) {
+  const void* nl = memchr(blob + i, '\n', len - i);
+  return nl ? static_cast<size_t>(static_cast<const uint8_t*>(nl) - (blob + i)) : len - i;
+}
+
+// Pipe positions in [p, p + n): up to `want`, the rest -1. Returns how many were found.
+int findPipes(const char* p, const int n, int* pos, const int want) {
+  int found = 0;
+  for (int k = 0; k < n && found < want; k++)
+    if (p[k] == '|') pos[found++] = k;
+  for (int k = found; k < want; k++) pos[k] = -1;
+  return found;
+}
+
+// "word|chapter|version|excerpt"
+struct HLine {
+  bool ok;
+  const char* word;
+  int wordLen;
+  const char* chapter;
+  int chapterLen;
+  uint32_t ver;
+  const char* excerpt;
+  int excerptLen;
+};
+
+HLine parseH(const char* p, const int n) {
+  HLine h{};
+  int pos[3];
+  if (findPipes(p, n, pos, 3) < 3 || pos[0] == 0) return h;
+  h.ok = true;
+  h.word = p;
+  h.wordLen = pos[0];
+  h.chapter = p + pos[0] + 1;
+  h.chapterLen = pos[1] - pos[0] - 1;
+  h.ver = parseU32(p + pos[1] + 1, pos[2] - pos[1] - 1);
+  h.excerpt = p + pos[2] + 1;
+  h.excerptLen = n - (pos[2] + 1);
+  return h;
+}
+
+// "word|ver.tag|i|n|chapter|excerpt"
+struct PLine {
+  bool ok;
+  const char* word;
+  int wordLen;
+  uint32_t ver;
+  uint16_t tag;
+  int i;
+  int n;
+  const char* chapter;
+  int chapterLen;
+  const char* excerpt;
+  int excerptLen;
+};
+
+PLine parseP(const char* p, const int n) {
+  PLine r{};
+  int pos[5];
+  if (findPipes(p, n, pos, 5) < 5 || pos[0] == 0) return r;
+  r.word = p;
+  r.wordLen = pos[0];
+  parseStampAt(p, n, pos[0] + 1, r.ver, r.tag);
+  r.i = static_cast<int>(parseU32(p + pos[1] + 1, pos[2] - pos[1] - 1));
+  r.n = static_cast<int>(parseU32(p + pos[2] + 1, pos[3] - pos[2] - 1));
+  r.chapter = p + pos[3] + 1;
+  r.chapterLen = pos[4] - pos[3] - 1;
+  r.excerpt = p + pos[4] + 1;
+  r.excerptLen = n - (pos[4] + 1);
+  r.ok = r.ver > 0 && r.n >= 0 && r.n <= FlashcardDeck::MAX_PLACES - 1 && r.i <= r.n;
+  return r;
+}
+
+// "word|ver.tag|base.btag|box|sched|count" -> the schedule and count.
+bool parseS(const char* p, const int n, FlashcardDeck::Sched& out, uint32_t& count) {
+  int pos[5];
+  if (findPipes(p, n, pos, 5) < 5) return false;
+  Parsed t = parseLine("", 0);
+  t.box = static_cast<uint8_t>(parseU32(p + pos[2] + 1, pos[3] - pos[2] - 1));
+  parseSched(t, p + pos[3] + 1, pos[4] - pos[3] - 1);
+  out = t.sched();
+  parseStampAt(p, n, pos[0] + 1, out.schedVer, out.schedTag);
+  parseStampAt(p, n, pos[1] + 1, out.baseVer, out.baseTag);
+  count = parseU32(p + pos[4] + 1, n - (pos[4] + 1));
+  return true;
+}
+
+constexpr uint8_t kFlagHMatched = 1;     // H: the word has a deck line
+constexpr uint8_t kFlagTRejected = 2;    // T: the local card is newer
+constexpr uint8_t kFlagTDropped = 4;     // T: removed the local card
+constexpr uint8_t kFlagCardPresent = 8;  // P: the word has a card after the deck pass
+constexpr uint8_t kFlagTombSeen = 16;    // T: matched a local tombstone line
+
+constexpr int kChangedDict = 1;
+constexpr int kChangedSched = 2;
+constexpr int kChangedCount = 4;
+
+uint32_t wordKey(const char type, const char* word, const int wordLen) {
+  uint32_t h = 2166136261u;
+  h = (h ^ static_cast<uint8_t>(type)) * 16777619u;
+  for (int i = 0; i < wordLen; i++) h = (h ^ static_cast<uint8_t>(word[i])) * 16777619u;
+  return h;
+}
+
+// Every T, H, D, S line and each P group's first line, sorted by (type, word) hash. 9 bytes a
+// line: a few hundred bytes for a slice; for a full deck, PSRAM where the board has it.
+struct MergeIndex {
+  struct E {
+    uint32_t key;
+    uint32_t off;
+  };
+  const uint8_t* blob = nullptr;
+  size_t len = 0;
+  E* e = nullptr;
+  uint8_t* flags = nullptr;
+  int n = 0;
+  std::unique_ptr<uint8_t[]> heap;
+#ifdef BOARD_HAS_PSRAM
+  HalMemory::PsramBuffer psram;
+#endif
+
+  char typeAt(const int k) const { return static_cast<char>(blob[e[k].off]); }
+  const char* payloadAt(const int k, int* plen) const {
+    *plen = static_cast<int>(lineLenAt(blob, len, e[k].off)) - 1;
+    return reinterpret_cast<const char*>(blob + e[k].off + 1);
+  }
+  const char* wordAt(const int k, int* wl) const {
+    int plen = 0;
+    const char* p = payloadAt(k, &plen);
+    const void* bar = memchr(p, '|', static_cast<size_t>(plen));
+    *wl = bar ? static_cast<int>(static_cast<const char*>(bar) - p) : plen;
+    return p;
+  }
+
+  // Whether the line at `off` is indexed; its word and highest version.
+  static bool entryOf(const char* line, const int lineLen, int* wordLen, uint32_t* ver) {
+    if (lineLen < 2) return false;
+    const char type = line[0];
+    const char* p = line + 1;
+    const int plen = lineLen - 1;
+    int pos[3];
+    const int pipes = findPipes(p, plen, pos, 3);
+    if (pipes < 1 || pos[0] == 0) return false;
+    *wordLen = pos[0];
+    *ver = 0;
+    uint16_t tag = 0;
+    switch (type) {
+      case 'T':
+        *ver = parseU32(p + pos[0] + 1, plen - (pos[0] + 1));
+        return true;
+      case 'H':
+        if (pipes < 3) return false;
+        *ver = parseU32(p + pos[1] + 1, pos[2] - pos[1] - 1);
+        return true;
+      case 'D':
+        if (pipes < 2) return false;
+        *ver = parseU32(p + pos[1] + 1, plen - (pos[1] + 1));
+        return true;
+      case 'S':
+        parseStampAt(p, plen, pos[0] + 1, *ver, tag);
+        return true;
+      case 'P': {
+        const PLine q = parseP(p, plen);
+        if (!q.ok) return false;
+        *ver = q.ver;
+        return q.i <= 1;
+      }
+      default:
+        return false;
+    }
+  }
+
+  bool build(const uint8_t* b, const size_t l, uint32_t* maxVer) {
+    blob = b;
+    len = l;
+    int count = 0;
+    for (size_t i = 0; i < len;) {
+      const size_t ll = lineLenAt(blob, len, i);
+      int wl = 0;
+      uint32_t v = 0;
+      if (entryOf(reinterpret_cast<const char*>(blob + i), static_cast<int>(ll), &wl, &v)) {
+        count++;
+        if (v > *maxVer) *maxVer = v;
+      } else if (ll >= 2 && blob[i] == 'P') {
+        const PLine q = parseP(reinterpret_cast<const char*>(blob + i + 1), static_cast<int>(ll) - 1);
+        if (q.ok && q.ver > *maxVer) *maxVer = q.ver;  // later lines of a group
+      }
+      i += ll + 1;
+    }
+    if (count == 0) return true;
+    const size_t bytes = static_cast<size_t>(count) * (sizeof(E) + 1);
+    uint8_t* mem = nullptr;
+#ifdef BOARD_HAS_PSRAM
+    if (bytes > 16 * 1024) {
+      psram = HalMemory::allocatePsram(bytes);
+      mem = psram.get();
+    }
+#endif
+    if (!mem) {
+      heap = makeUniqueNoThrow<uint8_t[]>(bytes);
+      mem = heap.get();
+    }
+    if (!mem) {
+      LOG_ERR("FCD", "OOM: merge index %u bytes", static_cast<unsigned>(bytes));
+      SdDebugLog::log("FCD", "merge index OOM bytes=%u lines=%d", static_cast<unsigned>(bytes), count);
+      return false;
+    }
+    e = reinterpret_cast<E*>(mem);
+    flags = mem + static_cast<size_t>(count) * sizeof(E);
+    for (size_t i = 0; i < len;) {
+      const size_t ll = lineLenAt(blob, len, i);
+      const char* line = reinterpret_cast<const char*>(blob + i);
+      int wl = 0;
+      uint32_t v = 0;
+      if (entryOf(line, static_cast<int>(ll), &wl, &v)) {
+        e[n++] = E{wordKey(line[0], line + 1, wl), static_cast<uint32_t>(i)};
+      }
+      i += ll + 1;
+    }
+    std::sort(e, e + n, [](const E& a, const E& b) { return a.key < b.key || (a.key == b.key && a.off < b.off); });
+    memset(flags, 0, static_cast<size_t>(n));
+    return true;
+  }
+
+  int find(const char type, const char* word, const int wordLen) const {
+    if (n == 0) return -1;
+    const uint32_t key = wordKey(type, word, wordLen);
+    const E* it = std::lower_bound(e, e + n, key, [](const E& a, const uint32_t k) { return a.key < k; });
+    for (; it != e + n && it->key == key; ++it) {
+      const int k = static_cast<int>(it - e);
+      if (typeAt(k) != type) continue;
+      int wl = 0;
+      const char* w = wordAt(k, &wl);
+      if (wl == wordLen && memcmp(w, word, static_cast<size_t>(wl)) == 0) return k;
+    }
+    return -1;
+  }
+
+  // The incoming dictionary (for content at `cardVer`), schedule and count for `word`.
+  int applyIncoming(const char* word, const int wordLen, const uint32_t cardVer, FlashcardDeck::Sched& sc,
+                    uint32_t& count, uint32_t& dict) const {
+    int changed = 0;
+    int plen = 0;
+    const int dk = find('D', word, wordLen);
+    if (dk >= 0) {
+      const char* p = payloadAt(dk, &plen);
+      int pos[2];
+      if (findPipes(p, plen, pos, 2) == 2) {
+        const uint32_t dh = parseU32(p + pos[0] + 1, pos[1] - pos[0] - 1);
+        const uint32_t dv = parseU32(p + pos[1] + 1, plen - (pos[1] + 1));
+        // >= not >: the 'D' carries its card's own version, equal once the content is taken.
+        if (dh != 0 && dv >= cardVer && dh != dict) {
+          dict = dh;
+          changed |= kChangedDict;
+        }
+      }
+    }
+    const int sk = find('S', word, wordLen);
+    if (sk >= 0) {
+      const char* p = payloadAt(sk, &plen);
+      FlashcardDeck::Sched in;
+      uint32_t inCount = 0;
+      if (parseS(p, plen, in, inCount)) {
+        if (inCount > count) {
+          count = inCount;
+          changed |= kChangedCount;
+        }
+        if (FlashcardDeck::takeIncomingSched(sc, in)) {
+          sc = in;
+          changed |= kChangedSched;
+        }
+      }
+    }
+    return changed;
+  }
+};
+
+struct DeckMerge {
+  MergeIndex* ix;
+  bool dry;
+  int changed;
+  int updated;
+  int scheds;
+  int dicts;
+  int dropped;
+};
+
+bool deckMergeProcess(DeckMerge* m, HalFile* out, const char* line, const int len) {
+  MergeIndex& ix = *m->ix;
+  mergePump(ix.len / 8, ix.len);
+  const Parsed p = parseLine(line, len);
+  int plen = 0;
+  const int tk = ix.find('T', line, p.wordLen);
+  if (tk >= 0) {
+    int wl = 0;
+    const char* tp = ix.payloadAt(tk, &plen);
+    const uint32_t tv = parseTomb(tp, plen, &wl);
+    if (tv > p.version) {
+      ix.flags[tk] |= kFlagTDropped;
+      m->changed++;
+      m->dropped++;
+      return true;  // the row is dropped
+    }
+    ix.flags[tk] |= kFlagTRejected;
+  }
+  bool changed = false;
+  const char* chapter = p.chapter;
+  int chapterLen = p.chapterLen;
+  const char* excerpt = p.excerpt;
+  int excerptLen = p.excerptLen;
+  uint32_t version = p.version;
+  const int hk = ix.find('H', line, p.wordLen);
+  if (hk >= 0) {
+    ix.flags[hk] |= kFlagHMatched;
+    const char* hp = ix.payloadAt(hk, &plen);
+    const HLine h = parseH(hp, plen);
+    if (h.ok && h.ver > version) {
+      // Content only: schedule, count and dictionary are settled below.
+      chapter = h.chapter;
+      chapterLen = h.chapterLen;
+      excerpt = h.excerpt;
+      excerptLen = h.excerptLen;
+      version = h.ver;
+      changed = true;
+      m->updated++;
+    }
+  }
+  FlashcardDeck::Sched sc = p.sched();
+  uint32_t count = p.count;
+  uint32_t dict = p.dictHash;
+  const int what = ix.applyIncoming(line, p.wordLen, version, sc, count, dict);
+  if (what) changed = true;
+  if (what & kChangedSched) m->scheds++;
+  if (what & kChangedDict) m->dicts++;
+  const int pk = ix.find('P', line, p.wordLen);
+  if (pk >= 0) ix.flags[pk] |= kFlagCardPresent;
+  if (changed) m->changed++;
+  if (!out) return true;
+  if (!changed) return writeRaw(*out, line, len) && out->write("\n", 1) == 1;
+  return writeCard(*out, line, static_cast<size_t>(p.wordLen), sc, chapter, chapterLen, version, count, dict, excerpt,
+                   excerptLen);
+}
+
+bool deckMergeScan(void* ctx, const char* line, int len) {
+  return deckMergeProcess(static_cast<DeckMerge*>(ctx), nullptr, line, len);
+}
+
+bool deckMergeLine(void* ctx, HalFile& out, const char* line, int len) {
+  return deckMergeProcess(static_cast<DeckMerge*>(ctx), &out, line, len);
+}
+
+struct TombMerge {
+  MergeIndex* ix;
+  int changed;
+};
+
+// The incoming tombstone for this tomb line's word, when it applies; -1 otherwise.
+int tombIncoming(TombMerge* t, const char* line, const int len, uint32_t* inVer, uint32_t* localVer) {
+  int wl = 0;
+  *localVer = parseTomb(line, len, &wl);
+  const int k = t->ix->find('T', line, wl);
+  if (k < 0 || (t->ix->flags[k] & kFlagTRejected)) return -1;
+  t->ix->flags[k] |= kFlagTombSeen;
+  int plen = 0;
+  int wl2 = 0;
+  const char* tp = t->ix->payloadAt(k, &plen);
+  *inVer = parseTomb(tp, plen, &wl2);
+  return k;
+}
+
+bool tombMergeScan(void* ctx, const char* line, int len) {
+  auto* t = static_cast<TombMerge*>(ctx);
+  uint32_t inVer = 0;
+  uint32_t localVer = 0;
+  if (tombIncoming(t, line, len, &inVer, &localVer) >= 0 && inVer > localVer) t->changed++;
+  return true;
+}
+
+bool writeTombLine(HalFile& out, const char* word, const int wordLen, const uint32_t ver) {
+  char tail[16];
+  const int n = snprintf(tail, sizeof(tail), "|%lu\n", static_cast<unsigned long>(ver));
+  return writeRaw(out, word, wordLen) && writeRaw(out, tail, n);
+}
+
+bool tombMergeLine(void* ctx, HalFile& out, const char* line, int len) {
+  auto* t = static_cast<TombMerge*>(ctx);
+  uint32_t inVer = 0;
+  uint32_t localVer = 0;
+  if (tombIncoming(t, line, len, &inVer, &localVer) >= 0 && inVer > localVer) {
+    int wl = 0;
+    parseTomb(line, len, &wl);
+    t->changed++;
+    return writeTombLine(out, line, wl, inVer);
+  }
+  return writeRaw(out, line, len) && out.write("\n", 1) == 1;
+}
+
+bool tombMergeTail(void* ctx, HalFile& out) {
+  auto* t = static_cast<TombMerge*>(ctx);
+  MergeIndex& ix = *t->ix;
+  for (int k = 0; k < ix.n; k++) {
+    if (ix.typeAt(k) != 'T' || (ix.flags[k] & (kFlagTRejected | kFlagTombSeen))) continue;
+    int plen = 0;
+    int wl = 0;
+    const char* tp = ix.payloadAt(k, &plen);
+    const uint32_t v = parseTomb(tp, plen, &wl);
+    if (wl <= 0) continue;
+    if (!writeTombLine(out, tp, wl, v)) return false;
+    ix.flags[k] |= kFlagTombSeen;
+    t->changed++;
+  }
+  return true;
+}
+
+// Replaces one word's extra places with the group starting at blob offset `start`.
+struct GroupApply {
+  MergeIndex* ix;
+  const uint8_t* blob;
+  size_t len;
+  size_t start;
+  const std::string* word;
+  PLine first;
+};
+
+bool groupApplyLine(void* ctx, HalFile& out, const char* line, int len) {
+  auto* g = static_cast<GroupApply*>(ctx);
+  if (placeOf(parsePlace(line, len), line, *g->word)) return true;  // replaced
+  return writeRaw(out, line, len) && out.write("\n", 1) == 1;
+}
+
+bool groupApplyTail(void* ctx, HalFile& out) {
+  auto* g = static_cast<GroupApply*>(ctx);
+  size_t i = g->start;
+  for (int k = 0; k < g->first.n && i < g->len; k++) {
+    const size_t ll = lineLenAt(g->blob, g->len, i);
+    const PLine q = parseP(reinterpret_cast<const char*>(g->blob + i + 1), static_cast<int>(ll) - 1);
+    if (!writePlace(out, *g->word, q.chapter, q.chapterLen, q.excerpt, q.excerptLen)) return false;
+    i += ll + 1;
+  }
+  return true;
+}
 }  // namespace
 
 void FlashcardDeck::setMergeProgressHook(void (*fn)(void* ctx, size_t done, size_t total), void* ctx) {
@@ -2164,174 +3369,145 @@ void FlashcardDeck::setMergeProgressHook(void (*fn)(void* ctx, size_t done, size
 int FlashcardDeck::mergeBlob(const std::string& cachePath, const uint8_t* blob, size_t len, int* outDeleted) {
   if (outDeleted) *outDeleted = 0;
   if (!blob || len == 0) return 0;
+  const uint32_t startMs = diagMs();
+  const uint32_t startRewrites = s_rewriteCount;
   SdDebugLog::log("FCD", "merge start blob=%u stackNow=%u stackMin=%u", static_cast<unsigned>(len), diagStackNow(),
                   diagStackMin());
 
-  // RAM-only pre-pass: raise the Lamport clock ONCE, before any edit lands, instead of
-  // once per blob line. observeVersion() re-reads the counter file on every call, so the
-  // per-line form cost a file open per line on its own. The admission tests below mirror
-  // the merge loop exactly, so the clock is raised past the same versions and no others.
-  {
-    uint32_t maxVer = 0;
-    size_t i = 0;
-    while (i < len) {
-      size_t j = i;
-      while (j < len && blob[j] != '\n') j++;
-      const char* lineStart = reinterpret_cast<const char*>(blob + i);
-      const int lineLen = static_cast<int>(j - i);
-      i = j + 1;
-      if (lineLen < 2) continue;
-      const char* payload = lineStart + 1;
-      const int plen = lineLen - 1;
-      if (lineStart[0] == 'T') {
-        int wl = 0;
-        const uint32_t ver = parseTomb(payload, plen, &wl);
-        if (wl > 0 && ver > maxVer) maxVer = ver;
-      } else if (lineStart[0] == 'H') {
-        int p0 = -1, p1 = -1, p2 = -1;
-        for (int k = 0; k < plen; k++)
-          if (payload[k] == '|') {
-            if (p0 < 0)
-              p0 = k;
-            else if (p1 < 0)
-              p1 = k;
-            else {
-              p2 = k;
-              break;
-            }
-          }
-        if (p0 < 0 || p1 < 0 || p2 < 0) continue;
-        const uint32_t ver = parseU32(payload + p1 + 1, p2 - p1 - 1);
-        if (ver > maxVer) maxVer = ver;
-      } else if (lineStart[0] == 'D') {
-        // "word|dictHash|version". Counted here for the same reason 'H' is: the clock must be
-        // raised past every version the blob carries, and a 'D' can be the only line for a card
-        // whose content the peer already had.
-        int p0 = -1, p1 = -1;
-        for (int k = 0; k < plen; k++)
-          if (payload[k] == '|') {
-            if (p0 < 0)
-              p0 = k;
-            else {
-              p1 = k;
-              break;
-            }
-          }
-        if (p0 < 0 || p1 < 0) continue;
-        const uint32_t ver = parseU32(payload + p1 + 1, plen - (p1 + 1));
-        if (ver > maxVer) maxVer = ver;
-      }
-    }
-    observeVersion(cachePath, maxVer);  // materializes the clock too (loadCounter inside)
-  }
+  // One index over the blob, so each deck line finds its incoming lines without rescanning.
+  MergeIndex ix;
+  uint32_t maxVer = 0;
+  if (!ix.build(blob, len, &maxVer)) return 0;
+  // Raise the Lamport clock once, past every version the blob carries, before any edit lands.
+  observeVersion(cachePath, maxVer);
+  if (ix.n == 0) return 0;
 
+  // 1) Deck: drops (T), content (H), dictionary (D), schedule and count (S), in one rewrite.
+  DeckMerge dm{&ix, true, 0, 0, 0, 0, 0};
+  const std::string deckPath = filePath(cachePath);
+  forEachLine(deckPath, deckMergeScan, &dm);
+  if (dm.changed > 0) {
+    dm = DeckMerge{&ix, false, 0, 0, 0, 0, 0};
+    rewriteDeck(cachePath, &dm, deckMergeLine);
+  }
+  mergePump(len / 4, len);
+
+  // 2) Tombstones: raise known ones, record new ones.
+  TombMerge tm{&ix, 0};
+  const std::string tombPath = tombFilePath(cachePath);
+  forEachLine(tombPath, tombMergeScan, &tm);
+  for (int k = 0; k < ix.n; k++)
+    if (ix.typeAt(k) == 'T' && !(ix.flags[k] & (kFlagTRejected | kFlagTombSeen))) tm.changed++;
+  if (tm.changed > 0) {
+    for (int k = 0; k < ix.n; k++) ix.flags[k] &= static_cast<uint8_t>(~kFlagTombSeen);
+    tm.changed = 0;
+    rewriteFile(tombPath, cachePath + "/dictionary_flashcards.tomb.tmp", &tm, tombMergeLine, tombMergeTail);
+  }
+  const int deleted = tm.changed;
+  mergePump(len / 2, len);
+
+  // 3) Cards new to this device, in blob order, with their dictionary and schedule.
   int added = 0;
-  int deleted = 0;
-
-  // Three passes: tombstones first, then cards, so a re-enroll (higher version) correctly beats
-  // a delete for the same word -- then dictionary associations, which must run LAST because a
-  // 'D' line is only applicable to a card that exists, and its card may be arriving in the very
-  // same blob's 'H' pass.
-  for (int pass = 0; pass < 3; pass++) {
-    const char want = (pass == 0) ? 'T' : (pass == 1) ? 'H' : 'D';
-    // Per-pass SD summary: a sync that dies mid-merge shows which pass it reached, and the
-    // rewrite count is the SD write load (each is a full deck copy, remove and rename).
-    const uint32_t passStartMs = diagMs();
-    const uint32_t passStartRewrites = s_rewriteCount;
-    int passLines = 0;
-    size_t i = 0;
-    while (i < len) {
-      size_t j = i;
-      while (j < len && blob[j] != '\n') j++;
-      const char* lineStart = reinterpret_cast<const char*>(blob + i);
-      const int lineLen = static_cast<int>(j - i);
-      i = j + 1;
-      if (s_mergePumpFn) s_mergePumpFn(s_mergePumpCtx, static_cast<size_t>(pass) * len + i, len * 3);
-      if (lineLen < 2 || lineStart[0] != want) continue;
-      passLines++;
-      const char* payload = lineStart + 1;
-      const int plen = lineLen - 1;
-
-      if (want == 'T') {
-        int wl = 0;
-        const uint32_t ver = parseTomb(payload, plen, &wl);
-        if (wl <= 0) continue;
-        // Brace-init, NOT word(...): Arduino.h defines a function-like macro word(...)
-        // plus a `word` typedef, so `std::string word(payload, n)` expands the macro and
-        // `word` never becomes a variable. Braces avoid the macro (no `word(`).
-        std::string word{payload, static_cast<size_t>(wl)};
-        const int cardVer = cardVersionOf(cachePath, word);
-        const uint32_t tombVer = tombstoneVersionOf(cachePath, word);
-        const uint32_t localVer = std::max(cardVer >= 0 ? static_cast<uint32_t>(cardVer) : 0u, tombVer);
-        if (ver <= localVer) continue;  // our copy is newer-or-equal
-        removeCardRow(cachePath, word);
-        setTombstone(cachePath, word, ver);
-        deleted++;
-      } else if (want == 'H') {
-        // payload = "word|chapter|version|excerpt" (chapter has no '|'; excerpt
-        // is the remainder and may).
-        int p0 = -1, p1 = -1, p2 = -1;
-        for (int k = 0; k < plen; k++)
-          if (payload[k] == '|') {
-            if (p0 < 0)
-              p0 = k;
-            else if (p1 < 0)
-              p1 = k;
-            else {
-              p2 = k;
-              break;
-            }
-          }
-        if (p0 < 0 || p1 < 0 || p2 < 0) continue;
-        // Brace-init: avoids the Arduino word(...) macro — see the 'T' branch above.
-        std::string word{payload, static_cast<size_t>(p0)};
-        const char* chapter = payload + p0 + 1;
-        const int chapterLen = p1 - p0 - 1;
-        const uint32_t ver = parseU32(payload + p1 + 1, p2 - p1 - 1);
-        const char* excerpt = payload + p2 + 1;
-        const int excerptLen = plen - (p2 + 1);
-        const int cardVer = cardVersionOf(cachePath, word);
-        if (cardVer >= 0) {
-          if (ver <= static_cast<uint32_t>(cardVer)) continue;  // have it, not newer
-          updateRemoteCard(cachePath, word, chapter, chapterLen, excerpt, excerptLen, ver);
-        } else {
-          const uint32_t tombVer = tombstoneVersionOf(cachePath, word);
-          if (tombVer > 0 && ver <= tombVer) continue;  // a newer/equal delete still wins
-          appendRemoteCard(cachePath, word, chapter, chapterLen, excerpt, excerptLen, ver);
-          added++;
-        }
-      } else {  // want == 'D': "word|dictHash|version"
-        int p0 = -1, p1 = -1;
-        for (int k = 0; k < plen; k++)
-          if (payload[k] == '|') {
-            if (p0 < 0)
-              p0 = k;
-            else {
-              p1 = k;
-              break;
-            }
-          }
-        if (p0 < 0 || p1 < 0) continue;
-        // Brace-init: avoids the Arduino word(...) macro — see the 'T' branch above.
-        std::string word{payload, static_cast<size_t>(p0)};
-        const uint32_t dictHash = parseU32(payload + p0 + 1, p1 - (p0 + 1));
-        const uint32_t ver = parseU32(payload + p1 + 1, plen - (p1 + 1));
-        if (dictHash == 0) continue;  // nothing to record
-        const int cardVer = cardVersionOf(cachePath, word);
-        if (cardVer < 0) continue;  // no such card here (deleted, or never arrived) — drop it
-        // >= not >: the 'D' carries its card's OWN version, so after the 'H' pass above has
-        // written that version locally the two are equal and the association must still apply.
-        // A strictly newer local version means this device re-enrolled the word since, and its
-        // own association wins.
-        if (ver < static_cast<uint32_t>(cardVer)) continue;
-        setCardDict(cachePath, word, dictHash);
+  {
+    HalFile out;
+    bool open = false;
+    for (size_t i = 0; i < len;) {
+      const char* line = reinterpret_cast<const char*>(blob + i);
+      const size_t lineLen = lineLenAt(blob, len, i);
+      i += lineLen + 1;
+      if (lineLen < 2 || line[0] != 'H') continue;
+      const HLine h = parseH(line + 1, static_cast<int>(lineLen) - 1);
+      if (!h.ok) continue;
+      const int k = ix.find('H', h.word, h.wordLen);
+      if (k < 0 || (ix.flags[k] & kFlagHMatched)) continue;
+      ix.flags[k] |= kFlagHMatched;  // a repeated line for the word adds nothing
+      const std::string w{h.word, static_cast<size_t>(h.wordLen)};
+      const uint32_t tombVer = tombstoneVersionOf(cachePath, w);
+      if (tombVer > 0 && h.ver <= tombVer) continue;  // a newer/equal delete still wins
+      if (tombVer > 0) clearTombstone(cachePath, w);
+      Sched sc{};
+      uint32_t count = 1;
+      uint32_t dict = 0;
+      ix.applyIncoming(h.word, h.wordLen, h.ver, sc, count, dict);
+      if (!open && !Storage.openFileForAppend("FCD", deckPath.c_str(), out)) {
+        LOG_ERR("FCD", "Failed to append remote cards: %s", deckPath.c_str());
+        break;
       }
+      open = true;
+      if (!writeCard(out, h.word, static_cast<size_t>(h.wordLen), sc, h.chapter, h.chapterLen, h.ver, count, dict,
+                     h.excerpt, h.excerptLen)) {
+        break;
+      }
+      const int pk = ix.find('P', h.word, h.wordLen);
+      if (pk >= 0) ix.flags[pk] |= kFlagCardPresent;
+      added++;
+      mergePump(len / 2 + i / 4, len);
     }
-    SdDebugLog::log("FCD", "merge pass=%c lines=%d rewrites=%lu ms=%lu blob=%u free=%u largest=%u stackMin=%u", want,
-                    passLines, static_cast<unsigned long>(s_rewriteCount - passStartRewrites),
-                    static_cast<unsigned long>(diagMs() - passStartMs), static_cast<unsigned>(len), diagFree(),
-                    diagLargest(), diagStackMin());
+    if (open) out.close();
   }
+
+  // 4) Cards a delete removed: their places and same-day check go too.
+  for (int k = 0; k < ix.n; k++) {
+    if (ix.typeAt(k) != 'T' || !(ix.flags[k] & kFlagTDropped)) continue;
+    int wl = 0;
+    const char* word = ix.wordAt(k, &wl);
+    const std::string w{word, static_cast<size_t>(wl)};
+    dropPlaces(cachePath, w);
+    forgetSameDayLookup(cachePath, w);
+  }
+
+  // 5) Place lists: a complete group with a higher stamp replaces the word's extra places.
+  int placeGroups = 0;
+  const std::string placesPath = placesFilePath(cachePath);
+  const std::string pverPath = placesVerFilePath(cachePath);
+  for (size_t i = 0; i < len;) {
+    const char* line = reinterpret_cast<const char*>(blob + i);
+    const size_t lineLen = lineLenAt(blob, len, i);
+    const size_t groupStart = i;
+    i += lineLen + 1;
+    if (lineLen < 2 || line[0] != 'P') continue;
+    const PLine first = parseP(line + 1, static_cast<int>(lineLen) - 1);
+    if (!first.ok || first.i > 1 || (first.n > 0 && first.i != 1)) continue;  // not a group start
+    // Count the group's lines: i = 1..n in order, same word and stamp (n = 0: the line alone).
+    GroupApply ga{&ix, blob, len, groupStart, nullptr, first};
+    size_t j = i;
+    int got = first.n == 0 ? 0 : 1;
+    while (first.n > 0 && got < first.n && j < len) {
+      const char* l2 = reinterpret_cast<const char*>(blob + j);
+      const size_t n2 = lineLenAt(blob, len, j);
+      if (n2 < 2 || l2[0] != 'P') break;
+      const PLine q = parseP(l2 + 1, static_cast<int>(n2) - 1);
+      if (!q.ok || q.i != got + 1 || q.n != first.n || q.ver != first.ver || q.tag != first.tag ||
+          q.wordLen != first.wordLen || memcmp(q.word, first.word, static_cast<size_t>(q.wordLen)) != 0) {
+        break;
+      }
+      got++;
+      j += n2 + 1;
+    }
+    if (got != first.n) continue;  // cut short: ignored
+    i = first.n == 0 ? i : j;
+    const int pk = ix.find('P', first.word, first.wordLen);
+    if (pk < 0 || !(ix.flags[pk] & kFlagCardPresent)) continue;
+    const std::string w{first.word, static_cast<size_t>(first.wordLen)};
+    uint32_t lv = 0;
+    uint16_t lt = 0;
+    if (wordLineStamp(pverPath, w, &lv, &lt) && !(first.ver > lv || (first.ver == lv && first.tag > lt))) continue;
+    ga.word = &w;
+    if (!rewriteFile(placesPath, placesPath + ".tmp", &ga, groupApplyLine, groupApplyTail)) continue;
+    char tail[24];
+    const int tn = snprintf(tail, sizeof(tail), "|%lu.%u", static_cast<unsigned long>(first.ver),
+                            static_cast<unsigned>(first.tag));
+    upsertWordLine(pverPath, pverPath + ".tmp", w, tail, tn);
+    placeGroups++;
+  }
+  mergePump(len, len);
+
+  SdDebugLog::log("FCD",
+                  "merge done blob=%u lines=%d added=%d updated=%d sched=%d dict=%d deleted=%d places=%d "
+                  "rewrites=%lu ms=%lu free=%u largest=%u stackMin=%u",
+                  static_cast<unsigned>(len), ix.n, added, dm.updated, dm.scheds, dm.dicts, deleted, placeGroups,
+                  static_cast<unsigned long>(s_rewriteCount - startRewrites),
+                  static_cast<unsigned long>(diagMs() - startMs), diagFree(), diagLargest(), diagStackMin());
   if (outDeleted) *outDeleted = deleted;
   return added;
 }

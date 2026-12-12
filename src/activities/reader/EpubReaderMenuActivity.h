@@ -16,6 +16,7 @@ class EpubReaderMenuActivity final : public UiListActivity {
     SELECT_CHAPTER,
     FOOTNOTES,
     GO_TO_PERCENT,
+    GO_TO_PAGE,  // a printed page number from the book's page list
     AUTO_PAGE_TURN,
     ROTATE_SCREEN,
     BOOKMARK_TOGGLE,
@@ -45,7 +46,7 @@ class EpubReaderMenuActivity final : public UiListActivity {
                                   const int currentPage, const int totalPages, const int bookProgressPercent,
                                   const uint8_t currentOrientation, const bool hasFootnotes,
                                   const bool hasDictionary = false, std::string activeDictName = "",
-                                  std::string loanLine = "", bool hasImage = false);
+                                  std::string loanLine = "", bool hasImage = false, bool hasPageList = false);
 
   void render(RenderLock&&) override;
   bool handleHomeGesture() override;
@@ -62,18 +63,19 @@ class EpubReaderMenuActivity final : public UiListActivity {
   // present, text settings/rotation live behind READER_OPTIONS, and three
   // dictionary rows (lookup history, flashcard review, flashcard list) have no
   // upstream equivalent. Only upstream's FUI row plumbing is taken here.
-  static std::vector<MenuItem> buildMenuItems(bool hasFootnotes, bool hasDictionary, bool hasImage = false);
+  static std::vector<MenuItem> buildMenuItems(bool hasFootnotes, bool hasDictionary, bool hasImage = false,
+                                              bool hasPageList = false);
   // The list menu's rows: buildMenuItems() with the rare rows folded into one MORE row.
-  static std::vector<MenuItem> buildListRows(bool hasFootnotes, bool hasDictionary, bool hasImage);
+  static std::vector<MenuItem> buildListRows(bool hasFootnotes, bool hasDictionary, bool hasImage, bool hasPageList);
 
  private:
   // Row storage: menuItems is at most MAX_MENU_ITEMS (12 always-present rows +
-  // FOOTNOTES + VIEW_IMAGE + the 4 dictionary rows in buildMenuItems() + FRONTLIGHT on
+  // GO_TO_PAGE + FOOTNOTES + VIEW_IMAGE + the 4 dictionary rows in buildMenuItems() + FRONTLIGHT on
   // boards that have one), so a fixed-capacity array avoids any heap
   // allocation for the row list. Labels are set once in the constructor
   // (buildMenuRowItems()); buildScreen() only refreshes the rows whose value
   // reflects live state (rotation, page-turn interval, dictionary, frontlight).
-  static constexpr size_t MAX_MENU_ITEMS = 19;
+  static constexpr size_t MAX_MENU_ITEMS = 20;
   static constexpr int INFO_LINE_PADDING = 8;  // around the progress line
   freeink::ui::ListItem menuRowItems[MAX_MENU_ITEMS]{};
   void buildMenuRowItems();

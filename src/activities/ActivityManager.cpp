@@ -5,6 +5,7 @@
 #include <HalDisplay.h>
 #include <HalGPIO.h>
 #include <HalPowerManager.h>
+#include <SdDebugLog.h>
 #include <VectorFontSupport.h>
 
 #include <algorithm>
@@ -75,21 +76,28 @@ void ActivityManager::renderTaskTrampoline(void* param) {
 
 void ActivityManager::renderTaskLoop() {
   // Quiet spell after a render before renderIdleWork(): rapid page flips skip it.
+  // Later slices of the same idle work follow after a short gap, so a page turn still preempts it.
   constexpr TickType_t kIdleWorkDelay = pdMS_TO_TICKS(400);
+  constexpr TickType_t kIdleWorkNextDelay = pdMS_TO_TICKS(30);
   bool idleWorkDue = false;
+  bool idleWorkMore = false;
   while (true) {
     HangTrace::mark(HangTrace::Render, HangTrace::RenderWait);
-    if (ulTaskNotifyTake(pdTRUE, idleWorkDue ? kIdleWorkDelay : portMAX_DELAY) == 0) {
-      idleWorkDue = false;
+    const TickType_t wait = !idleWorkDue ? portMAX_DELAY : idleWorkMore ? kIdleWorkNextDelay : kIdleWorkDelay;
+    if (ulTaskNotifyTake(pdTRUE, wait) == 0) {
       HangTrace::mark(HangTrace::Render, HangTrace::RenderRun);
       RenderLock lock;
       if (currentActivity) {
         HalPowerManager::Lock powerLock;
-        currentActivity->renderIdleWork();
+        idleWorkMore = currentActivity->renderIdleWork();
+      } else {
+        idleWorkMore = false;
       }
+      idleWorkDue = idleWorkMore;
       continue;
     }
     idleWorkDue = true;
+    idleWorkMore = false;
     HangTrace::mark(HangTrace::Render, HangTrace::RenderRun);
     // Acquire the lock before reading currentActivity to avoid a TOCTOU race
     // where the main task deletes the activity between the null-check and render().
@@ -324,6 +332,12 @@ void ActivityManager::loop() {
 void ActivityManager::armEntryScrub(const Activity& incoming, const bool leftTransient) const {
   if (!SETTINGS.cleanOnScreenChange()) return;
   if (leftTransient || incoming.isTransientScreen()) return;
+  // EEGO A4 and X4 Pro: light Settings screens are mostly white and leave no ghost worth a full
+  // clean per menu. Dark ones keep it: their black field greys and ghosts within a few menus.
+  if ((BoardConfig::isEegoA4() || BoardConfig::isX4Pro()) && incoming.name == "Settings" && !renderer.isInverted()) {
+    SdDebugLog::log("GFX", "entry scrub skipped screen=Settings");
+    return;
+  }
   renderer.promoteNextRefresh(HalDisplay::SCRUB_REFRESH, incoming.name.c_str());
 }
 
@@ -524,6 +538,10 @@ void ActivityManager::syncCleanGapScrub() const {
   // flashes. Not deviceIsX4(): every S3 board reports X4 there (X4 Pro, EEGO A4).
   static const bool boardWants = BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4;
   renderer.setCleanGapScrub(boardWants && !isInReaderContext());
+  // EEGO A4 night mode: each fast paint pushes the held-black background further, and outside
+  // the reader nothing else cleans it (a progress screen repaints for minutes).
+  static constexpr uint8_t kEegoNightFastScrubEvery = 15;
+  renderer.setNightFastScrubEvery(BoardConfig::isEegoA4() && !isInReaderContext() ? kEegoNightFastScrubEvery : 0);
 }
 
 bool ActivityManager::isInReaderContext() const {
@@ -532,6 +550,10 @@ bool ActivityManager::isInReaderContext() const {
   }
   return std::any_of(stackActivities.begin(), stackActivities.end(),
                      [](const auto& activity) { return activity && activity->isReaderActivity(); });
+}
+
+bool ActivityManager::belowFollowsDisplayOrientation() const {
+  return !stackActivities.empty() && stackActivities.back() && stackActivities.back()->followsDisplayOrientation();
 }
 
 const char* ActivityManager::foregroundName() const { return currentActivity ? currentActivity->name.c_str() : "-"; }

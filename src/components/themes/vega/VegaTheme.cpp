@@ -255,6 +255,7 @@ bool drawCoverTile(const GfxRenderer& renderer, const std::string& coverBmpPath,
           const int drawX = tileX + (tileW - bitmap.getWidth()) / 2;
           const int drawY = tileY + (tileH - bitmap.getHeight()) / 2;
           renderer.drawBitmap(bitmap, drawX, drawY, tileW, tileH, 0.0f, 0.0f);
+          GrayCovers::noteBitmap(coverThumbPath, drawX, drawY, tileW, tileH, 0.0f, 0.0f);
         } else {
           const float coverWidth = static_cast<float>(bitmap.getWidth());
           const float coverHeight = static_cast<float>(bitmap.getHeight());
@@ -273,6 +274,7 @@ bool drawCoverTile(const GfxRenderer& renderer, const std::string& coverBmpPath,
             drawX = tileX + (tileW - bitmap.getWidth()) / 2;
           }
           renderer.drawBitmap(bitmap, drawX, tileY, tileW, tileH, cropX, cropY);
+          GrayCovers::noteBitmap(coverThumbPath, drawX, tileY, tileW, tileH, cropX, cropY);
         }
         hasCover = true;
       }
@@ -306,7 +308,7 @@ bool drawCoverTile(const GfxRenderer& renderer, const std::string& coverBmpPath,
 
 void VegaTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std::vector<RecentBook>& recentBooks,
                                     const int selectorIndex, bool& coverRendered, bool& coverBufferStored,
-                                    bool& bufferRestored, std::function<bool()> storeCoverBuffer) const {
+                                    bool& bufferRestored, std::function<bool()> storeCoverBuffer, int) const {
   if (recentBooks.empty()) {
     drawEmptyRecents(renderer, rect);
     return;
@@ -656,8 +658,10 @@ void VegaTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount
     if (selected) {
       const int highlightSize = kMenuIconSize + 2 * kMenuHighlightPad;
       const int highlightY = rowY + (tileH - highlightSize) / 2;
-      renderer.fillRoundedRect(iconX - kMenuHighlightPad, highlightY, highlightSize, highlightSize, kCornerRadius,
-                               Color::LightGray);
+      // A crisp outline like the cover selection above it: a gray fill dithers into a checker
+      // pattern on the panel, worst in dark mode.
+      renderer.drawRoundedRect(iconX - kMenuHighlightPad, highlightY, highlightSize, highlightSize, kSelectionOutlineW,
+                               kCornerRadius + 4, true);
     }
     if (rowIcon != nullptr) {
       const uint8_t* bmp = vegaMenuIcon(rowIcon(i));

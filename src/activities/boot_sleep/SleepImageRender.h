@@ -1,7 +1,9 @@
 #pragma once
 
 #include <Bitmap.h>
+#include <BoardConfig.h>
 #include <GfxRenderer.h>
+#include <SdDebugLog.h>
 
 #include <algorithm>
 
@@ -18,20 +20,58 @@
 //              so a 4-level dither here would crush black, dark gray AND light gray into
 //              solid black and keep only pure white.
 //
-// The cover filter is part of the answer, not just the board: any filter other than None
-// suppresses the gray planes, which leaves the B/W pass as the whole render.
+// Wallpaper Image is part of the answer, not just the board: Gray, or Same as Book Images with
+// Images not on B&W Dots, keeps the gray planes; the dot options leave the B/W pass as the whole render.
 inline bool sleepImageUsesGrayscale(const GfxRenderer& renderer) {
-  return !renderer.isX3() &&
-         SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER;
+  if (renderer.isX3()) return false;
+  switch (SETTINGS.sleepScreenCoverFilter) {
+    case CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER:
+      return true;
+    case CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::SAME_AS_IMAGES:
+      return SETTINGS.imageRendering != CrossPointSettings::IMAGES_DISPLAY_BW;
+    default:
+      return false;
+  }
 }
 
-// Fill the screen and trim the overflowing axis (Sleep Screen Cover Mode = Crop)
+// EEGO A4 and X4 Pro: the panel's 4-gray image waveform takes absolute planes and keeps all four
+// levels (the EEGO overlay draws the dark level black). Other panels keep the overlay on a B/W base.
+inline bool sleepGrayIsAbsolute(const GfxRenderer& renderer) {
+  return (BoardConfig::isEegoA4() || BoardConfig::isX4Pro()) &&
+         renderer.grayscaleCapabilities(renderer.imageGrayMode()).supported();
+}
+
+// Starts a wallpaper's gray pass. Absolute paints nothing yet: the planes that follow must carry
+// everything on screen, controls included. Otherwise the framebuffer is painted as the HALF B/W
+// base the overlay is calibrated against. Returns true for absolute planes.
+inline bool beginSleepGray(GfxRenderer& renderer) {
+  if (sleepGrayIsAbsolute(renderer) && renderer.displayGrayscaleBase(renderer.imageGrayMode())) {
+    SdDebugLog::log("SLP", "gray mode=absolute night=%d", renderer.isInverted() ? 1 : 0);
+    return true;
+  }
+  renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
+  return false;
+}
+
+// Fill the screen and trim the overflowing axis (Sleep Screen Cover Mode = Fill, stored as CROP)
 // instead of letterboxing the whole image.
 inline bool sleepImageCrops() {
   return SETTINGS.sleepScreenCoverMode == CrossPointSettings::SLEEP_SCREEN_COVER_MODE::CROP;
 }
 
-// Invert the painted framebuffer (Sleep Screen Cover Filter = Inverted B&W). Only ever
+// Fill also enlarges an image smaller than the screen, so it leaves no gap either. Fit only shrinks.
+inline bool sleepImageUpscales() { return sleepImageCrops(); }
+
+// Turns on the renderer's bitmap enlarging for one wallpaper draw when Fill asks for it.
+struct SleepUpscaleScope {
+  GfxRenderer& renderer;
+  explicit SleepUpscaleScope(GfxRenderer& r) : renderer(r) { renderer.setBitmapUpscale(sleepImageUpscales()); }
+  ~SleepUpscaleScope() { renderer.setBitmapUpscale(false); }
+  SleepUpscaleScope(const SleepUpscaleScope&) = delete;
+  SleepUpscaleScope& operator=(const SleepUpscaleScope&) = delete;
+};
+
+// Invert the painted framebuffer (Wallpaper Image = Inverted Dots). Only ever
 // true alongside a 1-bit render: sleepImageUsesGrayscale() is false for every filter, so
 // this never has to invert the gray planes.
 inline bool sleepImageInverts() {
@@ -46,23 +86,28 @@ inline void configureSleepBitmap(Bitmap& bitmap, const GfxRenderer& renderer) {
   bitmap.setOneBitDither(!grayscale);
   bitmap.setImageDitherMode(SETTINGS.imageDither);
 
-  // Wallpaper Tone means the same thing on both paths -- how bright the midtones sit --
-  // but the two express it differently: the halftone shifts its gamma, the 3-tone path
-  // shifts the luminance it credits each gray dot with. Higher credit = fewer dots = darker.
+  // Wallpaper Tone means the same thing on both paths -- how bright the midtones sit: the
+  // halftone shifts its own curve, the gray path a brightness curve ahead of the dither.
   const uint8_t step = SETTINGS.wallpaperTone < CrossPointSettings::WALLPAPER_TONE_COUNT
                            ? SETTINGS.wallpaperTone
                            : CrossPointSettings::WALLPAPER_TONE_NORMAL;
 
   if (grayscale) {
-    // This panel's AA waveform drives both mid buckets identically, so it shows three
-    // tones, not four. Quantize to three: dithering to four spends tone on a distinction
-    // the hardware cannot render, which lifts every shadow onto the single gray.
-    // kAssumedGray is NOT measured -- no reference for it exists -- so it is the knob
-    // Wallpaper Tone moves.
+    // Tone is a brightness curve here, ahead of the dither, so every dither mode honours it.
+    // Darkest..Lightest = gamma 1.32..0.68.
+    const int gammaX100 = 100 + CrossPointSettings::WALLPAPER_TONE_GAMMA_OFFSET[step] * 2;
+    bitmap.setGrayGamma(static_cast<uint8_t>(gammaX100));
+    // The image's own curve, as a book picture of it would get.
+    bitmap.setAutoToneCurve(true);
+    // The X4's gray waveform drives both mid buckets identically, so it shows three tones, not
+    // four: dither to three, or tone lands between two levels that render the same. The X4 Pro
+    // and EEGO draw wallpapers with the 4-gray image waveform, which shows all four (panel test).
+    // kAssumedGray is not measured; it is the luminance the 3-tone dither credits that gray.
+    const bool fourLevels = sleepGrayIsAbsolute(renderer);
     constexpr int kAssumedGray = 95;
-    constexpr int kGrayStep = 12;
-    const int gray = kAssumedGray + CrossPointSettings::WALLPAPER_TONE_GAMMA_OFFSET[step] * kGrayStep / 8;
-    bitmap.setThreeLevelGray(std::clamp(gray, 40, 180));
+    if (!fourLevels) bitmap.setThreeLevelGray(kAssumedGray);
+    SdDebugLog::log("SLP", "wallpaper gray levels=%d tone=%u gamma=%d dither=%u", fourLevels ? 4 : 3,
+                    static_cast<unsigned>(step), gammaX100, static_cast<unsigned>(SETTINGS.imageDither));
     return;
   }
 

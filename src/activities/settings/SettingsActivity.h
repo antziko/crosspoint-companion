@@ -19,6 +19,7 @@ enum class SettingAction {
   RemapFrontButtonsCW,
   CustomiseStatusBar,
   CustomiseTopBar,
+  ScreenCalibration,
   ClockSettings,
   KOReaderSync,
   OPDSBrowser,
@@ -36,7 +37,10 @@ enum class SettingAction {
   OpenSubCategory,
   OpenControlsGroup,  // Controls > one ControlsGroup; the row's nameId is the group's title
   TextSettings,       // LOCAL(feat-dictionary): #2605 Text Settings screen
+  DefaultBookFont,    // Text Settings' per-language font tabs (SETTINGS.bookLangFont)
+  UiFont,             // SD vector family for menus and headers (PSRAM boards)
   DictTextSettings,   // Text Settings opened on its Dictionary tab
+  FlashcardSettings,  // Text Settings' Cards screen (flashcard face and review)
   DictNotes,          // LOCAL(feat-dictionary): the active dictionary's saved highlights
   Plugins,
   KeyboardLayouts,

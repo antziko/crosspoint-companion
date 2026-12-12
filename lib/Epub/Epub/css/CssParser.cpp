@@ -85,6 +85,9 @@ bool endsWithIgnoringCase(const std::string_view s, const std::string_view suffi
   return true;
 }
 
+// initial-letter beyond this many lines is clamped (the layout spans at most 4).
+constexpr int MAX_INITIAL_LETTER = 6;
+
 // Maximum number of CSS rules to store in the selector map
 // Prevents unbounded memory growth from pathological CSS files
 constexpr size_t MAX_RULES = 1500;
@@ -605,7 +608,16 @@ void CssParser::parseDeclarationIntoStyle(const std::string& decl, CssStyle& sty
   if (stripped.size() != propValueBuf.size()) propValueBuf.resize(stripped.size());
   if (propValueBuf.empty()) return;
 
-  if (PARSES_FONT_FAMILIES && propNameBuf == "font-family") {
+  if (propNameBuf == "float") {
+    style.floatLeft = propValueBuf.size() == 4 && endsWithIgnoringCase(propValueBuf, "left");
+    style.defined.floatLeft = 1;
+  } else if (propNameBuf == "initial-letter") {
+    // initial-letter: <size> [<sink>]; the size is the lines the letter spans.
+    const float lines = std::strtof(propValueBuf.c_str(), nullptr);
+    style.initialLetter =
+        lines >= 1 ? static_cast<uint8_t>(std::min(static_cast<int>(lines + 0.5f), MAX_INITIAL_LETTER)) : 0;
+    style.defined.initialLetter = 1;
+  } else if (PARSES_FONT_FAMILIES && propNameBuf == "font-family") {
     style.fontFamily = firstFontFamily(propValueBuf);
     style.defined.fontFamily = 1;
   } else if (propNameBuf == "text-align") {
@@ -803,6 +815,16 @@ void CssParser::processRuleBlockWithStyle(const std::string& selectorGroup, cons
     std::string key = normalized(sel);
     if (key.empty()) continue;
 
+    // ::first-letter (or legacy :first-letter) rules are stored under their own key.
+    bool firstLetter = false;
+    for (const std::string_view suffix :
+         {std::string_view(FIRST_LETTER_SUFFIX), std::string_view(FIRST_LETTER_SUFFIX + 1)}) {
+      if (!firstLetter && key.size() > suffix.size() && endsWithIgnoringCase(key, suffix)) {
+        key.resize(key.size() - suffix.size());
+        firstLetter = true;
+      }
+    }
+
     // TODO: Consider adding support for sibling css selectors in the future
     // Ensure no + in selector as we don't support adjacent CSS selectors for now
     if (key.find('+') != std::string_view::npos) {
@@ -857,6 +879,10 @@ void CssParser::processRuleBlockWithStyle(const std::string& selectorGroup, cons
     if (rulesBySelector_.size() >= MAX_RULES) {
       LOG_DBG("CSS", "Reached max rules limit, stopping selector processing");
       return;
+    }
+    if (firstLetter) {
+      key += FIRST_LETTER_SUFFIX;
+      hasFirstLetterRules_ = true;
     }
 
     // Store or merge with existing (vector kept sorted by selector for binary search).
@@ -1092,7 +1118,9 @@ const CssStyle* CssParser::findRule(const std::string& key) const {
   return nullptr;
 }
 
-CssStyle CssParser::resolveStyle(const std::string& tagName, const std::string& classAttr) const {
+CssStyle CssParser::resolveStyle(const std::string& tagName, const std::string& classAttr,
+                                 const bool firstLetter) const {
+  if (firstLetter && !hasFirstLetterRules_) return CssStyle{};
   const uint32_t freeHeap = ESP.getFreeHeap();
   if (freeHeap < MIN_FREE_HEAP_FOR_CSS) {
     // Latched per load, not per boot: this is the one bail that silently unstyles a whole
@@ -1109,9 +1137,10 @@ CssStyle CssParser::resolveStyle(const std::string& tagName, const std::string& 
   }
   CssStyle result;
   const std::string tag = normalized(tagName);
+  const char* const suffix = firstLetter ? FIRST_LETTER_SUFFIX : "";
 
   // 1. Apply element-level style (lowest priority)
-  if (const CssStyle* tagStyle = findRule(tag)) {
+  if (const CssStyle* tagStyle = findRule(tag + suffix)) {
     result.applyOver(*tagStyle);
   }
 
@@ -1121,7 +1150,7 @@ CssStyle CssParser::resolveStyle(const std::string& tagName, const std::string& 
     const auto classes = splitWhitespace(classAttr);
 
     for (const auto& cls : classes) {
-      std::string classKey = "." + normalized(cls);
+      std::string classKey = "." + normalized(cls) + suffix;
       if (const CssStyle* classStyle = findRule(classKey)) {
         result.applyOver(*classStyle);
       }
@@ -1130,7 +1159,7 @@ CssStyle CssParser::resolveStyle(const std::string& tagName, const std::string& 
     // TODO: Support combinations of classes (e.g. style on p.class1.class2)
     // 3. Apply element.class styles (higher priority)
     for (const auto& cls : classes) {
-      std::string combinedKey = tag + "." + normalized(cls);
+      std::string combinedKey = tag + "." + normalized(cls) + suffix;
       if (const CssStyle* combinedStyle = findRule(combinedKey)) {
         result.applyOver(*combinedStyle);
       }
@@ -1178,8 +1207,11 @@ bool CssParser::SelectorSet::contains(const uint32_t hash) const {
   return std::binary_search(begin, begin + count_, hash);
 }
 
-bool CssParser::SelectorSet::wants(const std::string& key) const {
+bool CssParser::SelectorSet::wants(const std::string& storedKey) const {
   if (!hashes_) return true;
+  // A ::first-letter rule matches where its element does.
+  const size_t colon = storedKey.find(':');
+  const std::string_view key = std::string_view(storedKey).substr(0, colon);
   const size_t dot = key.find('.');
   if (dot == std::string::npos) return contains(fnvHash(key.data(), key.size()));
   if (!contains(fnvHash(key.data() + dot, key.size() - dot))) return false;
@@ -1580,6 +1612,8 @@ bool CssParser::saveToCache() const {
     if (style.defined.shaded) definedBits |= 1 << 25;
     if (style.defined.fontSize) definedBits |= 1 << 26;
     if (style.defined.fontFamily) definedBits |= 1 << 27;
+    if (style.defined.floatLeft) definedBits |= 1 << 28;
+    if (style.defined.initialLetter) definedBits |= 1 << 29;
     file.write(reinterpret_cast<const uint8_t*>(&definedBits), sizeof(definedBits));
 
     // Borders: width + style per side (top, right, bottom, left), the declared-part masks, shade.
@@ -1594,6 +1628,8 @@ bool CssParser::saveToCache() const {
     file.write(border, sizeof(border));
     writeLength(style.fontSize);
     file.write(reinterpret_cast<const uint8_t*>(&style.fontFamily), sizeof(style.fontFamily));
+    const uint8_t dropCap[2] = {static_cast<uint8_t>(style.floatLeft ? 1 : 0), style.initialLetter};
+    file.write(dropCap, sizeof(dropCap));
   }
 
   LOG_DBG("CSS", "Saved %u rules to cache", ruleCount);
@@ -1820,6 +1856,8 @@ bool CssParser::loadFromCache(const SelectorSet* only) {
     style.defined.shaded = (definedBits & 1 << 25) != 0;
     style.defined.fontSize = (definedBits & 1 << 26) != 0;
     style.defined.fontFamily = (definedBits & 1 << 27) != 0;
+    style.defined.floatLeft = (definedBits & 1 << 28) != 0;
+    style.defined.initialLetter = (definedBits & 1 << 29) != 0;
 
     uint8_t border[BORDER_RECORD_BYTES];
     if (file.read(border, sizeof(border)) != sizeof(border)) {
@@ -1856,12 +1894,22 @@ bool CssParser::loadFromCache(const SelectorSet* only) {
       rulesBySelector_.clear();
       return false;
     }
+    {
+      uint8_t dropCap[2];
+      if (file.read(dropCap, sizeof(dropCap)) != sizeof(dropCap) || dropCap[0] > 1 || dropCap[1] > MAX_INITIAL_LETTER) {
+        rulesBySelector_.clear();
+        return false;
+      }
+      style.floatLeft = dropCap[0] != 0;
+      style.initialLetter = dropCap[1];
+    }
 
     // Defend against caches that still carry empty rules (see store-time note):
     // an empty style contributes nothing to resolveStyle, so don't hold its heap.
     // internStyle() deduplicates identical styles into the shared pool (the heap saving).
     // `only` drops rules for tags/classes this chapter never uses before they cost any heap.
     if (style.defined.anySet() && (!only || only->wants(selector))) {
+      if (selector.find(':') != std::string::npos) hasFirstLetterRules_ = true;
       rulesBySelector_.emplace_back(std::move(selector), internStyle(style));
     }
   }
@@ -1976,7 +2024,8 @@ size_t CssParser::collectVerticalStyles(std::vector<VerticalBlockRule>& out, con
   if (ruleCount > MAX_RULES) return 0;
 
   // Record layout, as loadFromCache() reads it: selector, 5 enum bytes, 11 lengths (float + unit),
-  // display, verticalAlign, listStyleType, defined bits, border record, font-size length.
+  // display, verticalAlign, listStyleType, defined bits, border record, font-size length, font
+  // family, float + initial-letter.
   std::string selector;
   for (uint16_t i = 0; i < ruleCount && out.size() < maxOut; i++) {
     uint16_t selectorLen = 0;
@@ -2005,14 +2054,17 @@ size_t CssParser::collectVerticalStyles(std::vector<VerticalBlockRule>& out, con
     uint32_t definedBits = 0;
     uint8_t border[BORDER_RECORD_BYTES];
     uint8_t fontSizeUnit = 0;
+    uint8_t dropCap[2];  // float, initial-letter: unused by vertical text
     if (file.read(tail, sizeof(tail)) != sizeof(tail) ||
         file.read(&definedBits, sizeof(definedBits)) != sizeof(definedBits) ||
         file.read(border, sizeof(border)) != sizeof(border) ||
         file.read(&css.fontSize.value, sizeof(float)) != sizeof(float) || file.read(&fontSizeUnit, 1) != 1 ||
         fontSizeUnit > static_cast<uint8_t>(CssUnit::Percent) ||
-        file.read(&css.fontFamily, sizeof(css.fontFamily)) != sizeof(css.fontFamily)) {
+        file.read(&css.fontFamily, sizeof(css.fontFamily)) != sizeof(css.fontFamily) ||
+        file.read(dropCap, sizeof(dropCap)) != sizeof(dropCap)) {
       break;
     }
+    if (selector.find(':') != std::string::npos) continue;  // ::first-letter: horizontal text only
     css.fontSize.unit = static_cast<CssUnit>(fontSizeUnit);
     css.textAlign = static_cast<CssTextAlign>(enums[0]);
     css.defined.textAlign = (definedBits & 1u << 0) != 0;

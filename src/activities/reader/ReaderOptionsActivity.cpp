@@ -259,14 +259,16 @@ void ReaderOptionsActivity::openMoreTextSettings(const bool dictionaryTab) {
   // cannot act there.
   startActivityForResultNoThrow<TextSettingsActivity>(
       [this](const ActivityResult&) {
-        // It edits the live override and the reader-wide globals; pick up its edits.
+        // It edits the live override, the reader-wide globals and the book's cjk.bin; pick up
+        // its edits so this screen's own save does not write the old language prefs back.
         localOverride = SETTINGS.getReaderOverride();
+        if (epubRows_) cjkPrefs_.load(cachePath);
         fullRedraw_ = true;
         requestUpdate();
       },
       renderer, mappedInput, &sdFontSystem.registry(),
       dictionaryTab ? TextSettingsActivity::Tab::Dictionary : TextSettingsActivity::Tab::Layout,
-      TextSettingsActivity::Mode::BookMore, cachePath);
+      epubRows_ ? TextSettingsActivity::Mode::Book : TextSettingsActivity::Mode::BookMore, cachePath);
 }
 
 void ReaderOptionsActivity::cycleCurrentItem() {

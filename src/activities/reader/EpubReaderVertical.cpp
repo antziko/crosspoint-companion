@@ -51,7 +51,7 @@ uint8_t verticalLineSpacingLevel(const uint8_t lineSpacing) {
 void readerTextOrigin(const GfxRenderer& renderer, int& top, int& left) {
   int right, bottom;
   renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
-  top += SETTINGS.getReaderScreenMargin();
+  top += SETTINGS.getReaderVerticalMargin() + UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top);
   left += SETTINGS.getReaderScreenMargin();
 }
 
@@ -223,6 +223,51 @@ bool EpubReaderActivity::verticalLookupMarkAt(const int x, const int y, LookupMa
                                          verticalSection->currentPage + 1, verticalSection->pageCount, x, y, out);
 }
 
+// Quotes of this chapter whose text is on this page. A quote saved here carries the exact chapter
+// offset of its first character; one saved on a horizontal page carries its page's first offset
+// (or none) and is found by its opening words, near where it was saved. hi may run past the page.
+int EpubReaderActivity::collectVerticalPageHighlights(const VerticalPage& vpage, const int marginLeft,
+                                                      const int marginTop, SelectPageHighlight* out,
+                                                      const int cap) const {
+  if (!verticalSection || verticalSection->pageCount <= 0 ||
+      SETTINGS.quoteHighlightStyle == CrossPointSettings::QUOTE_STYLE_OFF) {
+    return 0;
+  }
+  constexpr int kRelocatePages = 3;
+  const int fontId = SETTINGS.getReaderFontId();
+  const int cellPx = verticalCellPx(renderer, fontId);
+  const int page = verticalSection->currentPage;
+  const int pageCount = verticalSection->pageCount;
+  const auto& bms = BOOKMARKS.getBookmarks();
+  int n = 0;
+  for (size_t bi = 0; bi < bms.size() && bi <= UINT8_MAX && n < cap; bi++) {
+    const auto& b = bms[bi];
+    if (!b.quote || b.spineIndex != static_cast<uint16_t>(currentSpineIndex)) continue;
+    bool candidate = false;
+    if (b.visibleTextOffset != 0) {
+      const auto at = verticalSection->getPageForVisibleTextOffset(b.visibleTextOffset, true);
+      candidate = at.has_value() && (*at == page || *at + 1 == page);
+    } else {
+      const float saved = b.progress * static_cast<float>(pageCount);
+      candidate = saved > page - kRelocatePages - 1 && saved < page + kRelocatePages + 1;
+    }
+    if (!candidate) continue;
+    uint16_t start = 0;
+    if (!VerticalPageMarks::tokenAtOffset(renderer, vpage, fontId, marginLeft, marginTop, cellPx, b.visibleTextOffset,
+                                          b.snippet, start) &&
+        !VerticalPageMarks::findSnippet(renderer, vpage, fontId, marginLeft, marginTop, cellPx, b.snippet, start)) {
+      continue;
+    }
+    const int words = std::abs(static_cast<int>(b.endWord) - static_cast<int>(b.startWord));
+    SelectPageHighlight h;
+    h.lo = start;
+    h.hi = static_cast<uint16_t>(std::min(start + words, 0xFFFF));
+    h.bmIndex = static_cast<uint8_t>(bi);
+    out[n++] = h;
+  }
+  return n;
+}
+
 void EpubReaderActivity::drawVerticalMarks(const VerticalPage& vpage, const int marginLeft, const int marginTop) {
   quoteOnThisPaint_ = false;
   if (!verticalSection || verticalSection->pageCount <= 0) return;
@@ -238,36 +283,12 @@ void EpubReaderActivity::drawVerticalMarks(const VerticalPage& vpage, const int 
     }
   }
 
-  // Quotes of this chapter whose text is on this page. A quote saved here carries the exact
-  // chapter offset of its first character; one saved on a horizontal page carries its page's
-  // first offset (or none) and is found by its opening words, near where it was saved.
   constexpr size_t kMaxQuotes = 6;
-  constexpr int kRelocatePages = 3;
+  SelectPageHighlight found[kMaxQuotes];
+  const int foundCount = collectVerticalPageHighlights(vpage, marginLeft, marginTop, found, kMaxQuotes);
   VerticalPageMarks::QuoteRange quotes[kMaxQuotes];
   size_t quoteCount = 0;
-  if (SETTINGS.quoteHighlightStyle != CrossPointSettings::QUOTE_STYLE_OFF) {
-    for (const auto& b : BOOKMARKS.getBookmarks()) {
-      if (quoteCount >= kMaxQuotes) break;
-      if (!b.quote || b.spineIndex != static_cast<uint16_t>(currentSpineIndex)) continue;
-      bool candidate = false;
-      if (b.visibleTextOffset != 0) {
-        const auto at = verticalSection->getPageForVisibleTextOffset(b.visibleTextOffset, true);
-        candidate = at.has_value() && (*at == page || *at + 1 == page);
-      } else {
-        const float saved = b.progress * static_cast<float>(pageCount);
-        candidate = saved > page - kRelocatePages - 1 && saved < page + kRelocatePages + 1;
-      }
-      if (!candidate) continue;
-      uint16_t start = 0;
-      if (!VerticalPageMarks::tokenAtOffset(renderer, vpage, fontId, marginLeft, marginTop, cellPx, b.visibleTextOffset,
-                                            b.snippet, start) &&
-          !VerticalPageMarks::findSnippet(renderer, vpage, fontId, marginLeft, marginTop, cellPx, b.snippet, start)) {
-        continue;
-      }
-      const int words = std::abs(static_cast<int>(b.endWord) - static_cast<int>(b.startWord));
-      quotes[quoteCount++] = {start, static_cast<uint16_t>(std::min(start + words, 0xFFFF))};
-    }
-  }
+  for (int i = 0; i < foundCount; i++) quotes[quoteCount++] = {found[i].lo, found[i].hi};
   quoteOnThisPaint_ = quoteCount > 0;
   VerticalPageMarks::draw(renderer, vpage, fontId, marginLeft, marginTop, cellPx, currentChapterHash(), page + 1,
                           pageCount, quotes, quoteCount);
@@ -279,9 +300,13 @@ void EpubReaderActivity::presentVerticalPage(const VerticalPage& vpage, const bo
   } pxcSlotGuard;
 
   renderer.setImageDitherMode(SETTINGS.imageDither);
+  renderer.setImageToneGamma(static_cast<uint8_t>(SETTINGS.imageToneGammaX100()));
   const uint8_t aaMode = SETTINGS.getReaderTextAntiAliasing();
   const bool bwImages = SETTINGS.imageRendering == CrossPointSettings::IMAGES_DISPLAY_BW;
-  renderer.setOneBitImages(oneBitImagePanel(renderer) || aaMode == CrossPointSettings::TEXT_AA_OFF || bwImages);
+  const bool absoluteImagePage =
+      ReaderUtils::absoluteGrayImagePage(renderer, vpage.isImagePage() || VerticalTextBlock(vpage).hasImages());
+  renderer.setOneBitImages(!absoluteImagePage &&
+                           (oneBitImagePanel(renderer) || aaMode == CrossPointSettings::TEXT_AA_OFF || bwImages));
   renderer.setTextAntiAlias(aaMode == CrossPointSettings::TEXT_AA_ANTIALIASED);
 
   const bool hasImages = vpage.isImagePage() || VerticalTextBlock(vpage).hasImages();
@@ -295,6 +320,41 @@ void EpubReaderActivity::presentVerticalPage(const VerticalPage& vpage, const bo
   renderer.clearScreen();
   renderVerticalPageBody(vpage, glyphsWarm);
   renderStatusBar();
+
+  if (absoluteImagePage) {
+    // The 4-gray image waveform, as on a horizontal page (renderContents): the planes carry the
+    // whole screen, text, marks and status bar included.
+    const unsigned long start = millis();
+    const bool painted = renderer.displayGrayscaleBase(renderer.imageGrayMode());
+    if (painted) {
+      for (const auto plane : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
+        renderer.clearScreen(0xFF);
+        renderer.setRenderMode(plane);
+        renderVerticalPageBody(vpage, /*glyphsAlreadyWarm=*/true);
+        renderStatusBar();
+        if (plane == GfxRenderer::GRAYSCALE_LSB) {
+          renderer.copyGrayscaleLsbBuffers();
+        } else {
+          renderer.copyGrayscaleMsbBuffers();
+        }
+      }
+      renderer.displayGrayBuffer();
+      renderer.setRenderMode(GfxRenderer::BW);
+      // Later overlays (menus, word select) draw over the B/W page, not the last plane.
+      renderer.clearScreen();
+      renderVerticalPageBody(vpage, /*glyphsAlreadyWarm=*/true);
+      renderStatusBar();
+    } else {
+      renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+    }
+    // The next page takes a clean pass to clear the picture's gray charge.
+    pagesUntilFullRefresh = CrossPointSettings::REFRESH_COUNTDOWN_FORCE_FULL;
+    statsCheckpointPending = true;
+    lastPageUsedGrayscale = painted;
+    SdDebugLog::log("ERS", "vertical image page gray=absolute ok=%d night=%d ms=%lu", painted ? 1 : 0,
+                    renderer.isInverted() ? 1 : 0, millis() - start);
+    return;
+  }
 
   if (grayImages) {
     // A HALF base sets the particles too firmly for the gray planes that follow (see renderContents).
@@ -404,7 +464,7 @@ bool EpubReaderActivity::seekCardWordVertical() {
   }
   verticalSection->currentPage = found;
   cardWordBox_ = {true, currentSpineIndex, found, pendingSeekMark_};
-  const bool repaged = FlashcardDeck::setCardPage(epub->getCachePath(), card, found + 1, count);
+  const bool repaged = FlashcardDeck::setPlacePage(epub->getCachePath(), card, pendingSeekPlace_, found + 1, count);
   if (repaged) reloadLookupMarks();
   SdDebugLog::log("ERS", "card seek (vertical) spine=%d word=\"%.32s\" landed=%d found=%d/%d repaged=%d",
                   currentSpineIndex, card.c_str(), landed + 1, found + 1, count, repaged ? 1 : 0);
@@ -625,15 +685,16 @@ bool EpubReaderActivity::finishVerticalBuildNow() {
 }
 
 void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, const int pointX, const int pointY,
-                                                const bool highlight, const bool phrase) {
+                                                const bool highlight, const bool phrase, const bool select) {
   // The background layout holds ~40KB that the whole-word scan needs, and cannot pause the way the
   // horizontal build does: finish it first (a one-time wait behind the indexing popup).
   if (verticalSection && verticalSection->isBuilding()) {
     if (!finishVerticalBuildNow()) return;
     framebufferContainsPage = false;  // the popup is on screen now
   }
-  const auto mode =
-      highlight ? DictionaryWordSelectActivity::Mode::HighlightRange : DictionaryWordSelectActivity::Mode::Dictionary;
+  const auto mode = highlight ? DictionaryWordSelectActivity::Mode::HighlightRange
+                    : select  ? DictionaryWordSelectActivity::Mode::Select
+                              : DictionaryWordSelectActivity::Mode::Dictionary;
   int marginTop, marginLeft;
   readerTextOrigin(renderer, marginTop, marginLeft);
   const int fontId = SETTINGS.getReaderFontId();
@@ -733,13 +794,14 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
   // A highlight keeps the plain chapter title, as on a horizontal page; a lookup's card adds X/Y.
   const std::string quoteChapter = chapterTitle;
   if (pageCount > 0) {
+    chapterTitle.resize(FlashcardDeck::chapterTitleKeep(chapterTitle.c_str(), chapterTitle.size()));
     char pos[24];
     snprintf(pos, sizeof(pos), " %d/%d", currentPage + 1, pageCount);
     chapterTitle += pos;
   }
   // Same strip the horizontal path reports: the status bar band the page left below the text.
   const uint8_t statusBarHeight = UITheme::getInstance().getStatusBarHeight();
-  const int reservedBottomHeight = SETTINGS.getReaderScreenMargin() + statusBarHeight;
+  const int reservedBottomHeight = SETTINGS.getReaderVerticalMargin() + statusBarHeight;
   const WordSelectNavigator::InitialMarker initialMarker = computeWordSelectMarker();
   pauseMarkerDwell();
   accumulateVisibleSegment();
@@ -765,6 +827,20 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
   if (!highlight) attachGlossCursorMemory(*wordSelect, currentPage, pageCount);
   wordSelect->setStartAtPageEdge(glossStartEdge_, glossPageSkip_);
   wordSelect->setPhraseStart(phrase);
+  // Remove offers the card under the held word, else the saved highlight it is in (as openWordSelect).
+  if (select) {
+    wordSelect->setSelectDeletable(pageActionHasMark_);
+    SelectPageHighlight highlights[DictionaryWordSelectActivity::kMaxPageHighlights];
+    int highlightCount = 0;
+    {
+      RenderLock lock(*this);
+      if (const VerticalPage* vpage = verticalSection ? verticalSection->getPage() : nullptr) {
+        highlightCount = collectVerticalPageHighlights(*vpage, marginLeft, marginTop, highlights,
+                                                       DictionaryWordSelectActivity::kMaxPageHighlights);
+      }
+    }
+    wordSelect->setPageHighlights(highlights, highlightCount, BOOKMARKS.clock());
+  }
   // As on a horizontal page (openWordSelect): touch boards draw no hints over the bar's strip.
   if (!highlight && mappedInput.hasTouch()) {
     wordSelect->setStatusBarPainter(
@@ -786,10 +862,28 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
       return;
     }
     glossHops_ = 0;  // the box closed on a page it stopped on
+    if (const auto* act = std::get_if<SelectionActionResult>(&result.data)) {
+      if (act->action == SelectionActionResult::Action::LookUpGloss) {
+        // Select mode drew its handles and bar over the page: word select repaints it.
+        openVerticalWordSelect(/*framebufferContainsPage=*/false, act->x, act->y);
+        return;
+      }
+      // DeleteMark: Remove on the card under the held word (highlights come back as HighlightRangeResult).
+      if (act->action == SelectionActionResult::Action::DeleteMark && pageActionHasMark_) {
+        promptDeleteMarkedCard();
+      } else {
+        requestUpdate();
+      }
+      return;
+    }
     const auto* hr = result.isCancelled ? nullptr : std::get_if<HighlightRangeResult>(&result.data);
     if (!hr) {
       // A lookup enrolls a flashcard, which anchors the underline drawn on the repaint below.
       reloadLookupMarks();
+      requestUpdate();
+      return;
+    }
+    if (applySelectHighlightEdits(*hr)) {
       requestUpdate();
       return;
     }
@@ -807,11 +901,17 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
     SdDebugLog::log("PGM", "save vertical spine=%u page=%d/%d off=%u sw=%d ew=%d \"%.63s\"", spine, currentPage + 1,
                     pageCount, static_cast<unsigned>(startOffset), hr->startWordIndex, hr->endWordIndex,
                     hr->previewText.c_str());
-    const auto addRes = BOOKMARKS.addQuote(spine, progress, static_cast<uint16_t>(std::max(0, hr->startWordIndex)),
-                                           static_cast<uint16_t>(std::max(0, hr->endWordIndex)), pageCount,
-                                           quoteChapter.empty() ? nullptr : quoteChapter.c_str(),
-                                           hr->previewText.c_str(), currentPage, startOffset);
-    if (addRes == BookmarkStore::AddResult::LimitReached) showMarkNotice(tr(STR_MARK_LIMIT));
+    QuoteToAdd q;
+    q.spine = spine;
+    q.progress = progress;
+    q.startWord = static_cast<uint16_t>(std::max(0, hr->startWordIndex));
+    q.endWord = static_cast<uint16_t>(std::max(0, hr->endWordIndex));
+    q.pageCount = pageCount;
+    q.chapterTitle = quoteChapter;
+    q.preview = hr->previewText;
+    q.page = currentPage;
+    q.visibleOffset = startOffset;
+    addQuoteNow(q);
     requestUpdate();
   });
 }

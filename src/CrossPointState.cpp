@@ -24,6 +24,8 @@ void CrossPointState::toJson(JsonDocument& doc) const {
   doc["openEpubPath"] = openEpubPath;
   doc["lastSleepImagePath"] = lastSleepImagePath;
   doc["recentBooksFolder"] = recentBooksFolder;
+  doc["recentBooksSort"] = recentBooksSort;
+  doc["recentBooksSortReverse"] = recentBooksSortReverse;
   JsonArray deckArr = doc["sleepDeckShown"].to<JsonArray>();
   for (size_t i = 0; i < sizeof(sleepDeckShown); i++) deckArr.add(sleepDeckShown[i]);
   doc["sleepDeckSize"] = sleepDeckSize;
@@ -40,6 +42,9 @@ bool CrossPointState::fromJson(JsonVariantConst doc) {
   openEpubPath = doc["openEpubPath"] | "";
   lastSleepImagePath = doc["lastSleepImagePath"] | "";
   recentBooksFolder = doc["recentBooksFolder"] | "";
+  recentBooksSort = doc["recentBooksSort"] | static_cast<uint8_t>(0);
+  if (recentBooksSort >= 3) recentBooksSort = 0;
+  recentBooksSortReverse = doc["recentBooksSortReverse"] | false;
   // Sleep shuffle-bag deck. Absent keys (old state.json) leave the deck cleared,
   // so the next wake just starts a fresh cycle — no migration needed.
   memset(sleepDeckShown, 0, sizeof(sleepDeckShown));

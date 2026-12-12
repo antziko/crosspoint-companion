@@ -25,6 +25,7 @@
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/reader/ReaderUtils.h"
 #include "activities/util/KeyboardEntryActivity.h"
+#include "components/CatalogScreens.h"
 #include "components/DownloadProgress.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
@@ -211,7 +212,6 @@ constexpr fui::ActionId ACTION_ROW = 1;
 constexpr fui::ActionId ACTION_SEARCH = 2;
 constexpr fui::ActionId ACTION_CANCEL = 3;
 constexpr fui::ActionId ACTION_RETRY = 4;
-constexpr fui::ActionId ACTION_BACK = 5;
 // Book-download progress cadence. Percent-stepped so the repaint count is bounded
 // at ~10 for any file size, with a hard floor between repaints. Both numbers are
 // about SPI contention, not looks: see the callback in downloadBook().
@@ -269,7 +269,6 @@ void OpdsBookBrowserActivity::onEnter() {
   app.on(ACTION_SEARCH, &OpdsBookBrowserActivity::onSearchEvent, this);
   app.on(ACTION_CANCEL, &OpdsBookBrowserActivity::onCancelEvent, this);
   app.on(ACTION_RETRY, &OpdsBookBrowserActivity::onRetryEvent, this);
-  app.on(ACTION_BACK, &OpdsBookBrowserActivity::onBackEvent, this);
   app.setScreen(&OpdsBookBrowserActivity::rootScreen, this);
   requestUpdate();
 
@@ -295,6 +294,16 @@ void OpdsBookBrowserActivity::onExit() {
       silentRestart(HomeMenuItem::OPDS_BROWSER);
     }
   }
+}
+
+// Re-applies SETTINGS.displayOrientation: the Control Center rotate tile may have changed it
+// while this screen sat under the panel. The pop that resumes us holds the render lock.
+void OpdsBookBrowserActivity::onResume() {
+  Activity::onResume();
+  const auto before = renderer.getOrientation();
+  ReaderUtils::applyOrientation(renderer, SETTINGS.displayOrientation);
+  if (renderer.getOrientation() == before) return;
+  requestUpdate();
 }
 
 bool OpdsBookBrowserActivity::openDownloadedBook() {
@@ -339,13 +348,6 @@ void OpdsBookBrowserActivity::onSearchEvent(const fui::ActionEvent&, void* user)
   if (self->state != BrowserState::BROWSING) return;
   self->app.clearTapFlash();
   self->launchSearch();
-}
-
-void OpdsBookBrowserActivity::onBackEvent(const fui::ActionEvent&, void* user) {
-  auto* self = static_cast<OpdsBookBrowserActivity*>(user);
-  if (self->state != BrowserState::BROWSING) return;
-  self->app.clearTapFlash();
-  self->navigateBack();
 }
 
 void OpdsBookBrowserActivity::onCancelEvent(const fui::ActionEvent&, void* user) {
@@ -604,18 +606,10 @@ void OpdsBookBrowserActivity::screenHeader(UiScreen& screen, const bool withSear
   // The rule is top-bar chrome, so it goes with it; GUI.drawHeader's compact band drops its
   // underline the same way. The band itself stays — it carries the feed name.
   header.borderEdges = UITheme::isTopBarHidden() ? fui::EdgesNone : fui::EdgeBottom;
-  // Only the browsing state routes header taps, and only there does back mean anything; the
-  // loading/downloading/status headers stay passive. This screen draws its own INTERACTIVE
-  // FUI header, so it routes a real action rather than going through HeaderBackTapTarget
-  // (which exists for the non-interactive GUI.drawHeader band).
-  const bool showBack = state == BrowserState::BROWSING && mappedInput.hasTouch();
-  if (showBack) {
-    header.leadingIcon = fui::bitmapFromIcon(icon_header_back_32);
-    header.leadingAction = ACTION_BACK;
-  }
-  if (showBack || (withSearch && !searchTemplate.empty())) {
-    // Optically align the icons with the title glyphs: text hangs low in its
-    // line cell by the font's internal leading; drop the buttons to match.
+  // No back arrow: a left-to-right swipe and the Back button already leave the feed.
+  if (withSearch && !searchTemplate.empty()) {
+    // Optically align the icon with the title glyphs: text hangs low in its
+    // line cell by the font's internal leading; drop the button to match.
     const int titleFontId = uiScaleSpec().titleFontId;
     header.actionOffsetY =
         static_cast<int16_t>((renderer.getLineHeight(titleFontId) - renderer.getTextHeight(titleFontId)) / 2);
@@ -625,6 +619,8 @@ void OpdsBookBrowserActivity::screenHeader(UiScreen& screen, const bool withSear
     header.trailingAction = ACTION_SEARCH;
   }
   const auto& tokens = screen.theme();
+  // Keep the title and the search icon clear of the panel's rounded corners.
+  header.sidePadding = static_cast<int16_t>(tokens.headerSidePadding + BaseTheme::headerCornerClearance(renderer));
   // Entry count for the feed on screen, right-aligned in the header band. It
   // shares the band with the search button (which only shrinks the text
   // content), so both fit. Must outlive screen.header() — header() draws
@@ -709,46 +705,8 @@ void OpdsBookBrowserActivity::buildBrowsingScreen(UiScreen& screen) {
 
 void OpdsBookBrowserActivity::buildDownloadScreen(UiScreen& screen) {
   screenHeader(screen, false);
-
-  // Centered block: status line, book title, progress block, cancel button.
-  const auto& theme = screen.theme();
-  fui::TextStyle centered = theme.smallText;
-  centered.align = fui::TextAlign::Center;
-  const int16_t lh = screen.target().lineHeight(centered.font);
-  const int16_t gap = theme.spaceMd;
-  const int16_t barH = static_cast<int16_t>(DownloadProgress::height(renderer));
-  const int16_t btnH = theme.rowHeight;
-  // LOCAL(feat): the book title wraps over up to 2 lines rather than being
-  // ellipsized on one (wrappedText falls back to truncatedText only if even 2
-  // lines cannot hold it), so the block height depends on how it breaks.
-  const auto titleLines =
-      renderer.wrappedText(uiScaleSpec().bodyFontId, statusMessage.c_str(), screen.body().width - 40, 2);
-  const int titleLineCount = titleLines.empty() ? 1 : static_cast<int>(titleLines.size());
-  const int16_t blockH = static_cast<int16_t>(lh * (1 + titleLineCount) + barH + btnH + gap * 3);
-  const fui::Rect body = screen.body();
-  if (body.height > blockH) screen.spacer(static_cast<int16_t>((body.height - blockH) / 2));
-
-  screen.target().text(screen.takeTop(lh, gap), tr(STR_DOWNLOADING), centered);
-  if (titleLines.empty()) {
-    screen.target().text(screen.takeTop(lh, gap), statusMessage.c_str(), centered);
-  } else {
-    for (size_t i = 0; i < titleLines.size(); i++) {
-      screen.target().text(screen.takeTop(lh, i + 1 == titleLines.size() ? gap : 0), titleLines[i].c_str(), centered);
-    }
-  }
-
-  // The UI target draws straight into the renderer, so the shared block can paint into the
-  // rect reserved for it. A server that sends no Content-Length gets the hatched
-  // bytes-so-far form rather than nothing.
-  const fui::Rect bar = screen.takeTop(barH, gap).inset(fui::Insets{0, 30, 0, 30});
-  drawTransferProgress(bar.x, bar.y, bar.width);
-
-  const fui::Rect btnArea = screen.takeTop(btnH);
-  const int16_t btnW = static_cast<int16_t>(btnArea.width / 3);
-  fui::ButtonProps cancel;
-  cancel.label = tr(STR_CANCEL);
-  cancel.action = ACTION_CANCEL;
-  screen.button(cancel, fui::Rect{static_cast<int16_t>(btnArea.x + (btnArea.width - btnW) / 2), btnArea.y, btnW, btnH});
+  catalogDownloadScreen(screen, renderer, statusMessage.c_str(), downloadProgress, downloadTotal,
+                        transferStartMs != 0 ? millis() - transferStartMs : 0, ACTION_CANCEL);
 }
 
 void OpdsBookBrowserActivity::buildStatusScreen(UiScreen& screen) {
@@ -1424,6 +1382,15 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
       },
       &cancelFetch, server.username, server.password, &httpDetail);
   transferStartMs = 0;
+
+  // The transfer is over and TLS has let go of its buffers: bring the SD font (and with it the
+  // UI CJK fallback) back, or the reloaded list draws CJK titles as blanks.
+  if (!goHomeAfterCancel) {
+    RenderLock lock;
+    sdFontSystem.ensureLoaded(renderer);
+    SdDebugLog::log("OPDS", "font reloaded after download, heap=%u largest=%u", (unsigned)ESP.getFreeHeap(),
+                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  }
 
   if (result == HttpDownloader::ABORTED) {
     // User cancelled mid-download. downloadToFile already removed the partial

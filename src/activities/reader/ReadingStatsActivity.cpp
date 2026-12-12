@@ -1,9 +1,11 @@
 #include "ReadingStatsActivity.h"
 
+#include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Memory.h>
+#include <SdDebugLog.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -15,10 +17,12 @@
 #include "DailyReadingLog.h"
 #include "MappedInputManager.h"
 #include "ReaderUtils.h"
+#include "RecentBooksStore.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/BookCacheUtils.h"
+#include "util/BookDisplayTitle.h"
 
 namespace {
 constexpr int SUMMARY_LINES = 1;
@@ -119,6 +123,29 @@ void ReadingStatsActivity::buildBookBreakdown() {
     booksSumSeconds += secs;
   }
 
+  // Translation books get their "[T]" from the history, which knows each cache dir's book path:
+  // a label written before the tag existed has the bare title.
+  struct SidecarScan {
+    std::vector<BookStatRow>* rows;
+    int tagged;
+  } scan{&bookRows, 0};
+  RECENT_BOOKS.scan(
+      [](void* ctx, const std::string_view path, uint32_t) {
+        auto* sc = static_cast<SidecarScan*>(ctx);
+        const std::string p(path);
+        if (!FsHelpers::isTranslationSidecar(p)) return true;
+        const std::string dir = "epub_" + std::to_string(std::hash<std::string>{}(p));
+        for (auto& row : *sc->rows) {
+          if (row.dirName != dir) continue;
+          const std::string tagged = bookDisplayTitle(p, row.title);
+          if (tagged != row.title) sc->tagged++;
+          row.title = tagged;
+        }
+        return true;
+      },
+      &scan);
+  SdDebugLog::log("RSA", "books rows=%u translationTagged=%d", static_cast<unsigned>(bookRows.size()), scan.tagged);
+
   std::sort(bookRows.begin(), bookRows.end(),
             [](const BookStatRow& a, const BookStatRow& b) { return a.allDevicesSeconds > b.allDevicesSeconds; });
 }
@@ -208,6 +235,16 @@ void ReadingStatsActivity::onExit() {
   renderer.setOrientation(GfxRenderer::Orientation::Portrait);
 }
 
+// Re-applies SETTINGS.displayOrientation: the Control Center rotate tile may have changed it
+// while this screen sat under the panel. The pop that resumes us holds the render lock.
+void ReadingStatsActivity::onResume() {
+  Activity::onResume();
+  const auto before = renderer.getOrientation();
+  ReaderUtils::applyOrientation(renderer, SETTINGS.displayOrientation);
+  if (renderer.getOrientation() == before) return;
+  requestUpdate();
+}
+
 Rect ReadingStatsActivity::tabBarRect() const {
   const auto& metrics = UITheme::getInstance().getMetrics();
   // Second summary line only when a stats sync has brought in time from another
@@ -215,6 +252,11 @@ Rect ReadingStatsActivity::tabBarRect() const {
   const int summaryLines = (stats && stats->remoteOtherSeconds > 0) ? SUMMARY_LINES + 1 : SUMMARY_LINES;
   const int summaryHeight = summaryLines * (renderer.getLineHeight(SMALL_FONT_ID) + 2);
   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  if (StatsTimelineView::compactLayout(renderer)) {
+    // The landscape safe area has no side bezel clearance: keep the screen margin like other lists.
+    const int pad = metrics.contentSidePadding;
+    return Rect{safe.x + pad, safe.y + metrics.verticalSpacing, safe.width - 2 * pad, metrics.tabBarHeight};
+  }
   const int y = safe.y + metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing + summaryHeight +
                 metrics.verticalSpacing;
   return Rect{safe.x, y, safe.width, metrics.tabBarHeight};
@@ -226,7 +268,8 @@ Rect ReadingStatsActivity::contentRect() const {
   const int top = tabs.y + tabs.height + metrics.verticalSpacing;
   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
   const int height = safe.y + safe.height - top - metrics.verticalSpacing;
-  return Rect{safe.x, top, safe.width, std::max(0, height)};
+  // Same width as the tabs (inset in the landscape layout).
+  return Rect{tabs.x, top, tabs.width, std::max(0, height)};
 }
 
 std::vector<TabInfo> ReadingStatsActivity::buildTabs() const {
@@ -265,14 +308,14 @@ bool ReadingStatsActivity::handleTouch() {
   if (selectedTab == Tab::Heatmap) {
     const ReadingTimeHistory* h = displayHist ? displayHist.get() : (stats ? &stats->history : nullptr);
     if (!h) return false;
-    // A swipe steps one week (right = older), the Left/Right counterpart.
+    // A swipe pages a whole screen of weeks (right = older).
     if (!mappedInput.wasBackGesture()) {
       const auto swipe = mappedInput.wasSwipe();
       const int delta = swipe == MappedInputManager::SwipeDir::Right  ? 1
                         : swipe == MappedInputManager::SwipeDir::Left ? -1
                                                                       : 0;
       if (delta != 0) {
-        if (weekPicker.step(*h, delta)) requestUpdate();
+        if (weekPicker.page(renderer, content, *h, delta)) requestUpdate();
         return true;
       }
     }
@@ -285,6 +328,23 @@ bool ReadingStatsActivity::handleTouch() {
 
   if (selectedTab == Tab::Books) {
     if (bookRows.empty()) return false;
+    // Swipe up/down pages the list; the selection stays on a visible row.
+    if (!mappedInput.wasBackGesture()) {
+      const auto swipe = mappedInput.wasSwipe();
+      const int dir = swipe == MappedInputManager::SwipeDir::Up     ? 1
+                      : swipe == MappedInputManager::SwipeDir::Down ? -1
+                                                                    : 0;
+      if (dir != 0) {
+        const int visible = std::max(1, booksVisibleRows(content));
+        const int next = std::clamp(booksScrollOffset + dir * std::max(1, visible - 1), 0, booksMaxScroll(content));
+        if (next != booksScrollOffset) {
+          booksScrollOffset = next;
+          booksSelectedIndex = std::clamp(booksSelectedIndex, booksScrollOffset, booksScrollOffset + visible - 1);
+          requestUpdate();
+        }
+        return true;
+      }
+    }
     const int rowH = bookRowHeight(renderer);
     const int shown = std::min(booksVisibleRows(content), static_cast<int>(bookRows.size()) - booksScrollOffset);
 
@@ -319,10 +379,33 @@ bool ReadingStatsActivity::handleTouch() {
     return false;
   }
 
-  // Timeline: a tap on a year/month cell drills the focus into that section and
-  // selects the cell, the touch counterpart of Down-then-Left/Right.
+  // Timeline: a swipe left/right steps the year (right = older), up/down scrolls; a tap
+  // acts on the year arrows, the Today chip or a month.
+  const ReadingTimeHistory* th = displayHist ? displayHist.get() : (stats ? &stats->history : nullptr);
+  if (selectedTab == Tab::Timeline && th && !mappedInput.wasBackGesture()) {
+    const auto swipe = mappedInput.wasSwipe();
+    switch (swipe) {
+      case MappedInputManager::SwipeDir::Right:
+      case MappedInputManager::SwipeDir::Left: {
+        const int delta = swipe == MappedInputManager::SwipeDir::Right ? 1 : -1;
+        if (timeline.stepYear(*th, delta)) {
+          timeline.scrollToSelection(renderer, content);
+          requestUpdate();
+        }
+        return true;
+      }
+      case MappedInputManager::SwipeDir::Up:
+        if (timeline.scrollBy(renderer, content, 3)) requestUpdate();
+        return true;
+      case MappedInputManager::SwipeDir::Down:
+        if (timeline.scrollBy(renderer, content, -3)) requestUpdate();
+        return true;
+      case MappedInputManager::SwipeDir::None:
+        break;
+    }
+  }
   if (selectedTab == Tab::Timeline && mappedInput.wasScreenTapped(tx, ty)) {
-    const ReadingTimeHistory* h = displayHist ? displayHist.get() : (stats ? &stats->history : nullptr);
+    const ReadingTimeHistory* h = th;
     if (h && timeline.selectAtPoint(*h, renderer, content, tx, ty)) {
       timeline.scrollToSelection(renderer, content);
       requestUpdate();
@@ -374,6 +457,11 @@ void ReadingStatsActivity::loop() {
       timeline.scrollToSelection(renderer, contentRect());
       requestUpdate();
     }
+    return;
+  }
+
+  if (selectedTab == Tab::Heatmap && h && weekPicker.handleSideButtons(mappedInput, renderer, *h)) {
+    requestUpdate();
     return;
   }
 
@@ -435,7 +523,14 @@ void ReadingStatsActivity::loop() {
   // long-press sets booksLongPressFired, whose guard at the top of loop() swallows the
   // release that follows so the book does not also open.
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    if (selectedTab == Tab::Books && !bookRows.empty()) openSelectedBook();
+    if (selectedTab == Tab::Books && !bookRows.empty()) {
+      openSelectedBook();
+    } else if (selectedTab == Tab::Timeline && h && timeline.goToday(*h)) {
+      timeline.scrollToSelection(renderer, contentRect());
+      requestUpdate();
+    } else if (selectedTab == Tab::Heatmap && h && weekPicker.goToday(*h)) {
+      requestUpdate();
+    }
     return;
   }
 
@@ -450,31 +545,34 @@ void ReadingStatsActivity::render(RenderLock&&) {
 
   const auto& metrics = UITheme::getInstance().getMetrics();
 
-  GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer), tr(STR_READING_STATS));
+  // Landscape: tabs only, so the content keeps its height (see compactLayout).
+  if (!StatsTimelineView::compactLayout(renderer)) {
+    GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer), tr(STR_READING_STATS));
 
-  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
-  const int leftX = safe.x + metrics.contentSidePadding;
-  const int lineHeight = renderer.getLineHeight(SMALL_FONT_ID) + 2;
-  int y = safe.y + metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
+    const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+    const int leftX = safe.x + metrics.contentSidePadding;
+    const int lineHeight = renderer.getLineHeight(SMALL_FONT_ID) + 2;
+    int y = safe.y + metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing;
 
-  // Total reading time (dated + undated merged — both X3 RTC and X4 SNTP now
-  // date-stamp sessions, so the split is noise).
-  const uint32_t totalSeconds = stats ? stats->totalReadingSeconds : 0;
-  char totalBuf[32];
-  BookReadingStats::formatDuration(totalSeconds, totalBuf, sizeof(totalBuf));
-  std::string line1 = std::string(tr(STR_STATS_TIME_READING)) + ": " + totalBuf;
-  renderer.drawText(SMALL_FONT_ID, leftX, y, line1.c_str());
-  y += lineHeight;
-
-  // Cross-device total (local + last-synced remote counters from KOReader stats
-  // sync). Condition must match contentRect()'s summary-line count.
-  if (stats && stats->remoteOtherSeconds > 0) {
-    char allBuf[32];
-    BookReadingStats::formatDuration(stats->displayTotalSeconds(), allBuf, sizeof(allBuf));
-    char allLine[96];
-    snprintf(allLine, sizeof(allLine), tr(STR_STATS_ALL_DEVICES_FORMAT), allBuf);
-    renderer.drawText(SMALL_FONT_ID, leftX, y, allLine);
+    // Total reading time (dated + undated merged — both X3 RTC and X4 SNTP now
+    // date-stamp sessions, so the split is noise).
+    const uint32_t totalSeconds = stats ? stats->totalReadingSeconds : 0;
+    char totalBuf[32];
+    BookReadingStats::formatDuration(totalSeconds, totalBuf, sizeof(totalBuf));
+    std::string line1 = std::string(tr(STR_STATS_TIME_READING)) + ": " + totalBuf;
+    renderer.drawText(SMALL_FONT_ID, leftX, y, line1.c_str());
     y += lineHeight;
+
+    // Cross-device total (local + last-synced remote counters from KOReader stats
+    // sync). Condition must match contentRect()'s summary-line count.
+    if (stats && stats->remoteOtherSeconds > 0) {
+      char allBuf[32];
+      BookReadingStats::formatDuration(stats->displayTotalSeconds(), allBuf, sizeof(allBuf));
+      char allLine[96];
+      snprintf(allLine, sizeof(allLine), tr(STR_STATS_ALL_DEVICES_FORMAT), allBuf);
+      renderer.drawText(SMALL_FONT_ID, leftX, y, allLine);
+      y += lineHeight;
+    }
   }
 
   GUI.drawTabBar(renderer, tabBarRect(), buildTabs(), true);
@@ -492,8 +590,15 @@ void ReadingStatsActivity::render(RenderLock&&) {
     StatsTimelineView::renderEmptyState(renderer, content);
   }
 
-  // Confirm hint only on the Books tab: tap opens the book, hold clears its reading data.
-  const char* confirmHint = (selectedTab == Tab::Books && !bookRows.empty()) ? tr(STR_OPEN) : "";
+  // Confirm: on Books it opens the book (hold clears its reading data); elsewhere it goes
+  // back to today when the view has moved away.
+  const ReadingTimeHistory* h = displayHist ? displayHist.get() : (stats ? &stats->history : nullptr);
+  const char* confirmHint = "";
+  if (selectedTab == Tab::Books) {
+    if (!bookRows.empty()) confirmHint = tr(STR_OPEN);
+  } else if (h && h->hasAnyData() && (selectedTab == Tab::Timeline ? !timeline.atToday(*h) : !weekPicker.atToday())) {
+    confirmHint = tr(STR_STATS_TODAY);
+  }
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), confirmHint, tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../Activity.h"
+#include "../TouchActionBar.h"
 #include "WordSelectionScan.h"
 #include "util/CjkWordMerge.h"
 #include "util/DictGloss.h"
@@ -25,7 +26,11 @@ class DictionaryWordSelectActivity final : public Activity {
   // HighlightRange: the same single-word + long-press-range selection gesture, but
   // Confirm emits a HighlightRangeResult (page-local [start,end] word indices + joined
   // text) for the caller to save as a quote, with no dictionary lookup.
-  enum class Mode { Dictionary, HighlightRange };
+  // Select: the page hold. The held word opens as a range with a drag handle at each end and an
+  // action bar beside it (Look Up / Highlight / Bookmark, plus Delete when setSelectDeletable).
+  // Look Up runs here as in Dictionary mode; Highlight returns a HighlightRangeResult (or a
+  // HighlightContinueResult past the page end); Bookmark and Delete a SelectionActionResult.
+  enum class Mode { Dictionary, HighlightRange, Select };
 
   // reservedBottomHeight is the post-bezel reserved space the caller (EpubReader)
   // left below the page text — status-bar height OR auto-page-turn indicator
@@ -142,6 +147,13 @@ class DictionaryWordSelectActivity final : public Activity {
   void setHighlightCanContinue(const bool on) { highlightCanContinue_ = on; }
   // The pointed-at word anchors a phrase instead of being looked up; the next tapped word ends it.
   void setPhraseStart(const bool on) { phraseStart_ = on; }
+  // Select: the held word is on a lookup underline, so Remove offers its card.
+  void setSelectDeletable(const bool on) { selectDeletable_ = on; }
+  using PageHighlight = SelectPageHighlight;
+  static constexpr int kMaxPageHighlights = HighlightRangeResult::kMaxEdits;
+  // Select: the page's highlights. A hold inside one selects it whole and offers Remove; a new
+  // highlight over any that stay on this page merges them. marksClock is BOOKMARKS.clock() now.
+  void setPageHighlights(const PageHighlight* highlights, int count, uint32_t marksClock);
   // Draws the reader's status bar into the reserved bottom strip. Without one the strip is cleared.
   struct StatusBarPainter {
     void* ctx = nullptr;
@@ -348,7 +360,65 @@ class DictionaryWordSelectActivity final : public Activity {
   // move + Confirm = ranged quote. Emits a HighlightRangeResult and finishes. No-op
   // in Dictionary mode.
   void handleHighlightInput();
-  void emitQuoteResult(int fromFlatIdx, int toFlatIdx, std::string previewText);
+  // replaced: BOOKMARKS indices of saved highlights this one merges (see setPageHighlights).
+  void emitQuoteResult(int fromFlatIdx, int toFlatIdx, std::string previewText, const uint8_t* replaced = nullptr,
+                       int replacedCount = 0);
+
+  // --- Select mode (see Mode::Select) ---
+  enum class SelectAct : uint8_t { LookUp, Highlight, Remove };
+  enum class DragEnd : uint8_t { None, Start, End };
+  bool selectDeletable_ = false;
+  bool selectHasDict_ = false;
+  TouchActionBar selectBar_;
+  SelectAct selectActs_[TouchActionBar::kMaxButtons] = {};
+  const char* selectLabels_[TouchActionBar::kMaxButtons] = {};
+  int selectActCount_ = 0;
+  // The bar button the front buttons have focused, -1 while they still move the range.
+  int selectFocus_ = -1;
+  // The handle a finger is dragging. A contact that began on a handle is a drag of that end, and
+  // its lift is never read as a tap.
+  DragEnd dragEnd_ = DragEnd::None;
+  bool contactJudged_ = false;
+  // Finger minus the grabbed word's centre at the grab, so the end follows the word the handle
+  // was on rather than whatever lies under the fingertip below it.
+  int dragOffsetX_ = 0;
+  int dragOffsetY_ = 0;
+  // The dragged end ran below the page's last line: its lift carries the highlight on.
+  bool dragPastEnd_ = false;
+  // Read by the render task: the bar is hidden while a handle is dragged.
+  std::atomic<bool> selectDragging_{false};
+  // The hold named no word: leave on the first loop.
+  bool selectMissed_ = false;
+  // The range a Look Up closed, put back if the lookup comes back to this screen.
+  int selectRestoreLo_ = -1;
+  int selectRestoreHi_ = -1;
+  PageHighlight pageHighlights_[kMaxPageHighlights] = {};
+  int pageHighlightCount_ = 0;
+  uint32_t marksClock_ = 0;
+  // The saved highlight the hold selected (index into pageHighlights_, -1: none). While the range
+  // is still exactly its words, the bar offers Remove instead of Highlight.
+  int heldHighlight_ = -1;
+  // heldHighlight_'s words now (CJK merging renumbers them); false when there is none.
+  bool heldHighlightRange(int& lo, int& hi) const;
+  // Select the saved highlight under flat word `flat`, if any: seeds selectRestoreLo_/Hi_.
+  void selectHighlightAt(int flat);
+  // Open the range on `flat`, or on the whole saved highlight it is in.
+  void openSelectRangeAt(int flat);
+  // The bar's buttons for the range lo..hi (render task, before the bar is laid out).
+  void buildSelectBar(int lo, int hi);
+  // Short enough to have a dictionary entry: up to 4 words, or 8 single CJK characters.
+  bool lookupSizedRange(int lo, int hi) const;
+  // Every on-screen part of the bar and handles drawn on the last frame (for the windowed refresh).
+  WordSelectNavigator::Rect selectChrome_{};
+  void handleSelectInput();
+  void runSelectAction(SelectAct act);
+  // The range's ends, lo <= hi; false with no range open.
+  bool selectRange(int& lo, int& hi) const;
+  WordSelectNavigator::Rect selectHandleRect(bool start, int lineHeight) const;
+  // Lays the bar out beside the range and draws handles and bar; selectChrome_ is set to their bounds.
+  void drawSelectChrome(int lineHeight);
+  // Re-anchors the range so `end` is the end the cursor moves.
+  void grabSelectEnd(DragEnd end);
   // The open range runs on past this page: hand its part here to the reader, which turns the page.
   void emitContinueResult();
 
@@ -441,6 +511,14 @@ class DictionaryWordSelectActivity final : public Activity {
   // A finished scan waiting on its merge, cut down to what the merge reads (see
   // compactFinishedScan); scan_ is null while scanCompacted_ is set.
   std::vector<CjkWordMerge::ScanWord> pendingScanWords_;
+  // Grammar stops (前に after 食べる): the scan words that are one, and the flat indices the last
+  // merge gave them.
+  std::vector<CjkWordMerge::ScanWord> grammarWords_;
+  std::vector<int16_t> grammarFlat_;
+  void mapGrammarStops();
+  // Points the gloss at the grammar dictionary; false when it is not installed or not plain text.
+  bool useGrammarGlossDict();
+  bool isGrammarStopAt(int flat) const;
   size_t pendingFound_ = 0;   // the scan's selectableGlyphs.size(), compared with mergedScanWords_
   size_t pendingOnPage_ = 0;  // the scan's onPageGlyphCount()
   bool scanCompacted_ = false;
@@ -555,6 +633,7 @@ class DictionaryWordSelectActivity final : public Activity {
     int cardDictCount = 0;
     std::unique_ptr<GlossAltDict> alt;  // allocated on the first card that needs it
     bool useAlt = false;                // the current peek reads `alt`, not ctx/dict
+    bool grammarStop = false;           // the current peek is a grammar stop: no enlarged cells
     uint32_t fallbackHash = 0;          // group dictionary that last answered a book-dictionary miss
     bool probeAlt = false;              // which dictionary `probe` below was read from
     DictGloss::GlossResult result;

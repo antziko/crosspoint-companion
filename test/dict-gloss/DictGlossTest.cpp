@@ -830,3 +830,23 @@ TEST(DictGlossForms, HiraganaTail) {
   EXPECT_FALSE(DictGloss::endsInHiragana("親子"));
   EXPECT_FALSE(DictGloss::endsInHiragana(""));
 }
+
+TEST(DictGlossInsertNote, GoesBeforeTheBody) {
+  char buf[96] = "起きる 【おきる】\n\nv1 vi.\n• to get up";
+  size_t len = DictGloss::insertNote(buf, std::strlen(buf), sizeof(buf), "(polite · past)");
+  EXPECT_STREQ(buf, "起きる 【おきる】\n\n(polite · past) v1 vi.\n• to get up");
+  EXPECT_EQ(len, std::strlen(buf));
+}
+
+TEST(DictGlossInsertNote, OneLineEntryGetsItsOwnLine) {
+  char buf[32] = "まで until";
+  DictGloss::insertNote(buf, std::strlen(buf), sizeof(buf), "Grammar");
+  EXPECT_STREQ(buf, "まで until\nGrammar");
+}
+
+TEST(DictGlossInsertNote, CutsTheEndAtACharacter) {
+  char buf[14] = "a\nあいう";  // 11 bytes, room for 13
+  const size_t len = DictGloss::insertNote(buf, std::strlen(buf), sizeof(buf), "(x)");
+  EXPECT_STREQ(buf, "a\n(x) あい");
+  EXPECT_EQ(len, std::strlen(buf));
+}

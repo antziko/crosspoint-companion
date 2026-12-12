@@ -177,6 +177,8 @@ class SdCardFont {
     uint8_t lastMissStyle = 0;
   };
   void logStats(const char* label = "SDCF");
+  // Bytes releaseCache() would free right now: page arenas, kern/ligature tables, overflow ring.
+  uint32_t releasableBytes() const;
   void resetStats();
   const Stats& getStats() const { return stats_; }
   const char* filePath() const { return filePath_; }

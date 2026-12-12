@@ -163,6 +163,8 @@ class ActivityManager {
   // Whether the foreground screen keeps its header band; see Activity::keepsTopBar().
   bool foregroundKeepsTopBar() const;
   bool isInReaderContext() const;
+  // The screen directly under the foreground one follows SETTINGS.displayOrientation.
+  bool belowFollowsDisplayOrientation() const;
   // The reader itself is the active screen, not a child pushed over it.
   bool isReaderInForeground() const;
   // TouchDiag (temporary): the foreground screen's name.

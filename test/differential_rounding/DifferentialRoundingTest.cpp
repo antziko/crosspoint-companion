@@ -332,18 +332,19 @@ TEST(EpdFont, KernLookupEmptyRowIsZero) {
 }
 
 TEST(EpdFont, GlyphLookup) {
-  ASSERT_NE(testFont().getGlyph('T'), nullptr);
-  ASSERT_NE(testFont().getGlyph('a'), nullptr);
-  ASSERT_NE(testFont().getGlyph('o'), nullptr);
-  ASSERT_NE(testFont().getGlyph('x'), nullptr);
-  EXPECT_EQ(testFont().getGlyph('T')->advanceX, 137);
-  EXPECT_EQ(testFont().getGlyph('a')->advanceX, 130);
-  EXPECT_EQ(testFont().getGlyph('o')->advanceX, 145);
-  EXPECT_EQ(testFont().getGlyph('x')->advanceX, 136);
+  EpdGlyph scratch;
+  const auto advance = [&](uint32_t cp) {
+    const EpdGlyph* glyph = testFont().getGlyph(cp, scratch);
+    return glyph ? static_cast<int>(glyph->advanceX) : -1;
+  };
+  EXPECT_EQ(advance('T'), 137);
+  EXPECT_EQ(advance('a'), 130);
+  EXPECT_EQ(advance('o'), 145);
+  EXPECT_EQ(advance('x'), 136);
 
   // No U+FFFD in font, so unknown codepoints return nullptr
-  EXPECT_EQ(testFont().getGlyph('Z'), nullptr);
-  EXPECT_EQ(testFont().getGlyph('b'), nullptr);
+  EXPECT_EQ(testFont().getGlyph('Z', scratch), nullptr);
+  EXPECT_EQ(testFont().getGlyph('b', scratch), nullptr);
 }
 
 // Known-value regression tests.  Expected widths are computed by hand using
@@ -447,12 +448,15 @@ TEST(EpdFont, SolidSymbolsUseEmAdvanceAndKeepRealGlyphs) {
   data.ascender = 12;
   const EpdFont font(&data);
   EpdGlyph fallback;
-  const auto* block = font.getGlyphMetrics(0x2588, fallback);
+  uint32_t index = 0;
+  const auto* block = font.getGlyphMetrics(0x2588, fallback, &index);
   ASSERT_EQ(block, &fallback);
+  EXPECT_EQ(index, GLYPH_INDEX_SOLID);
   EXPECT_EQ(block->advanceX, 168);
   EXPECT_EQ(block->width, 11);
   EXPECT_EQ(block->height, 12);
-  EXPECT_EQ(font.getGlyphMetrics(0x25A0, fallback), &glyphs[1]);
+  EXPECT_EQ(font.getGlyphMetrics(0x25A0, fallback, &index), &glyphs[1]);
+  EXPECT_EQ(index, 1u);
 }
 
 TEST(EpdFont, SolidFallbackOverridesReplacementGlyph) {
@@ -465,11 +469,14 @@ TEST(EpdFont, SolidFallbackOverridesReplacementGlyph) {
   data.ascender = 12;
   const EpdFont font(&data);
   EpdGlyph fallback;
-  EXPECT_EQ(font.getGlyphMetrics(0x2588, fallback), &fallback);
+  uint32_t index = 0;
+  EXPECT_EQ(font.getGlyphMetrics(0x2588, fallback, &index), &fallback);
+  EXPECT_EQ(index, GLYPH_INDEX_SOLID);
   EXPECT_EQ(fallback.advanceX, fp4::fromPixel(9));
   EXPECT_EQ(fallback.width, 9);
   EXPECT_EQ(fallback.height, 12);
-  EXPECT_EQ(font.getGlyphMetrics('Z', fallback), &replacement);
+  EXPECT_EQ(font.getGlyphMetrics('Z', fallback, &index), &replacement);
+  EXPECT_EQ(index, 0u);
 }
 
 TEST(EpdFont, SolidSymbolsRespectOnDemandFontCoverage) {
@@ -483,8 +490,48 @@ TEST(EpdFont, SolidSymbolsRespectOnDemandFontCoverage) {
   };
   const EpdFont font(&data);
   EpdGlyph fallback;
-  EXPECT_EQ(font.getGlyphMetrics(0x2588, fallback), &realBlock);
-  EXPECT_EQ(font.getGlyphMetrics(0x25A0, fallback), &fallback);
+  uint32_t index = 0;
+  EXPECT_EQ(font.getGlyphMetrics(0x2588, fallback, &index), &realBlock);
+  EXPECT_EQ(index, GLYPH_INDEX_NONE);  // on-demand cache glyph: no table number
+  EXPECT_EQ(font.getGlyphMetrics(0x25A0, fallback, &index), &fallback);
+  EXPECT_EQ(index, GLYPH_INDEX_SOLID);
+}
+
+// Built-in faces carry compact records: lookups expand them into the caller's scratch, report
+// the glyph number, and a real glyph expanded into scratch is never mistaken for a solid block.
+TEST(EpdFont, CompactRecordsExpandIntoScratch) {
+  const EpdBuiltinGlyph compact[] = {{10, 12, 168, -1, 12, 0}, {3, 5, 64, 1, -2, 30}};
+  const EpdUnicodeInterval intervals[] = {{'M', 'M', 0}, {0x25A0, 0x25A0, 1}};
+  EpdFontData data{};
+  data.intervals = intervals;
+  data.intervalCount = 2;
+  data.ascender = 12;
+  data.is2Bit = true;
+  data.builtinGlyphs = compact;
+  const EpdFont font(&data);
+
+  EpdGlyph scratch;
+  uint32_t index = GLYPH_INDEX_NONE;
+  const EpdGlyph* m = font.getGlyph('M', scratch, &index);
+  ASSERT_EQ(m, &scratch);
+  EXPECT_EQ(index, 0u);
+  EXPECT_EQ(m->width, 10);
+  EXPECT_EQ(m->height, 12);
+  EXPECT_EQ(m->advanceX, 168);
+  EXPECT_EQ(m->left, -1);
+  EXPECT_EQ(m->top, 12);
+  EXPECT_EQ(m->dataLength, 30);  // 120 px at 2 bits per pixel
+  EXPECT_EQ(m->dataOffset, 0u);
+
+  const EpdGlyph* square = font.getGlyphMetrics(0x25A0, scratch, &index);
+  ASSERT_EQ(square, &scratch);
+  EXPECT_EQ(index, 1u);  // the font's own glyph, not GLYPH_INDEX_SOLID
+  EXPECT_EQ(square->top, -2);
+  EXPECT_EQ(square->dataLength, 4);  // 15 px rounded up to whole bytes
+  EXPECT_EQ(square->dataOffset, 30u);
+
+  data.is2Bit = false;
+  EXPECT_EQ(font.getGlyph('M', scratch)->dataLength, 15);  // 120 px at 1 bit per pixel
 }
 
 TEST(EpdFont, EmptyFontStillMeasuresSolidSymbols) {

@@ -18,57 +18,138 @@
 #include "fontIds.h"
 #include "util/PluginLocations.h"
 
+// Old defaults migrate to the new defaults, and a full old bar keeps its progress readouts.
+static_assert([] {
+  LegacyStatusBarSettings old;
+  old.frontlight = true;
+  const auto bar = migrateBottomStatusBar(old);
+  return bar.slots[0] == ReaderStatusBarItem::PageMarks && bar.slots[1] == ReaderStatusBarItem::Battery &&
+         bar.slots[2] == ReaderStatusBarItem::Light && bar.slots[3] == ReaderStatusBarItem::ChapterTitle &&
+         bar.slots[4] == ReaderStatusBarItem::ChapterPageCount && bar.slots[5] == ReaderStatusBarItem::BookProgress &&
+         bar.slots[6] == ReaderStatusBarItem::Empty;
+}());
+static_assert([] {
+  LegacyStatusBarSettings old;
+  old.clock = 1;
+  old.date = true;
+  const auto bar = migrateBottomStatusBar(old);
+  return bar.slots[4] == ReaderStatusBarItem::Clock && bar.slots[5] == ReaderStatusBarItem::ChapterPageCount &&
+         bar.slots[6] == ReaderStatusBarItem::BookProgress && !bar.contains(ReaderStatusBarItem::Date);
+}());
+static_assert(migrateHeaderStatusBar(LegacyStatusBarSettings{}).slots == HeaderStatusBarConfig{}.slots);
+
 namespace {
 
-// Migrate a pre-refactor settings file that used the single combined `statusBar`
-// enum into the current per-element status bar fields. Runs when the new
-// statusBarChapterPageCount key is absent (see fromJson()).
-void applyLegacyStatusBarSettings(CrossPointSettings& settings) {
-  switch (static_cast<CrossPointSettings::STATUS_BAR_MODE>(settings.statusBar)) {
-    case CrossPointSettings::NONE:
-      settings.statusBarChapterPageCount = 0;
-      settings.statusBarBookProgressPercentage = 0;
-      settings.statusBarProgressBar = CrossPointSettings::HIDE_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::HIDE_TITLE;
-      settings.statusBarBattery = 0;
-      break;
-    case CrossPointSettings::NO_PROGRESS:
-      settings.statusBarChapterPageCount = 0;
-      settings.statusBarBookProgressPercentage = 0;
-      settings.statusBarProgressBar = CrossPointSettings::HIDE_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::CHAPTER_TITLE;
-      settings.statusBarBattery = 1;
-      break;
-    case CrossPointSettings::BOOK_PROGRESS_BAR:
-      settings.statusBarChapterPageCount = 1;
-      settings.statusBarBookProgressPercentage = 0;
-      settings.statusBarProgressBar = CrossPointSettings::BOOK_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::CHAPTER_TITLE;
-      settings.statusBarBattery = 1;
-      break;
-    case CrossPointSettings::ONLY_BOOK_PROGRESS_BAR:
-      settings.statusBarChapterPageCount = 1;
-      settings.statusBarBookProgressPercentage = 0;
-      settings.statusBarProgressBar = CrossPointSettings::BOOK_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::HIDE_TITLE;
-      settings.statusBarBattery = 0;
-      break;
-    case CrossPointSettings::CHAPTER_PROGRESS_BAR:
-      settings.statusBarChapterPageCount = 0;
-      settings.statusBarBookProgressPercentage = 1;
-      settings.statusBarProgressBar = CrossPointSettings::CHAPTER_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::CHAPTER_TITLE;
-      settings.statusBarBattery = 1;
-      break;
-    case CrossPointSettings::FULL:
-    default:
-      settings.statusBarChapterPageCount = 1;
-      settings.statusBarBookProgressPercentage = 1;
-      settings.statusBarProgressBar = CrossPointSettings::HIDE_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::CHAPTER_TITLE;
-      settings.statusBarBattery = 1;
-      break;
+// The per-item status-bar toggles the slot bars replaced. A file older still carries only the
+// single combined `statusBar` enum, which maps onto those toggles first.
+LegacyStatusBarSettings readLegacyStatusBarSettings(JsonVariantConst doc) {
+  LegacyStatusBarSettings old;
+  if (doc["statusBarChapterPageCount"].isNull()) {
+    switch (static_cast<CrossPointSettings::STATUS_BAR_MODE>(doc["statusBar"] | uint8_t{CrossPointSettings::FULL})) {
+      case CrossPointSettings::NONE:
+        old = {false, false, CrossPointSettings::HIDE_PROGRESS, 1, CrossPointSettings::HIDE_TITLE, false};
+        break;
+      case CrossPointSettings::NO_PROGRESS:
+        old = {false, false, CrossPointSettings::HIDE_PROGRESS, 1, CrossPointSettings::CHAPTER_TITLE, true};
+        break;
+      case CrossPointSettings::BOOK_PROGRESS_BAR:
+        old = {true, false, CrossPointSettings::BOOK_PROGRESS, 1, CrossPointSettings::CHAPTER_TITLE, true};
+        break;
+      case CrossPointSettings::ONLY_BOOK_PROGRESS_BAR:
+        old = {true, false, CrossPointSettings::BOOK_PROGRESS, 1, CrossPointSettings::HIDE_TITLE, false};
+        break;
+      case CrossPointSettings::CHAPTER_PROGRESS_BAR:
+        old = {false, true, CrossPointSettings::CHAPTER_PROGRESS, 1, CrossPointSettings::CHAPTER_TITLE, true};
+        break;
+      case CrossPointSettings::FULL:
+      default:
+        old = {true, true, CrossPointSettings::HIDE_PROGRESS, 1, CrossPointSettings::CHAPTER_TITLE, true};
+        break;
+    }
+  } else {
+    const auto choice = [&doc](const char* key, const uint8_t count, const uint8_t fallback) {
+      const uint8_t v = doc[key] | fallback;
+      return v < count ? v : fallback;
+    };
+    old.chapterPageCount = choice("statusBarChapterPageCount", 2, 1) != 0;
+    old.bookProgressPercentage = choice("statusBarBookProgressPercentage", 2, 1) != 0;
+    old.progressBar = choice("statusBarProgressBar", CrossPointSettings::STATUS_BAR_PROGRESS_BAR_COUNT,
+                             CrossPointSettings::HIDE_PROGRESS);
+    old.progressBarThickness =
+        choice("statusBarProgressBarThickness", CrossPointSettings::STATUS_BAR_PROGRESS_BAR_THICKNESS_COUNT,
+               CrossPointSettings::PROGRESS_BAR_NORMAL);
+    old.title = choice("statusBarTitle", CrossPointSettings::STATUS_BAR_TITLE_COUNT, CrossPointSettings::CHAPTER_TITLE);
+    old.battery = choice("statusBarBattery", 2, 1) != 0;
   }
+  old.clock = doc["statusBarClock"] | uint8_t{0};
+  if (old.clock > 2) old.clock = 0;
+  old.date = (doc["statusBarDate"] | uint8_t{0}) != 0;
+#if FREEINK_CAP_FRONTLIGHT
+  old.frontlight = true;
+#endif
+  old.homeClock = (doc["homeTopBarClock"] | uint8_t{0}) != 0;
+  old.homeDate = (doc["homeTopBarDate"] | uint8_t{0}) != 0;
+  old.headerClock = (doc["clockShowHeader"] | uint8_t{0}) != 0;
+  return old;
+}
+
+void writeReaderStatusBar(JsonObject target, const ReaderStatusBarConfig& config) {
+  JsonArray slots = target["slots"].to<JsonArray>();
+  for (const auto item : config.slots) slots.add(static_cast<uint8_t>(item));
+  target["progressBar"] = config.progressBar;
+  target["thickness"] = config.progressBarThickness;
+  target["textSize"] = config.textSize;
+  target["font"] = config.font;
+  target["hidden"] = config.hidden;
+}
+
+// Keeps every valid field of a stored bar; returns false when anything had to be repaired.
+bool readReaderStatusBar(JsonVariantConst source, ReaderStatusBarConfig& config) {
+  bool clean = true;
+  const JsonArrayConst slots = source["slots"].as<JsonArrayConst>();
+  if (slots.size() == ReaderStatusBarConfig::SLOT_COUNT) {
+    for (unsigned i = 0; i < ReaderStatusBarConfig::SLOT_COUNT; ++i) {
+      const int item = slots[i] | -1;
+      if (validReaderStatusBarItem(item)) {
+        config.slots[i] = static_cast<ReaderStatusBarItem>(item);
+      } else {
+        config.slots[i] = ReaderStatusBarItem::Empty;
+        clean = false;
+      }
+    }
+  } else {
+    clean = false;
+  }
+  const int progress = source["progressBar"] | -1;
+  if (progress >= 0 && progress < CrossPointSettings::STATUS_BAR_PROGRESS_BAR_COUNT) {
+    config.progressBar = static_cast<uint8_t>(progress);
+  } else {
+    clean = false;
+  }
+  const int thickness = source["thickness"] | -1;
+  if (thickness >= 0 && thickness < CrossPointSettings::STATUS_BAR_PROGRESS_BAR_THICKNESS_COUNT) {
+    config.progressBarThickness = static_cast<uint8_t>(thickness);
+  } else {
+    clean = false;
+  }
+  // Absent in files written before the setting: the default, with no resave.
+  const int textSize = source["textSize"] | static_cast<int>(ReaderStatusBarConfig::DEFAULT_TEXT_SIZE);
+  if (ReaderStatusBarConfig::validTextSize(textSize)) {
+    config.textSize = static_cast<uint8_t>(textSize);
+  } else {
+    config.textSize = ReaderStatusBarConfig::DEFAULT_TEXT_SIZE;
+    clean = false;
+  }
+  // Absent in files written before the setting: the UI font, with no resave.
+  const int font = source["font"] | static_cast<int>(ReaderStatusBarConfig::FONT_UI);
+  if (font == ReaderStatusBarConfig::FONT_UI || font == ReaderStatusBarConfig::FONT_BOOK) {
+    config.font = static_cast<uint8_t>(font);
+  } else {
+    config.font = ReaderStatusBarConfig::FONT_UI;
+    clean = false;
+  }
+  config.hidden = source["hidden"] | false;
+  return clean;
 }
 
 }  // namespace
@@ -150,6 +231,7 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   if (s.sdFontFamilyName[0] != '\0') {
     doc["sdFontFamilyName"] = s.sdFontFamilyName;
   }
+  if (s.uiFontFamilyName[0] != '\0') doc["uiFontFamilyName"] = s.uiFontFamilyName;
   // Pinned-font set (Font Family picker) — newline-separated keys, save manually.
   if (s.pinnedFonts[0] != '\0') {
     doc["pinnedFonts"] = s.pinnedFonts;
@@ -203,6 +285,17 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   if (s.clockLastSyncEpoch != 0) {
     doc["clockLastSyncEpoch"] = s.clockLastSyncEpoch;
   }
+
+  JsonObject bars = doc["readerStatusBars"].to<JsonObject>();
+  writeReaderStatusBar(bars["top"].to<JsonObject>(), s.topStatusBar);
+  writeReaderStatusBar(bars["bottom"].to<JsonObject>(), s.bottomStatusBar);
+  JsonArray header = doc["headerStatusBar"].to<JsonArray>();
+  for (const auto item : s.headerStatusBar.slots) header.add(static_cast<uint8_t>(item));
+}
+
+bool CrossPointSettings::imagesBwDiffers() {
+  const auto board = BoardConfig::ACTIVE.board;
+  return board != BoardConfig::Board::XteinkX3 && board != BoardConfig::Board::XteinkX3Uc8279;
 }
 
 bool CrossPointSettings::fromJson(JsonVariantConst doc) {
@@ -210,13 +303,6 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   bool needsResave = false;
 
   auto clamp = [](uint8_t val, uint8_t maxVal, uint8_t def) -> uint8_t { return val < maxVal ? val : def; };
-
-  // Legacy migration: if statusBarChapterPageCount is absent this is a pre-refactor settings
-  // file. Populate s with migrated values now so the generic loop below picks them up as
-  // defaults and clamps them.
-  if (doc["statusBarChapterPageCount"].isNull()) {
-    applyLegacyStatusBarSettings(s);
-  }
 
   // Mirrors toJson(): walks the constexpr table, not getSettingsList(). The clamps below
   // reproduce what the SettingInfo loop applied per SettingType — VALUE sliders clamp into
@@ -235,6 +321,18 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
       v = fieldDefault;
     }
     s.*(p.ptr) = v;
+  }
+
+  // The frontlight double click was its own toggle; it is now powerDoubleClickAction's
+  // ToggleFrontlight. On (the old default) took the double click whatever the action said, so
+  // it maps to ToggleFrontlight on the boards that had the gesture.
+  if (doc["doubleClickPwrLight"].is<uint8_t>()) {
+    if (doc["doubleClickPwrLight"].as<uint8_t>() != 0 && (BoardConfig::isX4Pro() || BoardConfig::isEegoA4())) {
+      s.powerDoubleClickAction = static_cast<uint8_t>(HomeButtonAction::ToggleFrontlight);
+    } else if (doc["powerDoubleClickAction"].isNull()) {
+      s.powerDoubleClickAction = static_cast<uint8_t>(HomeButtonAction::Ignore);  // undo setup()'s seed
+    }
+    needsResave = true;
   }
 
   // Plugin System did not exist in older settings files. Preserve the behavior
@@ -357,6 +455,7 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   const char* sfn = doc["sdFontFamilyName"] | "";
   strncpy(s.sdFontFamilyName, sfn, sizeof(s.sdFontFamilyName) - 1);
   s.sdFontFamilyName[sizeof(s.sdFontFamilyName) - 1] = '\0';
+  snprintf(s.uiFontFamilyName, sizeof(s.uiFontFamilyName), "%s", doc["uiFontFamilyName"] | "");
   // Pinned-font set — newline-separated keys, load manually.
   const char* pf = doc["pinnedFonts"] | "";
   strncpy(s.pinnedFonts, pf, sizeof(s.pinnedFonts) - 1);
@@ -436,6 +535,41 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   if (doc["clockLastSyncEpoch"].is<uint32_t>()) {
     clockLastSyncEpoch = doc["clockLastSyncEpoch"].as<uint32_t>();
   }
+
+  // Slot bars. A file from before them carries the per-item toggles, which migrate once.
+  const JsonVariantConst bars = doc["readerStatusBars"];
+  if (bars.is<JsonObjectConst>()) {
+    if (!readReaderStatusBar(bars["top"], topStatusBar)) needsResave = true;
+    if (!readReaderStatusBar(bars["bottom"], bottomStatusBar)) needsResave = true;
+  } else {
+    bottomStatusBar = migrateBottomStatusBar(readLegacyStatusBarSettings(doc));
+    needsResave = true;
+  }
+  const JsonArrayConst header = doc["headerStatusBar"].as<JsonArrayConst>();
+  if (header.size() == HeaderStatusBarConfig::SLOT_COUNT) {
+    for (unsigned i = 0; i < HeaderStatusBarConfig::SLOT_COUNT; ++i) {
+      const int item = header[i] | -1;
+      headerStatusBar.slots[i] =
+          validHeaderStatusBarItem(item) ? static_cast<ReaderStatusBarItem>(item) : ReaderStatusBarItem::Empty;
+    }
+  } else {
+    headerStatusBar = migrateHeaderStatusBar(readLegacyStatusBarSettings(doc));
+    needsResave = true;
+    // A three-slot header is the first slot build, before the page marks were a slot: they
+    // led the bottom bar's left cluster, so put them back there when a slot is free.
+    if (header.size() == 3 && !bottomStatusBar.contains(ReaderStatusBarItem::PageMarks) &&
+        bottomStatusBar.slots[ReaderStatusBarConfig::LEFT_THIRD] == ReaderStatusBarItem::Empty) {
+      auto& slots = bottomStatusBar.slots;
+      slots[ReaderStatusBarConfig::LEFT_THIRD] = slots[ReaderStatusBarConfig::LEFT_FIRST + 1];
+      slots[ReaderStatusBarConfig::LEFT_FIRST + 1] = slots[ReaderStatusBarConfig::LEFT_FIRST];
+      slots[ReaderStatusBarConfig::LEFT_FIRST] = ReaderStatusBarItem::PageMarks;
+    }
+  }
+
+  if (imageRendering == IMAGES_DISPLAY_BW && !imagesBwDiffers()) imageRendering = IMAGES_DISPLAY;
+  // No gray on these panels: the Gray and Same as Book Images wallpaper options draw dots, so store that.
+  if (!imagesBwDiffers() && sleepScreenCoverFilter != INVERTED_BLACK_AND_WHITE)
+    sleepScreenCoverFilter = BLACK_AND_WHITE;
 
   if (needsResave) {
     LOG_DBG("CPS", "Resaving settings to update format");
@@ -745,6 +879,11 @@ uint8_t CrossPointSettings::getReaderFontSize() const {
 
 uint8_t CrossPointSettings::getReaderScreenMargin() const {
   return readerOverride.active ? readerOverride.screenMargin : screenMargin;
+}
+
+uint8_t CrossPointSettings::getReaderVerticalMargin() const {
+  const uint8_t vertical = readerOverride.active ? readerOverride.screenMarginVertical : screenMarginVertical;
+  return vertical == SCREEN_MARGIN_SAME_AS_SIDES ? getReaderScreenMargin() : vertical;
 }
 
 const char* CrossPointSettings::getReaderSdFontFamilyName() const {

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
@@ -22,6 +23,9 @@ constexpr fui::ActionId ACTION_PREV = 3;     // scrub row: previous chapter
 constexpr fui::ActionId ACTION_NEXT = 4;     // scrub row: next chapter
 constexpr fui::ActionId ACTION_SCRUB = 5;    // progress track: dragPermille along the book
 constexpr fui::ActionId ACTION_ROW = 6;      // panel list row, value = row index
+constexpr fui::ActionId ACTION_MARK = 7;     // jump mark flag, value = mark (0 = newest)
+constexpr fui::ActionId ACTION_CLEAR_MARKS = 8;
+constexpr fui::ActionId ACTION_LAST = ACTION_CLEAR_MARKS;
 
 // Scrub row: two small round-cornered chapter buttons flanking a thin progress
 // track with a round knob -- the reading page's chrome is light, so the
@@ -29,6 +33,11 @@ constexpr fui::ActionId ACTION_ROW = 6;      // panel list row, value = row inde
 constexpr int16_t kScrubButton = 36;  // chapter step buttons (square)
 constexpr int16_t kScrubKnob = 16;    // round knob on the 2px progress track
 constexpr int16_t kScrubGap = 12;     // air between the buttons and the track
+// Jump-mark strip above the track: a flag per mark, numbered in jump order (1 = oldest) with a tick down to the track,
+// and Clear at the right. Flags whose boxes would overlap show only the newest.
+constexpr int16_t kMarkFlagW = 26;
+constexpr int16_t kMarkHitW = 44;  // finger-sized target around a flag
+constexpr int16_t kMarkTick = 6;   // tick from the flag down toward the track
 // Tool row: a 24px glyph centred in each slot, the active slot in an outline
 // pill. The whole slot is the tap target; the row height sets its size.
 constexpr int16_t kToolRowH = 80;
@@ -49,7 +58,7 @@ void ReaderToolbarUi::begin() {
   resetUi();
   pending_ = Routed{};
   nav_.reset();
-  for (fui::ActionId id = ACTION_DISMISS; id <= ACTION_ROW; ++id) {
+  for (fui::ActionId id = ACTION_DISMISS; id <= ACTION_LAST; ++id) {
     app.on(id, &ReaderToolbarUi::onAction, this);
   }
   app.setScreen(&ReaderToolbarUi::screenFn, this);
@@ -93,7 +102,7 @@ void ReaderToolbarUi::onAction(const fui::ActionEvent& event, void* user) {
   Routed& out = self->pending_;
   out.value = event.value;
   out.permille = event.dragPermille;
-  if (event.action >= ACTION_DISMISS && event.action <= ACTION_ROW) out.event = static_cast<Event>(event.action);
+  if (event.action >= ACTION_DISMISS && event.action <= ACTION_LAST) out.event = static_cast<Event>(event.action);
   if (out.event == Event::Scrub && event.dragPermille < 0) out.event = Event::None;
   // A handled action repaints through the reader's own fast path, not through
   // app.invalidate(): the page underneath is the reader's to draw.
@@ -147,7 +156,10 @@ void ReaderToolbarUi::buildToolbar(UiScreen& screen) {
   // air between them (a full spaceLg under the scrub row, so the progress
   // track and its chapter buttons don't crowd the meta line).
   const int16_t metaH = screen.target().lineHeight(tokens.smallText.font);
-  const int16_t contentH = static_cast<int16_t>(tokens.spaceMd + kScrubButton + tokens.spaceLg + metaH +
+  const int markCount = std::clamp(model_.markCount, 0, kMaxMarks);
+  const int16_t markFlagH = static_cast<int16_t>(metaH + 4);
+  const int16_t markStripH = markCount > 0 ? static_cast<int16_t>(markFlagH + kMarkTick) : 0;
+  const int16_t contentH = static_cast<int16_t>(tokens.spaceMd + markStripH + kScrubButton + tokens.spaceLg + metaH +
                                                 tokens.spaceSm + kToolRowH + tokens.spaceSm);
   fui::SheetProps sheetProps;
   sheetProps.anchor = fui::SheetEdge::Bottom;
@@ -162,6 +174,60 @@ void ReaderToolbarUi::buildToolbar(UiScreen& screen) {
   screen.sheet(sheetProps, static_cast<int16_t>(contentH + grabberBand));
   screen.insetContent(fui::Insets{0, tokens.spaceLg, 0, tokens.spaceLg});
   screen.spacer(tokens.spaceMd);
+
+  // Track geometry shared by the mark strip and the scrub row.
+  const fui::Rect content = screen.contentRect();
+  const int16_t trackX = static_cast<int16_t>(content.x + kScrubButton + kScrubGap);
+  const int16_t trackW = static_cast<int16_t>(content.width - 2 * (kScrubButton + kScrubGap));
+  const auto trackPos = [trackX, trackW](const int permille) {
+    return static_cast<int16_t>(trackX + (static_cast<int32_t>(trackW - 1) * std::clamp(permille, 0, 1000)) / 1000);
+  };
+
+  if (markCount > 0) {
+    const fui::Rect strip = screen.takeTop(markStripH, 0);
+    const fui::Paint ink = fui::Paint::solid(fui::Color::Black);
+    fui::TextStyle numStyle = tokens.smallText;
+    numStyle.bold = true;
+    numStyle.align = fui::TextAlign::Center;
+    // Clear: a flag-sized box with a cross, above the next-chapter button -- outside the
+    // track span, so never under a flag.
+    {
+      const int16_t boxX = static_cast<int16_t>(content.right() - kScrubButton / 2 - kMarkFlagW / 2);
+      const fui::Rect box{boxX, strip.y, kMarkFlagW, markFlagH};
+      screen.target().stroke(box, ink, 1, 4);
+      const int16_t arm = static_cast<int16_t>(std::min(box.width, box.height) / 2 - 6);
+      const int16_t cx = static_cast<int16_t>(box.x + box.width / 2);
+      const int16_t cy = static_cast<int16_t>(box.y + box.height / 2);
+      screen.target().line(fui::Point{static_cast<int16_t>(cx - arm), static_cast<int16_t>(cy - arm)},
+                           fui::Point{static_cast<int16_t>(cx + arm), static_cast<int16_t>(cy + arm)}, 2, ink);
+      screen.target().line(fui::Point{static_cast<int16_t>(cx - arm), static_cast<int16_t>(cy + arm)},
+                           fui::Point{static_cast<int16_t>(cx + arm), static_cast<int16_t>(cy - arm)}, 2, ink);
+      const int16_t hitX = static_cast<int16_t>(trackX + trackW);
+      screen.frame().hit(fui::Rect{hitX, strip.y, static_cast<int16_t>(content.right() - hitX), strip.height},
+                         ACTION_CLEAR_MARKS, 0, fui::InputTouch);
+    }
+    // Newest first, so where flags collide the newest is the one drawn and tapped.
+    int16_t placed[kMaxMarks];
+    int placedCount = 0;
+    for (int i = 0; i < markCount; ++i) {
+      const int16_t x = trackPos(model_.markPermille[i]);
+      bool overlaps = false;
+      for (int k = 0; k < placedCount; ++k) overlaps = overlaps || std::abs(placed[k] - x) < kMarkFlagW + 4;
+      if (overlaps) continue;
+      placed[placedCount++] = x;
+      const int16_t flagX =
+          static_cast<int16_t>(std::clamp<int>(x - kMarkFlagW / 2, content.x, trackX + trackW - kMarkFlagW));
+      const fui::Rect flag{flagX, strip.y, kMarkFlagW, markFlagH};
+      screen.target().stroke(flag, ink, 1, 4);
+      char num[4];
+      snprintf(num, sizeof(num), "%d", markCount - i);  // 1 = the oldest, the page first left
+      screen.target().text(fui::Rect{flag.x, static_cast<int16_t>(flag.y + 2), flag.width, metaH}, num, numStyle);
+      screen.target().fill(fui::Rect{static_cast<int16_t>(x - 1), flag.bottom(), 2, kMarkTick}, ink);
+      const int16_t hitX = static_cast<int16_t>(x - kMarkHitW / 2);
+      screen.frame().hit(fui::Rect{hitX, strip.y, kMarkHitW, strip.height}, ACTION_MARK, static_cast<int16_t>(i),
+                         fui::InputTouch);
+    }
+  }
 
   // Scrub row: < [progress track + knob: tap/drag to jump] >
   {
@@ -192,13 +258,10 @@ void ReaderToolbarUi::buildToolbar(UiScreen& screen) {
     // fill edge IS the handle, so nothing else is drawn), the scrub hit rect
     // spanning the whole band height so a finger a little off the line still
     // scrubs. Tap-to-jump / drag arrive as dragPermille along this rect.
-    const int16_t trackX = static_cast<int16_t>(band.x + kScrubButton + kScrubGap);
-    const int16_t trackW = static_cast<int16_t>(band.width - 2 * (kScrubButton + kScrubGap));
     const int16_t trackY = static_cast<int16_t>(band.y + band.height / 2);
     const fui::Paint ink = fui::Paint::solid(fui::Color::Black);
     screen.target().fill(fui::Rect{trackX, static_cast<int16_t>(trackY - 1), trackW, 2}, ink);
-    const int permille = std::clamp(model_.progressPermille, 0, 1000);
-    const int16_t knobX = static_cast<int16_t>(trackX + (static_cast<int32_t>(trackW - 1) * permille) / 1000);
+    const int16_t knobX = trackPos(model_.progressPermille);
     screen.target().fill(fui::Rect{static_cast<int16_t>(knobX - kScrubKnob / 2),
                                    static_cast<int16_t>(trackY - kScrubKnob / 2), kScrubKnob, kScrubKnob},
                          ink, static_cast<uint8_t>(kScrubKnob / 2));

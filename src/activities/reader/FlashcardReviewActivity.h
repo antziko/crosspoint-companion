@@ -75,7 +75,13 @@ class FlashcardReviewActivity final : public Activity {
   uint32_t today = 0;
   bool clockOk = false;
 
-  FlashcardDeck::Entry card;   // the one resident card
+  FlashcardDeck::Entry card;  // the one resident card
+
+  // The place of the card on show (FlashcardDeck::placeCount): one per review, rotating.
+
+  int placeIndex_ = 0;
+
+  int placeCount_ = 1;
   FlashcardDeck::Stats stats;  // deck-wide stats for the overview screen
   Phase phase = Phase::Overview;
   uint8_t cardStyle = 0;        // FLASHCARD_STYLE_* chosen on the overview (Up/Down)
@@ -210,6 +216,10 @@ class FlashcardReviewActivity final : public Activity {
   // and Missed all hang off Left/Right/Confirm, and only suspend/commit (the side buttons)
   // would work. One bar of equal buttons along the bottom, each firing exactly what the
   // physical button it stands in for fires.
+  // Double tap on the underlined word = Flip (handleWordDoubleTap).
+  bool wordTapPending_ = false;
+  unsigned long wordTapMs_ = 0;
+  bool handleWordDoubleTap();
   enum class Tap : uint8_t {
     None,
     Pass,

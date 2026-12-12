@@ -45,7 +45,8 @@ namespace {
 //      the text's spacing (what 0xFF meant before), and 0xFE is an explicit "same as text".
 // v21: appended dictParaSpacing, otherDictParaSpacing; older files use the globals.
 // v22: appended publisherFonts; older files take the global.
-constexpr uint8_t READER_SETTINGS_FILE_VERSION = 22;
+// v23: appended screenMarginVertical; older files follow the side margin.
+constexpr uint8_t READER_SETTINGS_FILE_VERSION = 23;
 constexpr size_t LEGACY_SD_FONT_FAMILY_NAME_SIZE = 32;
 // Oldest layout load() still understands; everything from here up is read field by field.
 constexpr uint8_t READER_SETTINGS_MIN_READABLE_VERSION = 5;
@@ -207,6 +208,13 @@ bool load(const std::string& cachePath, CrossPointSettings::ReaderOverride& out)
     serialization::readPod(f, out.publisherFonts);
     if (out.publisherFonts > CrossPointSettings::PUBLISHER_FONTS_MAX) out.publisherFonts = SETTINGS.publisherFonts;
   }
+  out.screenMarginVertical = CrossPointSettings::SCREEN_MARGIN_SAME_AS_SIDES;
+  if (version >= 23) {
+    serialization::readPod(f, out.screenMarginVertical);
+    if (out.screenMarginVertical > CrossPointSettings::SCREEN_MARGIN_MAX) {
+      out.screenMarginVertical = CrossPointSettings::SCREEN_MARGIN_SAME_AS_SIDES;
+    }
+  }
   if (version < 16) {
     if (out.fontFamily == 0 && out.sdFontFamilyName[0] == '\0') {
       strncpy(out.sdFontFamilyName, "NotoSerif", sizeof(out.sdFontFamilyName) - 1);
@@ -253,6 +261,7 @@ bool write(const std::string& cachePath, const CrossPointSettings::ReaderOverrid
   serialization::writePod(f, ov.dictParaSpacing);
   serialization::writePod(f, ov.otherDictParaSpacing);
   serialization::writePod(f, ov.publisherFonts);
+  serialization::writePod(f, ov.screenMarginVertical);
   return true;
 }
 

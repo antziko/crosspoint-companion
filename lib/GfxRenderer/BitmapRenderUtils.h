@@ -21,7 +21,9 @@ struct Placement {
 // else centred at native size. With `crop`, an oversized image instead fills the viewport
 // and the overflowing axis is trimmed (Sleep Screen Cover Mode = Crop). An image smaller
 // than the viewport is never upscaled or cropped, whatever `crop` says.
-Placement centeredPlacement(int imgWidth, int imgHeight, int screenWidth, int screenHeight, bool crop = false);
+// upscale: an image smaller than the screen is placed as if enlarged to fit (GfxRenderer::setBitmapUpscale).
+Placement centeredPlacement(int imgWidth, int imgHeight, int screenWidth, int screenHeight, bool crop = false,
+                            bool upscale = false);
 
 // Render the 4-level grayscale overlay (LSB then MSB planes) for an already-placed bitmap
 // and drive the panel with the combined gray frame. The caller is responsible for the

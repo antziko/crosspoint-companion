@@ -133,10 +133,10 @@ class LookupMarks {
   //
   // FNV-1a over normalised bytes: ASCII letters folded to lower case, ASCII punctuation and
   // spaces skipped, CJK/fullwidth punctuation and general punctuation (U+2010-U+2027, U+00B7)
-  // skipped, everything else hashed verbatim. So "Fork," and "fork" agree, and so do "didn't"
-  // and "didnt" — the page carries the token as it was typeset, while the card holds whatever
-  // cleanWord() left of it. Layout keeps a CJK comma or full stop on the character before it
-  // (边， is one token), which is why the CJK set must be skipped too.
+  // skipped, as is the soft hyphen layout ends a broken word with; everything else hashed verbatim. So "Fork," and
+  // "fork" agree, and so do "didn't" and "didnt" — the page carries the token as it was typeset, while the card holds
+  // whatever cleanWord() left of it. Layout keeps a CJK comma or full stop on the character before it (边， is one
+  // token), which is why the CJK set must be skipped too.
   static constexpr uint32_t FNV_OFFSET = 2166136261u;
 
   // Fold `len` bytes of `text` into `h`, adding the number of bytes that survived

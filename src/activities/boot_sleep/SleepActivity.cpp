@@ -60,8 +60,8 @@ unsigned long timedPaint(const GfxRenderer& renderer, const HalDisplay::RefreshM
 // field: HALF is a charge scrub on the UltraChip parts and a single-pass absolute waveform on
 // SSD1677, so the same firmware leaves a different amount of pigment packed on each, and the
 // trace is unreadable without knowing which silicon produced it. The settings row matters for
-// the same reason -- the cover filter alone decides whether the wallpaper takes the grayscale
-// pipeline or the 1-bit halftone one (SleepImageRender.h).
+// the same reason -- Wallpaper Image (with Images, for Same as Book Images) decides whether the
+// wallpaper takes the grayscale pipeline or the 1-bit halftone one (SleepImageRender.h).
 void logSleepEntry(const GfxRenderer& renderer, const bool fromTimeout, const bool quickResume) {
   SdDebugLog::log("SLP", "entry board=%s ctrl=%u var=%02X spiHz=%lu fromReader=%d fromTimeout=%d quickResume=%d",
                   BoardConfig::ACTIVE.name, static_cast<unsigned>(BoardConfig::ACTIVE.displayController),
@@ -540,7 +540,8 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, SleepReviewFra
 
   LOG_DBG("SLP", "bitmap %d x %d, screen %d x %d", bitmap.getWidth(), bitmap.getHeight(), pageWidth, pageHeight);
   const auto place = BitmapRenderUtils::centeredPlacement(bitmap.getWidth(), bitmap.getHeight(), pageWidth, pageHeight,
-                                                          sleepImageCrops());
+                                                          sleepImageCrops(), sleepImageUpscales());
+  const SleepUpscaleScope upscaleScope(renderer);
   const int x = place.x;
   const int y = place.y;
   const float cropX = place.cropX;
@@ -565,9 +566,9 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, SleepReviewFra
   // BW frame is shown, so it keeps the dithered BW render instead. Same answer the dither
   // target above was chosen from -- the two cannot be decided separately.
   const bool hasGreyscale = bitmap.hasGreyscale() && sleepImageUsesGrayscale(renderer);
-  SdDebugLog::log("SLP", "path=bitmap %dx%d at %d,%d crop=%d,%d bmpGray=%d gray=%d", bitmap.getWidth(),
+  SdDebugLog::log("SLP", "path=bitmap %dx%d at %d,%d crop=%d,%d bmpGray=%d gray=%d coverMode=%d", bitmap.getWidth(),
                   bitmap.getHeight(), x, y, static_cast<int>(cropX * 100), static_cast<int>(cropY * 100),
-                  bitmap.hasGreyscale() ? 1 : 0, hasGreyscale ? 1 : 0);
+                  bitmap.hasGreyscale() ? 1 : 0, hasGreyscale ? 1 : 0, SETTINGS.sleepScreenCoverMode);
 
   renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY);
 
@@ -585,9 +586,10 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, SleepReviewFra
     // calibrated against the pixel state the single-pass HALF waveform leaves
     // behind. A FULL (GC) base parks pixels in a different charge state and
     // the differential nudge then lands unevenly (blotchy noise in gray areas).
+    // EEGO A4 starts absolute planes instead (see beginSleepGray).
     const unsigned long baseStartMs = millis();
-    renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
-    SdDebugLog::log("SLP", "paint gray-base mode=HALF ms=%lu", millis() - baseStartMs);
+    const bool absolute = beginSleepGray(renderer);
+    SdDebugLog::log("SLP", "paint gray-base mode=%s ms=%lu", absolute ? "absolute" : "HALF", millis() - baseStartMs);
   } else {
     paintSleepFrame();
   }
@@ -602,6 +604,18 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, SleepReviewFra
     BitmapRenderUtils::applyGrayscaleOverlay(renderer, bitmap, x, y, pageWidth, pageHeight, cropX, cropY, hook);
     SdDebugLog::log("SLP", "paint gray-overlay ms=%lu", millis() - overlayStartMs);
   }
+}
+
+bool SleepActivity::coverFillsScreen(const std::string& path) const {
+  HalFile file;
+  if (!Storage.openFileForRead("SLP", path, file)) return false;
+  Bitmap bitmap(file);
+  if (bitmap.parseHeaders() != BmpReaderError::Ok) return false;
+  // The converter scales the cropped cover to cover the panel's portrait size (the same swap as its
+  // target), give or take the rounding of its scale.
+  const int w = renderer.getDisplayHeight();
+  const int h = renderer.getDisplayWidth();
+  return bitmap.getWidth() >= w - 1 && bitmap.getHeight() >= h - 1;
 }
 
 void SleepActivity::renderCoverSleepScreen() const {
@@ -652,6 +666,17 @@ void SleepActivity::renderCoverSleepScreen() const {
     }
 
     coverBmpPath = lastEpub.getCoverBmpPath(cropped);
+    // Fill: a cover cached at another screen's size (the SD card moved between devices) would be
+    // enlarged pixel by pixel; one converted for this screen already covers it.
+    if (sleepImageUpscales() && !coverFillsScreen(coverBmpPath)) {
+      SdDebugLog::log("SLP", "cover regenerate: cached size does not fit %dx%d", renderer.getDisplayHeight(),
+                      renderer.getDisplayWidth());
+      Storage.remove(coverBmpPath.c_str());
+      if (!lastEpub.generateCoverBmp(cropped)) {
+        LOG_ERR("SLP", "Failed to regenerate cover bmp");
+        return (this->*renderNoCoverSleepScreen)();
+      }
+    }
   } else {
     return (this->*renderNoCoverSleepScreen)();
   }

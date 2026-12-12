@@ -288,6 +288,24 @@ void TtfEpdFont::flushFace(Face& f) {
   f.kernKeys.clear();
   f.kernVals.clear();
   f.used = 0;
+  f.coreCount = 0;
+  f.coreUsed = 0;
+  f.coreSealed = false;
+}
+
+void TtfEpdFont::trimTail(Face& f) {
+  size_t w = 0;
+  for (size_t r = 0; r < f.cps.size(); ++r) {
+    if (f.slot[r] < f.coreCount) {
+      f.cps[w] = f.cps[r];
+      f.slot[w] = f.slot[r];
+      ++w;
+    }
+  }
+  f.cps.resize(w);
+  f.slot.resize(w);
+  f.glyphs.resize(f.coreCount);
+  f.used = f.coreUsed;
 }
 
 void TtfEpdFont::clearCache() {
@@ -295,7 +313,7 @@ void TtfEpdFont::clearCache() {
   // re-rasterizes ~1 s of glyphs from the outlines after a flush, most of them the same
   // characters as the page before; dropping them also threw away the next-page prewarm and made
   // word select re-rasterize the page it was opened on. The caches stay bounded by f.cap and
-  // f.maxGlyphs (faultGlyph flushes a face when full), load() flushes on a size or weight change,
+  // f.maxGlyphs (faultGlyph drops the non-core glyphs when full), load() flushes on a size or weight change,
   // and releaseResidentCaches() still frees them under heap pressure.
 }
 
@@ -403,9 +421,15 @@ const EpdGlyph* TtfEpdFont::faultGlyph(Face& f, const uint32_t cp) {
     bytes = 0;
     px = 0;
   }
+  if (!f.coreSealed && (f.glyphs.size() >= (f.maxGlyphs * 3u) / 4u || f.used + bytes > (f.cap * 3) / 4)) {
+    f.coreSealed = true;
+    f.coreCount = static_cast<uint16_t>(f.glyphs.size());
+    f.coreUsed = f.used;
+  }
   if (f.glyphs.size() >= f.maxGlyphs || f.used + bytes > f.cap) {
     if (LayoutProfile::active) ++LayoutProfile::totals.glyphFlushes;
-    flushFace(f);
+    trimTail(f);
+    if (f.glyphs.size() >= f.maxGlyphs || f.used + bytes > f.cap) flushFace(f);
   }
 
   // All growth below is exact and heap-checked (see reserveChecked). On a
@@ -582,7 +606,7 @@ bool TtfEpdFont::build(const char* utf8) {
 bool TtfEpdFont::addCoverage(const char* utf8) {
   if (!loaded_ || utf8 == nullptr) return false;
   const auto* p = reinterpret_cast<const unsigned char*>(utf8);
-  while (*p != '\0') faultGlyph(faces_[0], utf8NextCodepoint(&p));
+  while (*p != '\0') faultGlyph(faces_[0], syntheticGlyph::drawnAs(utf8NextCodepoint(&p)));
   return true;
 }
 

@@ -87,7 +87,7 @@ inline void decodeGlyphRecord(const uint8_t* p, EpdGlyph& out) {
 bool collectUniqueCodepoints(const char* text, uint32_t* codepoints, uint32_t& cpCount, uint32_t maxCount) {
   const unsigned char* p = reinterpret_cast<const unsigned char*>(text);
   while (*p) {
-    uint32_t cp = utf8NextCodepoint(&p);
+    const uint32_t cp = syntheticGlyph::drawnAs(utf8NextCodepoint(&p));
     if (cp == 0) break;
     bool found = false;
     for (uint32_t i = 0; i < cpCount; i++) {
@@ -1131,7 +1131,7 @@ int SdCardFont::prewarm(TextGetter getter, const void* ctx, uint32_t textCount, 
     if (text == nullptr) continue;
     const unsigned char* p = reinterpret_cast<const unsigned char*>(text);
     while (*p) {
-      uint32_t cp = utf8NextCodepoint(&p);
+      const uint32_t cp = syntheticGlyph::drawnAs(utf8NextCodepoint(&p));
       if (cp == 0) break;
 
       // Entries are packed (count << 21 | codepoint) — see cpPack above. A repeat bumps the
@@ -1823,6 +1823,23 @@ void SdCardFont::clearCache() {
     resetStyleMiniData(styleData(i));
     applyGlyphMissCallback(i);
   }
+}
+
+uint32_t SdCardFont::releasableBytes() const {
+  uint32_t bytes = overflowBytes_;
+  for (uint8_t i = 0; i < MAX_STYLES; i++) {
+    if (!hasStyle(i)) continue;
+    const auto& s = styleData(i);
+    bytes += s.miniIntervalCapacity * sizeof(EpdUnicodeInterval) + s.miniGlyphCapacity * sizeof(EpdGlyph) +
+             s.miniBitmapCapacity;
+    bytes += (s.miniKernLeftEntryCount + s.miniKernRightEntryCount) * sizeof(EpdKernClassEntry) +
+             s.miniKernLeftClassCount * s.miniKernRightClassCount;
+    if (s.kernLigLoaded) {
+      bytes += (s.header.kernLeftEntryCount + s.header.kernRightEntryCount) * sizeof(EpdKernClassEntry) +
+               s.header.ligaturePairCount * sizeof(EpdLigaturePair);
+    }
+  }
+  return bytes;
 }
 
 void SdCardFont::releaseCache() {

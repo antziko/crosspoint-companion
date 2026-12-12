@@ -88,8 +88,9 @@ void ClockSyncActivity::runSync() {
   noteClockSynced();
 
   // Read the freshly synced time back for the user-facing confirmation.
-  char buf[9];
-  if (halClock.formatTime(buf, sizeof(buf), SETTINGS.clockFormat == 1)) {
+  char buf[HalClock::TIME_BUFFER_SIZE];
+  if (halClock.formatTime(buf, sizeof(buf), SETTINGS.clockFormat == 1,
+                          static_cast<HalClock::TimeSeparator>(SETTINGS.clockSeparator))) {
     snprintf(syncedTime, sizeof(syncedTime), "%s", buf);
   }
   state = SUCCESS;

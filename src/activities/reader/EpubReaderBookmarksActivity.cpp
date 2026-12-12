@@ -10,6 +10,7 @@
 #include "../../BookmarkStore.h"
 #include "MappedInputManager.h"
 #include "QuoteViewerActivity.h"
+#include "components/ListCursor.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
 #include "components/UiAppHelpers.h"
@@ -158,6 +159,7 @@ void EpubReaderBookmarksActivity::onRowLongPress(const int index) {
   if (index < 0 || index >= listCount()) return;
   app.clearTapFlash();
   nav.selected = index;
+  ListCursor::reveal();  // the hold picked this row: show it selected under the popup
   // Touch long-press asks the same Cancel/Delete confirmation the physical
   // Confirm hold does, and does not open the bookmark.
   showDeleteConfirmation();
@@ -217,6 +219,7 @@ void EpubReaderBookmarksActivity::showDeleteConfirmation() {
     return;
   }
   const char* options[] = {tr(STR_CANCEL), tr(STR_DELETE)};
+  listUnderPopupStale.store(true);
   confirmPopup.show(tr(STR_CONFIRM_DELETE_BOOKMARK), options, 2, 0, [this](const int idx) {
     if (idx == 1) {
       deleteSelectedBookmark();
@@ -311,6 +314,17 @@ void EpubReaderBookmarksActivity::render(RenderLock&& lock) {
   // The popup draws over the framebuffer the list already left behind (no
   // clear) and owns the frame when it is up, so the base skeleton is skipped
   // entirely rather than repainted underneath it — one panel update, not two.
+  if (confirmPopup.isActive() && listUnderPopupStale.exchange(false)) {
+    // Same panel update as the popup: the list is only redrawn into the framebuffer here.
+    renderListFrame(
+        [](void* ctx) {
+          auto* self = static_cast<EpubReaderBookmarksActivity*>(ctx);
+          self->renderer.clearScreen();
+          self->drawChrome();
+          self->renderUi();
+        },
+        this);
+  }
   if (confirmPopup.processRender(renderer, mappedInput)) return;
 
   UiListActivity::render(std::move(lock));

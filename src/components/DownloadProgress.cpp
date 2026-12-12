@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <string>
+#include <vector>
 
+#include "UITheme.h"
 #include "fontIds.h"
 
 namespace DownloadProgress {
@@ -121,6 +124,46 @@ int draw(const GfxRenderer& renderer, const int x, const int y, const int width,
     renderer.drawText(SMALL_FONT_ID, x, ty, line);
   }
   return height(renderer);
+}
+
+Rect drawScreen(const GfxRenderer& renderer, const Rect& area, const Screen& screen, const State& state) {
+  constexpr int kGap = 12;
+  constexpr int kTextInset = 20;  // each side, so a wrapped title never runs edge to edge
+  constexpr int kBarInset = 30;   // each side, as the catalogue download screen insets it
+  const int lh = renderer.getLineHeight(UI_10_FONT_ID);
+  const int textW = area.width - kTextInset * 2;
+  const auto titleLines = screen.title && *screen.title ? renderer.wrappedText(UI_10_FONT_ID, screen.title, textW, 2)
+                                                        : std::vector<std::string>{};
+  const auto noteLines = screen.note && *screen.note ? renderer.wrappedText(UI_10_FONT_ID, screen.note, textW, 2)
+                                                     : std::vector<std::string>{};
+  const int cancelH = screen.cancelLabel ? lh * 2 : 0;
+  const int blockH = height(renderer);
+  int total = lh + kGap + blockH;
+  if (!titleLines.empty()) total += static_cast<int>(titleLines.size()) * lh + kGap;
+  if (!noteLines.empty()) total += kGap + static_cast<int>(noteLines.size()) * lh;
+  if (cancelH > 0) total += kGap + cancelH;
+
+  int y = area.y + std::max(0, (area.height - total) / 2);
+  UITheme::drawCenteredText(renderer, area, UI_10_FONT_ID, y, screen.heading ? screen.heading : "");
+  y += lh + kGap;
+  for (const auto& line : titleLines) {
+    UITheme::drawCenteredText(renderer, area, UI_10_FONT_ID, y, line.c_str());
+    y += lh;
+  }
+  if (!titleLines.empty()) y += kGap;
+  y += draw(renderer, area.x + kBarInset, y, area.width - kBarInset * 2, state);
+  if (!noteLines.empty()) {
+    y += kGap;
+    for (const auto& line : noteLines) {
+      UITheme::drawCenteredText(renderer, area, UI_10_FONT_ID, y, line.c_str());
+      y += lh;
+    }
+  }
+  if (cancelH == 0) return Rect{};
+  y += kGap;
+  UITheme::drawCenteredText(renderer, area, UI_10_FONT_ID, y + (cancelH - lh) / 2, screen.cancelLabel);
+  // A third of the width, a line above and below the label: a finger-sized target.
+  return Rect{area.x + area.width / 3, y, area.width / 3, cancelH};
 }
 
 }  // namespace DownloadProgress

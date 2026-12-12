@@ -6,6 +6,9 @@
 #include <string>
 #include <vector>
 
+#include "fontIds.h"
+#include "util/ReaderStatusBarConfig.h"
+
 class Bitmap;
 class GfxRenderer;
 struct RecentBook;
@@ -30,6 +33,29 @@ struct Rect {
 struct TabInfo {
   const char* label;
   bool selected;
+};
+
+// What a reader status bar shows on one paint; its layout comes from the bar's config.
+struct ReaderStatusBarContent {
+  float bookProgress = 0;
+  int currentPage = 0;  // 1-based page within the chapter
+  int pageCount = 0;
+  bool pageCountEstimated = false;  // the chapter is still building: the total is an estimate
+  const char* bookTitle = nullptr;
+  const char* chapterTitle = nullptr;
+  const char* printedPage = nullptr;    // the printed book's page label, when the book has a page list
+  const char* autoTurnLabel = nullptr;  // bottom bar: replaces the centre item while auto-turn runs
+  const char* backLabel = nullptr;      // bottom bar: leads the left cluster after a followed link
+  bool bookmarked = false;
+  bool returnMark = false;
+  bool quoted = false;
+  uint8_t translatedMark = 0;
+  int edgePadding = 0;     // moves the bar this far in from its screen edge (the preview's button hints)
+  int textYOffset = 0;     // lifts the auto-turn label into an empty text lane
+  bool fillMargin = true;  // the reader: bars reach into the board's bezel insets
+  int insetLeft = 0;
+  int insetRight = 0;
+  const ReaderStatusBarConfig* config = nullptr;  // defaults to the saved bar
 };
 
 struct ThemeMetrics {
@@ -271,18 +297,23 @@ class BaseTheme {
   static void drawCoverPlaceholder(const GfxRenderer& renderer, Rect rect);
   // Draws a pre-dithered cover thumb 1:1, centered and clipped to fill the
   // slot. Rescaling a dithered bitmap aliases badly, so overflow is cropped.
-  static bool drawCoverThumbFill(const GfxRenderer& renderer, const Bitmap& bitmap, Rect slot);
+  // thumbPath, when given, notes the draw for the gray cover pass (GrayCovers).
+  static bool drawCoverThumbFill(const GfxRenderer& renderer, const Bitmap& bitmap, Rect slot,
+                                 const std::string& thumbPath = std::string());
   static void drawProgressBar(const GfxRenderer& renderer, Rect rect, size_t current, size_t total);
   // The shared progress bar, filled to percent (clamped 0..100). Rounded themes
   // (controlRadius > 0) draw a pill: bars 12 px or taller get a rounded outline around an
   // inset track, thinner ones are the track alone. shadedTrack paints the empty part light
   // grey; pass false on screens held for minutes, where the dither can ghost. Square
   // themes draw an outline with a solid fill.
-  static void drawProgressTrack(const GfxRenderer& renderer, Rect rect, int percent, bool shadedTrack = true);
+  // whiteFill: the progress fills white, for a bar on a black popup.
+  static void drawProgressTrack(const GfxRenderer& renderer, Rect rect, int percent, bool shadedTrack = true,
+                                bool whiteFill = false);
   // A chart bar standing on a baseline: top corners rounded on rounded themes.
   static void fillChartBar(const GfxRenderer& renderer, int x, int y, int width, int height);
-  void drawBatteryLeft(const GfxRenderer& renderer, Rect rect,
-                       bool showPercentage = true) const;  // Left aligned (reader mode)
+  // Left aligned (reader mode). iconDrop: the icon's offset below the text top.
+  void drawBatteryLeft(const GfxRenderer& renderer, Rect rect, bool showPercentage = true, int fontId = SMALL_FONT_ID,
+                       int iconDrop = 6) const;
   virtual void fillBatteryIcon(const GfxRenderer& renderer, Rect rect, uint16_t percentage) const;
   virtual void drawButtonHints(GfxRenderer& renderer, const char* btn1, const char* btn2, const char* btn3,
                                const char* btn4) const;
@@ -336,6 +367,18 @@ class BaseTheme {
                                       freeink::ui::HeaderProps& props);
   // Extra header side padding that keeps the title and status clear of rounded corners.
   static int headerCornerClearance(const GfxRenderer& renderer);
+  // Radius of the panel's rounded corner at a screen corner in the current orientation: a
+  // corner on the panel's physical bottom edge uses bottomCornerRadius when the board sets one.
+  static int screenCornerRadius(const GfxRenderer& renderer, bool top, bool left);
+  // How far, from the screen's left and right edges, the rounded corners cut into the rows
+  // [y, y + height). Chrome in those rows starts at least this far in.
+  struct CornerClearance {
+    int left;
+    int right;
+  };
+  static CornerClearance cornerClearance(const GfxRenderer& renderer, int y, int height);
+  // Columns a corner of radius r cuts from the row d px in from the viewable edge it shares.
+  static int cornerIntrusion(int r, int d);
   virtual void drawSubHeader(const GfxRenderer& renderer, Rect rect, const char* label,
                              const char* rightLabel = nullptr) const;
   virtual void drawTabBar(const GfxRenderer& renderer, Rect rect, const std::vector<TabInfo>& tabs,
@@ -344,7 +387,7 @@ class BaseTheme {
                                  int& index) const;
   virtual void drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std::vector<RecentBook>& recentBooks,
                                    const int selectorIndex, bool& coverRendered, bool& coverBufferStored,
-                                   bool& bufferRestored, std::function<bool()> storeCoverBuffer) const;
+                                   bool& bufferRestored, std::function<bool()> storeCoverBuffer, int progress) const;
   virtual void drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount, int selectedIndex,
                               const std::function<std::string(int index)>& buttonLabel,
                               const std::function<UIIcon(int index)>& rowIcon) const;
@@ -367,11 +410,9 @@ class BaseTheme {
   virtual void drawOptionPopup(const GfxRenderer& renderer, const char* title, const std::vector<std::string>& options,
                                int selectedIndex) const;
   virtual void fillPopupProgress(const GfxRenderer& renderer, const Rect& layout, const int progress) const;
-  void drawStatusBar(GfxRenderer& renderer, const float bookProgress, const int currentPage, const int pageCount,
-                     std::string title, const int paddingBottom = 0, const int textYOffset = 0,
-                     const bool fillMargin = true, const bool isPageBookmarked = false, const bool isReturnMark = false,
-                     const bool isPageQuoted = false, const bool pageCountEstimated = false, const int insetLeft = 0,
-                     const int insetRight = 0, const char* backLabel = nullptr, uint8_t translatedMark = 0) const;
+  // One reader status bar, its slots laid out per its ReaderStatusBarConfig.
+  void drawReaderStatusBar(GfxRenderer& renderer, ReaderStatusBarPosition position,
+                           const ReaderStatusBarContent& content) const;
   void drawHelpText(const GfxRenderer& renderer, Rect rect, const char* label) const;
   virtual void drawTextField(const GfxRenderer& renderer, Rect rect, const int textWidth, bool cursorMode = false,
                              int contentStartX = 0, int contentWidth = 0) const;
@@ -403,10 +444,13 @@ class BaseTheme {
   // bottomY. No-op unless the device is associated to a WiFi AP (STA WL_CONNECTED), so
   // it appears only on the network screens where WiFi is actually up.
   static void drawWifiBars(const GfxRenderer& renderer, int rightX, int bottomY);
+  static constexpr int kWifiBarsWidth = 4 * 2 + 3 * 1;  // drawWifiBars' footprint
+  // A header slot's clock/date text; false for a non-text slot or while the time is unknown.
+  static bool headerSlotText(ReaderStatusBarItem item, char* buf, size_t len);
 
  protected:
-  // Draw top-bar clock/date centered at vertical position y if the user has enabled
-  // them and time is available. Called from drawHeader() overrides in all themes.
+  // Draw the header's centre slot (clock and/or date) centred at vertical position y, when it
+  // holds one and the time is known. For themes that paint their own Home header.
   void drawTopBarClockDate(const GfxRenderer& renderer, int y) const;
   // Title (and optional right label) alone, in the theme's title font, weight and alignment —
   // no battery, WiFi bars, clock or underline. What drawHeader() paints when the user has turned

@@ -20,6 +20,7 @@ enum PageElementTag : uint8_t {
   TAG_PageHorizontalRule = 3,
   TAG_PageBox = 4,
   TAG_PageBorderBox = 5,
+  TAG_PageDropCap = 6,
 };
 
 // represents something that has been added to a page
@@ -121,6 +122,32 @@ class PageBorderBox final : public PageElement {
   static std::unique_ptr<PageBorderBox> deserialize(HalFile& file);
 };
 
+// An initial letter spanning several lines, drawn scaled up from a font's glyph. yPos is the
+// baseline of the last spanned line; the ink spans width x height up from it.
+class PageDropCap final : public PageElement {
+ public:
+  static constexpr size_t MAX_TEXT_BYTES = 12;  // leading punctuation plus the letter
+
+ private:
+  int32_t fontId;
+  uint16_t scale256;
+  uint16_t width;
+  uint16_t height;
+  EpdFontFamily::Style style;
+  char text[MAX_TEXT_BYTES + 1] = {};
+
+ public:
+  PageDropCap(int32_t fontId, uint16_t scale256, EpdFontFamily::Style style, const char* utf8, uint16_t width,
+              uint16_t height, int16_t xPos, int16_t yPos);
+  const char* getText() const { return text; }
+  uint16_t getWidth() const { return width; }
+  uint16_t getHeight() const { return height; }
+  void render(GfxRenderer& renderer, int fontId, int xOffset, int yOffset) override;
+  bool serialize(HalFile& file) override;
+  PageElementTag getTag() const override { return TAG_PageDropCap; }
+  static std::unique_ptr<PageDropCap> deserialize(HalFile& file);
+};
+
 class Page {
  public:
   // the list of block index and line numbers on this page
@@ -178,8 +205,10 @@ class Page {
 
   // Check if page contains any images (used to force full refresh)
   bool hasImages() const {
-    return std::any_of(elements.begin(), elements.end(),
-                       [](const std::shared_ptr<PageElement>& el) { return el->getTag() == TAG_PageImage; });
+    return std::any_of(elements.begin(), elements.end(), [](const std::shared_ptr<PageElement>& el) {
+      return el->getTag() == TAG_PageImage ||
+             (el->getTag() == TAG_PageLine && static_cast<const PageLine&>(*el).getBlock()->hasInlineImages());
+    });
   }
 
   // Check if page contains a "large" image: both dimensions >= minPx. Small
@@ -199,6 +228,9 @@ class Page {
   // placeholder pre-pass so the reader shows text immediately, then decodes images).
   bool hasImagesNeedingDecode(const GfxRenderer& renderer) const {
     return std::any_of(elements.begin(), elements.end(), [&renderer](const std::shared_ptr<PageElement>& element) {
+      if (element->getTag() == TAG_PageLine) {
+        return static_cast<const PageLine&>(*element).getBlock()->inlineImagesNeedDecode(renderer);
+      }
       return element->getTag() == TAG_PageImage &&
              static_cast<const PageImage&>(*element).getImageBlock().needsDecode(renderer);
     });

@@ -67,3 +67,6 @@ If you'd like to add your name to this list, please open a PR adding yourself an
 
 ## Polish
 - [marczykm](https://github.com/marczykm)
+
+## Lithuanian
+- [aurimasrim](https://github.com/aurimasrim)

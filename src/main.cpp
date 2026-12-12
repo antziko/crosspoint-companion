@@ -17,13 +17,22 @@
 #include <I18n.h>
 #include <InflateReader.h>
 #include <Logging.h>
+#include <Memory.h>
 #include <MissingGlyphLog.h>
 #include <SPI.h>
 #include <SdDebugLog.h>
 #include <TrustedTime.h>
 #include <VectorFontSupport.h>
 #include <WiFi.h>
+#include <nvs.h>
+#ifdef CROSSPOINT_PACKED_BUILTIN_FONTS
+#include <BuiltinFontsShared.generated.h>
+#else
+// Builds and runs, but without the shared tables, compact glyphs or the boot font check.
+#warning "share_builtin_tables.py did not run; built-in fonts are unpacked and use more flash"
 #include <builtinFonts/all.h>
+#endif
+#include <esp_app_desc.h>
 #include <esp_heap_caps.h>
 #include <esp_rtc_time.h>
 
@@ -57,6 +66,7 @@
 #include "util/HangTrace.h"
 #include "util/PluginEvents.h"
 #include "util/ReaderStatusBar.h"
+#include "util/ScreenCalibration.h"
 #include "util/ScreenRefresh.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SysTaskStacks.h"
@@ -255,8 +265,9 @@ void restartToHomeAfterStorageHandoff() {
   if (deepSleepInProgress) return;  // sleeping supersedes the storage handoff reboot
   // Deliberately not armSilentReboot(): that tears the modem down and captures the live
   // light for an invisible reboot. Here the panel has already been handed a popup and the
-  // USB peripheral is about to be switched back, so only the target matters.
+  // USB peripheral is about to be switched back: only the target and the live light matter.
   silentRebootTarget = SILENT_REBOOT_TARGET_HOME;
+  silentRebootPayload = Frontlight.isOn() ? SILENT_REBOOT_LIGHT_ON : 0;
   silentRebootHomeItem = static_cast<uint32_t>(HomeMenuItem::NONE);
   silentRebootMagic = SILENT_REBOOT_MAGIC;
   LOG_DBG("MAIN", "Restart after storage handoff (target=home)");
@@ -302,6 +313,46 @@ void silentRestartToJoinNetwork() {
 }
 
 constexpr char SLEEP_FRAME_FILE[] = "/.crosspoint/sleep_frame.bin";
+constexpr char FONT_CHECK_STAMP_FILE[] = "/.crosspoint/fontchk.txt";
+
+// Proves the built-in glyph records (compacted by share_builtin_tables.py) expand, index and
+// point at their bitmaps exactly as the originals did. Runs once per firmware build, keyed by
+// the ELF hash. The result goes to the SD log (FONTCHK) and to FONT_CHECK_STAMP_FILE, which a
+// failed check leaves unstamped so it repeats on every boot.
+static void checkBuiltinFontsOncePerBuild() {
+#ifdef CROSSPOINT_PACKED_BUILTIN_FONTS
+  constexpr size_t BUILD_ID_CHARS = 16;
+  char build[BUILD_ID_CHARS + 1] = {};
+  esp_app_get_elf_sha256(build, sizeof(build));
+  char stamp[BUILD_ID_CHARS + 1] = {};
+  if (Storage.readFileToBuffer(FONT_CHECK_STAMP_FILE, stamp, sizeof(stamp), BUILD_ID_CHARS) == BUILD_ID_CHARS &&
+      strcmp(stamp, build) == 0) {
+    return;
+  }
+
+  const unsigned long startMs = millis();
+  const BuiltinFontCheckResult result = checkBuiltinFonts(
+      builtin_font_check::FACES, sizeof(builtin_font_check::FACES) / sizeof(builtin_font_check::FACES[0]));
+  const unsigned long elapsedMs = millis() - startMs;
+
+  char line[160];
+  if (result.ok) {
+    snprintf(line, sizeof(line), "%s ok faces=%u glyphs=%u ms=%lu", build, static_cast<unsigned>(result.faces),
+             static_cast<unsigned>(result.glyphs), elapsedMs);
+  } else {
+    snprintf(line, sizeof(line), "BAD build=%s face=%s check=%s glyph=%u expected=%u got=%u", build, result.face,
+             result.check, static_cast<unsigned>(result.glyph), static_cast<unsigned>(result.expected),
+             static_cast<unsigned>(result.actual));
+    LOG_ERR("FONTCHK", "%s", line);
+  }
+  // Forced past the per-context gate, as logBatteryTrace does; sdCardLogging still gates.
+  const bool wasEnabled = SdDebugLog::isEnabled();
+  SdDebugLog::setEnabled(true);
+  SdDebugLog::log("FONTCHK", "%s", line);
+  SdDebugLog::setEnabled(wasEnabled);
+  Storage.writeFile(FONT_CHECK_STAMP_FILE, line);
+#endif
+}
 
 static void saveSleepFrameBuffer() {
   HalFile file;
@@ -324,14 +375,16 @@ static bool loadSleepFrameBuffer() {
   return true;
 }
 
+constexpr pluginevents::DrainLimits SLEEP_DRAIN_LIMITS{4, 15000};
+
 // Plugin-event delivery on the way into deep sleep. sleep.enter is delivered
 // now -- over the live connection, or by bringing WiFi up when a plugin
 // subscribes (e.g. fetching a fresh /sleep.bmp so THIS sleep shows it; the
 // drain runs before goToSleep() renders the sleep screen). The connect path
-// is bounded (join deadline + drain event budget), skipped on low battery,
-// and sleep is never blocked on the network: a failed join or delivery just
-// sleeps with the previous image and the queued events retry on the next
-// drain (at-least-once).
+// is skipped on low battery. The join has a 10 s deadline and the drain runs
+// within SLEEP_DRAIN_LIMITS; blocking SDK DNS/TCP connect can exceed its
+// deadline. A failed join or delivery keeps the previous image, and queued
+// events retry on the next drain (at-least-once).
 static void deliverSleepPluginEvents() {
   // Activity-owned state must be queued before sleep.enter and before this
   // same-sleep drain. The hook is idempotent with ordinary activity teardown.
@@ -354,7 +407,7 @@ static void deliverSleepPluginEvents() {
   }
   pluginevents::emit(pluginevents::Event::SleepEnter, vars, varCount);
   if (WiFi.status() == WL_CONNECTED) {
-    pluginevents::drain(&renderer);
+    pluginevents::drain(&renderer, 4, SLEEP_DRAIN_LIMITS);
     return;
   }
   // Any connect-flagged queued event justifies the join, not only sleep.enter:
@@ -373,7 +426,7 @@ static void deliverSleepPluginEvents() {
   }
   if (WiFi.status() == WL_CONNECTED) {
     trustedtime::startSync();
-    pluginevents::drain(&renderer);
+    pluginevents::drain(&renderer, 4, SLEEP_DRAIN_LIMITS);
   } else {
     LOG_DBG("MAIN", "Sleep-event WiFi join timed out; deferring delivery");
   }
@@ -383,6 +436,10 @@ static void deliverSleepPluginEvents() {
 void enterDeepSleep(bool fromTimeout = false) {
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
+
+  // Light off first: plugin delivery below can hold the device awake for up to 15 s.
+  // SETTINGS.frontlightOn keeps the preference for wake.
+  if (Frontlight.present()) Frontlight.setOn(false);
 
   // Sleep may end in a power-off (battery death, latch); persist the clock
   // floor now so a later cold boot resumes from it.
@@ -437,6 +494,9 @@ void enterDeepSleep(bool fromTimeout = false) {
 
 void setupDisplayAndFonts(bool seamless = false) {
   display.begin(seamless);
+  // After display.begin(): on the X3 it re-selects the board profile, which would
+  // drop a calibration applied earlier.
+  screencal::loadAndApply();
   renderer.begin();
   activityManager.begin();
   // Let the theme ask which screen is in the foreground without components/ including
@@ -480,7 +540,7 @@ void setupDisplayAndFonts(bool seamless = false) {
   renderer.insertFont(IPA_18_FONT_ID, ipa18FontFamily);
 
   // Discover and load SD card fonts
-  sdFontSystem.begin(renderer);
+  sdFontSystem.begin(renderer, smallFontFamily, ui10FontFamily, ui12FontFamily);
 
   LOG_DBG("MAIN", "Fonts setup");
 }
@@ -506,7 +566,14 @@ static void logNtpBg(const char* why, const bool started) {
 
 static void maybeStartBackgroundNtpSync(const char* why) {
   if (halClock.hasHardwareRtc() || halClock.isSystemTimeValid()) return;  // X3/X4 Pro: not needed, no log
-  if (!SETTINGS.homeTopBarClock && !SETTINGS.homeTopBarDate && !SETTINGS.statusBarClock && !SETTINGS.statusBarDate) {
+  const auto showsTime = [](const auto& slots) {
+    for (const auto item : slots) {
+      if (readerStatusBarItemNeedsClock(item)) return true;
+    }
+    return false;
+  };
+  if (!showsTime(SETTINGS.headerStatusBar.slots) && !showsTime(SETTINGS.topStatusBar.slots) &&
+      !showsTime(SETTINGS.bottomStatusBar.slots)) {
     logNtpBg("no-clock-shown", false);
     return;
   }
@@ -750,6 +817,10 @@ void setup() {
     SETTINGS.shortPwrBtn = CrossPointSettings::SHORT_PWRBTN::PWR_CONFIRM;
   }
 #endif
+  // Frontlight boards: a power double click toggles the light unless the user chose otherwise.
+  if (BoardConfig::isX4Pro() || BoardConfig::isEegoA4()) {
+    SETTINGS.powerDoubleClickAction = static_cast<uint8_t>(HomeButtonAction::ToggleFrontlight);
+  }
   // Touch boards default the reader menu to the toolbar overlay instead of the
   // full-screen list. Seeded before the load: fromJson() falls back to the
   // in-memory value only when the file carries no readerMenuStyle key, so a
@@ -926,6 +997,7 @@ void setup() {
   if (resume != BootResume::Silent) maybeStartBackgroundNtpSync("boot-early");
 
   setupDisplayAndFonts(resume != BootResume::Splash);
+  checkBuiltinFontsOncePerBuild();
 
   switch (resume) {
     case BootResume::Silent:
@@ -1179,7 +1251,7 @@ static bool handleX4ProFrontlightDoubleClick() {
   return true;
 }
 
-// Boards without a Home key: a double click of POWER runs powerDoubleClickAction, raised
+// A double click of POWER runs powerDoubleClickAction (other than the frontlight toggle), raised
 // through the Home-key action dispatch. A single click is held until the window passes and
 // only then handed on as MappedInputManager::wasPowerShortPress(), so a double click never
 // also fires the Short Power Button action. Returns true when that deferred single click
@@ -1350,6 +1422,32 @@ void loop() {
     lastOomDrain = millis();
   }
 
+  // EEGO A4 diagnostic: Display > Night Panel Test + Clean Refresh Test, pushed every loop so
+  // every screen refreshes with them. Clean: A one pass, B inverse + target, C-E a short/medium/
+  // long push toward the inverse + target. The SD log names the pair whenever it changes, so the
+  // GFX refresh timings after it belong to that test.
+  if (BoardConfig::isEegoA4()) {
+    const uint8_t night = SETTINGS.nightHeldDrive < 6 ? SETTINGS.nightHeldDrive : 1;
+    const uint8_t clean = SETTINGS.cleanRefreshTest < 5 ? SETTINGS.cleanRefreshTest : 0;
+    const uint8_t speed = SETTINGS.fastSpeedTest < 4 ? SETTINGS.fastSpeedTest : 0;
+    static constexpr uint8_t kFastFrames[4] = {0, 36, 30, 24};
+    static int lastLogged = -1;
+    if (lastLogged != (night * 8 + clean) * 4 + speed) {
+      lastLogged = (night * 8 + clean) * 4 + speed;
+      // The panel's auto-measured VCOM_DC, which the driver stores in NVS (0 = measurement failed, 0x3c used).
+      uint8_t vcom = 0xff;
+      nvs_handle_t nvs;
+      if (nvs_open("freeink_epd", NVS_READONLY, &nvs) == ESP_OK) {
+        nvs_get_u8(nvs, "vcom_dc", &vcom);
+        nvs_close(nvs);
+      }
+      SdDebugLog::log("DISP", "panel test night=%c clean=%c speed=%c frames=%u vcomMeasured=0x%02x", 'A' + night,
+                      'A' + clean, 'A' + speed, static_cast<unsigned>(kFastFrames[speed]), static_cast<unsigned>(vcom));
+    }
+    display.setDarkHeldDrive(static_cast<uint8_t>(night | (clean << 5)));
+    display.setFastFrames(kFastFrames[speed]);
+  }
+
   // Handle incoming serial commands,
   // nb: we use logSerial from logging to avoid deprecation warnings
   if (logSerial.available() > 0) {
@@ -1364,6 +1462,21 @@ void loop() {
         uint8_t* buf = display.getFrameBuffer();
         logSerial.write(buf, bufferSize);
         logSerial.printf("SCREENSHOT_END\n");
+      } else if (cmd == "SDLOG") {
+        // Streams the SD debug log, for boards whose USB is serial only.
+        HalFile file;
+        auto buf = makeUniqueNoThrow<uint8_t[]>(1024);
+        if (!buf || !Storage.openFileForRead("SDLOG", SdDebugLog::PATH, file)) {
+          logSerial.printf("SDLOG_START:0\nSDLOG_END\n");
+        } else {
+          logSerial.printf("SDLOG_START:%u\n", static_cast<unsigned>(file.fileSize()));
+          int n;
+          while ((n = file.read(buf.get(), 1024)) > 0) {
+            logSerial.write(buf.get(), n);
+            vTaskDelay(1);
+          }
+          logSerial.printf("\nSDLOG_END\n");
+        }
       } else {
         handled = false;
       }
@@ -1549,6 +1662,24 @@ void loop() {
     return;
   }
 
+  // The frontlight double click defers every other single-click action the same way: hand the
+  // click on as wasPowerShortPress() once its window passes, or at once for a release too long to
+  // be half of a double click. Confirm and Sleep have their own handling here.
+#if FREEINK_CAP_TOUCH
+  constexpr bool kConfirmHandled = true;
+#else
+  constexpr bool kConfirmHandled = false;
+#endif
+  if (x4ProDoubleClickPwrLight && SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::SLEEP &&
+      !(kConfirmHandled && SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::PWR_CONFIRM)) {
+    if (lastX4ProPowerClickAt != 0 && millis() - lastX4ProPowerClickAt > POWER_DOUBLE_CLICK_MS) {
+      lastX4ProPowerClickAt = 0;
+      mappedInputManager.setPowerShortPressFrame(true);
+    } else if (gpio.wasReleased(HalGPIO::BTN_POWER) && gpio.getPowerButtonHeldTime() > POWER_CLICK_MAX_HOLD_MS) {
+      mappedInputManager.setPowerShortPressFrame(true);
+    }
+  }
+
   // Same deferral for SLEEP: getPowerButtonDuration() drops to 10ms so a quick
   // tap sleeps the device, which otherwise fires on button-down and never lets
   // a second click land. Sleep only once the double-click window has passed.
@@ -1567,12 +1698,13 @@ void loop() {
   // Show/hide the reader status bar as the user has configured it -- one gesture for the whole
   // band, rather than walking the individual Customise Status Bar rows. Handled here, not in
   // EpubReaderActivity::runReaderAction(), so the EPUB, TXT and XTC readers share one dispatch;
-  // they all draw the band through BaseTheme::drawStatusBar, which is where the flag is read.
+  // they all draw the band through BaseTheme::drawReaderStatusBar, which is where the flag is read.
   // Reader-gated because there is no status bar elsewhere: the bottom band on other screens is
   // the button hints, whose height feeds getNumberOfItemsPerPage() and would reflow every list.
-  if (mappedInputManager.homeButtonAction() == HomeButtonAction::ToggleStatusBar &&
+  if ((mappedInputManager.homeButtonAction() == HomeButtonAction::ToggleStatusBar ||
+       mappedInputManager.homeButtonAction() == HomeButtonAction::ToggleTopBar) &&
       activityManager.isReaderActivity()) {
-    ReaderStatusBar::toggle();
+    ReaderStatusBar::toggle(mappedInputManager.homeButtonAction() == HomeButtonAction::ToggleTopBar);
     activityManager.requestUpdate();
   }
 

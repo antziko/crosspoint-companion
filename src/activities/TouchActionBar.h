@@ -3,6 +3,7 @@
 #include <GfxRenderer.h>
 
 #include <algorithm>
+#include <string>
 
 #include "activities/RenderLock.h"
 #include "activities/TapFeedback.h"
@@ -53,6 +54,54 @@ class TouchActionBar {
     buttons_[count_ - 1].w = screenWidth - right - buttons_[count_ - 1].x;
   }
 
+  // A floating row instead of the bottom strip, for a bar drawn beside what it acts on: boxes sized
+  // to their labels, centred on centerX but kept inside [minX, maxX), top edge at y. Shares one
+  // width when the labels do not fit side by side. Active on any board (the front buttons can
+  // focus it, see draw's `focus`).
+  void layoutRow(const GfxRenderer& renderer, const int fontId, const char* const* labels, const int count, const int y,
+                 const int centerX, const int minX, const int maxX) {
+    count_ = std::clamp(count, 0, kMaxButtons);
+    if (count_ == 0) {
+      height_ = 0;
+      return;
+    }
+    height_ = rowHeight(renderer, fontId);
+    bottomMargin_ = 0;
+    int widths[kMaxButtons];
+    int total = kRowGap * (count_ - 1);
+    for (int i = 0; i < count_; i++) {
+      widths[i] = renderer.getTextWidth(fontId, labels[i] ? labels[i] : "") + kRowPaddingX * 2;
+      total += widths[i];
+    }
+    const int avail = std::max(1, maxX - minX);
+    if (total > avail) {
+      const int w = std::max(1, (avail - kRowGap * (count_ - 1)) / count_);
+      for (int i = 0; i < count_; i++) widths[i] = w;
+      total = w * count_ + kRowGap * (count_ - 1);
+    }
+    int x = std::clamp(centerX - total / 2, minX, std::max(minX, maxX - total));
+    for (int i = 0; i < count_; i++) {
+      buttons_[i] = {x, y, widths[i], height_};
+      x += widths[i] + kRowGap;
+    }
+  }
+  static int rowHeight(const GfxRenderer& renderer, const int fontId) {
+    return renderer.getLineHeight(fontId) + kRowPaddingY * 2;
+  }
+  // The rect every button lies in (meaningful once laid out and active).
+  void bounds(int& x, int& y, int& w, int& h) const {
+    if (count_ == 0) {
+      x = y = w = h = 0;
+      return;
+    }
+    x = buttons_[0].x;
+    y = buttons_[0].y;
+    w = buttons_[count_ - 1].x + buttons_[count_ - 1].w - x;
+    h = height_;
+  }
+  // Forget a press in progress (the screen under the bar was repainted, or the bar moved).
+  void resetPress() const { press_.reset(); }
+
   // Total vertical space the bar occupies, including its bottom margin. 0 when inert.
   int reservedHeight() const { return count_ > 0 ? height_ + bottomMargin_ : 0; }
   bool active() const { return count_ > 0; }
@@ -60,11 +109,12 @@ class TouchActionBar {
   // `labels` must hold at least the count passed to layout(). All buttons draw outlined; the one
   // under a finger draws filled. The label pointers are kept for that feedback in poll(), so they
   // must outlive the screen (I18N strings and members do).
-  void draw(const GfxRenderer& renderer, const int fontId, const char* const* labels) const {
+  // `focus` draws that button filled as well (the front buttons' choice), -1 for none.
+  void draw(const GfxRenderer& renderer, const int fontId, const char* const* labels, const int focus = -1) const {
     for (int i = 0; i < count_; i++) lastLabels_[i] = labels[i];
     lastFontId_ = fontId;
     drawn_ = true;
-    drawButtons(renderer, fontId, labels, press_.pressed());
+    drawButtons(renderer, fontId, labels, press_.pressed() >= 0 ? press_.pressed() : focus);
   }
 
   // The button tapped this frame, or -1. Call every loop() frame the bar is shown: a button fills
@@ -101,6 +151,7 @@ class TouchActionBar {
 
   // One button in the shared look: outlined on a white ground, or filled with white text (the tap
   // feedback). For screens that lay their own buttons out (FlashcardReviewActivity's four).
+  static constexpr int kLabelInset = 4;  // px kept clear between a label and its outline
   static void drawButton(const GfxRenderer& renderer, const int fontId, const int x, const int y, const int w,
                          const int h, const char* label, const bool filled) {
     const int radius = UITheme::getInstance().getMetrics().controlRadius;
@@ -122,8 +173,17 @@ class TouchActionBar {
       renderer.drawRect(x, y, w, h);
     }
     if (!label) label = "";
+    const int textY = y + (h - renderer.getLineHeight(fontId)) / 2;
+    const int room = w - 2 * kLabelInset;
     const int textWidth = renderer.getTextWidth(fontId, label);
-    renderer.drawText(fontId, x + (w - textWidth) / 2, y + (h - renderer.getLineHeight(fontId)) / 2, label, !filled);
+    if (textWidth > room) {
+      // A label wider than its button (a long translation) ends in "…" rather than spilling
+      // onto the next one.
+      const std::string cut = renderer.truncatedText(fontId, label, room);
+      renderer.drawText(fontId, x + (w - renderer.getTextWidth(fontId, cut.c_str())) / 2, textY, cut.c_str(), !filled);
+      return;
+    }
+    renderer.drawText(fontId, x + (w - textWidth) / 2, textY, label, !filled);
   }
 
  private:
@@ -137,7 +197,8 @@ class TouchActionBar {
     drawButtons(renderer, lastFontId_, lastLabels_, filled);
     const Button& first = buttons_[0];
     const Button& last = buttons_[count_ - 1];
-    renderer.displayWindowRegion(first.x, first.y, last.x + last.w - first.x, first.h);
+    // displayFastWindow keeps the X3's guarded window and is a FAST paint elsewhere.
+    renderer.displayFastWindow(first.x, first.y, last.x + last.w - first.x, first.h);
   }
 
   void drawButtons(const GfxRenderer& renderer, const int fontId, const char* const* labels,
@@ -160,6 +221,10 @@ class TouchActionBar {
   static constexpr int kGap = 20;
   // Finger-sized without being tall: one line of text plus this above and below.
   static constexpr int kPaddingY = 12;
+  // The floating row (layoutRow): tighter, as it sits over page text.
+  static constexpr int kRowPaddingY = 8;
+  static constexpr int kRowPaddingX = 14;
+  static constexpr int kRowGap = 8;
 
   Button buttons_[kMaxButtons];
   // What draw() last showed, for the tap feedback.

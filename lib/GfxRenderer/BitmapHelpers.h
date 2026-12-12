@@ -6,6 +6,7 @@
 #include <memory>
 
 #include "../Memory/Memory.h"
+#include "OrderedDither.h"  // X4Tone
 
 struct BmpHeader;
 
@@ -14,6 +15,43 @@ uint8_t quantize(int gray, int x, int y);
 uint8_t quantizeSimple(int gray);
 uint8_t quantize1bit(int gray, int x, int y);
 int adjustPixel(int gray);
+// Image Tone alone (the active setPixelToneGamma / ScopedPixelTone curve), 0-255 in and out.
+uint8_t applyPixelTone(uint8_t gray);
+class AtkinsonDitherer;
+// Gray thumbnails converted the way every picture is drawn: Image Tone, the image's own X4
+// curve (classifyImageTone), then the Image Dither pattern (IMG_DITHER_*). Process-wide while set: hold a
+// ScopedWallpaperGray around one conversion only.
+void setWallpaperGrayDither(int ditherMode, X4Tone curve = X4Tone::Brighten);  // ditherMode -1 = off
+// The 2-bit level for a raw 0-255 pixel, or -1 when no ScopedWallpaperGray is active. `atkinson`
+// serves Error Diffusion; the caller still advances its rows.
+int wallpaperGrayLevel(int rawGray, int x, int y, AtkinsonDitherer* atkinson);
+struct ScopedWallpaperGray {
+  ScopedWallpaperGray(int ditherMode, X4Tone curve) { setWallpaperGrayDither(ditherMode, curve); }
+  ~ScopedWallpaperGray() { setWallpaperGrayDither(-1); }
+  ScopedWallpaperGray(const ScopedWallpaperGray&) = delete;
+  ScopedWallpaperGray& operator=(const ScopedWallpaperGray&) = delete;
+};
+// Tone curve adjustPixel applies on top (gamma x100; 100 = none). Process-wide while set: hold a
+// ScopedPixelTone around one conversion only.
+void setPixelToneGamma(int gammaX100);
+struct ScopedPixelTone {
+  explicit ScopedPixelTone(int gammaX100) { setPixelToneGamma(gammaX100); }
+  ~ScopedPixelTone() { setPixelToneGamma(100); }
+  ScopedPixelTone(const ScopedPixelTone&) = delete;
+  ScopedPixelTone& operator=(const ScopedPixelTone&) = delete;
+};
+
+struct GrayPlanePixel {
+  bool write;
+  bool black;
+};
+
+// level: 0=black, 1=dark, 2=light, 3=white. drawPixel(true) clears a bit. Overlay masks set
+// dark in both planes and light in MSB; absolute planes are dark=01, light=10 (MSB/LSB).
+constexpr GrayPlanePixel grayPlanePixel(uint8_t level, bool msb, bool absolute) {
+  if (absolute) return {true, !(level == 3 || level == (msb ? 2 : 1))};
+  return {msb ? (level == 1 || level == 2) : level == 1, false};
+}
 
 enum class BmpRowOrder { BottomUp, TopDown };
 

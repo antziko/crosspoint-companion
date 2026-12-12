@@ -12,6 +12,7 @@
 #include "BookFontSizes.h"
 #include "EmbeddedFonts.h"
 #include "Epub/FootnoteEntry.h"
+#include "ImageBlock.h"
 
 // Represents a line of text on a page.
 //
@@ -67,6 +68,17 @@ class TextBlock final : public Block {
   const uint8_t* focusBoundaryArr = nullptr;  // null when !focusPresent
   const char* textArr = nullptr;
   std::vector<std::string> rubyTexts;
+  // Small images set in the line like a word (an icon, a letter drawn as a picture). Null for
+  // the usual line without any, so a line pays one pointer.
+ public:
+  struct InlineImage {
+    uint16_t word;    // the word slot the image fills (its text is empty)
+    int16_t yOffset;  // image top below the line box top
+    std::shared_ptr<ImageBlock> image;
+  };
+
+ private:
+  std::unique_ptr<std::vector<InlineImage>> inlineImages;
   // Layout-only metadata. ChapterHtmlSlimParser moves it into Page::links
   // immediately; cached TextBlocks therefore keep the same compact format.
   std::vector<LinkSpan> linkSpans;
@@ -123,6 +135,11 @@ class TextBlock final : public Block {
   bool isLangOther() const { return blockStyle.langOther; }
   const std::vector<std::string>& getRubyTexts() const { return rubyTexts; }
   std::vector<LinkSpan> takeLinkSpans() { return std::move(linkSpans); }
+  void setInlineImages(std::vector<InlineImage> images);
+  bool hasInlineImages() const { return inlineImages && !inlineImages->empty(); }
+  // Draws the line's inline images (placeholders: their outlines) at the line origin x, y.
+  void renderInlineImages(GfxRenderer& renderer, int x, int y, bool placeholders) const;
+  bool inlineImagesNeedDecode(const GfxRenderer& renderer) const;
 
   // The font this line was laid out in: its own size of the reader font, else the section font.
   int blockFontId(const int sectionFontId) const {

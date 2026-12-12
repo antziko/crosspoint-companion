@@ -23,6 +23,8 @@ class FontCacheManager {
   // this before a heap-critical operation that will not render book text first — see the
   // KOSync TLS handshake.
   void releaseCache();
+  // Bytes releaseCache() would free from the SD-card fonts (not the TTF fonts).
+  uint32_t sdFontReleasableBytes() const;
   // matcha-reader's name for releaseCache(), used by the ported vertical engine.
   void releaseAllFontMemory() { releaseCache(); }
   // Returns 0 when every requested glyph was prepared, >0 for the number that were not, and

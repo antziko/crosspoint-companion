@@ -187,7 +187,11 @@ namespace {
 // v110: A paragraph's first line carries BlockStyle::paragraphStart (bit 4 of the same byte).
 // v115: An ordered-list number in other-language text is bold.
 // v116: That number is heavy (EpdFontFamily::HEAVY): struck twice, a pixel apart.
-constexpr uint8_t SECTION_FILE_VERSION = 117;
+// v119: A <br> inside a <p>/<li>/heading adds no paragraph gap or indent; the reader alignment
+//       leaves blocks the book centers, right-aligns or marks as verse alone.
+// v120: A hyphen layout inserts at a line break is stored as U+00AD (drawn as '-'), so a
+//       hyphen the author wrote is told apart.
+constexpr uint8_t SECTION_FILE_VERSION = 120;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects
@@ -1338,6 +1342,41 @@ std::optional<uint16_t> Section::getPageForAnchor(const std::string& anchor) con
   }
 
   return std::nullopt;
+}
+
+size_t Section::findAnchors(const char* const* ids, const size_t count, uint16_t* pages) const {
+  size_t found = 0;
+  for (size_t i = 0; i < count; i++) pages[i] = UINT16_MAX;
+  if (build_ && build_->parser) {
+    for (const auto& [key, page] : build_->parser->getAnchors()) {
+      for (size_t i = 0; i < count; i++) {
+        if (pages[i] == UINT16_MAX && key == ids[i]) {
+          pages[i] = page;
+          found++;
+        }
+      }
+    }
+  }
+  if (found == count) return found;
+  HalFile f;
+  uint16_t mapCount = 0;
+  if (!openAnchorMap(f, mapCount)) return found;
+  const uint32_t start = f.position();
+  serialization::BufferedFileReader reader(f, 512);
+  if (!reader.seek(start)) return found;
+  std::string key;
+  for (uint16_t a = 0; a < mapCount && found < count; a++) {
+    uint16_t page = 0;
+    serialization::readString(reader, key);
+    serialization::readPod(reader, page);
+    for (size_t i = 0; i < count; i++) {
+      if (pages[i] == UINT16_MAX && key == ids[i]) {
+        pages[i] = page;
+        found++;
+      }
+    }
+  }
+  return found;
 }
 
 std::optional<uint16_t> Section::getPageForParagraphIndex(const uint16_t pIndex) const {

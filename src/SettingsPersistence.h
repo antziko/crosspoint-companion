@@ -84,6 +84,9 @@ inline constexpr PersistedU8 kPersistedSettings[] = {
                           CrossPointSettings::REFRESH_FREQUENCY_COUNT - 1),
     persisted::enumerated("nightRefreshFrequency", &CrossPointSettings::nightRefreshFrequency,
                           CrossPointSettings::NIGHT_REFRESH_FREQUENCY_COUNT - 1),
+    persisted::enumerated("diagNightHeldDrive", &CrossPointSettings::nightHeldDrive, 5),
+    persisted::enumerated("diagCleanRefresh", &CrossPointSettings::cleanRefreshTest, 4),
+    persisted::enumerated("diagFastSpeed", &CrossPointSettings::fastSpeedTest, 3),
     persisted::enumerated("screenChangeClean", &CrossPointSettings::screenChangeClean,
                           CrossPointSettings::SCREEN_CHANGE_CLEAN_COUNT - 1),
     persisted::enumerated("wordSelectClean", &CrossPointSettings::wordSelectClean,
@@ -115,6 +118,8 @@ inline constexpr PersistedU8 kPersistedSettings[] = {
                           CrossPointSettings::LINE_COMPRESSION_COUNT - 1),
     persisted::ranged("screenMargin", &CrossPointSettings::screenMargin, CrossPointSettings::SCREEN_MARGIN_MIN,
                       CrossPointSettings::SCREEN_MARGIN_MAX),
+    persisted::ranged("screenMarginVertical", &CrossPointSettings::screenMarginVertical,
+                      CrossPointSettings::SCREEN_MARGIN_SAME_AS_SIDES, CrossPointSettings::SCREEN_MARGIN_MAX),
     persisted::enumerated("paragraphAlignment", &CrossPointSettings::paragraphAlignment,
                           CrossPointSettings::PARAGRAPH_ALIGNMENT_COUNT - 1),
     persisted::toggle("embeddedStyle", &CrossPointSettings::embeddedStyle),
@@ -145,6 +150,9 @@ inline constexpr PersistedU8 kPersistedSettings[] = {
     persisted::enumerated("quoteHighlightStyle", &CrossPointSettings::quoteHighlightStyle,
                           CrossPointSettings::QUOTE_STYLE_COUNT - 1),
     persisted::toggle("lookupUnderline", &CrossPointSettings::lookupUnderline),
+    persisted::toggle("readingSummary", &CrossPointSettings::readingSummary),
+    persisted::ranged("jumpBackPages", &CrossPointSettings::jumpBackPages, CrossPointSettings::JUMP_BACK_PAGES_MIN,
+                      CrossPointSettings::JUMP_BACK_PAGES_MAX),
     persisted::toggle("screenInverted", &CrossPointSettings::screenInverted),
 
     // --- Reader: dictionary ---
@@ -177,6 +185,9 @@ inline constexpr PersistedU8 kPersistedSettings[] = {
     persisted::enumerated("panelTile2", &CrossPointSettings::panelTile2, CrossPointSettings::PANEL_TILE_COUNT - 1),
     persisted::enumerated("panelTile3", &CrossPointSettings::panelTile3, CrossPointSettings::PANEL_TILE_COUNT - 1),
     persisted::enumerated("panelTile4", &CrossPointSettings::panelTile4, CrossPointSettings::PANEL_TILE_COUNT - 1),
+    persisted::enumerated("panelTile5", &CrossPointSettings::panelTile5, CrossPointSettings::PANEL_TILE_COUNT - 1),
+    persisted::enumerated("panelTileWarmth", &CrossPointSettings::panelTileWarmth,
+                          CrossPointSettings::PANEL_TILE_COUNT - 1),
     persisted::toggle("dictFallbackGroup", &CrossPointSettings::dictFallbackGroup),
 
     // --- Reader: stats ---
@@ -215,7 +226,6 @@ inline constexpr PersistedU8 kPersistedSettings[] = {
     // means Off/Tap, so old files migrate without a conversion step.
     persisted::enumerated("tapForReaderMenu", &CrossPointSettings::showReaderMenu,
                           CrossPointSettings::SHOW_READER_MENU_COUNT - 1),
-    persisted::toggle("pwrBtnFootnoteBack", &CrossPointSettings::pwrBtnFootnoteBack),
     persisted::toggle("backShortToFileBrowser", &CrossPointSettings::backShortToFileBrowser),
 
     // --- Plugins (set from Connectivity -> Plugins) ---
@@ -231,7 +241,6 @@ inline constexpr PersistedU8 kPersistedSettings[] = {
     persisted::ranged("frontlightWarmth", &CrossPointSettings::frontlightWarmth, 0, 100),
     persisted::toggle("frontlightOn", &CrossPointSettings::frontlightOn),
     persisted::toggle("frontlightRestoreOnWake", &CrossPointSettings::frontlightRestoreOnWake),
-    persisted::toggle("doubleClickPwrLight", &CrossPointSettings::doubleClickPwrLight),
 
     // --- Sync ---
     persisted::toggle("syncPromptOnSleep", &CrossPointSettings::syncPromptOnSleep),
@@ -241,45 +250,35 @@ inline constexpr PersistedU8 kPersistedSettings[] = {
 
     // --- Library ---
     persisted::toggle("showHiddenFiles", &CrossPointSettings::showHiddenFiles),
+    persisted::toggle("showFileExtensions", &CrossPointSettings::showFileExtensions),
     persisted::enumerated("recentBooksView", &CrossPointSettings::recentBooksView,
                           CrossPointSettings::RECENT_VIEW_COUNT - 1),
+    persisted::enumerated("grayCovers", &CrossPointSettings::grayCovers, CrossPointSettings::COVERS_SAME_AS_IMAGES),
     persisted::toggle("removeReadBooksFromRecents", &CrossPointSettings::removeReadBooksFromRecents),
     persisted::toggle("moveFinishedToReadFolder", &CrossPointSettings::moveFinishedToReadFolder),
     persisted::toggle("sdCardLogging", &CrossPointSettings::sdCardLogging),
     persisted::enumerated("opdsFilenameFormat", &CrossPointSettings::opdsFilenameFormat, 2),
 
     // --- Status bar ---
-    persisted::toggle("statusBarChapterPageCount", &CrossPointSettings::statusBarChapterPageCount),
-    persisted::toggle("statusBarBookProgressPercentage", &CrossPointSettings::statusBarBookProgressPercentage),
-    persisted::enumerated("statusBarProgressBar", &CrossPointSettings::statusBarProgressBar,
-                          CrossPointSettings::STATUS_BAR_PROGRESS_BAR_COUNT - 1),
-    persisted::enumerated("statusBarProgressBarThickness", &CrossPointSettings::statusBarProgressBarThickness,
-                          CrossPointSettings::STATUS_BAR_PROGRESS_BAR_THICKNESS_COUNT - 1),
-    persisted::enumerated("statusBarTitle", &CrossPointSettings::statusBarTitle,
-                          CrossPointSettings::STATUS_BAR_TITLE_COUNT - 1),
-    persisted::toggle("statusBarBattery", &CrossPointSettings::statusBarBattery),
+    // The slot bars themselves are written by toJson() as "readerStatusBars"/"headerStatusBar".
     persisted::enumerated("xtcStatusBarMode", &CrossPointSettings::xtcStatusBarMode,
                           CrossPointSettings::XTC_STATUS_BAR_MODE_COUNT - 1),
-    persisted::toggle("statusBarClock", &CrossPointSettings::statusBarClock),
     // LEGACY quarter-hour UTC offset: 0..104 covers UTC-12:00 .. UTC+14:00 in 15-minute
     // steps. Still persisted so timezones::activeIndex() can migrate it into clockTimezone.
     persisted::ranged("clockUtcOffsetQ", &CrossPointSettings::clockUtcOffsetQ, 0, 104),
     persisted::enumerated("clockFormat", &CrossPointSettings::clockFormat, 1),
+    persisted::enumerated("clockSeparator", &CrossPointSettings::clockSeparator, 2),
     // Index into the append-only table in src/util/Timezones.cpp. The full uint8_t range is
     // valid because 255 is the "never chosen" sentinel; timezones::activeIndex() rejects any
     // index past the table's end.
     persisted::ranged("clockTimezone", &CrossPointSettings::clockTimezone, 0, 255),
     persisted::enumerated("clockDst", &CrossPointSettings::clockDst, CrossPointSettings::CLOCK_DST_MODE_COUNT - 1),
-    persisted::toggle("clockShowHeader", &CrossPointSettings::clockShowInHeader),
     persisted::toggle("clockHasBeenSynced", &CrossPointSettings::clockHasBeenSynced),
     persisted::enumerated("clockResyncDays", &CrossPointSettings::clockResyncDays,
                           lastIndex(CrossPointSettings::CLOCK_RESYNC_DAYS)),
-    persisted::toggle("statusBarDate", &CrossPointSettings::statusBarDate),
     persisted::enumerated("dateFormat", &CrossPointSettings::dateFormat, 3),
 
     // --- Home top bar ---
-    persisted::toggle("homeTopBarClock", &CrossPointSettings::homeTopBarClock),
-    persisted::toggle("homeTopBarDate", &CrossPointSettings::homeTopBarDate),
     persisted::enumerated("homeTopBarDateFormat", &CrossPointSettings::homeTopBarDateFormat, 3),
     persisted::toggle("topBarOtherScreens", &CrossPointSettings::topBarOtherScreens),
 

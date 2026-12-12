@@ -53,6 +53,13 @@ class DictionaryDefinitionActivity final : public Activity {
   // DictTabs slots whose dictionary holds this word (DictionaryLookupController::foundSlots()).
   // Set by the screen that ran the lookup, before onEnter; 0 shows no tabs.
   void setDictTabHits(const uint8_t mask) { tabHits_ = mask; }
+  // The reading page's excerpt and "chapter X/Y" for `word`, so an Add on that word makes a card
+  // anchored to the page (its underline). A chained word keeps the empty, page-less card.
+  void setPageCardContext(std::string word, std::string excerpt, std::string chapter) {
+    pageCardWord_ = std::move(word);
+    pageCardExcerpt_ = std::move(excerpt);
+    pageCardChapter_ = std::move(chapter);
+  }
 
   void onEnter() override;
   void onExit() override;
@@ -139,17 +146,30 @@ class DictionaryDefinitionActivity final : public Activity {
   // wherever the displayed word changes.
   std::string currentWord_;
   bool currentHasCard_ = false;
+  std::string pageCardWord_;
+  std::string pageCardExcerpt_;
+  std::string pageCardChapter_;
+  // Sentence of the definition a chained word was chosen in, kept for that word's card.
+  static constexpr int kChainExcerptWords = 64;
+  std::string chainExcerptPending_;
+  std::string chainCardWord_;
+  std::string chainCardExcerpt_;
   uint32_t currentCount_ = 1;  // deck lookup count; 1 means no badge
+  // The word on screen is the page's word, has a card, and this page is not one of its places yet.
+  bool placeOffer_ = false;
   // Re-read currentHasCard_/currentCount_ for currentWord_. One streaming pass over the deck, the
   // same one onEnter makes -- cheap enough per chain hop, which is a deliberate navigation.
   void probeCurrentCard();
-  // True when the word on screen has no card and there is a deck to put one in. The Add offer:
-  // mutually exclusive with Set and Delete by construction, since those need a card to act on.
+  // True when the word on screen has no card and there is a deck to put one in (Add), or when it
+  // has one and the reading page can be saved as another of its places (Add Place, which gives way
+  // to the Set offer on the same button).
   bool addOfferStands() const;
-  // Enrol currentWord_ with the dictionary now in force. Excerpt and chapter are empty by design:
-  // the sentence a word came from only exists on the reading page, and a chained word has no page.
+  // Enrol currentWord_ with the dictionary now in force, or save the reading page as a place of its
+  // card. Excerpt and chapter come from the reading page (setPageCardContext) for the word looked
+  // up there; a chained word has no page.
   // Returns false when the offer does not stand, so a Right release can fall through to paging.
   bool addCurrentCard();
+  const char* addOfferLabel() const;
 
   // Hit rectangles of the footer controls, refreshed by render(). Zero width means "not drawn
   // this frame". Tapping the dictionary name cycles within its group and holding it opens the
@@ -451,7 +471,10 @@ class DictionaryDefinitionActivity final : public Activity {
   // True when front Left deletes this word's card rather than turning the page back. Cheap
   // enough to call from render() -- it reads fields only, unlike setOfferStands' caller, which
   // has to resolve the active dictionary path first.
-  bool deleteOfferStands() const { return allowCardDelete_ && cardActionable(); }
+  // The word-select card, or a card added on this screen for the word now shown (a chained
+  // word, or one that had none when the definition opened).
+  bool deleteOfferStands() const { return allowCardDelete_ && !deleteTargetWord().empty(); }
+  const std::string& deleteTargetWord() const;
   // Confirm, then permanently delete this word's card. The card is what anchors the word's
   // underline on the reader page (see LookupMarks), so this is how a reader removes that mark
   // mid-read. The LookupHistory entry is deliberately left alone: the word stays in the

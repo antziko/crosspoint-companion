@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include <cassert>
+#include <cstring>
 
 HalClock halClock;  // Singleton instance
 
@@ -326,8 +327,9 @@ bool HalClock::getUtcTime(uint8_t& hour, uint8_t& minute) const {
   return true;
 }
 
-bool HalClock::formatTime(char* buf, size_t bufSize, bool use12Hour) const {
-  if (bufSize < (use12Hour ? 9u : 6u)) return false;
+bool HalClock::formatTime(char* buf, size_t bufSize, bool use12Hour, TimeSeparator separator) const {
+  const char* gap = separator == TimeSeparator::Thin ? "\xE2\x80\x89" : separator == TimeSeparator::Space ? " " : "";
+  if (bufSize < (use12Hour ? 9u : 6u) + 2 * strlen(gap)) return false;
   struct tm local;
   if (!localTime(local)) return false;
 
@@ -335,9 +337,9 @@ bool HalClock::formatTime(char* buf, size_t bufSize, bool use12Hour) const {
     const bool pm = local.tm_hour >= 12;
     int hour12 = local.tm_hour % 12;
     if (hour12 == 0) hour12 = 12;
-    snprintf(buf, bufSize, "%d:%02d %s", hour12, local.tm_min, pm ? "PM" : "AM");
+    snprintf(buf, bufSize, "%d%s:%s%02d %s", hour12, gap, gap, local.tm_min, pm ? "PM" : "AM");
   } else {
-    snprintf(buf, bufSize, "%02d:%02d", local.tm_hour, local.tm_min);
+    snprintf(buf, bufSize, "%02d%s:%s%02d", local.tm_hour, gap, gap, local.tm_min);
   }
   return true;
 }

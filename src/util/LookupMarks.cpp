@@ -29,7 +29,7 @@ uint32_t decodeCodepoint(const char* text, const size_t n) {
 }
 
 bool isSkippedPunctuation(const uint32_t cp) {
-  return utf8IsCjkPunctuation(cp) || (cp >= 0x2010 && cp <= 0x2027) || cp == 0x00B7;
+  return utf8IsCjkPunctuation(cp) || (cp >= 0x2010 && cp <= 0x2027) || cp == 0x00B7 || cp == 0x00AD;
 }
 
 // Bytes before the first space that has a word on both sides of it, or 0 for a single word.

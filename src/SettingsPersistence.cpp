@@ -82,6 +82,9 @@ void verifySettingsPersistenceTable() {
         continue;
     }
 
+    // Images drops its Black & White option on halftone panels (imagesBwDiffers()); the stored
+    // range keeps all four.
+    if (strcmp(info.key, "imageRendering") == 0 && !CrossPointSettings::imagesBwDiffers()) hi++;
     if (row->lo != lo || row->hi != hi || row->clampToRange != clampToRange) {
       LOG_ERR("CPSVFY", "'%s' bounds differ: table %u..%u clamp=%d, list %u..%u clamp=%d", info.key, row->lo, row->hi,
               row->clampToRange, lo, hi, clampToRange);
@@ -112,10 +115,10 @@ void verifySettingsPersistenceTable() {
       // Home-key gestures: the rows only exist on a board with the capacitive key, but
       // the stored values travel with the file.
       "homeButtonTapAction", "homeButtonDoubleTapAction", "homeButtonLongPressAction",
-      // Its button-board counterpart: the row is dropped where a Home key exists.
+      // Their button-board counterparts: dropped where a Home key exists (power: except EEGO A4).
       "powerDoubleClickAction", "backDoubleClickAction",
       // Control Center tiles are touch targets: the rows exist on touch boards only.
-      "panelTile1", "panelTile2", "panelTile3", "panelTile4"};
+      "panelTile1", "panelTile2", "panelTile3", "panelTile4", "panelTile5", "panelTileWarmth"};
 
   // Rows with no counterpart: a setting removed from SettingsList but left here would keep
   // being written to settings.json forever.

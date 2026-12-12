@@ -303,7 +303,9 @@ static void writeOutputRow(BmpConvertCtx* ctx, const uint8_t* srcRow, int outY) 
     for (int x = 0; x < ctx->outWidth; x++) {
       const uint8_t gray = adjustPixel(srcRow[x]);
       uint8_t twoBit;
-      if (ctx->atkinsonDitherer) {
+      if (const int wallpaper = wallpaperGrayLevel(srcRow[x], x, outY, ctx->atkinsonDitherer.get()); wallpaper >= 0) {
+        twoBit = static_cast<uint8_t>(wallpaper);
+      } else if (ctx->atkinsonDitherer) {
         twoBit = ctx->atkinsonDitherer->processPixel(gray, x);
       } else if (ctx->fsDitherer) {
         twoBit = ctx->fsDitherer->processPixel(gray, x);
@@ -423,9 +425,13 @@ static void flushScaledRow(BmpConvertCtx* ctx) {
     if (ctx->atkinson1BitDitherer) ctx->atkinson1BitDitherer->nextRow();
   } else {
     for (int x = 0; x < ctx->outWidth; x++) {
-      const uint8_t gray = adjustPixel((ctx->rowCount[x] > 0) ? (ctx->rowAccum[x] / ctx->rowCount[x]) : 0);
+      const int raw = (ctx->rowCount[x] > 0) ? (ctx->rowAccum[x] / ctx->rowCount[x]) : 0;
+      const uint8_t gray = adjustPixel(raw);
       uint8_t twoBit;
-      if (ctx->atkinsonDitherer) {
+      if (const int wallpaper = wallpaperGrayLevel(raw, x, ctx->currentOutY, ctx->atkinsonDitherer.get());
+          wallpaper >= 0) {
+        twoBit = static_cast<uint8_t>(wallpaper);
+      } else if (ctx->atkinsonDitherer) {
         twoBit = ctx->atkinsonDitherer->processPixel(gray, x);
       } else if (ctx->fsDitherer) {
         twoBit = ctx->fsDitherer->processPixel(gray, x);
@@ -806,8 +812,8 @@ bool JpegToBmpConverter::jpegFileToBmpStream(HalFile& jpegFile, Print& bmpOut, b
 
 // Convert with custom target size (for thumbnails, 2-bit)
 bool JpegToBmpConverter::jpegFileToBmpStreamWithSize(HalFile& jpegFile, Print& bmpOut, int targetMaxWidth,
-                                                     int targetMaxHeight) {
-  return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetMaxWidth, targetMaxHeight, false);
+                                                     int targetMaxHeight, bool crop) {
+  return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetMaxWidth, targetMaxHeight, false, crop);
 }
 
 // Convert to 1-bit BMP (black and white only, no grays) for fast home screen rendering

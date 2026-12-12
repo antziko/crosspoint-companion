@@ -8,16 +8,15 @@ struct Rect;
 struct ReadingTimeHistory;
 
 // Shared Timeline/Heatmap presentation for the two reading-stats screens
-// (ReadingStatsActivity = global, BookStatsActivity = per-book). The Timeline is
-// one view stacking all three sections: Yearly (all years) and Monthly (the
-// selected year's months) as 3-column grids, Weekly as a full-width list of the
-// selected month's weeks.
+// (ReadingStatsActivity = global, BookStatsActivity = per-book). The Timeline is a
+// year stepper ("<  2026  99'15  >", plus a Today chip), that year's 12 months as a
+// grid (3 columns, 6 when the screen is wide), then the selected month's weeks.
 //
-// Navigation is a focus that moves down the levels (tab bar -> Yearly -> Monthly)
-// with the side Up/Down buttons; Left/Right move the selection within the focused
-// section. The selected year/month cell is drawn inverted (black fill, white
-// text); the focused section additionally frames its selected cell (the cursor).
-// Selecting a year re-points the Monthly grid; selecting a month re-points Weekly.
+// Navigation is a focus that moves down the levels (tab bar -> Year -> Months) with the
+// side Up/Down buttons; Left/Right then step the year or the month (Left = older, and a
+// month step crosses into the neighbouring year). A swipe steps the year (right = older),
+// a tap on the arrows, the chip or a month acts on it. Only the newest 24 months and 52
+// weeks are stored, so older ones show a note rather than reading as zero.
 // The owning activity keeps tab state, input mapping and its own contentRect().
 class StatsTimelineView {
  public:
@@ -38,16 +37,22 @@ class StatsTimelineView {
   bool focusOut();
   void resetFocus() { focus_ = Focus::None; }  // when the tab switches to Heatmap
 
-  // Left/Right within the focused section: move the selected year or month
-  // (wrapping). Selecting a year resets the month to that year's newest. No-op
-  // when focus is None. Returns true when the selection moved (caller rescrolls).
+  // Left/Right within the focused section: step the year or month, Prev = older. A year
+  // step keeps the month (clamped to the year's last selectable month). No-op when focus
+  // is None. Returns true when the selection moved (caller rescrolls).
   bool selectPrev(const ReadingTimeHistory& history);
   bool selectNext(const ReadingTimeHistory& history);
+  // Swipe: step the year whatever the focus (delta > 0 = older).
+  bool stepYear(const ReadingTimeHistory& history, int delta);
+  // Swipe up/down: scroll the rows when they overflow (delta > 0 = down).
+  bool scrollBy(GfxRenderer& renderer, const Rect& rect, int delta);
+  // Today: the current month (the clock's, else the newest recorded one).
+  bool goToday(const ReadingTimeHistory& history);
+  bool atToday(const ReadingTimeHistory& history) const;
 
-  // Tap hit test over the drawn rows: a Yearly/Monthly cell under (x, y) drills
-  // the focus into that section and selects the cell. Headers, Weekly rows and
-  // empty space are ignored. Returns true when focus or selection moved (caller
-  // rescrolls and repaints), matching selectPrev/selectNext.
+  // Tap hit test over the drawn rows: the year arrows step the year, the Today chip
+  // jumps to today, the year label focuses the stepper and a month cell selects that
+  // month. Returns true when focus or selection moved (caller rescrolls and repaints).
   bool selectAtPoint(const ReadingTimeHistory& history, GfxRenderer& renderer, const Rect& rect, int x, int y);
 
   // Scrolls so the focused selection (and, at the Monthly level, the Weekly rows
@@ -60,8 +65,15 @@ class StatsTimelineView {
   // Heatmap tab + shared empty state, used directly by the activities.
   // endWeeksBack: weeks before the newest shown in the rightmost column (scroll).
   // selectedWeeksBack: the framed week, -1 for none; `focused` doubles its frame.
+  // `todayChip`: draw the Today chip (the view is away from the newest week).
   static void renderHeatmap(GfxRenderer& renderer, const Rect& rect, const ReadingTimeHistory& history,
-                            int endWeeksBack = 0, int selectedWeeksBack = -1, bool focused = false);
+                            int endWeeksBack = 0, int selectedWeeksBack = -1, bool focused = false,
+                            bool todayChip = false);
+  // The Today chip's box on a heatmap in `rect`, and on a band ending at `rightX`.
+  static Rect heatmapTodayChip(GfxRenderer& renderer, const Rect& rect);
+  static Rect todayChipAt(GfxRenderer& renderer, int rightX, int bandY, int bandH);
+  static void drawTodayChip(GfxRenderer& renderer, const Rect& chip);
+  static bool chipContains(const Rect& chip, int x, int y);
   // Columns a heatmap in `rect` shows.
   static int heatmapColumns(GfxRenderer& renderer, const Rect& rect);
   // Weeks back of the column under (x, y), -1 when outside the grid.
@@ -77,32 +89,50 @@ class StatsTimelineView {
   static void renderWeekChart(GfxRenderer& renderer, const Rect& rect, const ReadingTimeHistory& history,
                               uint32_t monday, const uint16_t seconds[7], bool deviceNote);
   static void renderEmptyState(GfxRenderer& renderer, const Rect& rect);
+  // Landscape stats screens drop the header and summary lines: the tabs start at the top,
+  // so the heatmap keeps room for its week chart.
+  static bool compactLayout(const GfxRenderer& renderer);
 
  private:
+  static constexpr int MAX_GRID_COLUMNS = 6;
   struct Row {
-    enum class Kind : uint8_t { Header, Grid, Week };
+    enum class Kind : uint8_t { Header, YearBar, Grid, Week, Note };
     Kind kind = Kind::Header;
-    // Header: title in text[0]. Grid: `count` label+value cells ("Jul 8'14") in
-    // text[0..count-1]. Week: left label in text[0], right-aligned value in text[1].
-    std::string text[3];
-    uint8_t count = 0;          // Grid only: number of cells used (1..3)
-    int8_t highlightCell = -1;  // Grid only: selected cell index (drawn inverted), -1 = none
-    uint8_t gridSection = 0;    // Grid only: 1 = Yearly, 2 = Monthly (for cursor framing)
+    // Header/Note: text[0]. YearBar: "2026  99'15" in text[0]. Grid: month cells
+    // ("Jul  8'14", "Jul" with nothing stored, "" for a future month). Week: left label
+    // in text[0], right-aligned value in text[1].
+    std::string text[MAX_GRID_COLUMNS];
+    uint8_t count = 0;          // Grid: cells used
+    uint8_t firstMonth = 0;     // Grid: month (1-12) of text[0]
+    int8_t highlightCell = -1;  // Grid: selected cell index, -1 = none
+    bool hasOlder = false;      // YearBar: an older year to step to
+    bool hasNewer = false;      // YearBar: a newer year to step to
   };
 
   void initSelection(const ReadingTimeHistory& history);
-  void rebuild(const ReadingTimeHistory& history);
+  void rebuild(const ReadingTimeHistory& history) const;
+  // Rebuilds when `rect` asks for a different month-grid width.
+  void syncColumns(GfxRenderer& renderer, const Rect& rect) const;
   bool moveYear(const ReadingTimeHistory& history, int delta);
   bool moveMonth(const ReadingTimeHistory& history, int delta);
+  // Years with reading plus today's year, newest first. Returns the count.
+  int yearList(const ReadingTimeHistory& history, uint16_t* out, int cap) const;
+  int lastMonthOf(uint16_t year) const { return year == todayYear_ ? todayMonth_ : 12; }
+  void refreshToday(const ReadingTimeHistory& history);
 
-  std::vector<Row> rows;
+  // Rebuilt from render/hit paths when the column count changes, hence mutable.
+  mutable std::vector<Row> rows;
+  mutable int gridColumns_ = 3;
+  mutable const ReadingTimeHistory* history_ = nullptr;
   int scrollOffset = 0;
+  uint16_t todayYear_ = 0;
+  uint8_t todayMonth_ = 12;
 
   Focus focus_ = Focus::None;  // opens on the tab bar; no year/month is selected until the user drills in
   uint16_t selYear_ = 0;
   uint8_t selMonth_ = 0;
-  bool selectionInit = false;  // initSelection() runs once, on the first build()
-  int selectedMonthRow_ = 0;   // row index of the selected Monthly row, for scroll-follow
+  bool selectionInit = false;         // initSelection() runs once, on the first build()
+  mutable int selectedMonthRow_ = 0;  // row index of the selected month's grid row, for scroll-follow
 
   int visibleRows(GfxRenderer& renderer, const Rect& rect) const;
   int maxOffset(GfxRenderer& renderer, const Rect& rect) const;

@@ -111,8 +111,10 @@ void WordSelectNavigator::mergeHyphenatedPairs(std::vector<WordInfo>& words, con
     words[lastWordIdx].continuationIndex = static_cast<int16_t>(nextWordIdx);
     words[nextWordIdx].continuationOf = static_cast<int16_t>(lastWordIdx);
 
+    // A layout hyphen (soft) joins solid, "egali-" + "tarian"; a written one stays, "second-" +
+    // "generation".
     std::string firstPart(lastWord, lastLen);
-    utf8RemoveTrailingHyphen(firstPart);
+    if (utf8EndsWithSoftHyphen(lastWord, lastLen)) utf8RemoveTrailingHyphen(firstPart);
     const char* nextWord = textPool.data() + words[nextWordIdx].textOffset;
     const char* strippedNext = (nextWord[0] == '-') ? nextWord + 1 : nextWord;
     std::string merged = firstPart + strippedNext;
@@ -386,6 +388,82 @@ std::string WordSelectNavigator::buildDisplayPhrase(int fromIdx, int toIdx) cons
   return phrase;
 }
 
+// The token closes a sentence: it ends in . ! ? or their CJK forms 。！？ (or …), optionally
+// followed by closing quotes/brackets (」』）" ' ’ ”), since a quoted sentence ends inside them.
+bool WordSelectNavigator::endsSentence(const char* s) {
+  if (!s || !*s) return false;
+  const auto* p = reinterpret_cast<const unsigned char*>(s);
+  uint32_t c = 0;  // the last codepoint that is not a closer
+  uint32_t cp;
+  while ((cp = utf8NextCodepoint(&p))) {
+    const bool closer = cp == 0x300D || cp == 0x300F || cp == 0xFF09 || cp == ')' || cp == '"' || cp == '\'' ||
+                        cp == 0x2019 || cp == 0x201D;
+    if (!closer) c = cp;
+  }
+  return c == '.' || c == '!' || c == '?' || c == 0x3002 || c == 0xFF01 || c == 0xFF1F || c == 0x2026;
+}
+
+std::string WordSelectNavigator::buildSentenceExcerpt(const int keepLo, const int keepHi, const int maxBytes,
+                                                      const int maxWords) const {
+  const int last = static_cast<int>(words.size()) - 1;
+  if (last < 0 || keepLo < 0) return "";
+  const int kLo = std::clamp(std::min(keepLo, keepHi), 0, last);
+  const int kHi = std::clamp(std::max(keepLo, keepHi), kLo, last);
+  // Upper bound on a word's share of the join: drawn text plus a separator.
+  auto cost = [this](const int idx) {
+    const auto* w = getWordAt(idx);
+    return w ? static_cast<int>(strlen(getDisplay(*w))) + 1 : 0;
+  };
+  // A row that ends while the next row's first word would still have fitted was broken by the
+  // layout, not by wrapping: a new paragraph, or a definition page's next sense, example or
+  // label line. Those carry no full stop, so they bound the excerpt like one.
+  int rightEdge = 0, minGap = 0;
+  if (!vertical_) {
+    for (int i = 0; i <= last; i++) {
+      const auto* w = getWordAt(i);
+      if (!w) continue;
+      rightEdge = std::max(rightEdge, w->screenX + w->width);
+      const auto* n = i < last ? getWordAt(i + 1) : nullptr;
+      if (n && n->row == w->row) {
+        const int gap = n->screenX - (w->screenX + w->width);
+        if (gap > 0 && (minGap == 0 || gap < minGap)) minGap = gap;
+      }
+    }
+  }
+  auto hardBreakBefore = [&](const int idx) {
+    if (vertical_ || idx <= 0 || idx > last) return false;
+    const auto* prev = getWordAt(idx - 1);
+    const auto* w = getWordAt(idx);
+    if (!prev || !w || prev->row == w->row) return false;
+    return prev->screenX + prev->width + std::max(minGap, 1) + w->width <= rightEdge;
+  };
+  int lo = kLo, hi = kHi, used = 0;
+  for (int i = lo; i <= hi; i++) used += cost(i);
+  // Grow one word at a time, alternating sides, until each side meets a sentence end or the
+  // budget; the kept words always stay, so the card can underline them.
+  bool leftOpen = true, rightOpen = true;
+  while ((leftOpen || rightOpen) && hi - lo + 1 < maxWords) {
+    if (leftOpen) {
+      const auto* prev = lo > 0 ? getWordAt(lo - 1) : nullptr;
+      if (!prev || endsSentence(getDisplay(*prev)) || hardBreakBefore(lo) || used + cost(lo - 1) > maxBytes) {
+        leftOpen = false;
+      } else {
+        used += cost(--lo);
+      }
+    }
+    if (rightOpen && hi - lo + 1 < maxWords) {
+      const auto* cur = getWordAt(hi);
+      if (hi >= last || !cur || endsSentence(getDisplay(*cur)) || hardBreakBefore(hi + 1) ||
+          used + cost(hi + 1) > maxBytes) {
+        rightOpen = false;
+      } else {
+        used += cost(++hi);
+      }
+    }
+  }
+  return buildDisplayPhrase(lo, hi);
+}
+
 std::string WordSelectNavigator::buildPhraseWindow(int lo, int hi, int keepLo, int keepHi, int maxBytes,
                                                    int maxWords) const {
   const int last = static_cast<int>(words.size()) - 1;
@@ -433,6 +511,9 @@ std::string WordSelectNavigator::buildPhraseWindow(int lo, int hi, int keepLo, i
 }
 
 bool WordSelectNavigator::isStopwordAt(int flatIdx) const {
+  for (size_t i = 0; i < keptCount_; i++) {
+    if (keptWords_[i] == flatIdx) return false;
+  }
   const WordInfo& w = words[flatIdx];
   const char* text = textPool.data() + w.lookupOffset;
   if (DictStopwords::isStopword(text, w.lookupLen)) return true;

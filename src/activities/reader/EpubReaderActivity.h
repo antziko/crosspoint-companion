@@ -2,6 +2,7 @@
 #include <Epub.h>
 #include <Epub/FootnoteEntry.h>
 #include <Epub/PageLink.h>
+#include <Epub/PageList.h>
 #include <Epub/Section.h>
 #include <Epub/VerticalSection.h>
 
@@ -128,6 +129,7 @@ class EpubReaderActivity final : public Activity {
   bool pendingSeekWord_ = false;
   LookupMarks::Mark pendingSeekMark_{};
   std::string pendingSeekCard_;  // its card, which takes the page found
+  int pendingSeekPlace_ = 0;     // ...on this place of it (FlashcardDeck::placeCount)
   // Opening a bookmark or quote: after its position resolves, the nearest page printing this.
   std::string pendingSeekSnippet_;
   bool pendingSeekQuote_ = false;
@@ -154,6 +156,8 @@ class EpubReaderActivity final : public Activity {
   // SD reads on the page-turn critical path. One attempt per position.
   int idlePrewarmSpine = -1;
   int idlePrewarmPage = -1;
+  bool idlePrewarmBackward = false;  // last move was back a page: prewarm the previous one
+  uint8_t idlePrewarmDone = 0;       // pages prewarmed ahead of idlePrewarmPage
   unsigned long lastRenderCompleteMs = 0;
   bool highlightHoldFired = false;  // One-shot guard: hold-Back launched highlight, until Back released
   bool showBookmarkMessage = false;
@@ -431,18 +435,40 @@ class EpubReaderActivity final : public Activity {
   struct SavedPosition {
     int spineIndex;
     int pageNumber;
+    // The page's first visible text offset, 0 = unknown: lands on the same text after a relayout.
+    uint32_t visibleOffset = 0;
+    uint16_t permille = 0;  // book position, for its flag on the toolbar's progress track
   };
-  static constexpr int MAX_FOOTNOTE_DEPTH = 3;
-  SavedPosition savedPositions[MAX_FOOTNOTE_DEPTH] = {};
-  int footnoteDepth = 0;
-  // Page turns since the last link was followed or returned from. Reading on this many pages
-  // means the reader stayed: the return stack is dropped and the status-bar Back goes with it.
-  static constexpr int LINK_BACK_MAX_TURNS = 3;
+  // Jump marks: the pages every jump (link, contents, %, page, bookmark, scrub) left, oldest
+  // first. Back pops the newest while armed; the toolbar shows them all as numbered flags.
+  static constexpr int MAX_JUMP_MARKS = 5;
+  // links.bin header: low bits = count, then flags.
+  static constexpr uint8_t LINK_STACK_OFFSETS = 0x80;  // entries carry offsets
+  static constexpr uint8_t LINK_STACK_MARKS = 0x40;    // entries carry permille; ARMED/RETURNED valid
+  static constexpr uint8_t LINK_STACK_ARMED = 0x20;
+  static constexpr uint8_t LINK_STACK_RETURNED = 0x10;
+  static constexpr uint8_t LINK_STACK_COUNT_MASK = 0x0F;
+  SavedPosition savedPositions[MAX_JUMP_MARKS] = {};
+  int jumpMarkCount_ = 0;
+  // Page turns since the last jump or return. After SETTINGS.jumpBackPages of them Back stops
+  // returning (the marks stay on the toolbar), and after a return to a mark the rest are cleared.
   int turnsSinceLink_ = 0;
+  bool jumpBackArmed_ = false;      // Back / the status-bar Back / the Home key return to the newest mark
+  bool returnedToMark_ = false;     // the last move was a return to a mark: settling clears the rest
+  bool overlayJumpMarked_ = false;  // a toolbar session's chapter steps leave one mark, not one each
+  bool canJumpBack() const { return jumpMarkCount_ > 0 && jumpBackArmed_; }
+  // Saves the page being left as the newest mark (skipped when it already is the newest).
+  void pushJumpMark();
+  // Toolbar flag tap: go to the mark `recent` (0 = newest), leaving a mark on this page.
+  void jumpToMark(int recent);
+  void clearJumpMarks();
+  void dropJumpMarksAt(int spineIndex, int pageNumber);
+  void goToSavedPosition(const SavedPosition& pos);
   // A flashcard's Go to page left a way back to the card: its list index, -1 = none. Dropped
   // like a followed link (LINK_BACK_MAX_TURNS turns, or another jump).
   int cardBackIndex_ = -1;
   std::string cardBackWord_;
+  int cardBackPlace_ = 0;  // the card's place the jump went to
   int turnsSinceCard_ = 0;
   uint8_t cardSeekHops_ = 0;  // spines a card's Go to page moved past (cardSeekNextSpine)
 
@@ -487,6 +513,20 @@ class EpubReaderActivity final : public Activity {
   mutable float statusBarChapterStart_ = 0.0f;  // the chapter's start, as a fraction of the book
   mutable float statusBarChapterShare_ = 0.0f;  // its length, as a fraction of the book
   mutable std::string statusBarChapterTitle_;
+  // The printed page number of the current screen (the book's page list), resolved once per
+  // chapter build: each printed page's start as a screen page of this section.
+  struct PrintedPage {
+    uint16_t page;
+    char label[PageList::LABEL_LEN];
+  };
+  mutable std::vector<PrintedPage> printedPages_;
+  mutable char printedPageBefore_[PageList::LABEL_LEN] = {};  // the page a chapter opens on
+  mutable int printedPagesSpine_ = -1;
+  mutable const void* printedPagesSection_ = nullptr;
+  mutable int printedPagesCount_ = -1;  // section page count they were resolved against
+  const char* printedPageLabel() const;
+  void openGoToPrintedPage();
+  bool jumpToPrintedPage(const std::string& label);
   // Hash of the current chapter's TOC title, recomputed only when the spine item changes.
   // Keys the page's looked-up words; see LookupMarks.
   uint32_t currentChapterHash();
@@ -592,6 +632,10 @@ class EpubReaderActivity final : public Activity {
   void commitOpenBook();
   // Active-reading summary for the reader.session plugin event.
   ReaderSession readerSession;
+  // Close-book summary: progress at the first page shown, forward turns, shown once per exit.
+  int summaryStartBp_ = -1;
+  uint16_t summaryPages_ = 0;
+  bool summaryShown_ = false;
   // A plugin README opened from the plugin picker: no recents, last-read, sync prompts or events.
   bool pluginDocument = false;
   void notePageTurn(bool forward, bool succeeded);
@@ -695,6 +739,7 @@ class EpubReaderActivity final : public Activity {
   void lookaheadTick();
   // Discard the lookahead build. Under the render lock (or on the render task).
   void dropLookahead();
+  void logBuildHeap(const char* when, int spine, unsigned pages) const;
   bool saveProgress(int spineIndex, int currentPage, int pageCount);
   // Debounced progress save for the per-render path: writes only every PROGRESS_SAVE_PAGES[...]
   // position changes. Skips when the position is unchanged from the last write.
@@ -768,7 +813,10 @@ class EpubReaderActivity final : public Activity {
   bool runReaderAction(HomeButtonAction action);
   // phrase: the long-press menu's Look Up Phrase -- the pointed word anchors a range and the next
   // tapped word ends it and looks the phrase up.
-  void openWordSelect(bool framebufferContainsPage, int pointX = -1, int pointY = -1, bool phrase = false);
+  // select: the page hold -- word select opens in Select mode, the held word a range with drag
+  // handles and an action bar (Look Up / Highlight / Bookmark / Delete).
+  void openWordSelect(bool framebufferContainsPage, int pointX = -1, int pointY = -1, bool phrase = false,
+                      bool select = false);
   // Hands word select the gloss cursor memory for this page, forgetting it first when the page
   // (or its layout) differs from the one it was left on.
   void attachGlossCursorMemory(DictionaryWordSelectActivity& wordSelect, int page, int pageCount,
@@ -787,6 +835,39 @@ class EpubReaderActivity final : public Activity {
   // Launch word-select in HighlightRange mode; saves the returned range as a quote via
   // BookmarkStore::addQuote. Shared by the no-existing-quote path and the "Add new" choice.
   void launchHighlightWordSelect(int pointX = -1, int pointY = -1);
+  // Where a highlight started: the page it is saved against.
+  struct HighlightAnchor {
+    uint16_t spine = 0;
+    float progress = 0.0f;
+    int pageCount = 0;
+    int currentPage = 0;
+    std::string chapterTitle;  // TOC title only, no page position
+    uint32_t visibleOffset = 0;
+  };
+  // Saves (or carries on to the next page) the range a highlight selection returned.
+  void onHighlightResult(const ActivityResult& result, const HighlightAnchor& at);
+  // Select mode's Remove, or the highlights a new one merges: removes hr.editMarks. True when the
+  // result was a Remove, leaving nothing to save.
+  bool applySelectHighlightEdits(const HighlightRangeResult& hr);
+  // The current page's saved highlights, for Select mode (SelectPageHighlight). Returns the count.
+  int collectPageHighlights(SelectPageHighlight* out, int cap) const;
+  int collectVerticalPageHighlights(const VerticalPage& vpage, int marginLeft, int marginTop, SelectPageHighlight* out,
+                                    int cap) const;
+  // A one-page highlight, as BookmarkStore::addQuote takes it.
+  struct QuoteToAdd {
+    uint16_t spine = 0;
+    float progress = 0.0f;
+    uint16_t startWord = 0;
+    uint16_t endWord = 0;
+    int pageCount = 0;
+    std::string chapterTitle;
+    std::string preview;
+    int page = 0;
+    uint32_t visibleOffset = 0;
+  };
+  void addQuoteNow(const QuoteToAdd& q);
+  // The page hold: Select-mode word select on a horizontal page, the action menu on a vertical one.
+  void openSelectionAt(int x, int y);
   void savePendingQuote(uint16_t endWord, int endPage, bool cutShort);
   // Saves the open highlight as far as the pages already passed (it ends on endPage's last word).
   void savePendingQuoteSoFar(int endPage);
@@ -917,14 +998,8 @@ class EpubReaderActivity final : public Activity {
   // earlier card jump already placed that mark. A page that already holds a bookmark keeps
   // it and gains the tag.
   void markFlashcardReturn();
-  bool openFlashcardList(int cardIndex, std::string cardWord);
+  bool openFlashcardList(int cardIndex, std::string cardWord, int cardPlace = 0);
   void returnToFlashcard();
-  // True when jumping away from the current page should offer a return mark: there is a
-  // paginated page to mark and it does not already carry a point bookmark.
-  bool canOfferReturnMark() const;
-  // Asks Cancel / Skip / Mark before a jump away from this page; runs doNavigate on Skip
-  // and Mark (after adding the return mark), nothing on Cancel.
-  void promptReturnMarkThen(std::function<void()> doNavigate);
   // Runs leave() to exit the reader, first asking Cancel / Skip / Move when the book sits
   // on the end screen with a read-folder move armed. Cancel keeps the reader open.
   void leaveReader(std::function<void()> leave);
@@ -943,6 +1018,8 @@ class EpubReaderActivity final : public Activity {
   // Footnote navigation
   // `indexTerm`: the index entry the link was picked from, if any (IndexTermPage::termForLink).
   void navigateToHref(const std::string& href, bool savePosition = false, const char* indexTerm = nullptr);
+  void navigateToSpineAnchor(int targetSpineIndex, std::string anchor, bool savePosition, const char* indexTerm,
+                             const char* hrefForLog);
   // Moves section->currentPage from an index anchor to the first page printing the term.
   void seekIndexTerm(int anchorPage);
   // The term of currentPageLinks[linkIndex] when the current page is an index; false otherwise.
@@ -951,8 +1028,7 @@ class EpubReaderActivity final : public Activity {
   // Persist / restore the link back-stack across sleep (<cache>/links.bin, consumed on load).
   void saveLinkStack() const;
   void loadLinkStack();
-  bool handleHomeGesture() override;
-  void renderIdleWork() override;
+  bool renderIdleWork() override;
   // A tap on the status bar band, where "« Back" shows after following a link.
   bool isStatusBarBackTap() const;
   static constexpr int kStatusBarTapSlack = 12;  // px above the band, for a finger landing short
@@ -1044,9 +1120,10 @@ class EpubReaderActivity final : public Activity {
   // continues on the next page, whose first word resolves whole with them.
   static std::string wordScanPageEnd(const Page& prev);
   // Word lookup on a vertical page: tokens from its cells, the page redrawn by paintVerticalPage.
-  // `highlight`: pick a range to save as a quote instead of a word to look up.
+  // `highlight`: pick a range to save as a quote instead of a word to look up. `select`: the
+  // hold's select mode (handles and an action bar), as openSelectionAt opens on a horizontal page.
   void openVerticalWordSelect(bool framebufferContainsPage, int pointX, int pointY, bool highlight = false,
-                              bool phrase = false);
+                              bool phrase = false, bool select = false);
   static void paintVerticalPageThunk(void* ctx);
   static void reloadLookupMarksThunk(void* ctx) { static_cast<EpubReaderActivity*>(ctx)->reloadLookupMarks(); }
   int failedVerticalSpineIndex = -1;
@@ -1067,6 +1144,8 @@ class EpubReaderActivity final : public Activity {
         pagesUntilFullRefresh(initialRefreshCountdown) {}
   void onEnter() override;
   void onExit() override;
+  // Home leaves through leaveReader, so the reading summary shows first.
+  bool handleHomeGesture() override;
   void prepareForSleep() override;
   void onPause() override;
   void onResume() override;
@@ -1092,7 +1171,7 @@ class EpubReaderActivity final : public Activity {
   }
   bool isReaderActivity() const override { return true; }
   bool homeKeyLeavesBook() const override { return overlay == Overlay::None && !pageActionPopup.isActive(); }
-  bool hasFootnoteAction() const override { return footnoteDepth > 0 || (section && !currentPageLinks.empty()); }
+  bool hasFootnoteAction() const override { return canJumpBack() || (section && !currentPageLinks.empty()); }
   bool onManualSleepRequested() override;
   bool wantsManualSleepPrompt() const override;
   ScreenshotInfo getScreenshotInfo() const override;

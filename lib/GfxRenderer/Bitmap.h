@@ -3,9 +3,11 @@
 #include <HalStorage.h>
 
 #include <cstdint>
+#include <memory>
 
 #include "BitmapHelpers.h"
 #include "OrderedDither.h"  // ImageDitherMode (IMG_DITHER_*)
+#include "RowWindow.h"
 
 #pragma pack(push, 1)
 struct BmpHeader {
@@ -88,6 +90,16 @@ class Bitmap {
   // quantizeThreeLevel. 0 (the default) keeps the 4-level behaviour everywhere.
   // Call before parseHeaders(); ignored on the 1-bit halftone path.
   void setThreeLevelGray(int grayValue) { threeLevelGray = grayValue; }
+  // Brightness curve applied before any gray dither: out = 255 * (in / 255)^(gammaX100 / 100),
+  // so above 100 darkens the midtones and below lightens them. 100 (the default) leaves pixels
+  // untouched and allocates nothing. Call before parseHeaders(); the 1-bit halftone (whose curve
+  // is setHalftoneTone) and native-palette images (already on the panel's levels) ignore it.
+  void setGrayGamma(uint8_t gammaX100) { grayGammaX100 = gammaX100; }
+  // Pick this image's X4 tone curve the way book pictures do (classifyImageTone over every
+  // pixel) instead of always lifting the midtones. Costs one extra read of the pixel data in
+  // parseHeaders(). Call before parseHeaders(); ignored on the 1-bit halftone path.
+  void setAutoToneCurve(bool enable) { autoToneCurve = enable; }
+  X4Tone toneCurve() const { return toneCurve_; }
   BmpReaderError parseHeaders();
   BmpReaderError readNextRow(uint8_t* data, uint8_t* rowBuffer) const;
   BmpReaderError rewindToData() const;
@@ -109,7 +121,16 @@ class Bitmap {
   uint8_t ditherMode = IMG_DITHER_BLUE_NOISE;   // IMG_DITHER_* (blue/bayer/error-diffusion)
   HalftoneTone halftoneTone = kHalftoneToneX3;  // 1-bit halftone tone curve (oneBitDither only)
   int threeLevelGray = 0;                       // >0 = 3-tone output (see setThreeLevelGray)
+  uint8_t grayGammaX100 = 100;                  // setGrayGamma
+  std::unique_ptr<uint8_t[]> grayToneLut;       // 256 entries, built by parseHeaders when gamma != 100
   bool fourLevelOrdered = false;                // X4 ordered 4-level (blue/bayer) vs error-diffusion
+  bool autoToneCurve = false;                   // setAutoToneCurve
+  X4Tone toneCurve_ = X4Tone::Brighten;         // X4 curve ahead of the 4-level dither
+  struct LumTally {
+    uint32_t dark = 0, bright = 0, mid = 0, count = 0;
+  };
+  mutable LumTally* lumTally = nullptr;  // set only while parseHeaders samples the image
+  X4Tone probeToneCurve();
   int width = 0;
   int height = 0;
   bool topDown = false;
@@ -127,4 +148,14 @@ class Bitmap {
 
   mutable AtkinsonDitherer* atkinsonDitherer = nullptr;
   mutable FloydSteinbergDitherer* fsDitherer = nullptr;
+
+#ifdef BOARD_HAS_PSRAM
+  // Read-ahead window over the raw pixel rows (see RowWindow.h): one file read serves up to
+  // 8 KB of rows instead of one FS call per row. PSRAM boards only: on the C3 the extra block
+  // would land on screens (Home) that run near the heap floor. Anything that moves the file
+  // drops the window first (parseHeaders(), rewindToData()). rowWindowFailed latches after an
+  // allocation failure until the next parseHeaders() and falls back to per-row reads.
+  mutable RowWindow rowWindow_;
+  mutable bool rowWindowFailed = false;
+#endif
 };

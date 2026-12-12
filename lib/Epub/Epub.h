@@ -14,10 +14,15 @@
 class ZipFile;
 
 class Epub {
+  static bool s_grayThumbs;
+  static char s_grayThumbSuffix[8];
+  static int s_grayThumbGammaX100;
+  static int s_grayThumbDither;
   // the ncx file (EPUB 2)
   std::string tocNcxItem;
   // the nav file (EPUB 3)
   std::string tocNavItem;
+  mutable int8_t pageListState = -1;  // hasPageList(): -1 unknown, 0 none, 1 present
   // where is the EPUBfile?
   std::string filepath;
   // the base path for items in the EPUB file
@@ -46,7 +51,7 @@ class Epub {
   bool findContentOpfFile(std::string* contentOpfFile, ZipFile* sharedZip = nullptr) const;
   bool parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, bool writeSpineEntries = true,
                        bool metadataOnly = false, ZipFile* sharedZip = nullptr, std::string* outDate = nullptr,
-                       bool normalizeLookup = false);
+                       bool normalizeLookup = false, bool* noCoverPathFound = nullptr);
   // thumbPath / targetWidth / targetHeight / crop are resolved by the public entry points
   // below, so the cover-fit and contain-fit variants share one decode path.
   bool generateThumbBmpForCover(const std::string& thumbPath, int targetWidth, int targetHeight, bool crop,
@@ -73,6 +78,8 @@ class Epub {
   // Year from the OPF's dc:date, read without building the book cache; 0 when absent or unreadable.
   uint16_t readPublicationYear();
   bool isTextBook() const { return textBook; }
+  // A .txt/.md book without a cover image beside it: no thumbnail can ever be made.
+  bool isTextBookWithoutCover() const { return textBook && findCompanionCover().empty(); }
   // Whether entries are read through the protected-content decryptor.
   bool isProtected() const { return decryptor != nullptr; }
   // The cover image's href in the book; empty when it names none or is not loaded.
@@ -90,6 +97,8 @@ class Epub {
   // covers -- and keeps the reading state (progress, bookmarks, highlights, stats, book settings).
   void dropCacheIfSourceChanged() const;
   const std::string& getCachePath() const;
+  // Whether the book has printed page numbers (a page list, see Epub/PageList.h).
+  bool hasPageList() const;
   const std::string& getPath() const;
   int64_t getLoanExpiresAt() const { return loanExpiresAt; }
   // Empty unless the encrypted-entry accessor failed to open.
@@ -103,6 +112,13 @@ class Epub {
   bool generateCoverBmp(bool cropped = false) const;
   std::string getThumbBmpPath() const;
   std::string getThumbBmpPath(int height) const;
+  // 2-bit cover thumbnails ("thumb_<h>g.bmp") for boards that paint Home covers in gray.
+  // toneStep 0..4 (2 = normal) is baked into the thumbnail and its name, so a new tone makes
+  // new thumbnails; toneGammaX100 is its curve.
+  static void setGrayThumbs(bool gray, int toneStep = 2, int toneGammaX100 = 100, int ditherMode = 0);
+  static bool grayThumbs() { return s_grayThumbs; }
+  // "" (1-bit) or "v<tone step><dither>" (gray, made the way the wallpaper is drawn).
+  static const char* grayThumbSuffix() { return s_grayThumbSuffix; }
   bool generateThumbBmp(int height) const;
   // Contain-fit thumbnail: the WHOLE cover scaled to fit inside width x height, so a tile of
   // that size draws it with neither a crop nor a downscale. Distinct cache file
@@ -114,6 +130,8 @@ class Epub {
   // under heap pressure is attempted again. Needed when the user explicitly asks to rebuild
   // covers: without it a rebuild silently skips exactly the books that most need one.
   static void forgetFailedThumbs();
+  // True when this thumbnail already failed this session (e.g. an expired loan): skip it.
+  static bool thumbGenFailed(const std::string& thumbPath);
   // Locate the cover without building spine, TOC, or reading caches.
   bool generateThumbBmpFromSource(int height);
   uint8_t* readItemContentsToBytes(const std::string& itemHref, size_t* size = nullptr,

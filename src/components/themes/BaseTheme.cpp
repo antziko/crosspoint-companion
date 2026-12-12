@@ -18,6 +18,7 @@
 #include "CrossPointState.h"
 #include "I18n.h"
 #include "RecentBooksStore.h"
+#include "components/GrayCovers.h"
 #include "components/HeaderBackTapTarget.h"
 #include "components/ListCursor.h"
 #include "components/TranslationBadge.h"
@@ -132,14 +133,15 @@ void BaseTheme::fillBatteryIcon(const GfxRenderer& renderer, Rect rect, uint16_t
   }
 }
 
-void BaseTheme::drawBatteryLeft(const GfxRenderer& renderer, Rect rect, const bool showPercentage) const {
+void BaseTheme::drawBatteryLeft(const GfxRenderer& renderer, Rect rect, const bool showPercentage, const int fontId,
+                                const int iconDrop) const {
   // Left aligned: icon on left, percentage on right (reader mode)
   const uint16_t percentage = powerManager.getBatteryPercentage();
-  const int y = rect.y + 6;
+  const int y = rect.y + iconDrop;
 
   if (showPercentage) {
     const auto percentageText = std::to_string(percentage) + "%";
-    renderer.drawText(SMALL_FONT_ID, rect.x + batteryPercentSpacing + rect.width, rect.y, percentageText.c_str());
+    renderer.drawText(fontId, rect.x + batteryPercentSpacing + rect.width, rect.y, percentageText.c_str());
   }
 
   const Rect iconRect{rect.x, y, rect.width, rect.height};
@@ -184,7 +186,8 @@ void BaseTheme::drawCoverPlaceholder(const GfxRenderer& renderer, Rect rect) {
   }
 }
 
-bool BaseTheme::drawCoverThumbFill(const GfxRenderer& renderer, const Bitmap& bitmap, Rect slot) {
+bool BaseTheme::drawCoverThumbFill(const GfxRenderer& renderer, const Bitmap& bitmap, Rect slot,
+                                   const std::string& thumbPath) {
   if (slot.width <= 0 || slot.height <= 0) return false;
   const int bw = bitmap.getWidth();
   const int bh = bitmap.getHeight();
@@ -200,8 +203,10 @@ bool BaseTheme::drawCoverThumbFill(const GfxRenderer& renderer, const Bitmap& bi
   const int visibleH = std::min(slot.height, bh);
   const float cropX = bw > visibleW ? 1.0f - static_cast<float>(visibleW) / static_cast<float>(bw) : 0.0f;
   const float cropY = bh > visibleH ? 1.0f - static_cast<float>(visibleH) / static_cast<float>(bh) : 0.0f;
-  renderer.drawBitmap(bitmap, slot.x + (slot.width - visibleW) / 2, slot.y + (slot.height - visibleH) / 2, visibleW,
-                      visibleH, cropX, cropY);
+  const int drawX = slot.x + (slot.width - visibleW) / 2;
+  const int drawY = slot.y + (slot.height - visibleH) / 2;
+  renderer.drawBitmap(bitmap, drawX, drawY, visibleW, visibleH, cropX, cropY);
+  if (!thumbPath.empty()) GrayCovers::noteBitmap(thumbPath, drawX, drawY, visibleW, visibleH, cropX, cropY);
   return true;
 }
 
@@ -222,7 +227,7 @@ void BaseTheme::drawProgressBar(const GfxRenderer& renderer, Rect rect, const si
 }
 
 void BaseTheme::drawProgressTrack(const GfxRenderer& renderer, const Rect rect, const int percent,
-                                  const bool shadedTrack) {
+                                  const bool shadedTrack, const bool whiteFill) {
   if (rect.width <= 0 || rect.height <= 0) return;
   const int pct = std::clamp(percent, 0, 100);
   const int radius = UITheme::getInstance().getMetrics().controlRadius;
@@ -243,19 +248,22 @@ void BaseTheme::drawProgressTrack(const GfxRenderer& renderer, const Rect rect, 
   if (rect.height >= OUTLINED_MIN_HEIGHT) {
     constexpr int BORDER = 2;
     constexpr int INSET = 4;  // border to track
-    renderer.drawRoundedRect(rect.x, rect.y, rect.width, rect.height, BORDER, std::min(radius, rect.height / 2), true);
+    renderer.drawRoundedRect(rect.x, rect.y, rect.width, rect.height, BORDER, std::min(radius, rect.height / 2),
+                             !whiteFill);
     ix += INSET;
     iy += INSET;
     iw -= 2 * INSET;
     ih -= 2 * INSET;
     if (iw <= 0 || ih <= 0) return;
-  } else if (!shadedTrack) {
+  } else if (!shadedTrack || whiteFill) {
     // A thin pill with no shading still needs an edge to show its length.
-    renderer.drawRoundedRect(ix, iy, iw, ih, 1, ih / 2, true);
+    renderer.drawRoundedRect(ix, iy, iw, ih, 1, ih / 2, !whiteFill);
   }
-  if (shadedTrack) renderer.fillRoundedRect(ix, iy, iw, ih, ih / 2, Color::LightGray);
+  // The light-gray dither is mostly white: on a black popup it would swallow a white fill.
+  if (shadedTrack && !whiteFill) renderer.fillRoundedRect(ix, iy, iw, ih, ih / 2, Color::LightGray);
   const int fw = iw * pct / 100;
-  if (fw > 0) renderer.fillRoundedRect(ix, iy, fw, ih, std::min(ih / 2, fw / 2), Color::Black);
+  if (fw > 0)
+    renderer.fillRoundedRect(ix, iy, fw, ih, std::min(ih / 2, fw / 2), whiteFill ? Color::White : Color::Black);
 }
 
 void BaseTheme::fillChartBar(const GfxRenderer& renderer, const int x, const int y, const int width, const int height) {
@@ -544,12 +552,24 @@ void BaseTheme::drawCompactHeader(const GfxRenderer& renderer, Rect rect, const 
                                   const char* subtitle) const {
   const ThemeMetrics& metrics = UITheme::getInstance().getMetrics();
   const int titleFontId = uiScaleSpec().titleFontId;
-  const int pad = metrics.headerSidePadding;
+  // Lowered by the board's header offset like the full bar (compactHeaderHeight() includes it).
+  const int offset = BoardConfig::ACTIVE.headerOffsetY;
+  rect.y += offset;
+  rect.height -= offset;
   const int y = rect.y + (rect.height - renderer.getLineHeight(titleFontId)) / 2;
+  // The band sits in the panel's rounded top corners: each side clears the curve at the band's
+  // top row (the worst one any glyph can reach), and never comes in less than the theme's padding.
+  constexpr int kCornerGap = 6;
+  const auto corner = cornerClearance(renderer, rect.y, rect.height);
+  const int padLeft = std::max<int>(metrics.headerSidePadding, corner.left + kCornerGap - rect.x);
+  const int padRight = std::max<int>(metrics.headerSidePadding,
+                                     corner.right + kCornerGap - (renderer.getScreenWidth() - rect.x - rect.width));
+  const int pad = std::max(padLeft, padRight);  // a centred title is flanked by both
 
-  const int content = rect.width - pad * 2;
-  if (content <= 0) return;
   const bool centered = metrics.headerTitleAlign == 1;
+  // A centred title stays on the screen's middle, so it keeps the wider side's clearance on both.
+  const int content = centered ? rect.width - pad * 2 : rect.width - padLeft - padRight;
+  if (content <= 0) return;
   const bool hasTitle = title != nullptr && *title != '\0';
 
   // The screen's own title is claimed first: it is short by nature ("Book Stats",
@@ -572,7 +592,7 @@ void BaseTheme::drawCompactHeader(const GfxRenderer& renderer, Rect rect, const 
     if (!label.empty() && label != "\xe2\x80\xa6") {
       const int labelWidth = renderer.getTextWidth(SMALL_FONT_ID, label.c_str());
       const int labelY = rect.y + (rect.height - renderer.getLineHeight(SMALL_FONT_ID)) / 2;
-      renderer.drawText(SMALL_FONT_ID, rect.x + rect.width - pad - labelWidth, labelY, label.c_str());
+      renderer.drawText(SMALL_FONT_ID, rect.x + rect.width - padRight - labelWidth, labelY, label.c_str());
       reserved = labelWidth + kLabelGap;
     }
   }
@@ -584,11 +604,11 @@ void BaseTheme::drawCompactHeader(const GfxRenderer& renderer, Rect rect, const 
   if (available <= 0) return;
   const std::string fitted = renderer.truncatedText(titleFontId, title, available, EpdFontFamily::BOLD);
   const int textWidth = renderer.getTextWidth(titleFontId, fitted.c_str(), EpdFontFamily::BOLD);
-  int x = rect.x + pad;  // 0 = left
+  int x = rect.x + padLeft;  // 0 = left
   if (centered) {
-    x = rect.x + (rect.width - textWidth) / 2;
+    x = std::max(rect.x + pad, rect.x + (rect.width - textWidth) / 2);
   } else if (metrics.headerTitleAlign == 2) {
-    x = rect.x + rect.width - pad - reserved - textWidth;
+    x = rect.x + rect.width - padRight - reserved - textWidth;
   }
   renderer.drawText(titleFontId, x, y, fitted.c_str(), true, EpdFontFamily::BOLD);
 }
@@ -624,7 +644,55 @@ freeink::ui::Rect BaseTheme::headerBand(const GfxRenderer& renderer, const freei
 int BaseTheme::headerCornerClearance(const GfxRenderer& renderer) {
   int top, right, bottom, left;
   renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
-  return std::max(0, BoardConfig::ACTIVE.cornerRadius - std::min(left, right));
+  return std::max(
+      {0, screenCornerRadius(renderer, true, true) - left, screenCornerRadius(renderer, true, false) - right});
+}
+
+int BaseTheme::screenCornerRadius(const GfxRenderer& renderer, const bool top, const bool left) {
+  const int topRadius = BoardConfig::ACTIVE.cornerRadius;
+  const int bottomRadius =
+      BoardConfig::ACTIVE.bottomCornerRadius != 0 ? BoardConfig::ACTIVE.bottomCornerRadius : topRadius;
+  // Which screen edges lie on the panel's physical bottom edge (getOrientedViewableTRBL's
+  // rotation): a screen corner touching it is one of the panel's bottom corners.
+  bool topIsBottom = false, rightIsBottom = false, bottomIsBottom = false, leftIsBottom = false;
+  switch (renderer.getOrientation()) {
+    case GfxRenderer::Portrait:
+      bottomIsBottom = true;
+      break;
+    case GfxRenderer::LandscapeClockwise:
+      leftIsBottom = true;
+      break;
+    case GfxRenderer::PortraitInverted:
+      topIsBottom = true;
+      break;
+    case GfxRenderer::LandscapeCounterClockwise:
+      rightIsBottom = true;
+      break;
+  }
+  const bool physicalBottom = (top ? topIsBottom : bottomIsBottom) || (left ? leftIsBottom : rightIsBottom);
+  return physicalBottom ? bottomRadius : topRadius;
+}
+
+int BaseTheme::cornerIntrusion(const int r, const int d) {
+  if (r <= 0 || d >= r) return 0;
+  const int dy = r - std::max(0, d);
+  return static_cast<int>(std::ceil(r - std::sqrt(static_cast<float>(r * r - dy * dy))));
+}
+
+BaseTheme::CornerClearance BaseTheme::cornerClearance(const GfxRenderer& renderer, const int y, const int height) {
+  const auto intrusion = cornerIntrusion;
+  // The radius rounds the viewable area, not the panel (Screen Calibration draws it that way):
+  // rows are measured from the viewable edges, and the result counts from the screen edge.
+  int insetT = 0, insetR = 0, insetB = 0, insetL = 0;
+  renderer.getOrientedViewableTRBL(&insetT, &insetR, &insetB, &insetL);
+  // Each corner's worst row is the band's row nearest that corner's edge.
+  const int fromTop = y - insetT;
+  const int fromBottom = renderer.getScreenHeight() - insetB - (y + std::max(1, height));
+  const int left = std::max(intrusion(screenCornerRadius(renderer, true, true), fromTop),
+                            intrusion(screenCornerRadius(renderer, false, true), fromBottom));
+  const int right = std::max(intrusion(screenCornerRadius(renderer, true, false), fromTop),
+                             intrusion(screenCornerRadius(renderer, false, false), fromBottom));
+  return {left > 0 ? insetL + left : 0, right > 0 ? insetR + right : 0};
 }
 
 int BaseTheme::headerStatusInset() {
@@ -681,34 +749,51 @@ void BaseTheme::drawHeader(const GfxRenderer& renderer, Rect rect, const char* t
         batteryReserve + batteryPercentSpacing +
         ui.target.measureText(fui::GfxRendererTarget::FONT_SMALL, percentText, tokens.smallText).width);
   }
-  // Frontlight indicator, immediately before the percentage — the same sun the reader's status
-  // bar draws (drawStatusBar below), so the light reads the same wherever it is shown. Folded
-  // into the battery reserve so the title's clearance and the group's own x both account for it,
-  // and reserved only while the light is lit: off, or on a board with no light, the header lays
-  // out exactly as it did.
+  // The status line's seven slots (Customise Top Bar): Left 1-3, Centre, Right 1-3. An icon that
+  // has nothing to show (light off, WiFi down) takes no room, so its neighbours close up.
 #if FREEINK_CAP_FRONTLIGHT
-  const int16_t lightReserve = (Frontlight.present() && Frontlight.isOn())
-                                   ? static_cast<int16_t>(frontlightIconSize + batteryPercentSpacing)
-                                   : 0;
+  const bool lightOn = Frontlight.present() && Frontlight.isOn();
 #else
-  constexpr int16_t lightReserve = 0;
+  constexpr bool lightOn = false;
 #endif
-  batteryReserve = static_cast<int16_t>(batteryReserve + lightReserve);
-
-  // Header clock, opposite the battery, on every screen that draws this
-  // header band (SETTINGS.clockShowInHeader).
-  char clockText[10] = {0};
-  int16_t clockWidth = 0;
-  if (SETTINGS.clockShowInHeader && halClock.isAvailable() &&
-      halClock.formatTime(clockText, sizeof(clockText), SETTINGS.clockFormat == 1)) {
-    clockWidth = ui.target.measureText(fui::GfxRendererTarget::FONT_SMALL, clockText, tokens.smallText).width;
-  } else {
-    clockText[0] = '\0';
+  const bool wifiUp = WiFi.status() == WL_CONNECTED;
+  const auto& slotItems = SETTINGS.headerStatusBar.slots;
+  // Fits date + two spaces + the longest time (HalClock::TIME_BUFFER_SIZE).
+  char slotText[HeaderStatusBarConfig::SLOT_COUNT][40] = {};
+  std::array<int, HeaderStatusBarConfig::SLOT_COUNT> slotWidth{};
+  for (unsigned i = 0; i < HeaderStatusBarConfig::SLOT_COUNT; ++i) {
+    switch (slotItems[i]) {
+      case ReaderStatusBarItem::Battery:
+        slotWidth[i] = batteryReserve;
+        break;
+      case ReaderStatusBarItem::Light:
+#if FREEINK_CAP_FRONTLIGHT
+        slotWidth[i] = lightOn ? frontlightIconSize : 0;
+#endif
+        break;
+      case ReaderStatusBarItem::Wifi:
+        slotWidth[i] = wifiUp ? kWifiBarsWidth : 0;
+        break;
+      default:
+        if (headerSlotText(slotItems[i], slotText[i], sizeof(slotText[i]))) {
+          slotWidth[i] = ui.target.measureText(fui::GfxRendererTarget::FONT_SMALL, slotText[i], tokens.smallText).width;
+        }
+        break;
+    }
   }
+  constexpr int kSlotGap = wifiBatterySpacing;
+  const auto clusterWidth = [&](const unsigned first, const unsigned last) {
+    int width = 0;
+    for (unsigned i = first; i <= last; ++i) {
+      if (slotWidth[i] > 0) width += (width > 0 ? kSlotGap : 0) + slotWidth[i];
+    }
+    return width;
+  };
+  const int leftCluster = clusterWidth(HeaderStatusBarConfig::LEFT_FIRST, HeaderStatusBarConfig::LEFT_THIRD);
+  const int rightCluster = clusterWidth(HeaderStatusBarConfig::RIGHT_FIRST, HeaderStatusBarConfig::RIGHT_THIRD);
 
   props.title = title;
   props.rightLabel = subtitle;  // firmware headers right-align the secondary text
-  const bool batteryLeft = metrics.headerBatterySide == 1;
   const bool batteryDetached = metrics.headerBatteryDetached;
   // Shared-line headers with the battery on the right: the header component
   // places rightLabel inside the battery reserve, so it sits mid-band next to
@@ -716,7 +801,7 @@ void BaseTheme::drawHeader(const GfxRenderer& renderer, Rect rect, const char* t
   // instead, pinned at the fixed side inset in the band's lower half — the
   // same corner the detached (Lyra) layout puts it — so the label holds one
   // position across themes and battery states.
-  const bool manualRightLabel = subtitle != nullptr && !batteryDetached && !batteryLeft;
+  const bool manualRightLabel = subtitle != nullptr && !batteryDetached && rightCluster > 0;
   if (manualRightLabel) {
     props.rightLabel = nullptr;
   }
@@ -750,22 +835,9 @@ void BaseTheme::drawHeader(const GfxRenderer& renderer, Rect rect, const char* t
     const int titleTop = static_cast<int>(band.height) - tokens.headerUnderline - tokens.spaceMd - titleLineHeight;
     props.titleOffsetY = static_cast<int16_t>(titleTop - (static_cast<int>(band.height) - titleLineHeight) / 2);
   } else {
-    const int16_t reserve = static_cast<int16_t>(batteryReserve + tokens.spaceMd);
-    if (batteryLeft) {
-      props.leftReserve = reserve;
-    } else {
-      props.rightReserve = reserve;
-    }
-    // The clock sits opposite the battery on the shared line; keep the title
-    // clear of it too.
-    if (clockText[0] != '\0') {
-      const int16_t clockReserve = static_cast<int16_t>(clockWidth + tokens.spaceMd);
-      if (batteryLeft) {
-        props.rightReserve = static_cast<int16_t>(props.rightReserve + clockReserve);
-      } else {
-        props.leftReserve = static_cast<int16_t>(props.leftReserve + clockReserve);
-      }
-    }
+    // The side slots share the title's line: keep the title clear of them.
+    if (leftCluster > 0) props.leftReserve = static_cast<int16_t>(leftCluster + tokens.spaceMd);
+    if (rightCluster > 0) props.rightReserve = static_cast<int16_t>(rightCluster + tokens.spaceMd);
   }
   // Underline only under a titled header: an untitled band (Lyra home screen)
   // historically drew no rule, and the old themes keyed the line on the title.
@@ -803,80 +875,84 @@ void BaseTheme::drawHeader(const GfxRenderer& renderer, Rect rect, const char* t
   // strip (batteryBarHeight) — the legacy shared-line headers drew the battery
   // at the top edge, and it keeps the lower-right corner free for the manual
   // right label below.
-  const int16_t batteryEdgeInset = static_cast<int16_t>(headerStatusInset());
-  const int16_t batteryX = batteryLeft ? static_cast<int16_t>(band.x + batteryEdgeInset)
-                                       : static_cast<int16_t>(band.right() - batteryEdgeInset - batteryReserve);
   const int16_t batteryH = static_cast<int16_t>(metrics.batteryBarHeight);
-  // The right-hand part of the reserve: batteryIndicator right-aligns its glyph in the rect it is
-  // given and puts the percentage left of it, so handing it everything past the sun keeps the
-  // battery group where it has always been and the sun lands in the gap that opened to its left.
-  fui::batteryIndicator(ui.frame,
-                        fui::Rect{static_cast<int16_t>(batteryX + lightReserve), band.y,
-                                  static_cast<int16_t>(batteryReserve - lightReserve), batteryH},
-                        battery);
+  // The status strip runs into the panel's rounded top corners: each side starts at least where
+  // the curve leaves the strip's top row.
+  constexpr int kCornerGap = 2;
+  const auto statusCorner = cornerClearance(renderer, band.y, batteryH);
+  const int16_t statusInsetLeft =
+      static_cast<int16_t>(std::max<int>(headerStatusInset(), statusCorner.left + kCornerGap - band.x));
+  const int16_t statusInsetRight = static_cast<int16_t>(
+      std::max<int>(headerStatusInset(), statusCorner.right + kCornerGap - (renderer.getScreenWidth() - band.right())));
+  const int16_t batteryGlyphBottom =
+      static_cast<int16_t>(band.y + (batteryH + static_cast<int16_t>(metrics.batteryHeight)) / 2);
+  const int leftEdge = band.x + statusInsetLeft;
+  const int rightEdge = band.right() - statusInsetRight;
+  const auto placement = layoutReaderStatusBarItems(leftEdge, rightEdge, slotWidth, kSlotGap);
+  for (unsigned i = 0; i < HeaderStatusBarConfig::SLOT_COUNT; ++i) {
+    if (slotWidth[i] <= 0) continue;
+    // The sides pack from their corners; the centre sits on the band's middle when it fits there.
+    const int16_t x =
+        static_cast<int16_t>(i == HeaderStatusBarConfig::CENTER
+                                 ? std::clamp(band.x + (band.width - slotWidth[i]) / 2, placement.centerLeft,
+                                              std::max(placement.centerLeft, placement.centerRight - slotWidth[i]))
+                                 : placement.x[i]);
+    const int16_t width = static_cast<int16_t>(slotWidth[i]);
+    switch (slotItems[i]) {
+      case ReaderStatusBarItem::Battery:
+        fui::batteryIndicator(ui.frame, fui::Rect{x, band.y, width, batteryH}, battery);
+        break;
 #if FREEINK_CAP_FRONTLIGHT
-  if (lightReserve > 0) {
-    // Centred on the strip batteryIndicator centres the battery glyph in, so the two sit on one
-    // line; the gap of the reserve is trailing, which is what separates the sun from the percent.
-    drawFrontlightIcon(renderer, batteryX, band.y + batteryH / 2);
-  }
+      case ReaderStatusBarItem::Light:
+        // Centred on the strip batteryIndicator centres the battery glyph in.
+        drawFrontlightIcon(renderer, x, band.y + batteryH / 2);
+        break;
 #endif
-
-  // LOCAL(feat): WiFi signal bars immediately left of the battery group. This is
-  // a feat-only header element — upstream has no drawWifiBars and its FUI header
-  // rewrite would have silently dropped it. Bottom-aligned to the battery glyph
-  // (which batteryIndicator centres in the strip) so the two read as one status
-  // cluster, matching the pre-FUI placement. Only drawn for a right-side battery:
-  // no feat theme sets headerBatterySide=1, and the bars would collide with the
-  // title if placed on the left.
-  if (!batteryLeft) {
-    const int16_t batteryGlyphBottom =
-        static_cast<int16_t>(band.y + (batteryH + static_cast<int16_t>(metrics.batteryHeight)) / 2);
-    drawWifiBars(renderer, batteryX - wifiBatterySpacing, batteryGlyphBottom);
-  }
-
-  // LOCAL(feat): centred top-bar clock/date, the other feat-only header element
-  // upstream's rewrite has no equivalent for (self-gates on the homeTopBar*
-  // settings and RTC availability). Sits on the line box batteryIndicator
-  // centres its percent label in -- same strip, same font -- so the clock and
-  // the battery group share one baseline instead of the clock riding high.
-  drawTopBarClockDate(renderer, band.y + (batteryH - renderer.getLineHeight(SMALL_FONT_ID)) / 2);
-
-  if (clockText[0] != '\0') {
-    // Same top strip and edge inset as the battery, mirrored to the other
-    // side, so the two read as one balanced status line.
-    const int16_t clockX = batteryLeft ? static_cast<int16_t>(band.right() - batteryEdgeInset - clockWidth)
-                                       : static_cast<int16_t>(band.x + batteryEdgeInset);
-    ui.target.text(fui::Rect{clockX, band.y, clockWidth, batteryH}, clockText, tokens.smallText);
+      case ReaderStatusBarItem::Wifi:
+        // LOCAL(feat): bottom-aligned to the battery glyph so the icons share a baseline.
+        drawWifiBars(renderer, x + width, batteryGlyphBottom);
+        break;
+      default:
+        ui.target.text(fui::Rect{x, band.y, width, batteryH}, slotText[i], tokens.smallText);
+        break;
+    }
   }
 
   if (manualRightLabel) {
     const fui::Size labelSize = ui.target.measureText(fui::GfxRendererTarget::FONT_SMALL, subtitle, tokens.smallText);
     const int16_t labelH = ui.target.lineHeight(fui::GfxRendererTarget::FONT_SMALL);
-    const fui::Rect labelRect{static_cast<int16_t>(band.right() - tokens.headerSidePadding - labelSize.width),
-                              static_cast<int16_t>(band.bottom() - tokens.headerUnderline - tokens.spaceSm - labelH),
+    const int16_t labelY = static_cast<int16_t>(band.bottom() - tokens.headerUnderline - tokens.spaceSm - labelH);
+    const int labelInset =
+        std::max<int>(tokens.headerSidePadding, cornerClearance(renderer, labelY, labelH).right + kCornerGap -
+                                                    (renderer.getScreenWidth() - band.right()));
+    const fui::Rect labelRect{static_cast<int16_t>(band.right() - labelInset - labelSize.width), labelY,
                               labelSize.width, labelH};
     ui.target.text(labelRect, subtitle, tokens.smallText);
   }
 }
 
 void BaseTheme::drawTopBarClockDate(const GfxRenderer& renderer, int y) const {
-  if (!halClock.isAvailable() || (!SETTINGS.homeTopBarDate && !SETTINGS.homeTopBarClock)) return;
-  char dateBuf[12] = {};
-  char timeBuf[9] = {};
-  const bool hasDate =
-      SETTINGS.homeTopBarDate && halClock.formatDate(dateBuf, sizeof(dateBuf), SETTINGS.homeTopBarDateFormat);
-  const bool hasTime =
-      SETTINGS.homeTopBarClock && halClock.formatTime(timeBuf, sizeof(timeBuf), SETTINGS.clockFormat == 1);
-  if (!hasDate && !hasTime) return;
-  char dtBuf[24] = {};
-  if (hasDate && hasTime)
-    snprintf(dtBuf, sizeof(dtBuf), "%s  %s", dateBuf, timeBuf);
-  else if (hasDate)
-    snprintf(dtBuf, sizeof(dtBuf), "%s", dateBuf);
-  else
-    snprintf(dtBuf, sizeof(dtBuf), "%s", timeBuf);
-  renderer.drawCenteredText(SMALL_FONT_ID, y, dtBuf, true);
+  char text[40];
+  if (!headerSlotText(SETTINGS.headerStatusBar.slots[HeaderStatusBarConfig::CENTER], text, sizeof(text))) return;
+  renderer.drawCenteredText(SMALL_FONT_ID, y, text, true);
+}
+
+bool BaseTheme::headerSlotText(const ReaderStatusBarItem item, char* buf, const size_t len) {
+  if (!readerStatusBarItemNeedsClock(item) || !halClock.isAvailable()) return false;
+  char dateBuf[16];
+  char timeBuf[HalClock::TIME_BUFFER_SIZE];
+  const bool wantDate = item != ReaderStatusBarItem::Clock;
+  const bool wantTime = item != ReaderStatusBarItem::Date;
+  if (wantDate && !halClock.formatDate(dateBuf, sizeof(dateBuf), SETTINGS.homeTopBarDateFormat)) return false;
+  if (wantTime && !halClock.formatTime(timeBuf, sizeof(timeBuf), SETTINGS.clockFormat == 1,
+                                       static_cast<HalClock::TimeSeparator>(SETTINGS.clockSeparator)))
+    return false;
+  if (wantDate && wantTime) {
+    snprintf(buf, len, "%s  %s", dateBuf, timeBuf);
+  } else {
+    snprintf(buf, len, "%s", wantDate ? dateBuf : timeBuf);
+  }
+  return true;
 }
 
 void BaseTheme::drawSubHeader(const GfxRenderer& renderer, Rect rect, const char* label, const char* rightLabel) const {
@@ -1001,7 +1077,7 @@ bool BaseTheme::menuIndexFromPoint(const GfxRenderer& renderer, const Rect rect,
 // TODO: Refactor method to make it cleaner, split into smaller methods
 void BaseTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std::vector<RecentBook>& recentBooks,
                                     const int selectorIndex, bool& coverRendered, bool& coverBufferStored,
-                                    bool& bufferRestored, std::function<bool()> storeCoverBuffer) const {
+                                    bool& bufferRestored, std::function<bool()> storeCoverBuffer, int) const {
   const bool hasContinueReading = !recentBooks.empty();
   const bool bookSelected = hasContinueReading && selectorIndex == 0;
 
@@ -1076,7 +1152,7 @@ void BaseTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
 
           // The card matches the cover aspect except when width-capped; fill
           // the card 1:1 and crop the overflow rather than rescale the dither.
-          drawCoverThumbFill(renderer, bitmap, Rect{bookX, bookY, bookWidth, bookHeight});
+          drawCoverThumbFill(renderer, bitmap, Rect{bookX, bookY, bookWidth, bookHeight}, coverBmpPath);
           drawTranslationBadge(renderer, recentBooks[0].path, bookX, bookY, bookWidth, bookHeight);
 
           // Draw border around the card
@@ -1328,7 +1404,10 @@ void BaseTheme::fillPopupProgress(const GfxRenderer& renderer, const Rect& layou
 
   if (metrics.controlRadius > 0 && !metrics.popupProgressFillInverted) {
     // Rounded themes share the pill bar; the square theme keeps its inverted strip.
-    drawProgressTrack(renderer, Rect{barX, barY, barWidth, barHeight}, scaledProgress);
+    // The rounded popup is a black card with text in white (popupTextInverted false): the
+    // progress fills in the text's colour, so it grows white on black (black at night).
+    drawProgressTrack(renderer, Rect{barX, barY, barWidth, barHeight}, scaledProgress, true,
+                      !metrics.popupTextInverted);
   } else {
     if (metrics.popupProgressDrawOutline) {
       renderer.drawRect(barX, barY, barWidth, barHeight, 1, metrics.popupProgressOutlineInverted);
@@ -1345,293 +1424,336 @@ namespace {
 constexpr int kBackLabelGap = 10;  // px between the status bar's "« Back" and what follows it
 }  // namespace
 
-void BaseTheme::drawStatusBar(GfxRenderer& renderer, const float bookProgress, const int currentPage,
-                              const int pageCount, std::string title, const int paddingBottom, const int textYOffset,
-                              const bool fillMargin, const bool isPageBookmarked, const bool isReturnMark,
-                              const bool isPageQuoted, const bool pageCountEstimated, const int insetLeft,
-                              const int insetRight, const char* backLabel, const uint8_t translatedMark) const {
-  // The UI fonts carry no ™; spelled out, a product name in a chapter title still reads.
-  for (size_t at = title.find("\xE2\x84\xA2"); at != std::string::npos; at = title.find("\xE2\x84\xA2", at)) {
-    title.replace(at, 3, "TM");
-  }
+void BaseTheme::drawReaderStatusBar(GfxRenderer& renderer, const ReaderStatusBarPosition position,
+                                    const ReaderStatusBarContent& c) const {
+  const ReaderStatusBarConfig& config = c.config ? *c.config : UITheme::readerStatusBar(position);
+  if (config.hidden) return;
+  const bool top = position == ReaderStatusBarPosition::Top;
   // Hidden by the Home-key "Toggle Status Bar" gesture. The progress bar is exempt (see the
   // return below); everything else in the band is skipped, and getStatusBarHeight() hands the
   // band's strip to the page. The callers all clearScreen() before rendering the page, so no
   // stale band ink survives.
-  const bool hidden = APP_STATE.statusBarHidden;
+  const bool hidden = top ? APP_STATE.topBarHidden : APP_STATE.statusBarHidden;
 
-  auto metrics = UITheme::getInstance().getMetrics();
+  const auto& metrics = UITheme::getInstance().getMetrics();
   int orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft;
   renderer.getOrientedViewableTRBL(&orientedMarginTop, &orientedMarginRight, &orientedMarginBottom,
                                    &orientedMarginLeft);
   // Extra side room a caller reserves, e.g. the settings preview clearing a column of button hints.
-  orientedMarginLeft += insetLeft;
-  orientedMarginRight += insetRight;
+  orientedMarginLeft += c.insetLeft;
+  orientedMarginRight += c.insetRight;
+  const int screenWidth = renderer.getScreenWidth();
+  const int screenHeight = renderer.getScreenHeight();
+  const int barFont = UITheme::getStatusBarFontId(config);
+  const int iconDrop = UITheme::getStatusBarIconDrop(config);
+  const int lineHeight = renderer.getLineHeight(barFont);
 
-  // Draw Progress Text
-  const auto screenHeight = renderer.getScreenHeight();
-  const int statusBarHeight =
-      fillMargin ? UITheme::getReaderStatusBarHeight() : UITheme::getInstance().getStatusBarHeight();
-  auto textY = screenHeight - statusBarHeight - orientedMarginBottom - paddingBottom - 4 +
-               UITheme::getStatusBarOffsetY(renderer);
-  int progressTextWidth = 0;
+  const int progressBarThicknessPx = config.progressBar != CrossPointSettings::STATUS_BAR_PROGRESS_BAR::HIDE_PROGRESS
+                                         ? (config.progressBarThickness + 1) * 2
+                                         : 0;
+  const int progressSpace = progressBarThicknessPx > 0 ? progressBarThicknessPx + metrics.progressBarMarginTop : 0;
 
-  if (!hidden && (SETTINGS.statusBarBookProgressPercentage || SETTINGS.statusBarChapterPageCount)) {
-    // Right aligned text for progress counter
-    char progressStr[32];
-
-    // Mark the *total* with "~" while a still-building spine only yields an estimated total.
-    // The tilde qualifies the total, not the current page, so it goes on the total ("4/~27").
-    // Prefixing the current page ("~4/27") reads as a negative page in the pixel status-bar font.
-    const char* estimatePrefix = pageCountEstimated ? "~" : "";
-
-    if (SETTINGS.statusBarBookProgressPercentage && SETTINGS.statusBarChapterPageCount) {
-      snprintf(progressStr, sizeof(progressStr), "%d/%s%d  %.0f%%", currentPage, estimatePrefix, pageCount,
-               bookProgress);
-    } else if (SETTINGS.statusBarBookProgressPercentage) {
-      snprintf(progressStr, sizeof(progressStr), "%.0f%%", bookProgress);
-    } else {
-      snprintf(progressStr, sizeof(progressStr), "%d/%s%d", currentPage, estimatePrefix, pageCount);
-    }
-
-    progressTextWidth = renderer.getTextWidth(SMALL_FONT_ID, progressStr);
-    renderer.drawText(
-        SMALL_FONT_ID,
-        renderer.getScreenWidth() - metrics.statusBarHorizontalMargin - orientedMarginRight - progressTextWidth, textY,
-        progressStr);
+  // The top bar hangs from the top inset: progress bar on the outer edge, then the text lane.
+  // The bottom bar keeps its text lane above the progress bar.
+  const int topEdge = orientedMarginTop + c.edgePadding;
+  int textY;
+  if (top) {
+    textY = topEdge + progressSpace + 2;
+  } else {
+    const bool insetBar = c.fillMargin && BoardConfig::isEegoA4();
+    const int statusBarHeight =
+        UITheme::getStatusBarHeight(config) - (insetBar ? UITheme::getProgressBarHeight(config) : 0);
+    textY = screenHeight - statusBarHeight - orientedMarginBottom - c.edgePadding - 4 +
+            UITheme::getStatusBarOffsetY(renderer) - (insetBar ? UITheme::getBottomBarTextLift(renderer) : 0);
   }
+  // The readouts may sit in the panel's rounded corners: each side clears the curve over the
+  // rows they cover (the text line, and the battery glyph drawn 6 px below the text origin).
+  const auto statusCorner =
+      cornerClearance(renderer, textY, std::max(lineHeight, iconDrop + static_cast<int>(metrics.batteryHeight)));
+  const int statusInsetLeft = std::max(orientedMarginLeft, statusCorner.left + 1);
+  const int statusInsetRight = std::max(orientedMarginRight, statusCorner.right + 1);
+
+  const float chapterProgress =
+      c.pageCount > 0 ? 100.0f * static_cast<float>(c.currentPage) / static_cast<float>(c.pageCount) : 0.0f;
 
   // Draw Progress Bar
-  if (SETTINGS.statusBarProgressBar != CrossPointSettings::STATUS_BAR_PROGRESS_BAR::HIDE_PROGRESS) {
-    const int progressBarThicknessPx = (SETTINGS.statusBarProgressBarThickness + 1) * 2;
-    size_t progress;
-    if (SETTINGS.statusBarProgressBar == CrossPointSettings::STATUS_BAR_PROGRESS_BAR::BOOK_PROGRESS) {
-      progress = static_cast<size_t>(bookProgress);
-    } else {
-      // Chapter progress
-      progress = (pageCount > 0) ? (static_cast<float>(currentPage) / pageCount) * 100 : 0;
-    }
-    if (BoardConfig::isEegoA4() && fillMargin) {
+  if (progressBarThicknessPx > 0) {
+    const float percent = config.progressBar == CrossPointSettings::STATUS_BAR_PROGRESS_BAR::BOOK_PROGRESS
+                              ? c.bookProgress
+                              : chapterProgress;
+    const int progress = static_cast<int>(std::clamp(percent, 0.0f, 100.0f));
+    if (top) {
+      // Edge to edge in the reader, as the bottom bar below; inside the margins otherwise. The
+      // EEGO A4's ends stop where its rounded corners cut in, as its bottom line does.
+      int barLeft = c.fillMargin ? 0 : orientedMarginLeft;
+      int barRight = screenWidth - (c.fillMargin ? 0 : orientedMarginRight);
+      if (BoardConfig::isEegoA4()) {
+        const auto barCorner = cornerClearance(renderer, topEdge, progressBarThicknessPx);
+        barLeft = std::max(barLeft, barCorner.left + 1);
+        barRight = std::min(barRight, screenWidth - barCorner.right - 1);
+      }
+      renderer.fillRect(barLeft, topEdge, std::max(0, barRight - barLeft) * progress / 100, progressBarThicknessPx,
+                        true);
+    } else if (BoardConfig::isEegoA4() && c.fillMargin) {
       // EEGO A4: a slim line hugging the bottom bezel instead of a slab filling
       // the bottom inset. Its top row sits edgeGap px above the panel edge and
       // it fills down to the edge, so no gap shows under it at any viewing
       // angle. Both ends stop where the rounded corners start to cut in.
-      constexpr int edgeGap = 7;
-      const int barY = renderer.getScreenHeight() - edgeGap - progressBarThicknessPx - paddingBottom;
+      constexpr int edgeGap = 7;  // UITheme::getBottomBarTextLift assumes this
+      const int barY = screenHeight - edgeGap - progressBarThicknessPx - c.edgePadding;
       const int radius = BoardConfig::ACTIVE.cornerRadius;
       const int d = std::max(0, radius - edgeGap);
       const int intrusion =
           radius > 0 ? static_cast<int>(std::ceil(radius - std::sqrt(static_cast<float>(radius * radius - d * d)))) : 0;
       const int barLeft = std::max(orientedMarginLeft, intrusion + 1);
-      const int barRight = renderer.getScreenWidth() - std::max(orientedMarginRight, intrusion + 1);
-      const int barWidth = std::max(0, barRight - barLeft) * static_cast<int>(std::min<size_t>(progress, 100)) / 100;
+      const int barRight = screenWidth - std::max(orientedMarginRight, intrusion + 1);
+      const int barWidth = std::max(0, barRight - barLeft) * progress / 100;
       renderer.fillRect(barLeft, barY, barWidth, progressBarThicknessPx + edgeGap, true);
     } else {
-      const int barMarginLeft = fillMargin ? 0 : orientedMarginLeft;
-      const int barMarginRight = fillMargin ? 0 : orientedMarginRight;
-      const int progressBarMaxWidth = renderer.getScreenWidth() - barMarginLeft - barMarginRight;
-      const int progressBarY = renderer.getScreenHeight() - orientedMarginBottom - progressBarThicknessPx -
-                               paddingBottom + (fillMargin ? 1 : 0);
+      const int barMarginLeft = c.fillMargin ? 0 : orientedMarginLeft;
+      const int barMarginRight = c.fillMargin ? 0 : orientedMarginRight;
+      const int progressBarMaxWidth = screenWidth - barMarginLeft - barMarginRight;
+      const int progressBarY =
+          screenHeight - orientedMarginBottom - progressBarThicknessPx - c.edgePadding + (c.fillMargin ? 1 : 0);
       const int barWidth = progressBarMaxWidth * progress / 100;
-      const int barHeight = progressBarThicknessPx + (fillMargin ? orientedMarginBottom - 1 : 0);
+      const int barHeight = progressBarThicknessPx + (c.fillMargin ? orientedMarginBottom - 1 : 0);
       renderer.fillRect(barMarginLeft, progressBarY, barWidth, barHeight, true);
     }
   }
 
   // The progress bar above survives the hide gesture: it reads as page furniture rather than
   // chrome, and it is what keeps a sense of position once the band is gone. It still honours
-  // Customise Status Bar > Progress Bar, so it draws nothing when that is set to Hide.
+  // the bar's own Progress Bar choice, so it draws nothing when that is set to Hide.
   if (hidden) return;
 
-  // Left-cluster indicators: bookmark tab and/or quote (highlight) glyph. Both can show
-  // when a page holds a point bookmark AND a quote.
+  int leftClusterX = metrics.statusBarHorizontalMargin + statusInsetLeft + 1;
+  const int rightEdge = screenWidth - metrics.statusBarHorizontalMargin - statusInsetRight;
+  // Every indicator is centred on the battery icon's middle (drawBatteryLeft draws it iconDrop px down).
+  const int iconCy = textY + iconDrop + metrics.batteryHeight / 2;
+
+  // A way back from a followed link leads the bottom bar's left cluster: "« Back", full ink (it is
+  // an action, not page furniture), then the slots after it.
+  if (!top && c.backLabel && *c.backLabel) {
+    renderer.drawText(barFont, leftClusterX, textY, c.backLabel);
+    leftClusterX += renderer.getTextWidth(barFont, c.backLabel) + kBackLabelGap;
+  }
+
+  // The Page Marks item: bookmark tab, quote glyph and saved-translation disc, in that order.
+  // A page can carry a point bookmark AND a quote, so both can show.
   static constexpr int bmIconW = 9;
   static constexpr int bmIconH = 14;
   static constexpr int bmIconGap = 4;
   static constexpr int bmNotchDepth = 5;
   static constexpr int quoteIconW = 9;
-  // The side clusters sit in the bottom corners: clear the panel's rounded corners too.
-  const int corner = BoardConfig::ACTIVE.cornerRadius;
-  int leftClusterX = metrics.statusBarHorizontalMargin + std::max(orientedMarginLeft, corner) + 1;
-  // A way back from a followed link leads the left cluster: "« Back", full ink (it is an action,
-  // not page furniture), then the indicators and battery after it.
-  int backWidth = 0;
-  if (backLabel && *backLabel) {
-    renderer.drawText(SMALL_FONT_ID, leftClusterX, textY, backLabel);
-    backWidth = renderer.getTextWidth(SMALL_FONT_ID, backLabel) + kBackLabelGap;
-    leftClusterX += backWidth;
-  }
-  const int bmPart = isPageBookmarked ? (bmIconW + bmIconGap) : 0;
-  const int quotePart = isPageQuoted ? (quoteIconW + bmIconGap) : 0;
   // A saved translation of the page: a disc for the whole page, a half disc for part of it, a ring
   // for an incomplete one. Shapes, not text: two letters blur at this size.
   static constexpr int xlatRadius = 6;
-  const int xlatPart = translatedMark != 0 ? (2 * xlatRadius + 1 + bmIconGap) : 0;
-  const int bmTotalWidth = bmPart + quotePart + xlatPart;  // reserved width for battery/title layout
-  // Every indicator is centred on the battery icon's middle (drawBatteryLeft draws it 6 px down).
-  const int iconCy = textY + 6 + metrics.batteryHeight / 2;
-
-  if (isPageBookmarked) {
-    const int bmX = leftClusterX;
-    const int bmY = iconCy - bmIconH / 2;
-    if (isReturnMark) {
-      // Auto "return here" mark: hollow tab so it reads differently from a normal (solid)
-      // bookmark at a glance. Outline the tab, then carve the V-notch — white out the
-      // straight bottom edge and draw the two diagonals up to the centre point.
-      renderer.drawRect(bmX, bmY, bmIconW, bmIconH, true);
-      const int bottomY = bmY + bmIconH - 1;
-      renderer.drawLine(bmX, bottomY, bmX + bmIconW - 1, bottomY, false);
-      renderer.drawLine(bmX, bottomY, bmX + bmIconW / 2, bottomY - bmNotchDepth, true);
-      renderer.drawLine(bmX + bmIconW - 1, bottomY, bmX + bmIconW / 2, bottomY - bmNotchDepth, true);
-    } else {
-      renderer.fillRect(bmX, bmY, bmIconW, bmIconH, true);
-      const int xNotch[3] = {bmX, bmX + bmIconW, bmX + bmIconW / 2};
-      const int yNotch[3] = {bmY + bmIconH, bmY + bmIconH, bmY + bmIconH - bmNotchDepth};
-      renderer.fillPolygon(xNotch, yNotch, 3, false);
+  const int bmPart = c.bookmarked ? (bmIconW + bmIconGap) : 0;
+  const int quotePart = c.quoted ? (quoteIconW + bmIconGap) : 0;
+  const int xlatPart = c.translatedMark != 0 ? (2 * xlatRadius + 1 + bmIconGap) : 0;
+  // Each part carries a trailing gap; the slot layout adds its own between items.
+  const int marksWidth = std::max(0, bmPart + quotePart + xlatPart - bmIconGap);
+  const auto drawMarks = [&](const int x) {
+    if (c.bookmarked) {
+      const int bmX = x;
+      const int bmY = iconCy - bmIconH / 2;
+      if (c.returnMark) {
+        // Auto "return here" mark: hollow tab so it reads differently from a normal (solid)
+        // bookmark at a glance. Outline the tab, then carve the V-notch — white out the
+        // straight bottom edge and draw the two diagonals up to the centre point.
+        renderer.drawRect(bmX, bmY, bmIconW, bmIconH, true);
+        const int bottomY = bmY + bmIconH - 1;
+        renderer.drawLine(bmX, bottomY, bmX + bmIconW - 1, bottomY, false);
+        renderer.drawLine(bmX, bottomY, bmX + bmIconW / 2, bottomY - bmNotchDepth, true);
+        renderer.drawLine(bmX + bmIconW - 1, bottomY, bmX + bmIconW / 2, bottomY - bmNotchDepth, true);
+      } else {
+        renderer.fillRect(bmX, bmY, bmIconW, bmIconH, true);
+        const int xNotch[3] = {bmX, bmX + bmIconW, bmX + bmIconW / 2};
+        const int yNotch[3] = {bmY + bmIconH, bmY + bmIconH, bmY + bmIconH - bmNotchDepth};
+        renderer.fillPolygon(xNotch, yNotch, 3, false);
+      }
     }
-  }
 
-  if (isPageQuoted) {
-    // Two short "66"-style quote ticks, drawn after the bookmark tab when present.
-    const int qX = leftClusterX + bmPart;
-    static constexpr int tickW = 3, tickH = 6, tickGap = 3, tailDrop = 3;
-    const int qY = iconCy - (tickH + tailDrop) / 2;
-    renderer.fillRect(qX, qY, tickW, tickH, true);
-    renderer.fillRect(qX + tickW + tickGap, qY, tickW, tickH, true);
-    renderer.drawLine(qX + tickW - 1, qY + tickH, qX, qY + tickH + tailDrop, true);
-    renderer.drawLine(qX + tickW + tickGap + tickW - 1, qY + tickH, qX + tickW + tickGap, qY + tickH + tailDrop, true);
-  }
-
-  if (translatedMark != 0) {
-    const int cx = leftClusterX + bmPart + quotePart + xlatRadius;
-    const int cy = iconCy;
-    constexpr int ring = 2;
-    const int inner = xlatRadius - ring;
-    // Half-width of a disc's row dy rows from its centre.
-    const auto halfWidth = [](const int r, const int dy) {
-      const float rr = static_cast<float>(r) + 0.5f;
-      const float w2 = rr * rr - static_cast<float>(dy * dy);
-      return w2 > 0 ? static_cast<int>(std::sqrt(w2)) : -1;
-    };
-    for (int dy = -xlatRadius; dy <= xlatRadius; dy++) {
-      const int outerW = halfWidth(xlatRadius, dy);
-      if (outerW < 0) continue;
-      renderer.drawLine(cx - outerW, cy + dy, cx + outerW, cy + dy, true);
-      if (translatedMark == 2) continue;  // whole page: solid
-      const int innerW = std::abs(dy) <= inner ? halfWidth(inner, dy) : -1;
-      if (innerW < 0) continue;
-      // Part of the page keeps its left half filled; incomplete is an empty ring.
-      const int whiteFrom = translatedMark == 1 ? cx + 1 : cx - innerW;
-      if (whiteFrom <= cx + innerW) renderer.drawLine(whiteFrom, cy + dy, cx + innerW, cy + dy, false);
+    if (c.quoted) {
+      // Two short "66"-style quote ticks, drawn after the bookmark tab when present.
+      const int qX = x + bmPart;
+      static constexpr int tickW = 3, tickH = 6, tickGap = 3, tailDrop = 3;
+      const int qY = iconCy - (tickH + tailDrop) / 2;
+      renderer.fillRect(qX, qY, tickW, tickH, true);
+      renderer.fillRect(qX + tickW + tickGap, qY, tickW, tickH, true);
+      renderer.drawLine(qX + tickW - 1, qY + tickH, qX, qY + tickH + tailDrop, true);
+      renderer.drawLine(qX + tickW + tickGap + tickW - 1, qY + tickH, qX + tickW + tickGap, qY + tickH + tailDrop,
+                        true);
     }
-  }
 
-  // Draw Battery
+    if (c.translatedMark != 0) {
+      const int cx = x + bmPart + quotePart + xlatRadius;
+      const int cy = iconCy;
+      constexpr int ring = 2;
+      const int inner = xlatRadius - ring;
+      // Half-width of a disc's row dy rows from its centre.
+      const auto halfWidth = [](const int r, const int dy) {
+        const float rr = static_cast<float>(r) + 0.5f;
+        const float w2 = rr * rr - static_cast<float>(dy * dy);
+        return w2 > 0 ? static_cast<int>(std::sqrt(w2)) : -1;
+      };
+      for (int dy = -xlatRadius; dy <= xlatRadius; dy++) {
+        const int outerW = halfWidth(xlatRadius, dy);
+        if (outerW < 0) continue;
+        renderer.drawLine(cx - outerW, cy + dy, cx + outerW, cy + dy, true);
+        if (c.translatedMark == 2) continue;  // whole page: solid
+        const int innerW = std::abs(dy) <= inner ? halfWidth(inner, dy) : -1;
+        if (innerW < 0) continue;
+        // Part of the page keeps its left half filled; incomplete is an empty ring.
+        const int whiteFrom = c.translatedMark == 1 ? cx + 1 : cx - innerW;
+        if (whiteFrom <= cx + innerW) renderer.drawLine(whiteFrom, cy + dy, cx + innerW, cy + dy, false);
+      }
+    }
+  };
+
+  // Slot items.
   const bool showBatteryPercentage =
       SETTINGS.hideBatteryPercentage == CrossPointSettings::HIDE_BATTERY_PERCENTAGE::HIDE_NEVER;
-  if (SETTINGS.statusBarBattery) {
-    GUI.drawBatteryLeft(renderer, Rect{leftClusterX + bmTotalWidth, textY, metrics.batteryWidth, metrics.batteryHeight},
-                        showBatteryPercentage);
-  }
-
-  // Draw Date, frontlight state and Clock. Layout: [date] [light] [clock] [progress%]
-  char dateBuf[12] = {};
-  int dateTextWidth = 0;
-  char timeBuf[9] = {};
-  int clockTextWidth = 0;
-
-  if (halClock.isAvailable()) {
-    if (SETTINGS.statusBarDate) {
-      if (halClock.formatDate(dateBuf, sizeof(dateBuf), SETTINGS.dateFormat)) {
-        dateTextWidth = renderer.getTextWidth(SMALL_FONT_ID, dateBuf);
-      }
-    }
-    if (SETTINGS.statusBarClock) {
-      if (halClock.formatTime(timeBuf, sizeof(timeBuf), SETTINGS.clockFormat == 1)) {
-        clockTextWidth = renderer.getTextWidth(SMALL_FONT_ID, timeBuf);
-      }
-    }
-  }
-
-  // The frontlight indicator sits immediately left of the clock, and takes the
-  // clock's slot when the clock is hidden or has no time yet (on every board but
-  // X3 the clock needs an NTP sync in this power cycle). It reserves width only
-  // while the light is lit, so the cluster closes up when it goes out; boards
-  // without a frontlight never reserve any, leaving their layout unchanged.
 #if FREEINK_CAP_FRONTLIGHT
-  const int lightIconWidth = (Frontlight.present() && Frontlight.isOn()) ? frontlightIconSize : 0;
+  const bool lightOn = Frontlight.present() && Frontlight.isOn();
+#endif
+  const auto itemText = [&](const ReaderStatusBarItem item, char* scratch, const size_t len) -> const char* {
+    switch (item) {
+      case ReaderStatusBarItem::Clock:
+        return halClock.isAvailable() &&
+                       halClock.formatTime(scratch, len, SETTINGS.clockFormat == 1,
+                                           static_cast<HalClock::TimeSeparator>(SETTINGS.clockSeparator))
+                   ? scratch
+                   : nullptr;
+      case ReaderStatusBarItem::Date:
+        return halClock.isAvailable() && halClock.formatDate(scratch, len, SETTINGS.dateFormat) ? scratch : nullptr;
+      case ReaderStatusBarItem::DateTime: {
+        if (!halClock.isAvailable()) return nullptr;
+        char dateBuf[16];
+        char timeBuf[HalClock::TIME_BUFFER_SIZE];
+        if (!halClock.formatDate(dateBuf, sizeof(dateBuf), SETTINGS.dateFormat) ||
+            !halClock.formatTime(timeBuf, sizeof(timeBuf), SETTINGS.clockFormat == 1,
+                                 static_cast<HalClock::TimeSeparator>(SETTINGS.clockSeparator))) {
+          return nullptr;
+        }
+        snprintf(scratch, len, "%s  %s", dateBuf, timeBuf);
+        return scratch;
+      }
+      case ReaderStatusBarItem::ChapterPageCount:
+        if (c.pageCount <= 0) return nullptr;
+        // "~" qualifies the total, not the current page: "~4/27" reads as a negative page in the
+        // pixel status-bar font.
+        snprintf(scratch, len, "%d/%s%d", c.currentPage, c.pageCountEstimated ? "~" : "", c.pageCount);
+        return scratch;
+      case ReaderStatusBarItem::BookProgress:
+        snprintf(scratch, len, "%.0f%%", c.bookProgress);
+        return scratch;
+      case ReaderStatusBarItem::ChapterProgress:
+        if (c.pageCount <= 0) return nullptr;
+        snprintf(scratch, len, "%.0f%%", chapterProgress);
+        return scratch;
+      case ReaderStatusBarItem::PrintedPage:
+        if (!c.printedPage || !*c.printedPage) return nullptr;
+        snprintf(scratch, len, tr(STR_PRINTED_PAGE_FMT), c.printedPage);
+        return scratch;
+      case ReaderStatusBarItem::BookTitle:
+        return c.bookTitle && *c.bookTitle ? c.bookTitle : nullptr;
+      case ReaderStatusBarItem::ChapterTitle:
+        return c.chapterTitle && *c.chapterTitle ? c.chapterTitle : nullptr;
+      default:
+        return nullptr;
+    }
+  };
+  const auto measureItem = [&](const ReaderStatusBarItem item, const int maxWidth) {
+    if (item == ReaderStatusBarItem::Battery) {
+      int width = metrics.batteryWidth;
+      if (showBatteryPercentage) {
+        char percent[8];
+        snprintf(percent, sizeof(percent), "%u%%", static_cast<unsigned>(powerManager.getBatteryPercentage()));
+        width += batteryPercentSpacing + renderer.getTextWidth(barFont, percent);
+      }
+      return std::min(width, maxWidth);
+    }
+    if (item == ReaderStatusBarItem::PageMarks) return marksWidth <= maxWidth ? marksWidth : 0;
+    if (item == ReaderStatusBarItem::Light) {
+#if FREEINK_CAP_FRONTLIGHT
+      return lightOn ? std::min(frontlightIconSize, maxWidth) : 0;
 #else
-  constexpr int lightIconWidth = 0;
+      return 0;
 #endif
-
-  constexpr int clusterGap = 6;
-  const int clusterParts = (dateTextWidth > 0 ? 1 : 0) + (lightIconWidth > 0 ? 1 : 0) + (clockTextWidth > 0 ? 1 : 0);
-  const int totalDateClockWidth =
-      dateTextWidth + lightIconWidth + clockTextWidth + (clusterParts > 1 ? clusterGap * (clusterParts - 1) : 0);
-
-  if (totalDateClockWidth > 0) {
-    const int rightEdge = renderer.getScreenWidth() - metrics.statusBarHorizontalMargin -
-                          std::max(orientedMarginRight, corner) - progressTextWidth - (progressTextWidth > 0 ? 10 : 0);
-    int x = rightEdge - totalDateClockWidth;
-    if (dateTextWidth > 0) {
-      renderer.drawText(SMALL_FONT_ID, x, textY, dateBuf);
-      x += dateTextWidth + clusterGap;
     }
+    char scratch[64];
+    const char* value = itemText(item, scratch, sizeof(scratch));
+    return value && *value ? std::min(maxWidth, renderer.getTextWidth(barFont, value)) : 0;
+  };
+  const auto drawItem = [&](const ReaderStatusBarItem item, const int x, const int allowedWidth, const int y) {
+    if (allowedWidth <= 0) return;
+    if (item == ReaderStatusBarItem::Battery) {
+      if (allowedWidth < metrics.batteryWidth) return;
+      GUI.drawBatteryLeft(renderer, Rect{x, y, metrics.batteryWidth, metrics.batteryHeight},
+                          showBatteryPercentage && allowedWidth > metrics.batteryWidth, barFont, iconDrop);
+      return;
+    }
+    if (item == ReaderStatusBarItem::PageMarks) {
+      if (allowedWidth >= marksWidth) drawMarks(x);
+      return;
+    }
+    if (item == ReaderStatusBarItem::Light) {
 #if FREEINK_CAP_FRONTLIGHT
-    if (lightIconWidth > 0) {
-      // Centred on the band drawBatteryLeft() uses (it drops its icon 6px below
-      // the text origin), so the light and the battery share a centre line.
-      drawFrontlightIcon(renderer, x, textY + 6 + metrics.batteryHeight / 2);
-      x += lightIconWidth + clusterGap;
-    }
+      // Centred on the band drawBatteryLeft() uses, so the light and the battery share a centre line.
+      if (lightOn) drawFrontlightIcon(renderer, x, y + iconDrop + metrics.batteryHeight / 2);
 #endif
-    if (clockTextWidth > 0) {
-      renderer.drawText(SMALL_FONT_ID, x, textY, timeBuf);
+      return;
     }
+    char scratch[64];
+    const char* value = itemText(item, scratch, sizeof(scratch));
+    if (!value || !*value) return;
+    std::string text(value);
+    // The UI fonts carry no ™; spelled out, a product name in a chapter title still reads.
+    for (size_t at = text.find("\xE2\x84\xA2"); at != std::string::npos; at = text.find("\xE2\x84\xA2", at)) {
+      text.replace(at, 3, "TM");
+    }
+    if (renderer.getTextWidth(barFont, text.c_str()) > allowedWidth) {
+      text = renderer.truncatedText(barFont, text.c_str(), allowedWidth);
+    }
+    renderer.drawText(barFont, x, y, text.c_str());
+    // Words and the time (titles, clock, date) dim to a light stipple in either bar, so they recede
+    // from the body text; numbers and icons stay solid. One pixel in four keeps the strokes joined,
+    // so the small font stays readable, in night mode too.
+    const bool dims = item == ReaderStatusBarItem::BookTitle || item == ReaderStatusBarItem::ChapterTitle ||
+                      readerStatusBarItemNeedsClock(item);
+    if (dims) renderer.dimRegionSparse(x, y, renderer.getTextWidth(barFont, text.c_str()), lineHeight);
+  };
+
+  constexpr int itemGap = 10;
+  const int available = std::max(0, rightEdge - leftClusterX);
+  std::array<int, ReaderStatusBarConfig::SLOT_COUNT> widths{};
+  for (unsigned i = 0; i < ReaderStatusBarConfig::SLOT_COUNT; ++i) {
+    if (i != ReaderStatusBarConfig::CENTER) widths[i] = measureItem(config.slots[i], available);
+  }
+  fitReaderStatusBarSideWidths(widths, available, itemGap);
+  const auto placement = layoutReaderStatusBarItems(leftClusterX, rightEdge, widths, itemGap);
+  for (unsigned i = 0; i < ReaderStatusBarConfig::SLOT_COUNT; ++i) {
+    if (i != ReaderStatusBarConfig::CENTER && widths[i] > 0)
+      drawItem(config.slots[i], placement.x[i], widths[i], textY);
   }
 
-  // Draw Title
-  if (!title.empty()) {
-    textY -= textYOffset;
-    // Centered chapter title text
-    // Page width minus existing content with 30px padding on each side
-    const int rendererableScreenWidth =
-        renderer.getScreenWidth() - (metrics.statusBarHorizontalMargin * 2) - orientedMarginLeft - orientedMarginRight;
-
-    const int batterySize = SETTINGS.statusBarBattery ? (showBatteryPercentage ? 50 : 20) : 0;
-    const int titleMarginLeft = backWidth + bmTotalWidth + batterySize + 30;
-    const int clockReserve = totalDateClockWidth > 0 ? (totalDateClockWidth + 10) : 0;
-    const int titleMarginRight = progressTextWidth + clockReserve + 30;
-
-    // Attempt to center title on the screen, but if title is too wide then later we will center it within the
-    // available space.
-    int titleMarginLeftAdjusted = std::max(titleMarginLeft, titleMarginRight);
-    int availableTitleSpace = rendererableScreenWidth - 2 * titleMarginLeftAdjusted;
-
-    int titleWidth;
-    titleWidth = renderer.getTextWidth(SMALL_FONT_ID, title.c_str());
-    if (titleWidth > availableTitleSpace) {
-      // Not enough space to center on the screen, center it within the remaining space instead
-      availableTitleSpace = rendererableScreenWidth - titleMarginLeft - titleMarginRight;
-      titleMarginLeftAdjusted = titleMarginLeft;
-    }
-    if (titleWidth > availableTitleSpace) {
-      title = renderer.truncatedText(SMALL_FONT_ID, title.c_str(), availableTitleSpace);
-      titleWidth = renderer.getTextWidth(SMALL_FONT_ID, title.c_str());
-    }
-
-    const int titleX = titleMarginLeftAdjusted + metrics.statusBarHorizontalMargin + orientedMarginLeft +
-                       (availableTitleSpace - titleWidth) / 2;
-    renderer.drawText(SMALL_FONT_ID, titleX, textY, title.c_str());
-
-    // Dim the title/chapter to a grey stipple so it recedes from the body text
-    // instead of competing with it. Surrounding pixels are white (title is
-    // centered within reserved margins), so the checkerboard only thins the
-    // glyphs. Night mode keeps it solid: thinned white-on-black reads as a grey smudge.
-    if (!renderer.isInverted()) {
-      renderer.dimRegionCheckerboard(titleX, textY, titleWidth, renderer.getLineHeight(SMALL_FONT_ID));
-    }
+  // The centre item sits on the screen's middle when it fits there, else within the gap the side
+  // clusters leave. A running automatic page turn names itself here instead.
+  const int centerSpace = placement.centerRight - placement.centerLeft;
+  if (centerSpace <= 0) return;
+  if (!top && c.autoTurnLabel && *c.autoTurnLabel) {
+    std::string label = renderer.truncatedText(barFont, c.autoTurnLabel, centerSpace);
+    const int width = renderer.getTextWidth(barFont, label.c_str());
+    const int x = std::clamp((screenWidth - width) / 2, placement.centerLeft, placement.centerRight - width);
+    renderer.drawText(barFont, x, textY - c.textYOffset, label.c_str());
+    return;
   }
+  const auto centerItem = config.slots[ReaderStatusBarConfig::CENTER];
+  const int width = measureItem(centerItem, centerSpace);
+  if (width <= 0) return;
+  const int x = std::clamp((screenWidth - width) / 2, placement.centerLeft, placement.centerRight - width);
+  drawItem(centerItem, x, width, textY);
 }
 
 void BaseTheme::drawHelpText(const GfxRenderer& renderer, Rect rect, const char* label) const {

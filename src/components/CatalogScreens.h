@@ -1,4 +1,6 @@
 #pragma once
+#include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 
 #include "UiAppHost.h"
@@ -28,8 +30,9 @@ struct CatalogLine {
 // (error screens, completion notices, sign-in hints).
 void catalogCenteredBlock(UiAppHost::UiScreen& screen, std::initializer_list<CatalogLine> lines);
 
-// Centered download screen: heading, item title, download progress and, when
-// cancelAction is a real action, a Cancel button. A progress bar is shown when
-// the total is known (total > 0), otherwise a running byte count.
-void catalogDownloadScreen(UiAppHost::UiScreen& screen, const char* status, size_t progress, size_t total,
+// Centered download screen: heading, item title (up to two lines), the shared
+// DownloadProgress block and, when cancelAction is a real action, a Cancel button.
+// An unknown total (0) gets the block's hatched bytes-so-far form.
+void catalogDownloadScreen(UiAppHost::UiScreen& screen, const GfxRenderer& renderer, const char* status,
+                           size_t progress, size_t total, uint32_t elapsedMs,
                            freeink::ui::ActionId cancelAction = freeink::ui::NO_ACTION);

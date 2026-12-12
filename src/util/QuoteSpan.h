@@ -82,8 +82,9 @@ inline uint16_t crossPageEndWord(const uint16_t startWord, const uint32_t tokens
 }
 
 /**
- * Append the next page's part of a quote to the text so far. A word hyphenated across the
- * break joins without its hyphen or a space; anything else is joined with one space.
+ * Append the next page's part of a quote to the text so far. A word layout hyphenated across the
+ * break joins without its hyphen or a space, one with a written hyphen keeps it; anything else is
+ * joined with one space.
  */
 inline void appendContinued(std::string& text, const std::string& next) {
   if (next.empty()) return;
@@ -92,10 +93,10 @@ inline void appendContinued(std::string& text, const std::string& next) {
     return;
   }
   if (text.back() == '-') {
-    text.pop_back();
+    // A hyphen the book wrote ("second-" / "generation"): kept, no space.
   } else if (text.size() >= 2 && static_cast<uint8_t>(text[text.size() - 2]) == 0xC2 &&
              static_cast<uint8_t>(text.back()) == 0xAD) {
-    text.resize(text.size() - 2);  // soft hyphen
+    text.resize(text.size() - 2);  // layout's line-break hyphen
   } else {
     text.push_back(' ');
   }

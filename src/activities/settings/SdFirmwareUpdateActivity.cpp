@@ -276,9 +276,9 @@ void SdFirmwareUpdateActivity::render(RenderLock&&) {
     // and it shows up later as a faint line across the sleep wallpaper, the only
     // full-screen content with nothing drawn at that y. Text glyphs are thin and sparse,
     // so the title itself is not a comparable risk.
-    UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID,
-                              safe.y + metrics.topPadding + (metrics.headerHeight - lineHeight) / 2, headerText, true,
-                              EpdFontFamily::BOLD);
+    UITheme::getInstance().drawPlainHeaderTitle(renderer, safe, UI_10_FONT_ID,
+                                                safe.y + metrics.topPadding + (metrics.headerHeight - lineHeight) / 2,
+                                                headerText);
   } else {
     GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer), headerText);
   }
@@ -288,25 +288,19 @@ void SdFirmwareUpdateActivity::render(RenderLock&&) {
   if (state == State::VALIDATING) {
     UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_VALIDATING_FIRMWARE));
   } else if (state == State::UPDATING) {
-    UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_UPDATING), true, EpdFontFamily::BOLD);
-
-    int y = top + lineHeight + metrics.verticalSpacing;
     // One layout held for the whole flash: unshaded track (see DownloadProgress.h).
     DownloadProgress::State progress;
     progress.done = writtenBytes;
     progress.total = firmwareSize;
     progress.elapsedMs = millis() - updateStartMs;
     progress.shadedTrack = false;
-    y += DownloadProgress::draw(renderer, safe.x + metrics.contentSidePadding, y,
-                                pageWidth - metrics.contentSidePadding * 2, progress);
-    y += metrics.verticalSpacing;
-    // Wrap the warning over up to 2 lines instead of clipping at the screen edge.
-    const auto warnLines =
-        renderer.wrappedText(UI_10_FONT_ID, tr(STR_FIRMWARE_UPDATE_DO_NOT_POWER_OFF), pageWidth - 40, 2);
-    for (const auto& line : warnLines) {
-      UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, y, line.c_str());
-      y += lineHeight;
-    }
+    const size_t slash = firmwarePath.rfind('/');
+    const std::string name = slash == std::string::npos ? firmwarePath : firmwarePath.substr(slash + 1);
+    DownloadProgress::Screen screen;
+    screen.heading = tr(STR_UPDATING);
+    screen.title = name.c_str();
+    screen.note = tr(STR_FIRMWARE_UPDATE_DO_NOT_POWER_OFF);
+    DownloadProgress::drawScreen(renderer, safe, screen, progress);
   } else if (state == State::SUCCESS) {
     // Deep clean before the reboot, while we still control the panel. This is the moment
     // right after the longest unbroken static-black dwell the UI ever produces, and it is

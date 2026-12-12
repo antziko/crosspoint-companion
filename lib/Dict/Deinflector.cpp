@@ -1,7 +1,9 @@
 #include "Deinflector.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <string_view>
 
 namespace {
 
@@ -456,6 +458,15 @@ static constexpr Rule kRules[] = {
     {"\xe3\x81\xa7\xe3\x81\x8f\xe3\x82\x8c\xe3\x81\xaa\xe3\x81\x8b\xe3\x81\xa3\xe3\x81\x9f", "\xe3\x81\xa7", WordCondition::DICT, WordCondition::STEM},  // でくれなかった→で
     {"\xe3\x81\xa6\xe3\x81\xbb\xe3\x81\x97\xe3\x81\x84", "\xe3\x81\xa6", WordCondition::DICT, WordCondition::STEM},  // てほしい→て
     {"\xe3\x81\xa7\xe3\x81\xbb\xe3\x81\x97\xe3\x81\x84", "\xe3\x81\xa7", WordCondition::DICT, WordCondition::STEM},  // でほしい→で
+    // Humble progressive: おる is the humble いる (お待ちしております -> お待ちして -> お待ちする).
+    {"\xe3\x81\xa6\xe3\x81\x8a\xe3\x82\x8a\xe3\x81\xbe\xe3\x81\x99", "\xe3\x81\xa6", WordCondition::DICT, WordCondition::STEM},  // ております→て
+    {"\xe3\x81\xa6\xe3\x81\x8a\xe3\x82\x8a\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f", "\xe3\x81\xa6", WordCondition::DICT, WordCondition::STEM},  // ておりました→て
+    {"\xe3\x81\xa6\xe3\x81\x8a\xe3\x82\x8b", "\xe3\x81\xa6", WordCondition::DICT, WordCondition::STEM},  // ておる→て
+    {"\xe3\x81\xa6\xe3\x81\x8a\xe3\x81\xa3\xe3\x81\x9f", "\xe3\x81\xa6", WordCondition::DICT, WordCondition::STEM},  // ておった→て
+    {"\xe3\x81\xa7\xe3\x81\x8a\xe3\x82\x8a\xe3\x81\xbe\xe3\x81\x99", "\xe3\x81\xa7", WordCondition::DICT, WordCondition::STEM},  // でおります→で
+    {"\xe3\x81\xa7\xe3\x81\x8a\xe3\x82\x8a\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f", "\xe3\x81\xa7", WordCondition::DICT, WordCondition::STEM},  // でおりました→で
+    {"\xe3\x81\xa7\xe3\x81\x8a\xe3\x82\x8b", "\xe3\x81\xa7", WordCondition::DICT, WordCondition::STEM},  // でおる→で
+    {"\xe3\x81\xa7\xe3\x81\x8a\xe3\x81\xa3\xe3\x81\x9f", "\xe3\x81\xa7", WordCondition::DICT, WordCondition::STEM},  // でおった→で
     {"\xe3\x81\xa6\xe3\x82\x8b", "\xe3\x81\xa6", WordCondition::DICT, WordCondition::STEM},  // てる→て
     {"\xe3\x81\xa7\xe3\x82\x8b", "\xe3\x81\xa7", WordCondition::DICT, WordCondition::STEM},  // でる→で
     {"\xe3\x81\xa6\xe3\x81\x9f", "\xe3\x81\xa6", WordCondition::DICT, WordCondition::STEM},  // てた→て
@@ -598,6 +609,150 @@ constexpr FormClasses buildFormClasses() {
 constexpr FormClasses kFormClassTable = buildFormClasses();
 constexpr const WordCondition* kFormClass = kFormClassTable.of;
 
+// The form a rule strips, named after Yomitan's inflection names. Worked out from the rule's own
+// ending rather than stored per row. A rule that keeps part of the meaning in its output names
+// only what it removed: なかった -> ない is "past", and ない -> る adds "negative".
+const char* labelOf(const Rule& rule) {
+  const std::string_view from(rule.from);
+  const std::string_view to(rule.to);
+  const auto ends = [&](const char* suffix) {
+    const std::string_view s(suffix);
+    return from.size() >= s.size() && from.substr(from.size() - s.size()) == s;
+  };
+  constexpr size_t kKana = 3;
+  const bool godan = rule.condOut == WordCondition::V5;
+
+  if (to == "ない") return "past";
+  if (to == "ます") return ends("ょう") ? "volitional" : "past";
+  if (from.size() == kKana && to.size() == 2 * kKana && to.substr(0, kKana) == from) return "stem";  // め -> める
+  if (rule.condOut == WordCondition::ADJ_I && from == "く") return "adverb";
+  if (rule.condOut == WordCondition::ADJ_I && from == "さ") return "noun";
+  if (godan && from.size() == kKana) return "stem";                                           // き -> く
+  if (godan && from.size() == 2 * kKana && ends("う") && !ends("そう")) return "volitional";  // こう -> く
+  if (godan && from == "そう" && to == "す") return "volitional";
+  if (godan && from.size() == 2 * kKana && ends("る")) return "potential";  // ける -> く
+  if (from == "できる") return "potential";
+
+  struct Ending {
+    const char* suffix;
+    const char* label;
+  };
+  // Longest and most specific first.
+  static constexpr Ending kEndings[] = {
+      {"ておりました", "humble progressive · polite · past"},
+      {"でおりました", "humble progressive · polite · past"},
+      {"ております", "humble progressive · polite"},
+      {"でおります", "humble progressive · polite"},
+      {"ておった", "humble progressive · past"},
+      {"でおった", "humble progressive · past"},
+      {"ておる", "humble progressive"},
+      {"でおる", "humble progressive"},
+      {"てくれなかった", "-くれる · negative · past"},
+      {"でくれなかった", "-くれる · negative · past"},
+      {"てくれない", "-くれる · negative"},
+      {"でくれない", "-くれる · negative"},
+      {"てしまいました", "-しまう · polite · past"},
+      {"でしまいました", "-しまう · polite · past"},
+      {"ませんでした", "polite · negative · past"},
+      {"くならなかった", "-なる · negative · past"},
+      {"くならない", "-なる · negative"},
+      {"くなりました", "-なる · polite · past"},
+      {"くなります", "-なる · polite"},
+      {"くなった", "-なる · past"},
+      {"くなって", "-なる · te-form"},
+      {"くなる", "-なる"},
+      {"ていました", "progressive · polite · past"},
+      {"でいました", "progressive · polite · past"},
+      {"ています", "progressive · polite"},
+      {"でいます", "progressive · polite"},
+      {"ていない", "progressive · negative"},
+      {"でいない", "progressive · negative"},
+      {"ていった", "-いく · past"},
+      {"でいった", "-いく · past"},
+      {"ていく", "-いく"},
+      {"でいく", "-いく"},
+      {"ていた", "progressive · past"},
+      {"でいた", "progressive · past"},
+      {"ていて", "progressive · te-form"},
+      {"ている", "progressive"},
+      {"でいる", "progressive"},
+      {"てきた", "-くる · past"},
+      {"できた", "-くる · past"},
+      {"てくる", "-くる"},
+      {"でくる", "-くる"},
+      {"ておいた", "-おく · past"},
+      {"でおいた", "-おく · past"},
+      {"ておく", "-おく"},
+      {"でおく", "-おく"},
+      {"てしまった", "-しまう · past"},
+      {"でしまった", "-しまう · past"},
+      {"ちゃった", "-しまう · past"},
+      {"じゃった", "-しまう · past"},
+      {"てしまう", "-しまう"},
+      {"でしまう", "-しまう"},
+      {"てみた", "-みる · past"},
+      {"でみた", "-みる · past"},
+      {"てみる", "-みる"},
+      {"でみる", "-みる"},
+      {"てあった", "-ある · past"},
+      {"であった", "-ある · past"},
+      {"てある", "-ある"},
+      {"である", "-ある"},
+      {"てもらった", "-もらう · past"},
+      {"でもらった", "-もらう · past"},
+      {"てもらう", "-もらう"},
+      {"でもらう", "-もらう"},
+      {"てあげた", "-あげる · past"},
+      {"であげた", "-あげる · past"},
+      {"てあげる", "-あげる"},
+      {"であげる", "-あげる"},
+      {"てくれた", "-くれる · past"},
+      {"でくれた", "-くれる · past"},
+      {"てくれる", "-くれる"},
+      {"でくれる", "-くれる"},
+      {"てほしい", "-ほしい"},
+      {"でほしい", "-ほしい"},
+      {"てなかった", "progressive · negative · past"},
+      {"でなかった", "progressive · negative · past"},
+      {"てない", "progressive · negative"},
+      {"でない", "progressive · negative"},
+      {"てた", "progressive · past"},
+      {"でた", "progressive · past"},
+      {"てる", "progressive"},
+      {"でる", "progressive"},
+      {"なければ", "negative · conditional"},
+      {"ません", "polite · negative"},
+      {"ます", "polite"},
+      {"なかった", "negative · past"},
+      {"られる", nullptr},  // decided below
+      {"せた", "causative · past"},
+      {"せて", "causative · te-form"},
+      {"せる", "causative"},
+      {"れた", "passive · past"},
+      {"れて", "passive · te-form"},
+      {"れる", "passive"},
+      {"そう", "appearance"},
+      {"よう", "volitional"},
+      {"たい", "want to"},
+      {"ば", "conditional"},
+      {"ず", "negative"},
+      {"ない", "negative"},
+      {"れ", "passive · stem"},
+      {"せ", "causative · stem"},
+      {"た", "past"},
+      {"だ", "past"},
+      {"て", "te-form"},
+      {"で", "te-form"},
+  };
+  for (const Ending& e : kEndings) {
+    if (!ends(e.suffix)) continue;
+    if (e.label) return e.label;
+    // られる: passive on a godan る verb, passive or potential on ichidan and kuru.
+    return (rule.condOut == WordCondition::V1 || rule.condOut == WordCondition::VK) ? "passive/potential" : "passive";
+  }
+  return nullptr;
+}
+
 bool endsWith(const std::string& str, const char* suffix, size_t suffixLen) {
   if (str.size() < suffixLen) return false;
   return std::memcmp(str.data() + str.size() - suffixLen, suffix, suffixLen) == 0;
@@ -665,10 +820,40 @@ std::vector<DeinflectionCandidate> Deinflector::deinflect(const std::string& sur
         }
       }
       if (!found) {
-        results.push_back({std::move(newText), rule.condOut});
+        results.push_back({std::move(newText), rule.condOut, static_cast<int16_t>(i), static_cast<uint16_t>(r)});
       }
     }
   }
 
   return results;
+}
+
+void Deinflector::describe(const std::vector<DeinflectionCandidate>& results, const size_t idx, char* out,
+                           const size_t cap) {
+  if (cap == 0) return;
+  out[0] = '\0';
+  size_t len = 0;
+  // Walk from the dictionary form back to the surface: the rule nearest the dictionary form is the
+  // innermost form. A rule fed by a bare て/で/く (a STEM, or ちゃった -> て) only finishes the
+  // one before it, so it adds no label of its own.
+  for (size_t i = idx; i < results.size() && results[i].parent >= 0;) {
+    const DeinflectionCandidate& c = results[i];
+    const size_t parent = static_cast<size_t>(c.parent);
+    bool finishesStem = false;
+    if (results[parent].parent >= 0) {
+      const Rule& before = kRules[results[parent].rule];
+      const std::string_view t(before.to);
+      finishesStem = before.condOut == WordCondition::STEM || t == "て" || t == "で";
+    }
+    const char* label = finishesStem ? nullptr : labelOf(kRules[c.rule]);
+    if (label) {
+      const int n = snprintf(out + len, cap - len, "%s%s", len ? " · " : "", label);
+      if (n < 0 || static_cast<size_t>(n) >= cap - len) {
+        out[len] = '\0';  // drop a label that does not fit whole
+        return;
+      }
+      len += static_cast<size_t>(n);
+    }
+    i = parent;
+  }
 }

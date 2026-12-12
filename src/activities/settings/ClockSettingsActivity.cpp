@@ -23,14 +23,18 @@ enum MenuItem {
   ITEM_TIMEZONE = 0,
   ITEM_DST,
   ITEM_FORMAT,
-  ITEM_SHOW_ON_HOME,
+  ITEM_SEPARATOR,
   ITEM_SYNC,
 };
 
 const StrId menuNames[ClockSettingsActivity::ITEM_COUNT] = {
     StrId::STR_TIMEZONE,        StrId::STR_CLOCK_DST,      StrId::STR_CLOCK_FORMAT,
-    StrId::STR_CLOCK_IN_HEADER, StrId::STR_CLOCK_SYNC_NOW,
+    StrId::STR_CLOCK_SEPARATOR, StrId::STR_CLOCK_SYNC_NOW,
 };
+
+constexpr uint8_t SEPARATOR_COUNT = 3;
+const StrId separatorNames[SEPARATOR_COUNT] = {StrId::STR_CLOCK_SEPARATOR_NONE, StrId::STR_CLOCK_SEPARATOR_THIN,
+                                               StrId::STR_CLOCK_SEPARATOR_SPACE};
 
 const StrId dstNames[CrossPointSettings::CLOCK_DST_MODE_COUNT] = {StrId::STR_CLOCK_DST_AUTO, StrId::STR_STATE_ON,
                                                                   StrId::STR_STATE_OFF};
@@ -67,8 +71,8 @@ void ClockSettingsActivity::activateIndex(const int index) {
     case ITEM_FORMAT:
       SETTINGS.clockFormat = (SETTINGS.clockFormat + 1) % 2;
       break;
-    case ITEM_SHOW_ON_HOME:
-      SETTINGS.clockShowInHeader = (SETTINGS.clockShowInHeader + 1) % 2;
+    case ITEM_SEPARATOR:
+      SETTINGS.clockSeparator = (SETTINGS.clockSeparator + 1) % SEPARATOR_COUNT;
       break;
     case ITEM_SYNC:
       if (auto activity = makeUniqueNoThrow<ClockSyncActivity>(renderer, mappedInput)) {
@@ -95,11 +99,13 @@ void ClockSettingsActivity::buildScreen(UiScreen& screen) {
   const uint8_t dst = SETTINGS.clockDst < CrossPointSettings::CLOCK_DST_MODE_COUNT ? SETTINGS.clockDst : uint8_t{0};
   rowItems_[ITEM_DST].value = I18N.get(dstNames[dst]);
   rowItems_[ITEM_FORMAT].value = SETTINGS.clockFormat == 1 ? tr(STR_CLOCK_FORMAT_12H) : tr(STR_CLOCK_FORMAT_24H);
-  GUI.setCheckboxRow(rowItems_[ITEM_SHOW_ON_HOME], SETTINGS.clockShowInHeader);
+  rowItems_[ITEM_SEPARATOR].value =
+      I18N.get(separatorNames[SETTINGS.clockSeparator < SEPARATOR_COUNT ? SETTINGS.clockSeparator : 0]);
   // The sync row's value is the current time itself: it confirms the sync,
   // previews format/zone changes, and reads "Not Set" until the first sync.
   rowItems_[ITEM_SYNC].value =
-      SETTINGS.clockHasBeenSynced && halClock.formatTime(syncTime_, sizeof(syncTime_), SETTINGS.clockFormat == 1)
+      SETTINGS.clockHasBeenSynced && halClock.formatTime(syncTime_, sizeof(syncTime_), SETTINGS.clockFormat == 1,
+                                                         static_cast<HalClock::TimeSeparator>(SETTINGS.clockSeparator))
           ? syncTime_
           : tr(STR_NOT_SET);
 

@@ -4,6 +4,7 @@
 #include <Epub/VerticalParsedText.h>
 #include <WordLookup.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -186,6 +187,14 @@ class WordSelectionScan {
     return (scannedBits[glyphIndex >> 3] >> (glyphIndex & 7)) & 1;
   }
 
+  // True when allGlyphs[glyphIndex] starts a grammar stop: a grammar pattern (前に, と思う)
+  // right after a verb or i-adjective, selectable on its own.
+  bool isGrammarCell(size_t glyphIndex) const {
+    return std::find(grammarCells_.begin(), grammarCells_.end(), static_cast<uint32_t>(glyphIndex)) !=
+           grammarCells_.end();
+  }
+  bool grammarStopsEnabled() const { return grammarStops_; }
+
   // Whether the scan segments by weighed whole-run splits (Chinese). The runtime lookup then
   // takes the scan's word length instead of the longest match from the cursor.
   bool usesRunSegmentation() const { return chineseMode_; }
@@ -309,6 +318,17 @@ class WordSelectionScan {
   // heuristics of scanOnePosition() never fire and a crossing ambiguity (结婚的/和尚/未) is best
   // settled by comparing whole-run splits.
   bool chineseMode_ = false;
+  // Japanese grammar stops: on when the grammar index and its StarDict copy (for the gloss) are
+  // both installed. pendingGrammarCell_ is the cell right after the last verb or i-adjective.
+  bool grammarStops_ = false;
+  uint32_t grammarIdxSize_ = 0;
+  size_t pendingGrammarCell_ = SIZE_MAX;
+  std::vector<uint32_t> grammarCells_;  // allGlyphs indices of grammar stops
+  uint16_t grammarProbes_ = 0;
+  uint32_t grammarMs_ = 0;
+  // Records a grammar stop at allGlyphs[i] when a pattern starts there; true when one did.
+  bool tryGrammarStop(size_t i);
+  void logGrammarStats() const;
   std::vector<RubyGlossary::SpanKey> glossaryKeys_;  // sorted
   uint16_t glossaryCount_ = 0;
   std::vector<RubyGlossary::SpanKey> kataKeys_;  // sorted

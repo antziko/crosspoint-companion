@@ -31,8 +31,8 @@ void EpdFont::getTextBounds(const char* string, const int startX, const int star
       cp = applyLigatures(cp, string);
     }
 
-    EpdGlyph solidFallback;
-    const EpdGlyph* glyph = getGlyphMetrics(cp, solidFallback);
+    EpdGlyph scratch;
+    const EpdGlyph* glyph = getGlyphMetrics(cp, scratch);
     if (!glyph) {
       // Keep cursor movement stable when a base glyph is missing, but don't attach subsequent
       // combining marks to stale base metrics.
@@ -97,7 +97,8 @@ int EpdFont::getAdvanceWidth(const char* string) const {
     if (utf8IsCombiningMark(cp)) continue;  // combining marks don't advance the pen
 
     cp = applyLigatures(cp, string);
-    const EpdGlyph* glyph = getGlyph(cp);
+    EpdGlyph scratch;
+    const EpdGlyph* glyph = getGlyph(cp, scratch);
     if (!glyph) {
       cursor += fp4::toPixel(prevAdvanceFP);  // flush pending advance, reset pair state
       prevCp = 0;
@@ -154,7 +155,9 @@ static uint8_t lookupKernClass(const EpdKernClassEntry* entries, const uint16_t 
   return 0;
 }
 
-int8_t EpdFont::getKerning(const uint32_t leftCp, const uint32_t rightCp) const {
+int8_t EpdFont::getKerning(const uint32_t leftIn, const uint32_t rightIn) const {
+  const uint32_t leftCp = syntheticGlyph::drawnAs(leftIn);
+  const uint32_t rightCp = syntheticGlyph::drawnAs(rightIn);
   if (utf8IsCjkBreakable(leftCp) || utf8IsCjkBreakable(rightCp)) {
     return 0;
   }
@@ -253,7 +256,8 @@ uint32_t EpdFont::applyLigatures(uint32_t cp, const char*& text) const {
   return cp;
 }
 
-const EpdGlyph* EpdFont::findGlyph(const uint32_t cp) const {
+const EpdGlyph* EpdFont::findGlyph(const uint32_t cp, EpdGlyph& scratch, uint32_t* index) const {
+  if (index) *index = GLYPH_INDEX_NONE;
   const int count = data->intervalCount;
   if (count == 0 && !data->glyphMissHandler) return nullptr;
 
@@ -270,7 +274,9 @@ const EpdGlyph* EpdFont::findGlyph(const uint32_t cp) const {
     if (it != intervals) {
       const auto& interval = *(it - 1);
       if (cp <= interval.last) {
-        return &data->glyph[interval.offset + (cp - interval.first)];
+        const uint32_t i = interval.offset + (cp - interval.first);
+        if (index) *index = i;
+        return &data->glyphAt(i, scratch);
       }
     }
   }
@@ -343,20 +349,21 @@ void EpdFont::recordMissing(const uint32_t cp) const {
   if (MissingGlyphLog::onNew) MissingGlyphLog::onNew(cp);
 }
 
-const EpdGlyph* EpdFont::getGlyph(const uint32_t cp) const {
-  if (const EpdGlyph* glyph = findGlyph(cp)) return glyph;
+const EpdGlyph* EpdFont::getGlyph(const uint32_t cpIn, EpdGlyph& scratch, uint32_t* index) const {
+  const uint32_t cp = syntheticGlyph::drawnAs(cpIn);
+  if (const EpdGlyph* glyph = findGlyph(cp, scratch, index)) return glyph;
   if (cp == REPLACEMENT_GLYPH) return nullptr;
-  // nullptr draws nothing and advances nothing; a static stand-in glyph would not be safe, as
-  // the bitmap lookups index the font's own glyph table by pointer.
+  // nullptr draws nothing and advances nothing; a stand-in glyph would have no bitmap to draw.
   if (syntheticGlyph::isInvisible(cp)) return nullptr;
   for (uint32_t alike = syntheticGlyph::lookAlike(cp); alike != 0; alike = syntheticGlyph::lookAlike(alike)) {
-    if (const EpdGlyph* glyph = findGlyph(alike)) return glyph;
+    if (const EpdGlyph* glyph = findGlyph(alike, scratch, index)) return glyph;
   }
   recordMissing(cp);
-  return findGlyph(REPLACEMENT_GLYPH);
+  return findGlyph(REPLACEMENT_GLYPH, scratch, index);
 }
 
-bool EpdFont::hasCodepoint(const uint32_t cp) const {
+bool EpdFont::hasCodepoint(const uint32_t cpIn) const {
+  const uint32_t cp = syntheticGlyph::drawnAs(cpIn);
   const int count = data->intervalCount;
   if (count > 0) {
     const EpdUnicodeInterval* intervals = data->intervals;
@@ -374,11 +381,12 @@ bool EpdFont::hasCodepoint(const uint32_t cp) const {
   return false;
 }
 
-const EpdGlyph* EpdFont::getGlyphMetrics(const uint32_t cp, EpdGlyph& solidFallback) const {
-  if (!syntheticGlyph::isSolid(cp) || hasCodepoint(cp)) return getGlyph(cp);
+const EpdGlyph* EpdFont::getGlyphMetrics(const uint32_t cpIn, EpdGlyph& scratch, uint32_t* index) const {
+  const uint32_t cp = syntheticGlyph::drawnAs(cpIn);
+  if (!syntheticGlyph::isSolid(cp) || hasCodepoint(cp)) return getGlyph(cp, scratch, index);
 
   // Match the current font's em width and ascender without allocating a bitmap.
-  const EpdGlyph* emGlyph = hasCodepoint('M') ? getGlyph('M') : nullptr;
+  const EpdGlyph* emGlyph = hasCodepoint('M') ? getGlyph('M', scratch) : nullptr;
   const int ascender = data->ascender > 0 ? data->ascender : 8;
   const uint16_t advance = emGlyph && emGlyph->advanceX > 0
                                ? emGlyph->advanceX
@@ -389,12 +397,13 @@ const EpdGlyph* EpdFont::getGlyphMetrics(const uint32_t cp, EpdGlyph& solidFallb
   const int width = std::min(255, square ? std::min(height, advancePx) : advancePx);
   const int left = square ? std::max(0, (advancePx - width) / 2) : 0;
   const int top = square ? height + std::max(0, (ascender - height) / 2) : height;
-  solidFallback = {static_cast<uint8_t>(width),
-                   static_cast<uint8_t>(height),
-                   advance,
-                   static_cast<int16_t>(left),
-                   static_cast<int16_t>(top),
-                   0,
-                   0};
-  return &solidFallback;
+  if (index) *index = GLYPH_INDEX_SOLID;
+  scratch = {static_cast<uint8_t>(width),
+             static_cast<uint8_t>(height),
+             advance,
+             static_cast<int16_t>(left),
+             static_cast<int16_t>(top),
+             0,
+             0};
+  return &scratch;
 }

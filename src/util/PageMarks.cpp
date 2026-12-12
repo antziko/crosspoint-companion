@@ -961,7 +961,8 @@ bool invertWordAtPoint(const GfxRenderer& renderer, const Page& page, const int 
         out.text[utf8SafeTruncateBuffer(out.text, std::min(copied, static_cast<int>(sizeof(out.text) - 1)))] = '\0';
 
         renderer.fillRect(out.x, out.y, out.width, out.height, true);
-        renderer.drawText(fontId, boxX, rowY, glyphs, false, style);
+        // The line's own tracking, as the page drew it: without it the word redraws wider or narrower.
+        renderer.drawText(fontId, boxX, rowY, glyphs, false, style, BidiUtils::BidiBaseDir::AUTO, tracking);
         return true;
       }
     }

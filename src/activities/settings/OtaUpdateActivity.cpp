@@ -152,9 +152,9 @@ void OtaUpdateActivity::render(RenderLock&&) {
     // black on the same three rows the entire time. That dwell — not the frame count — is what
     // sets e-ink image sticking, and it surfaces later as a faint line across the sleep
     // wallpaper. Same treatment as SdFirmwareUpdateActivity, which was confirmed on device.
-    UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID,
-                              safe.y + metrics.topPadding + (metrics.headerHeight - height) / 2, tr(STR_UPDATE), true,
-                              EpdFontFamily::BOLD);
+    UITheme::getInstance().drawPlainHeaderTitle(renderer, safe, UI_10_FONT_ID,
+                                                safe.y + metrics.topPadding + (metrics.headerHeight - height) / 2,
+                                                tr(STR_UPDATE));
   } else {
     GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer), tr(STR_UPDATE));
   }
@@ -172,16 +172,17 @@ void OtaUpdateActivity::render(RenderLock&&) {
 
     if (confirmPopup.processRender(renderer, mappedInput)) return;
   } else if (state == UPDATE_IN_PROGRESS) {
-    UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_UPDATING));
-
     // One layout held for the whole download and flash: unshaded track (see DownloadProgress.h).
     DownloadProgress::State progress;
     progress.done = updater.getProcessedSize();
     progress.total = updater.getTotalSize();
     progress.elapsedMs = millis() - updateStartMs;
     progress.shadedTrack = false;
-    DownloadProgress::draw(renderer, safe.x + metrics.contentSidePadding, top + height + metrics.verticalSpacing,
-                           pageWidth - metrics.contentSidePadding * 2, progress);
+    const std::string title = std::string(tr(STR_NEW_VERSION)) + updater.getLatestVersion();
+    DownloadProgress::Screen screen;
+    screen.heading = tr(STR_UPDATING);
+    screen.title = title.c_str();
+    DownloadProgress::drawScreen(renderer, safe, screen, progress);
   } else if (state == NO_UPDATE) {
     UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, top, tr(STR_NO_UPDATE), true, EpdFontFamily::BOLD);
     const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");

@@ -14,6 +14,7 @@
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/CatalogScreens.h"
 #include "components/icons/search32.h"
+#include "util/UnreadBooks.h"
 
 void CatalogActivity::onEnter() {
   UiListActivity::onEnter();
@@ -34,9 +35,10 @@ bool CatalogActivity::wifiConnected() {
   return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
 }
 
-void CatalogActivity::fail(const StrId message) {
+void CatalogActivity::fail(const StrId message, const std::string& detail) {
   state = State::ERROR;
-  errorMessage = I18N.get(message);
+  // One assignment: a render may read errorMessage once the state is ERROR.
+  errorMessage = detail.empty() ? std::string(I18N.get(message)) : std::string(I18N.get(message)) + " (" + detail + ")";
   requestUpdate();
 }
 
@@ -148,6 +150,7 @@ void CatalogActivity::beginDownload(const std::string& title) {
   state = State::DOWNLOADING;
   statusMessage = title;
   downloadProgress = downloadTotal = 0;
+  downloadStartMs = millis();
   cancelDownload = goHomeAfterCancel = false;
   requestUpdate(true);
 }
@@ -175,6 +178,7 @@ HttpDownloader::DownloadError CatalogActivity::downloadFile(const std::string& u
                                                             const std::string& user, const std::string& password,
                                                             const std::vector<HttpDownloader::Header>& headers) {
   downloadProgress = downloadTotal = 0;
+  lastDownloadStatus = 0;
   lastRenderedPercent = -1;
   lastProgressUpdateMs = 0;
   // Rebuildable SD-font caches can hold tens of KB the TLS session needs for
@@ -192,19 +196,25 @@ HttpDownloader::DownloadError CatalogActivity::downloadFile(const std::string& u
     LOG_ERR("CAT", "Low heap for download (%u free, %u max block)", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     return HttpDownloader::HTTP_ERROR;
   }
-  return HttpDownloader::downloadToFile(
+  const auto result = HttpDownloader::downloadToFile(
       url, dest, [this](size_t downloaded, size_t total) { onDownloadProgress(downloaded, total); }, &cancelDownload,
       user, password, nullptr, nullptr, nullptr, headers);
+  // lastStatus() is only fresh when this request reached the server.
+  if (result == HttpDownloader::HTTP_ERROR || result == HttpDownloader::UNAUTHORIZED) {
+    lastDownloadStatus = HttpDownloader::lastStatus();
+  }
+  return result;
 }
 
-void CatalogActivity::finishDownload(const HttpDownloader::DownloadError result) {
+void CatalogActivity::finishDownload(const HttpDownloader::DownloadError result, const std::string& detail) {
   if (result == HttpDownloader::ABORTED && goHomeAfterCancel) {
     onGoHome();
   } else if (result == HttpDownloader::OK || result == HttpDownloader::ABORTED) {
+    if (result == HttpDownloader::OK) unreadbooks::invalidate();
     downloadFinished(result == HttpDownloader::ABORTED);
   } else {
-    LOG_ERR("CAT", "Download failed: %d", static_cast<int>(result));
-    fail(StrId::STR_DOWNLOAD_FAILED);
+    LOG_ERR("CAT", "Download failed: %d %s", static_cast<int>(result), detail.c_str());
+    fail(StrId::STR_DOWNLOAD_FAILED, detail);
   }
 }
 
@@ -218,8 +228,8 @@ void CatalogActivity::screenHeader(UiScreen& screen, const char* title) {
 bool CatalogActivity::buildStatusScreen(UiScreen& screen, const bool boldError, const bool showDownloadTotal) {
   switch (state) {
     case State::DOWNLOADING:
-      catalogDownloadScreen(screen, statusMessage.c_str(), downloadProgress, showDownloadTotal ? downloadTotal : 0,
-                            ACTION_CANCEL);
+      catalogDownloadScreen(screen, renderer, statusMessage.c_str(), downloadProgress,
+                            showDownloadTotal ? downloadTotal : 0, millis() - downloadStartMs, ACTION_CANCEL);
       break;
     case State::ERROR:
       if (mappedInput.hasTouch()) {

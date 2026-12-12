@@ -1,5 +1,6 @@
 #include "Epub.h"
 
+#include <BitmapHelpers.h>
 #include <FsHelpers.h>
 #include <GifImageLayout.h>
 #include <GifLimitedWriter.h>
@@ -25,6 +26,9 @@
 #include <string_view>
 
 #include "BookKey.h"
+#include "Epub/PageList.h"
+#include "Epub/converters/JpegToFramebufferConverter.h"
+#include "Epub/converters/PngToFramebufferConverter.h"
 #include "Epub/parsers/ContainerParser.h"
 #include "Epub/parsers/ContentOpfParser.h"
 #include "Epub/parsers/TocNavParser.h"
@@ -102,7 +106,7 @@ bool Epub::findContentOpfFile(std::string* contentOpfFile, ZipFile* sharedZip) c
 
 bool Epub::parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, const bool writeSpineEntries,
                            const bool metadataOnly, ZipFile* sharedZip, std::string* outDate,
-                           const bool normalizeLookup) {
+                           const bool normalizeLookup, bool* noCoverPathFound) {
   std::string contentOpfFilePath;
   if (!findContentOpfFile(&contentOpfFilePath, sharedZip)) {
     LOG_ERR("EBP", "Could not find content.opf in zip");
@@ -145,6 +149,7 @@ bool Epub::parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, const 
   bookMetadata.language = opfParser.language;
   bookMetadata.pageProgressionRtl = opfParser.pageProgressionRtl;
   bookMetadata.coverItemHref = opfParser.coverItemHref;
+  if (noCoverPathFound) *noCoverPathFound = opfParser.coverItemHref.empty() && opfParser.guideCoverPageHref.empty();
   if (outDate) *outDate = std::move(opfParser.date);
 
   // Guide-based cover fallback: if no cover found via metadata/properties,
@@ -216,6 +221,11 @@ constexpr char TOC_RETRY_FILE[] = "/toc.retry";
 // Marker for a protected book whose empty TOC was rechecked once.
 constexpr char TOC_CHECKED_FILE[] = "/toc.checked";
 }  // namespace
+
+bool Epub::hasPageList() const {
+  if (pageListState < 0) pageListState = PageList::exists(getCachePath()) ? 1 : 0;
+  return pageListState == 1;
+}
 
 bool Epub::parseTocNcxFile(bool* readFailed, ZipFile* sharedZip) const {
   // the ncx file should have been specified in the content.opf file
@@ -984,11 +994,29 @@ bool Epub::generateCoverBmp(bool cropped) const {
   return false;
 }
 
+bool Epub::s_grayThumbs = false;
+char Epub::s_grayThumbSuffix[8] = "";
+int Epub::s_grayThumbGammaX100 = 100;
+int Epub::s_grayThumbDither = 0;
+
+void Epub::setGrayThumbs(const bool gray, const int toneStep, const int toneGammaX100, const int ditherMode) {
+  s_grayThumbs = gray;
+  s_grayThumbGammaX100 = gray ? toneGammaX100 : 100;
+  s_grayThumbDither = ditherMode;
+  if (!gray) {
+    s_grayThumbSuffix[0] = '\0';
+  } else {
+    snprintf(s_grayThumbSuffix, sizeof(s_grayThumbSuffix), "v%d%d", toneStep, ditherMode);
+  }
+}
+
 std::string Epub::getThumbBmpPath() const { return cachePath + "/thumb_[HEIGHT].bmp"; }
-std::string Epub::getThumbBmpPath(int height) const { return cachePath + "/thumb_" + std::to_string(height) + ".bmp"; }
+std::string Epub::getThumbBmpPath(int height) const {
+  return cachePath + "/thumb_" + std::to_string(height) + s_grayThumbSuffix + ".bmp";
+}
 
 std::string Epub::getThumbFitBmpPath(const int width, const int height) const {
-  return cachePath + "/thumb_" + std::to_string(width) + "x" + std::to_string(height) + ".bmp";
+  return cachePath + "/thumb_" + std::to_string(width) + "x" + std::to_string(height) + s_grayThumbSuffix + ".bmp";
 }
 
 // Thumb paths that failed to generate this session (e.g. cover too large to decode
@@ -1005,6 +1033,7 @@ static std::set<std::string> s_failedThumbGen;
 static int coverFitThumbWidth(const int height) { return static_cast<int>(height * 0.6f); }
 
 void Epub::forgetFailedThumbs() { s_failedThumbGen.clear(); }
+bool Epub::thumbGenFailed(const std::string& thumbPath) { return s_failedThumbGen.count(thumbPath) != 0; }
 
 bool Epub::generateThumbBmp(int height) const {
   // Already generated, return true
@@ -1044,6 +1073,7 @@ bool Epub::generateThumbFitBmp(const int width, const int height) const {
 
 bool Epub::generateThumbBmpFromSource(int height) {
   if (Storage.exists(getThumbBmpPath(height).c_str())) return true;
+  if (s_failedThumbGen.count(getThumbBmpPath(height)) != 0) return false;
   if (textBook) {
     const std::string cover = findCompanionCover();
     if (cover.empty()) return false;
@@ -1062,10 +1092,31 @@ bool Epub::generateThumbBmpFromSource(int height) {
     LOG_ERR("EBP", "Could not open EPUB for cover metadata");
     return false;
   }
-  if (!parseContentOpf(*metadata, /*writeSpineEntries=*/false, /*metadataOnly=*/false, zip.get())) return false;
+  bool noCoverPathFound = false;
+  if (!parseContentOpf(*metadata, /*writeSpineEntries=*/false, /*metadataOnly=*/false, zip.get(),
+                       /*outDate=*/nullptr, /*normalizeLookup=*/false, &noCoverPathFound)) {
+    s_failedThumbGen.insert(getThumbBmpPath(height));  // don't retry this session
+    return false;
+  }
   zip.reset();
+  if (noCoverPathFound) {
+    // The book declares no cover: an empty thumbnail stops every later Home visit from
+    // re-reading the package. Readers of the thumb fail its header and draw the placeholder.
+    // A guide cover page whose image could not be resolved is not marked: that can be transient.
+    setupCacheDir();
+    HalFile marker;
+    if (!Storage.openFileForWrite("EBP", getThumbBmpPath(height), marker)) {
+      LOG_ERR("EBP", "Could not cache missing thumbnail");
+    }
+    return false;
+  }
   // The cover of a protected book is encrypted like everything else.
-  if (!decryptor && !openProtection()) return false;
+  // An expired or unreadable loan: not marked on the card (a renewed loan can draw it), only
+  // skipped for the rest of this session.
+  if (!decryptor && !openProtection()) {
+    s_failedThumbGen.insert(getThumbBmpPath(height));
+    return false;
+  }
   setupCacheDir();
   return generateThumbBmpForCover(getThumbBmpPath(height), coverFitThumbWidth(height), height, /*crop=*/true,
                                   metadata->coverItemHref);
@@ -1105,10 +1156,17 @@ bool Epub::generateThumbBmpForCover(const std::string& thumbPath, const int targ
     if (!Storage.openFileForWrite("EBP", thumbPath, thumbBmp)) {
       return false;
     }
-    // 1-bit BMP for fast home screen rendering (no gray passes needed).
+    // 1-bit BMP for fast home screen rendering (no gray passes needed); 2-bit for gray covers.
     const uint32_t convertStartMs = millis();
+    const ScopedPixelTone tone(s_grayThumbs ? s_grayThumbGammaX100 : 100);
+    // The cover's own curve, as a book picture of it would get (classifyImageTone).
+    const X4Tone curve = s_grayThumbs ? JpegToFramebufferConverter::probeTone(coverJpgTempPath) : X4Tone::Brighten;
+    if (s_grayThumbs) SdDebugLog::log("EBP", "thumb jpg curve=%d", static_cast<int>(curve));
+    const ScopedWallpaperGray wallpaper(s_grayThumbs ? s_grayThumbDither : -1, curve);
     const bool success =
-        JpegToBmpConverter::jpegFileTo1BitBmpStreamWithSize(coverJpg, thumbBmp, targetWidth, targetHeight, crop);
+        s_grayThumbs
+            ? JpegToBmpConverter::jpegFileToBmpStreamWithSize(coverJpg, thumbBmp, targetWidth, targetHeight, crop)
+            : JpegToBmpConverter::jpegFileTo1BitBmpStreamWithSize(coverJpg, thumbBmp, targetWidth, targetHeight, crop);
     SdDebugLog::log("EBP", "thumb jpg convert %s %ux%u ms=%lu free=%u largest=%u", success ? "ok" : "FAIL", targetWidth,
                     targetHeight, static_cast<unsigned long>(millis() - convertStartMs), (unsigned)ESP.getFreeHeap(),
                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
@@ -1151,8 +1209,15 @@ bool Epub::generateThumbBmpForCover(const std::string& thumbPath, const int targ
       return false;
     }
     const uint32_t convertStartMs = millis();
+    const ScopedPixelTone tone(s_grayThumbs ? s_grayThumbGammaX100 : 100);
+    // The cover's own curve, as a book picture of it would get (classifyImageTone).
+    const X4Tone curve = s_grayThumbs ? PngToFramebufferConverter::probeTone(coverPngTempPath) : X4Tone::Brighten;
+    if (s_grayThumbs) SdDebugLog::log("EBP", "thumb png curve=%d", static_cast<int>(curve));
+    const ScopedWallpaperGray wallpaper(s_grayThumbs ? s_grayThumbDither : -1, curve);
     const bool success =
-        PngToBmpConverter::pngFileTo1BitBmpStreamWithSize(coverPng, thumbBmp, targetWidth, targetHeight, crop);
+        s_grayThumbs
+            ? PngToBmpConverter::pngFileToBmpStreamWithSize(coverPng, thumbBmp, targetWidth, targetHeight, crop)
+            : PngToBmpConverter::pngFileTo1BitBmpStreamWithSize(coverPng, thumbBmp, targetWidth, targetHeight, crop);
     SdDebugLog::log("EBP", "thumb png convert %s %ux%u ms=%lu free=%u largest=%u", success ? "ok" : "FAIL", targetWidth,
                     targetHeight, static_cast<unsigned long>(millis() - convertStartMs), (unsigned)ESP.getFreeHeap(),
                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));

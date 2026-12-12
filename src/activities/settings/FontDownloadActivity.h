@@ -118,6 +118,8 @@ class FontDownloadActivity final : public UiListActivity {
   size_t jobIndex_ = 0;
   std::string errorMessage_;
   bool cancelRequested_ = false;
+  // The download screen's Cancel tap rect, set by render(); zero width when not drawn.
+  int cancelX_ = 0, cancelY_ = 0, cancelW_ = 0, cancelH_ = 0;
   // Set when the cancel came from the home gesture (consumed by the download
   // callback's own input pump); exit to home after the abort unwinds.
   bool goHomeRequested_ = false;

@@ -104,10 +104,26 @@ struct FontSelectionResult {
 // saved as a quote. Word indices are page-local (flat indices into the page's word list);
 // the spine + progress anchor is supplied by the reader from its current page context.
 // previewText is the joined selected text (the caller caps length when storing).
+// A saved highlight on the page word select shows, in character tokens: hi past the page's last
+// token runs on to the next page. bmIndex is its BOOKMARKS index.
+struct SelectPageHighlight {
+  uint16_t lo = 0;
+  uint16_t hi = 0;
+  uint8_t bmIndex = 0;
+  bool crossesPage = false;  // starts or ends on another page
+};
+
 struct HighlightRangeResult {
   int startWordIndex = -1;
   int endWordIndex = -1;
   std::string previewText;
+  // Select mode's edits to saved highlights, as BOOKMARKS indices valid while the store's clock
+  // still reads marksClock: remove deletes them and saves nothing; otherwise this range replaces them.
+  static constexpr uint8_t kMaxEdits = 16;
+  bool remove = false;
+  uint8_t editCount = 0;
+  uint8_t editMarks[kMaxEdits] = {};
+  uint32_t marksClock = 0;
 };
 
 // Outcome of an INLINE flashcard review (the reader's "review while reading" interruption).
@@ -132,6 +148,7 @@ struct FlashcardJumpResult {
   uint16_t byteLen = 0;
   std::string word;    // the card, so the reader can save the page it found the word on
   int cardIndex = -1;  // the card's place in the list (newest first), for the reader's Back
+  int place = 0;       // which of the card's places (FlashcardDeck::placeCount) the jump opens
 };
 
 // A highlight range stepped past the page's last word: the reader turns the page and opens
@@ -153,11 +170,21 @@ struct GlossPageTurnResult {
   bool passedEmpty = false;
 };
 
+// An action picked on word select's Select-mode bar that the reader carries out itself.
+// Bookmark: bookmark the page. DeleteMark: remove the card or highlight under the held word.
+struct SelectionActionResult {
+  // LookUpGloss: reopen word select in lookup mode on the word at (x, y), so the gloss box shows it.
+  enum class Action : uint8_t { DeleteMark, LookUpGloss };
+  Action action = Action::DeleteMark;
+  int16_t x = -1;
+  int16_t y = -1;
+};
+
 using ResultVariant =
     std::variant<std::monostate, WifiResult, KeyboardResult, MenuResult, ChapterResult, PercentResult, IntervalResult,
                  PageResult, ProgressChangeResult, NetworkModeResult, FootnoteResult, WordResult, FilePathResult,
                  BookmarkResult, FontSelectionResult, HighlightRangeResult, SyncScopeResult, FlashcardReviewResult,
-                 FlashcardJumpResult, GlossPageTurnResult, HighlightContinueResult>;
+                 FlashcardJumpResult, GlossPageTurnResult, HighlightContinueResult, SelectionActionResult>;
 
 struct ActivityResult {
   bool isCancelled = false;

@@ -1,4 +1,8 @@
 #pragma once
+
+#ifdef BOARD_HAS_PSRAM
+#include <HalMemory.h>
+#endif
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -255,6 +259,21 @@ class KOReaderSyncClient {
   static Error updateStats(const std::string& documentHash, const KOReaderStatsEntry& entry,
                            const uint8_t* dated = nullptr, size_t datedLen = 0, const uint8_t* dict = nullptr,
                            size_t dictLen = 0, const uint8_t* fc = nullptr, size_t fcLen = 0);
+
+#ifdef BOARD_HAS_PSRAM
+  /** Largest whole-deck blob either direction of the fcfull channel; the server caps at the same size. */
+  static constexpr size_t kFcFullMaxBytes = 4 * 1024 * 1024;
+
+  /**
+   * GET every other device's whole flashcard deck for this book (crosspoint-sync /syncs/fcfull):
+   * "#<device_id>" lines, each followed by that device's FlashcardDeck::serializeFull blob. The body
+   * lands in PSRAM. NOT_FOUND on a server without the route; OK with outLen 0 when none stored.
+   */
+  static Error getFcFull(const std::string& documentHash, HalMemory::PsramBuffer& out, size_t& outLen);
+
+  /** PUT this device's whole flashcard deck for this book (plain text, <= kFcFullMaxBytes). */
+  static Error putFcFull(const std::string& documentHash, const uint8_t* data, size_t len);
+#endif
 
   /**
    * Unique, stable per-chip device id ("crosspoint-<efuse mac hex>") sent as

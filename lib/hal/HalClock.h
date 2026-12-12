@@ -82,10 +82,14 @@ class HalClock {
   // Returns false if RTC is not available.
   bool getTime(uint8_t& hour, uint8_t& minute) const;
 
-  // Format the local time into a caller-provided buffer.
-  // 24h mode produces "HH:MM" (needs >=6 bytes); 12h mode produces "H:MM AM"/"HH:MM PM" (needs >=9 bytes).
+  // Gap on each side of the time's colon. Thin is U+2009; a font without it draws a space.
+  enum class TimeSeparator : uint8_t { None = 0, Thin = 1, Space = 2 };
+  // Format the local time into a caller-provided buffer: "HH:MM" or "H:MM AM"/"HH:MM PM", with the
+  // separator's gap around the colon. Needs TIME_BUFFER_SIZE bytes for every format.
   // Returns false if RTC is not available.
-  bool formatTime(char* buf, size_t bufSize, bool use12Hour = false) const;
+  static constexpr size_t TIME_BUFFER_SIZE = 16;
+  bool formatTime(char* buf, size_t bufSize, bool use12Hour = false,
+                  TimeSeparator separator = TimeSeparator::None) const;
 
   // Get current date from DS3231. dayOfWeek is 1-7 (1=Sunday); month is 1-12.
   // Returns false if RTC is not available.

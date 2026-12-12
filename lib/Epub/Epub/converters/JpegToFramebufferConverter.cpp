@@ -525,6 +525,11 @@ X4Tone jpegImageIsDark(const std::string& imagePath, bool& sharpUpscale) {
 
 }  // namespace
 
+X4Tone JpegToFramebufferConverter::probeTone(const std::string& imagePath) {
+  bool sharp = false;
+  return jpegImageIsDark(imagePath, sharp);
+}
+
 bool JpegToFramebufferConverter::getDimensionsStatic(const std::string& imagePath, ImageDimensions& out) {
   const size_t freeHeap = ESP.getFreeHeap();
   const size_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);

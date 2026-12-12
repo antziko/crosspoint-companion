@@ -1,5 +1,6 @@
 #include "ImageBlock.h"
 
+#include <BitmapHelpers.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -35,7 +36,8 @@ bool ImageBlock::imageExists() const { return Storage.exists(imagePath.c_str());
 
 namespace {
 
-std::string getCachePath(const std::string& imagePath, bool oneBit, bool blueNoise, const char* tag) {
+std::string getCachePath(const std::string& imagePath, bool oneBit, bool blueNoise, const char* tag,
+                         const int toneGammaX100) {
   // Replace extension with the pixel-cache suffix. Different render paths
   // produce different pixel data for the same image, so each uses a distinct
   // suffix to avoid reading another's cache. The number is bumped whenever the
@@ -55,6 +57,11 @@ std::string getCachePath(const std::string& imagePath, bool oneBit, bool blueNoi
   if (tag) {
     path += '.';
     path += tag;
+  }
+  // Image Tone changes the pixels, so each tone keeps its own cache.
+  if (toneGammaX100 != 100) {
+    path += ".t";
+    path += std::to_string(toneGammaX100);
   }
   return path + suffix;
 }
@@ -332,7 +339,8 @@ bool renderFromCache(GfxRenderer& renderer, const std::string& cachePath, int x,
 }  // namespace
 
 bool ImageBlock::hasValidCache(const GfxRenderer& renderer) const {
-  const auto cachePath = getCachePath(imagePath, renderer.oneBitImages(), renderer.imageDitherBlueNoise(), cacheTag);
+  const auto cachePath = getCachePath(imagePath, renderer.oneBitImages(), renderer.imageDitherBlueNoise(), cacheTag,
+                                      renderer.imageToneGamma());
   HalFile cacheFile;
   if (!Storage.openFileForRead("IMG", cachePath, cacheFile)) {
     return false;
@@ -433,7 +441,7 @@ void ImageBlock::render(GfxRenderer& renderer, const int x, const int y) {
   }
 
   // Try to render from cache first
-  std::string cachePath = getCachePath(imagePath, oneBit, blueNoise, cacheTag);
+  std::string cachePath = getCachePath(imagePath, oneBit, blueNoise, cacheTag, renderer.imageToneGamma());
   if (renderFromCache(renderer, cachePath, x, y, width, height)) {
     renderer.preserveImagePolarity(x, y, width, height);
     return;  // Successfully rendered from cache
@@ -506,7 +514,11 @@ void ImageBlock::render(GfxRenderer& renderer, const int x, const int y) {
 
   LOG_DBG("IMG", "Using %s decoder", decoder->getFormatName());
 
-  bool success = decoder->decodeToFramebuffer(imagePath, renderer, config);
+  bool success;
+  {
+    const ScopedPixelTone tone(renderer.imageToneGamma());  // read by ditherPixel
+    success = decoder->decodeToFramebuffer(imagePath, renderer, config);
+  }
   if (!success) {
     LOG_ERR("IMG", "Failed to decode image: %s", imagePath.c_str());
     SdDebugLog::log("IMG", "decode FAILED %s decoder=%s free=%u largest=%u", imagePath.c_str(),

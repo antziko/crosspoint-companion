@@ -488,9 +488,20 @@ inline bool handleBackNavigation(const MappedInputManager& mappedInput, Activity
 // init/waveform defect than a panel property; SettingsActivity drops fadingFix here
 // for a related reason ("plain OTP waveform, no custom grayscale LUT"). Revisit this
 // entry if the grayscale planes are ever made to drive on this board -- 4 working
-// levels would beat the halftone.
+// levels would beat the halftone. Pages with a picture can take the panel's own
+// 4-gray image waveform instead (absoluteGrayImagePage).
 inline bool oneBitImagePanel(const GfxRenderer& renderer) {
   return renderer.isX3() || BoardConfig::isX4Pro() || BoardConfig::isEegoA4();
+}
+
+// EEGO A4 and X4 Pro with Images = Gray: a page holding a picture is painted with the
+// panel's 4-gray image waveform (full planes, renderer.imageGrayMode()) instead of the 1-bit
+// halftone; their text-overlay gray crushes the middle levels. In night mode the renderer flips
+// each plane and keeps the pictures in their own tones (invertAbsolutePlaneForNight).
+inline bool absoluteGrayImagePage(const GfxRenderer& renderer, const bool hasLargeImage) {
+  return hasLargeImage && (BoardConfig::isEegoA4() || BoardConfig::isX4Pro()) &&
+         SETTINGS.imageRendering == CrossPointSettings::IMAGES_DISPLAY &&
+         renderer.grayscaleCapabilities(renderer.imageGrayMode()).supported();
 }
 
 #ifdef BOARD_HAS_PSRAM

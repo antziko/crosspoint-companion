@@ -178,6 +178,9 @@ class Section {
 
   // Look up the page number for an anchor id from the section cache file.
   std::optional<uint16_t> getPageForAnchor(const std::string& anchor) const;
+  // findAnchor for several ids in one pass over the anchor map: pages[i] is set for each id
+  // found (pages UINT16_MAX = not reached yet). Returns how many were found.
+  size_t findAnchors(const char* const* ids, size_t count, uint16_t* pages) const;
 
   // Look up an anchor among the pages built so far by the in-progress build, so an anchor jump
   // (TOC / chapter select, usually the chapter top = page 0) can resolve without laying out the

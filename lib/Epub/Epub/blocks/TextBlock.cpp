@@ -409,7 +409,7 @@ bool TextBlock::serialize(HalFile& file) const {
   // exactly the on-disk layout (see TextBlock.h), so one write covers all
   // per-word arrays and the text blob.
   serialization::writePod(file, numWords);
-  serialization::writePod(file, static_cast<uint8_t>(focusPresent ? 1 : 0));
+  serialization::writePod(file, static_cast<uint8_t>((focusPresent ? 1 : 0) | (hasInlineImages() ? 2 : 0)));
   serialization::writePod(file, textBytes);
   if (numWords > 0) {
     const size_t size = arenaSize(numWords, focusPresent, textBytes);
@@ -448,6 +448,14 @@ bool TextBlock::serialize(HalFile& file) const {
                                                (blockStyle.paragraphStart ? 4 : 0) | (blockStyle.langOther ? 8 : 0)));
   serialization::writePod(file, blockStyle.gridCell);
 
+  if (hasInlineImages()) {
+    serialization::writePod(file, static_cast<uint8_t>(inlineImages->size()));
+    for (const auto& img : *inlineImages) {
+      serialization::writePod(file, img.word);
+      serialization::writePod(file, img.yOffset);
+      if (!img.image->serialize(file)) return false;
+    }
+  }
   return true;
 }
 
@@ -477,7 +485,7 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
   }
   block->numWords = wc;
   block->textBytes = textBytes;
-  block->focusPresent = hasFocus != 0;
+  block->focusPresent = (hasFocus & 1) != 0;
 
   if (wc > 0) {
     const size_t size = arenaSize(wc, block->focusPresent, textBytes);
@@ -568,5 +576,54 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
   serialization::readPod(file, blockStyle.gridCell);
   if ((blockStyle.gridCell & ~BlockStyle::GRID_ROW_BIT) > 8) blockStyle.gridCell = 0;
 
+  if ((hasFocus & 2) != 0) {
+    uint8_t count = 0;
+    serialization::readPod(file, count);
+    std::vector<InlineImage> images;
+    images.reserve(count);
+    for (uint8_t i = 0; i < count; i++) {
+      InlineImage img{};
+      serialization::readPod(file, img.word);
+      serialization::readPod(file, img.yOffset);
+      auto image = ImageBlock::deserialize(file);
+      if (!image) {
+        LOG_ERR("TXB", "Deserialization failed: inline image");
+        return nullptr;
+      }
+      img.image = std::move(image);
+      if (img.word < wc) images.push_back(std::move(img));
+    }
+    block->setInlineImages(std::move(images));
+  }
   return block;
+}
+
+void TextBlock::setInlineImages(std::vector<InlineImage> images) {
+  if (images.empty()) {
+    inlineImages.reset();
+    return;
+  }
+  inlineImages = makeUniqueNoThrow<std::vector<InlineImage>>(std::move(images));
+  if (!inlineImages) LOG_ERR("TXB", "OOM: inline images");
+}
+
+void TextBlock::renderInlineImages(GfxRenderer& renderer, const int x, const int y, const bool placeholders) const {
+  if (!hasInlineImages()) return;
+  for (const auto& img : *inlineImages) {
+    const int ix = x + xposArr[img.word];
+    const int iy = y + img.yOffset;
+    if (placeholders) {
+      img.image->renderPlaceholder(renderer, ix, iy);
+    } else {
+      img.image->render(renderer, ix, iy);
+    }
+  }
+}
+
+bool TextBlock::inlineImagesNeedDecode(const GfxRenderer& renderer) const {
+  if (!hasInlineImages()) return false;
+  for (const auto& img : *inlineImages) {
+    if (img.image->needsDecode(renderer)) return true;
+  }
+  return false;
 }

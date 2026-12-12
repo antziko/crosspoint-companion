@@ -17,6 +17,7 @@
 #include <SecureHttpClient.h>
 #include <Utf8.h>
 #include <Util.h>
+#include <VectorFontSupport.h>
 #include <WiFi.h>
 #include <WolfsslCrypto.h>
 #include <base64.h>
@@ -700,6 +701,8 @@ void CrossPointWebServer::handleStatus() const {
   doc["rssi"] = apMode ? 0 : WiFi.RSSI();
   doc["freeHeap"] = ESP.getFreeHeap();
   doc["uptime"] = millis() / 1000;
+  // Tells the EPUB optimizer to keep the book's TTF/OTF fonts (BookFontSystem).
+  doc["embeddedFonts"] = CROSSPOINT_VECTOR_FONTS != 0;
   // ?plugin=<name> adds a stable device ID for that plugin: sha256(secret ||
   // name). Not reversible to any hardware ID, and different per plugin.
   String plugin = server->arg("plugin");
@@ -1558,7 +1561,8 @@ void sendSettingEntry(void* ctx, SettingInfo&& setting) {
   doc.clear();
   doc["key"] = s.key;
   doc["name"] = I18N.get(s.nameId);
-  doc["category"] = I18N.get(s.category);
+  // No category: persisted and readable by plugins, but not a row in the settings cards.
+  if (s.category != StrId::STR_NONE_OPT) doc["category"] = I18N.get(s.category);
 
   switch (s.type) {
     case SettingType::TOGGLE: {
@@ -1645,6 +1649,26 @@ void sendSettingEntry(void* ctx, SettingInfo&& setting) {
   server->sendContent(json, len);
   yield();                          // Yield to allow WiFi and other tasks to process during a slow send
   resetTaskWatchdogIfSubscribed();  // Reset watchdog: each sendContent() is a blocking network write
+}
+
+// Finds the first posted string too long (or holding a NUL) for its fixed SETTINGS buffer.
+struct SettingsLengthCheck {
+  const JsonDocument& doc;
+  const char* tooLong = nullptr;  // the setting's display name
+  size_t maxBytes = 0;
+};
+
+void checkSettingLength(void* ctx, SettingInfo&& setting) {
+  auto& check = *static_cast<SettingsLengthCheck*>(ctx);
+  const SettingInfo& s = setting;
+  if (check.tooLong || !s.key || s.webHidden || s.type != SettingType::STRING) return;
+  if ((s.dyn && s.dyn->stringSetter) || s.stringMaxLen == 0) return;
+  if (!check.doc[s.key].is<const char*>()) return;
+  const std::string val = check.doc[s.key].as<std::string>();
+  if (val.size() >= s.stringMaxLen || val.find('\0') != std::string::npos) {
+    check.tooLong = I18N.get(s.nameId);
+    check.maxBytes = s.stringMaxLen - 1;
+  }
 }
 
 // Applies the posted value, if any, of one entry as forEachSetting produces it.
@@ -1758,6 +1782,15 @@ void CrossPointWebServer::handlePostSettings() {
   const DeserializationError err = deserializeJson(doc, body);
   if (err) {
     server->send(400, "text/plain", String("Invalid JSON: ") + err.c_str());
+    return;
+  }
+
+  // Checked before any setting changes: the copy into a fixed buffer would silently cut a long
+  // value, or one with an embedded NUL.
+  SettingsLengthCheck check{doc};
+  forEachSetting(&sdFontSystem.registry(), &dictionaryRegistry, SettingSink{&check, &checkSettingLength});
+  if (check.tooLong) {
+    server->send(400, "text/plain", String(check.tooLong) + ": at most " + String(check.maxBytes) + " bytes, no NUL");
     return;
   }
 
@@ -2081,30 +2114,39 @@ bool CrossPointWebServer::rejectIfPluginsDisabled() const {
   return true;
 }
 
-// GET /api/plugins -> [{ "name", "title", "mount" }, ...]. Only plugins with a
-// plugin.js are listed (the page loads it); optional manifest.json supplies the
-// title and mount point.
+// GET /api/plugins -> all installed plugins, including native-only plugins.
+// Browser hosts check hasPluginJs before loading a script.
 void CrossPointWebServer::handlePluginList() const {
   JsonDocument doc;
   JsonArray arr = doc.to<JsonArray>();
+  JsonDocument filter;
+  for (const char* field : {"title", "version", "author", "mount"}) filter[field] = true;
 
   for (const auto& e : PluginLocations::scanPlugins()) {
-    if (!e.hasPluginJs) continue;
     JsonObject obj = arr.add<JsonObject>();
     obj["name"] = e.name;
     obj["dir"] = e.dir;         // the plugin keeps its own files here
     obj["title"] = e.name;      // overridden by manifest below
     obj["mount"] = "settings";  // default mount point
-    std::string manifest;
-    if (e.hasManifest && Storage.readFileToString("WEB", e.dir + "/manifest.json", 64 * 1024, manifest)) {
-      JsonDocument m;
-      if (deserializeJson(m, manifest) == DeserializationError::Ok) {
-        if (m["title"].is<const char*>()) obj["title"] = m["title"];
-        if (m["mount"].is<const char*>()) obj["mount"] = m["mount"];
+    obj["hasPluginJs"] = e.hasPluginJs;
+    const auto readMetadata = [&](const char* filename) {
+      std::string raw;
+      const size_t maxBytes = strcmp(filename, "manifest.json") == 0 ? 64 * 1024 : 8192;
+      if (!Storage.readFileToString("WEB", e.dir + "/" + filename, maxBytes, raw)) return;
+      JsonDocument metadata;
+      if (deserializeJson(metadata, raw, DeserializationOption::Filter(filter)) != DeserializationError::Ok) return;
+      for (const char* field : {"title", "version", "author", "mount"}) {
+        if (metadata[field].is<const char*>()) obj[field] = metadata[field].as<String>();
       }
-    }
+    };
+    if (e.hasManifest) readMetadata("manifest.json");
+    if (e.hasDevice) readMetadata("device.json");
   }
 
+  if (doc.overflowed()) {
+    server->send(503, "application/json", "{\"error\":\"out of memory\"}");
+    return;
+  }
   sendJson(doc);
 }
 

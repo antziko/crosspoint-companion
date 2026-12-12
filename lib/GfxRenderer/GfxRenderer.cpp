@@ -17,6 +17,7 @@
 #include <cstring>
 
 #include "../Memory/Memory.h"
+#include "BitmapHelpers.h"
 #include "FontCacheManager.h"
 #include "GlyphBitmap.h"
 
@@ -60,7 +61,8 @@ uint16_t getSdCardSpaceAdvance(SdCardFont& font, const EpdFontFamily::Style styl
   // Zero means uncached (full table, style not prewarmed, or failed
   // preparation): read the glyph, as the per-codepoint slow path does.
   const EpdFont* epdFont = font.getEpdFont(resolvedStyle);
-  const EpdGlyph* glyph = epdFont ? epdFont->getGlyph(' ') : nullptr;
+  EpdGlyph glyphScratch;
+  const EpdGlyph* glyph = epdFont ? epdFont->getGlyph(' ', glyphScratch) : nullptr;
   return glyph ? glyph->advanceX : 0;
 }
 }  // namespace
@@ -99,7 +101,8 @@ void appendShapedRtlTokens(const char* text, std::string& shapedOut) {
 }
 }  // namespace
 
-const uint8_t* GfxRenderer::getGlyphBitmap(const EpdFontData* fontData, const EpdGlyph* glyph) const {
+const uint8_t* GfxRenderer::getGlyphBitmap(const EpdFontData* fontData, const EpdGlyph* glyph,
+                                           uint32_t glyphIndex) const {
   // Vector (TTF) fonts: the glyph bitmap lives in the font's own cache, keyed by the EpdGlyph
   // the miss handler returned. Checked first so it never reaches the SdCardFont overflow cast
   // below. nullptr = zero-width glyph (e.g. space).
@@ -112,7 +115,13 @@ const uint8_t* GfxRenderer::getGlyphBitmap(const EpdFontData* fontData, const Ep
       LOG_ERR("GFX", "Compressed font but no FontDecompressor set");
       return nullptr;
     }
-    uint32_t glyphIndex = static_cast<uint32_t>(glyph - fontData->glyph);
+    if (glyphIndex >= GLYPH_INDEX_SOLID) {
+      if (fontData->builtinGlyphs) {
+        LOG_ERR("GFX", "Glyph bitmap requested without a glyph number");
+        return nullptr;
+      }
+      glyphIndex = static_cast<uint32_t>(glyph - fontData->glyph);
+    }
     // For page-buffer hits the pointer is stable for the page lifetime.
     // For hot-group hits it is valid only until the next getBitmap() call — callers
     // must consume it (draw the glyph) before requesting another bitmap.
@@ -254,7 +263,36 @@ void GfxRenderer::insertFont(const int fontId, EpdFontFamily font) {
 }
 
 int GfxRenderer::resolveTextFontId(const int fontId, const char* text, const EpdFontFamily::Style style) const {
-  if (fallbackFontMap_.empty() || text == nullptr || *text == '\0') {
+  if (text == nullptr || *text == '\0') return fontId;
+  const int resolved = resolveFallbackMapFontId(fontId, text, style);
+  if (resolved != fontId || uiBuiltinFallback_.empty()) return resolved;
+  return resolveUiBuiltinFontId(fontId, text, style);
+}
+
+int GfxRenderer::resolveUiBuiltinFontId(const int fontId, const char* text, const EpdFontFamily::Style style) const {
+  const auto it = uiBuiltinFallback_.find(fontId);
+  if (it == uiBuiltinFallback_.end()) return fontId;
+  const auto fontIt = fontMap.find(fontId);
+  const auto builtinIt = fontMap.find(it->second);
+  if (fontIt == fontMap.end() || builtinIt == fontMap.end()) return fontId;
+  const char* cursor = text;
+  uint32_t cp;
+  while ((cp = utf8NextCodepoint(reinterpret_cast<const uint8_t**>(&cursor)))) {
+    if (cp < 0x80) continue;  // the SD face was checked for printable ASCII when it was bound
+    if (!fontIt->second.hasCodepoint(cp, style) && builtinIt->second.hasCodepoint(cp, style)) {
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        LOG_INF("GFX", "UI font lacks U+%04lX; string drawn in built-in", static_cast<unsigned long>(cp));
+      }
+      return it->second;
+    }
+  }
+  return fontId;
+}
+
+int GfxRenderer::resolveFallbackMapFontId(const int fontId, const char* text, const EpdFontFamily::Style style) const {
+  if (fallbackFontMap_.empty()) {
     return fontId;
   }
   const auto fbIt = fallbackFontMap_.find(fontId);
@@ -471,12 +509,13 @@ template <TextRotation Rotation = TextRotation::None>
 static void renderCharScaled(const GfxRenderer& renderer, GfxRenderer::RenderMode renderMode,
                              const EpdFontFamily& fontFamily, const uint32_t cp, int cursorX, int cursorY,
                              const bool pixelState, const EpdFontFamily::Style style) {
-  EpdGlyph solidFallback;
-  const EpdGlyph* glyph = fontFamily.getGlyphMetrics(cp, solidFallback, style);
+  EpdGlyph scratch;
+  uint32_t glyphIndex = GLYPH_INDEX_NONE;
+  const EpdGlyph* glyph = fontFamily.getGlyphMetrics(cp, scratch, style, &glyphIndex);
   if (!glyph) return;
 
   const EpdFontData* fontData = fontFamily.getData(style);
-  if (glyph == &solidFallback) {
+  if (glyphIndex == GLYPH_INDEX_SOLID) {
     if constexpr (Rotation == TextRotation::Rotated90CCW) {
       renderer.fillRect(cursorX + glyph->top / 2 - (glyph->height + 1) / 2 + 1, cursorY + glyph->left / 2,
                         (glyph->height + 1) / 2, (glyph->width + 1) / 2, pixelState);
@@ -486,7 +525,7 @@ static void renderCharScaled(const GfxRenderer& renderer, GfxRenderer::RenderMod
     }
     return;
   }
-  const uint8_t* bitmap = renderer.getGlyphBitmap(fontData, glyph);
+  const uint8_t* bitmap = renderer.getGlyphBitmap(fontData, glyph, glyphIndex);
   if (!bitmap) return;
 
   const int srcW = glyph->width;
@@ -569,11 +608,13 @@ static void renderCharScaled(const GfxRenderer& renderer, GfxRenderer::RenderMod
 static void renderCharUpscaled(const GfxRenderer& renderer, const EpdFontFamily& fontFamily, const uint32_t cp,
                                const int cursorX, const int cursorY, const int scale, const bool pixelState,
                                const EpdFontFamily::Style style) {
-  const EpdGlyph* glyph = fontFamily.getGlyph(cp, style);
+  EpdGlyph scratch;
+  uint32_t glyphIndex = GLYPH_INDEX_NONE;
+  const EpdGlyph* glyph = fontFamily.getGlyph(cp, scratch, style, &glyphIndex);
   if (!glyph) return;
 
   const EpdFontData* fontData = fontFamily.getData(style);
-  const uint8_t* bitmap = renderer.getGlyphBitmap(fontData, glyph);
+  const uint8_t* bitmap = renderer.getGlyphBitmap(fontData, glyph, glyphIndex);
   if (!bitmap) return;
 
   const int srcW = glyph->width;
@@ -612,8 +653,9 @@ template <TextRotation rotation = TextRotation::None>
 static void renderCharImpl(const GfxRenderer& renderer, GfxRenderer::RenderMode renderMode,
                            const EpdFontFamily& fontFamily, const uint32_t cp, int cursorX, int cursorY,
                            const bool pixelState, const EpdFontFamily::Style style) {
-  EpdGlyph solidFallback;
-  const EpdGlyph* glyph = fontFamily.getGlyphMetrics(cp, solidFallback, style);
+  EpdGlyph scratch;
+  uint32_t glyphIndex = GLYPH_INDEX_NONE;
+  const EpdGlyph* glyph = fontFamily.getGlyphMetrics(cp, scratch, style, &glyphIndex);
   if (!glyph) {
     LOG_ERR("GFX", "No glyph for codepoint %d", cp);
     return;
@@ -650,7 +692,7 @@ static void renderCharImpl(const GfxRenderer& renderer, GfxRenderer::RenderMode 
     }
   }
 
-  if (glyph == &solidFallback) {
+  if (glyphIndex == GLYPH_INDEX_SOLID) {
     if constexpr (rotation == TextRotation::Rotated90CW) {
       renderer.fillRect(cursorX + fontData->ascender - top, cursorY - left - width + 1, height, width, pixelState);
     } else if constexpr (rotation == TextRotation::Rotated90CCW) {
@@ -660,7 +702,7 @@ static void renderCharImpl(const GfxRenderer& renderer, GfxRenderer::RenderMode 
     }
     return;
   }
-  const uint8_t* bitmap = renderer.getGlyphBitmap(fontData, glyph);
+  const uint8_t* bitmap = renderer.getGlyphBitmap(fontData, glyph, glyphIndex);
   if (bitmap == nullptr) return;
 
   // Logical placement of glyph pixel (0, 0) and the logical step for one move
@@ -683,8 +725,10 @@ static void renderCharImpl(const GfxRenderer& renderer, GfxRenderer::RenderMode 
 // strip-band check and address math are resolved once per glyph rather than
 // once per pixel.
 void GfxRenderer::drawGlyphBitmap(const uint8_t* bitmap, const int width, const int height,
-                                  const glyphBitmap::Frame& frame, const bool twoBit, const RenderMode mode,
+                                  const glyphBitmap::Frame& frame, const bool twoBit, const RenderMode passMode,
                                   const bool state) const {
+  // Absolute planes have no "leave alone" bit: text is solid black in both.
+  const RenderMode mode = absoluteGrayPlanes ? BW : passMode;
   // No caller-side clip pass: this fork has no logical clip rectangle (upstream's
   // setClipRect() is not ported), and drawPixel() never clipped to one either.
   // glyphBitmap::draw() still bounds the glyph to the framebuffer or strip band.
@@ -810,13 +854,92 @@ int GfxRenderer::drawGlyphScaled(const int fontId, const uint32_t cp, const int 
     return 0;
   }
 
-  const EpdGlyph* glyph = font.getGlyph(cp, style);
+  EpdGlyph glyphScratch;
+  const EpdGlyph* glyph = font.getGlyph(cp, glyphScratch, style);
   if (!glyph) return 0;
   // Read before rendering: an SD font's glyph miss handler may evict this pointer when the
   // bitmap fetch inside renderCharUpscaled pulls another glyph through the ring.
   const int advance = fp4::toPixel(glyph->advanceX) * scale;
 
   renderCharUpscaled(*this, font, cp, x, yTop + getFontAscenderSize(resolvedFontId) * scale, scale, black, style);
+  return advance;
+}
+
+bool GfxRenderer::getCodepointMetrics(const int fontId, const uint32_t cp, const EpdFontFamily::Style style,
+                                      int32_t& advanceFP, int& top) const {
+  const auto fontIt = fontMap.find(fontId);
+  if (fontIt == fontMap.end()) return false;
+  EpdGlyph scratch;
+  const EpdGlyph* glyph = fontIt->second.getGlyph(cp, scratch, style);
+  if (!glyph) return false;
+  advanceFP = glyph->advanceX;
+  top = glyph->top;
+  return true;
+}
+
+int GfxRenderer::drawScaledCodepoint(const int fontId, const uint32_t cp, const EpdFontFamily::Style style, const int x,
+                                     const int baselineY, const int scale256) const {
+  if (scale256 <= 0 || cp == 0) return 0;
+  if (fontCacheManager_ && fontCacheManager_->isScanning()) {
+    char utf8[5] = {};
+    utf8EncodeCodepoint(cp, utf8);
+    fontCacheManager_->recordText(utf8, fontId, style);
+    return 0;
+  }
+  const auto fontIt = fontMap.find(fontId);
+  if (fontIt == fontMap.end()) return 0;
+  const EpdFontFamily& font = fontIt->second;
+
+  // rasterizeScaled draws the regular face only, at most 8x.
+  if (style == EpdFontFamily::REGULAR && scale256 <= 8 * 256 && isTtfGlyph(fontId, cp)) {
+    const int yTop = baselineY - getFontAscenderSize(fontId) * scale256 / 256;
+    const int advance = drawTtfGlyphScaled(fontId, cp, x, yTop, scale256, true, 256);
+    if (advance > 0) return advance;
+  }
+
+  EpdGlyph scratch;
+  uint32_t glyphIndex = GLYPH_INDEX_NONE;
+  const EpdGlyph* glyph = font.getGlyph(cp, scratch, style, &glyphIndex);
+  if (!glyph) return 0;
+  // Copied before the bitmap fetch, which may evict an SD font's glyph record.
+  const EpdGlyph g = *glyph;
+  const int advance = fp4::toPixel(static_cast<int32_t>(g.advanceX) * scale256 / 256);
+  const EpdFontData* fontData = font.getData(style);
+  const uint8_t* bitmap = getGlyphBitmap(fontData, glyph, glyphIndex);
+  if (!bitmap) return advance;
+
+  const int srcW = g.width;
+  const int srcH = g.height;
+  const bool is2Bit = fontData->is2Bit;
+  // Raw coverage: 1-bit fonts read 0 or 3, 2-bit fonts 0 (white) .. 3 (black); 0 outside the bitmap.
+  const auto sample = [&](const int sx, const int sy) -> int {
+    if (sx < 0 || sy < 0 || sx >= srcW || sy >= srcH) return 0;
+    const int pos = sy * srcW + sx;
+    if (is2Bit) return (bitmap[pos >> 2] >> ((3 - (pos & 3)) * 2)) & 0x3;
+    return ((bitmap[pos >> 3] >> (7 - (pos & 7))) & 1) ? 3 : 0;
+  };
+
+  const int dstW = (srcW * scale256 + 255) / 256;
+  const int dstH = (srcH * scale256 + 255) / 256;
+  const int left = x + g.left * scale256 / 256;
+  const int top = baselineY - g.top * scale256 / 256;
+  // Source position of each destination pixel centre, 16.16 fixed point.
+  const int32_t step = (256 << 16) / scale256;
+  const int32_t origin = step / 2 - (1 << 15);
+  for (int dy = 0; dy < dstH; ++dy) {
+    const int32_t sy = origin + dy * step;
+    const int y0 = sy >> 16;
+    const int fy = (sy >> 8) & 0xFF;
+    for (int dx = 0; dx < dstW; ++dx) {
+      const int32_t sx = origin + dx * step;
+      const int x0 = sx >> 16;
+      const int fx = (sx >> 8) & 0xFF;
+      const int upper = sample(x0, y0) * (256 - fx) + sample(x0 + 1, y0) * fx;
+      const int lower = sample(x0, y0 + 1) * (256 - fx) + sample(x0 + 1, y0 + 1) * fx;
+      // Ink where interpolated coverage reaches half of full black (3).
+      if ((upper * (256 - fy) + lower * fy) * 2 >= 3 * 256 * 256) drawPixel(left + dx, top + dy, true);
+    }
+  }
   return advance;
 }
 
@@ -1048,7 +1171,8 @@ void GfxRenderer::drawText(const int fontId, const int x, const int y, const cha
     if (utf8IsCombiningMark(cp) || BidiUtils::isTransparentMark(cp)) {
       // getGlyph falls back to U+FFFD, which would be stamped over the base.
       if (!font.hasCodepoint(cp, style)) continue;
-      const EpdGlyph* combiningGlyph = font.getGlyph(cp, style);
+      EpdGlyph combiningGlyphScratch;
+      const EpdGlyph* combiningGlyph = font.getGlyph(cp, combiningGlyphScratch, style);
       if (!combiningGlyph) continue;
       const auto anchor = combiningMark::anchorFor(cp);
       const int raiseBy =
@@ -1069,8 +1193,8 @@ void GfxRenderer::drawText(const int fontId, const int x, const int y, const cha
       lastBaseX += fp4::toPixel(prevAdvanceFP + kernFP) + trackingBetween(prevCp, cp, tracking);
     }
 
-    EpdGlyph solidFallback;
-    const EpdGlyph* glyph = font.getGlyphMetrics(cp, solidFallback, style);
+    EpdGlyph glyphScratch;
+    const EpdGlyph* glyph = font.getGlyphMetrics(cp, glyphScratch, style);
 
     lastBaseLeft = glyph ? glyph->left : 0;
     lastBaseWidth = glyph ? glyph->width : 0;
@@ -1301,6 +1425,11 @@ void GfxRenderer::dimRegionCheckerboard(const int x, const int y, const int widt
   for (int py = y; py < y + height; py++)
     for (int px = x; px < x + width; px++)
       if ((px + py) % 2 == 0) drawPixel(px, py, false);
+}
+
+void GfxRenderer::dimRegionSparse(const int x, const int y, const int width, const int height) const {
+  for (int py = y + (y & 1); py < y + height; py += 2)
+    for (int px = x + (x & 1); px < x + width; px += 2) drawPixel(px, py, false);
 }
 
 // Bit layout reminder (matches drawPixel at top of file): for a physical
@@ -1837,7 +1966,7 @@ void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
   const float safeCropY = std::max(0.0f, cropY);
 
   // For 1-bit bitmaps, use optimized 1-bit rendering path (no crop support for 1-bit)
-  if (bitmap.is1Bit() && safeCropX == 0.0f && safeCropY == 0.0f) {
+  if (bitmap.is1Bit() && safeCropX == 0.0f && safeCropY == 0.0f && !bitmapUpscale_) {
     drawBitmap1Bit(bitmap, x, y, maxWidth, maxHeight);
     return;
   }
@@ -1865,10 +1994,17 @@ void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
     hasTargetBounds = true;
   }
 
-  if (hasTargetBounds && fitScale < 1.0f) {
+  if (hasTargetBounds && (fitScale < 1.0f || (bitmapUpscale_ && fitScale > 1.0f))) {
     scale = fitScale;
     isScaled = true;
   }
+  // Enlarging is only asked for by Fill, whose crop already matches the bounds' shape: take the
+  // larger axis scale so rounding cannot leave an unpainted edge row or column (the excess clips).
+  if (bitmapUpscale_ && isScaled && scale > 1.0f && maxWidth > 0 && maxHeight > 0) {
+    scale = std::max(static_cast<float>(maxWidth) / croppedWidth, static_cast<float>(maxHeight) / croppedHeight);
+  }
+  // Enlarging: each source pixel covers the block up to the next one's start.
+  const bool upscaled = isScaled && scale > 1.0f;
   LOG_DBG("GFX", "Scaling by %f - %s", scale, isScaled ? "scaled" : "not scaled");
 
   // Calculate output row size (2 bits per pixel, packed into bytes)
@@ -1888,10 +2024,14 @@ void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
     // The BMP's (0, 0) is the bottom-left corner (if the height is positive, top-left if negative).
     // Screen's (0, 0) is the top-left corner.
     int screenY = -cropPixY + (bitmap.isTopDown() ? bmpY : bitmap.getHeight() - 1 - bmpY);
+    int screenYEnd = screenY + 1;
     if (isScaled) {
+      if (upscaled) screenYEnd = static_cast<int>(std::floor((screenY + 1) * scale));
       screenY = std::floor(screenY * scale);
+      if (!upscaled) screenYEnd = screenY + 1;
     }
     screenY += y;  // the offset should not be scaled
+    screenYEnd += y;
     if (screenY >= getScreenHeight()) {
       // Top-down: every later row is lower still. Bottom-up: later rows move up
       // onto the screen, so consume this one and keep going.
@@ -1905,7 +2045,7 @@ void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
       return;
     }
 
-    if (screenY < 0) {
+    if (screenYEnd <= 0) {
       continue;
     }
 
@@ -1916,33 +2056,49 @@ void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
 
     for (int bmpX = cropPixX; bmpX < bitmap.getWidth() - cropPixX; bmpX++) {
       int screenX = bmpX - cropPixX;
+      int screenXEnd = screenX + 1;
       if (isScaled) {
+        if (upscaled) screenXEnd = static_cast<int>(std::floor((screenX + 1) * scale));
         screenX = std::floor(screenX * scale);
+        if (!upscaled) screenXEnd = screenX + 1;
       }
       screenX += x;  // the offset should not be scaled
+      screenXEnd += x;
       if (screenX >= getScreenWidth()) {
         break;
       }
-      if (screenX < 0) {
+      if (screenXEnd <= 0) {
         continue;
       }
 
       const uint8_t val = outputRow[bmpX / 4] >> (6 - ((bmpX * 2) % 8)) & 0x3;
-
+      // Which pixels of this block the current pass sets, and to what.
+      bool set = false;
+      bool state = true;
       if (renderMode == BW && val < 3) {
-        drawPixel(screenX, screenY);
-      } else if (renderMode == GRAYSCALE_MSB && (val == 1 || val == 2)) {
-        drawPixel(screenX, screenY, false);
-      } else if (renderMode == GRAYSCALE_LSB && val == 1) {
-        drawPixel(screenX, screenY, false);
+        set = true;
+      } else if (renderMode == GRAYSCALE_LSB || renderMode == GRAYSCALE_MSB) {
+        const auto pixel = grayPlanePixel(val, renderMode == GRAYSCALE_MSB, absoluteGrayPlanes);
+        set = pixel.write;
+        state = pixel.black;
+      }
+      if (!set) continue;
+      const int yEnd = std::min(screenYEnd, getScreenHeight());
+      const int xEnd = std::min(screenXEnd, getScreenWidth());
+      for (int py = std::max(screenY, 0); py < yEnd; py++) {
+        for (int px = std::max(screenX, 0); px < xEnd; px++) drawPixel(px, py, state);
       }
     }
   }
 
   const int sourceWidth = bitmap.getWidth() - cropPixX * 2;
   const int sourceHeight = bitmap.getHeight() - cropPixY * 2;
-  const int renderedWidth = isScaled ? static_cast<int>(std::floor((sourceWidth - 1) * scale)) + 1 : sourceWidth;
-  const int renderedHeight = isScaled ? static_cast<int>(std::floor((sourceHeight - 1) * scale)) + 1 : sourceHeight;
+  const int renderedWidth = upscaled   ? static_cast<int>(std::floor(sourceWidth * scale))
+                            : isScaled ? static_cast<int>(std::floor((sourceWidth - 1) * scale)) + 1
+                                       : sourceWidth;
+  const int renderedHeight = upscaled   ? static_cast<int>(std::floor(sourceHeight * scale))
+                             : isScaled ? static_cast<int>(std::floor((sourceHeight - 1) * scale)) + 1
+                                        : sourceHeight;
   preserveImagePolarity(x, y, renderedWidth, renderedHeight);
 }
 
@@ -2096,7 +2252,8 @@ void GfxRenderer::drawBitmap1Bit(const Bitmap& bitmap, const int x, const int y,
 // on the way out in night mode, so pre-inverting the image here cancels that out and
 // the image lands on the panel in its original polarity.
 void GfxRenderer::preserveImagePolarity(const int x, const int y, const int width, const int height) const {
-  if (renderMode != BW || !display.isInverted() || _stripActive || !frameBuffer || width <= 0 || height <= 0) {
+  if ((renderMode != BW && !absoluteGrayPlanes) || !display.isInverted() || _stripActive || !frameBuffer ||
+      width <= 0 || height <= 0) {
     return;
   }
 
@@ -2338,6 +2495,11 @@ HalDisplay::RefreshMode GfxRenderer::applyDwellScrub(const HalDisplay::RefreshMo
   const unsigned long heldMs = millis() - lastPaintMs_;
   const unsigned long sinceCleanMs = millis() - lastCleanPaintMs_;
   if (heldMs < DWELL_SCRUB_MS) {
+    if (nightFastScrubEvery_ > 0 && display.isInverted() && fastSinceClean_ + 1 >= nightFastScrubEvery_) {
+      SdDebugLog::log("GFX", "night-count scrub fastSinceClean=%u ink=%d%%", static_cast<unsigned>(fastSinceClean_),
+                      frameInkPercent());
+      return HalDisplay::SCRUB_REFRESH;
+    }
     if (!cleanGapScrub_ || sinceCleanMs < CLEAN_GAP_SCRUB_MS) return refreshMode;
     SdDebugLog::log("GFX", "clean-gap scrub sinceCleanMs=%lu paintsFast=%u inverted=%u ink=%d%%", sinceCleanMs,
                     static_cast<unsigned>(paintCounts_[HalDisplay::FAST_REFRESH]), display.isInverted() ? 1u : 0u,
@@ -2376,8 +2538,9 @@ void GfxRenderer::displayBuffer(HalDisplay::RefreshMode refreshMode) const {
   const unsigned long paintStartMs = millis();
   display.displayBuffer(mode, fadingFix);
   notePaint(mode);
-  // Every slow paint, promoted or not: which mode it ran and what was asked for.
-  if (!promoted && millis() - paintStartMs >= 800) {
+  // Every slow paint, promoted or not: which mode it ran and what was asked for. EEGO A4 logs
+  // every paint while its Page Speed Test is being tuned.
+  if (!promoted && (BoardConfig::isEegoA4() || millis() - paintStartMs >= 800)) {
     SdDebugLog::log("GFX", "slow paint mode=%s asked=%s ms=%lu inverted=%u", refreshModeName(mode),
                     refreshModeName(asked), millis() - paintStartMs, display.isInverted() ? 1u : 0u);
   }
@@ -2398,9 +2561,17 @@ void GfxRenderer::displayBuffer(HalDisplay::RefreshMode refreshMode) const {
 // has this image been held", and a 1.5 s waveform is not part of that hold.
 void GfxRenderer::notePaint(const HalDisplay::RefreshMode mode, const bool windowed) const {
   lastPaintMs_ = millis();
+  paintSerial_++;
   // The first paint after boot starts the clean-gap clock even when it is FAST: boot and wake
   // both put a fully driven frame on the glass first.
   if (mode != HalDisplay::FAST_REFRESH || lastCleanPaintMs_ == 0) lastCleanPaintMs_ = lastPaintMs_;
+  if (!windowed) {
+    if (mode != HalDisplay::FAST_REFRESH) {
+      fastSinceClean_ = 0;
+    } else if (fastSinceClean_ != UINT16_MAX) {
+      fastSinceClean_++;
+    }
+  }
   // An activation always leaves the rails up on panels that do not power down per refresh; the
   // ones that do report it by being parked already, and their next paint just restarts the clock.
   if (panelPoweredSinceMs_ == 0) panelPoweredSinceMs_ = lastPaintMs_;
@@ -2472,25 +2643,10 @@ int GfxRenderer::frameInkPercent() const {
   return static_cast<int>((blackBits * 100ULL) / (static_cast<uint64_t>(frameBufferSize) * 8));
 }
 
-void GfxRenderer::displayWindowRegion(int lx, int ly, int lw, int lh) const {
-  if (BoardConfig::ACTIVE.displayController == BoardConfig::DisplayController::UC8253) {
-    displayFastWindow(lx, ly, lw, lh);  // the X3's guarded path
-    return;
-  }
-  const AlignedMemRect mem = screenRectToAlignedMemRect(orientation, lx, ly, lw, lh, panelWidth, panelHeight);
-  if (!mem.valid) {
-    // Fallback: full-frame fast refresh so callers always get a panel update.
-    LOG_DBG("GFX", "displayWindowRegion: invalid rect (%d,%d,%d,%d) — fallback to full refresh", lx, ly, lw, lh);
-    display.displayBuffer(HalDisplay::FAST_REFRESH, fadingFix);
-    notePaint(HalDisplay::FAST_REFRESH);
-    return;
-  }
-  LOG_DBG("GFX", "displayWindowRegion: native (%d,%d,%d,%d)", mem.x, mem.y, mem.w, mem.h);
-  display.displayWindow(mem.x, mem.y, mem.w, mem.h);
-  // A windowed update drives only its rectangle, but it is still the moment the glass last
-  // changed, and it is differential -- which is exactly what the FAST count is counting.
-  notePaint(HalDisplay::FAST_REFRESH);
-}
+// Every board takes the guarded path: the SSD1677 raw window drive (X4, X4 Pro, EEGO) banded a
+// pressed button in day mode and left the controller's old plane stale outside the window, so the
+// next full FAST paint ghosted the previous screen.
+void GfxRenderer::displayWindowRegion(int lx, int ly, int lw, int lh) const { displayFastWindow(lx, ly, lw, lh); }
 
 // The X3 (UC8253) drives a FAST window through PTIN/PTOUT, so pixels outside it take no drive at
 // all -- which is the point: the turbo bank tops up every unchanged pixel one way, and a page held
@@ -2839,7 +2995,8 @@ int GfxRenderer::getSpaceWidth(const int fontId, const EpdFontFamily::Style styl
     return 0;
   }
 
-  const EpdGlyph* spaceGlyph = fontIt->second.getGlyph(' ', style);
+  EpdGlyph spaceGlyphScratch;
+  const EpdGlyph* spaceGlyph = fontIt->second.getGlyph(' ', spaceGlyphScratch, style);
   return spaceGlyph ? fp4::toPixel(spaceGlyph->advanceX) : 0;  // snap 12.4 fixed-point to nearest pixel
 }
 
@@ -2856,7 +3013,8 @@ int GfxRenderer::getSpaceAdvance(const int fontId, const uint32_t leftCp, const 
   const auto fontIt = fontMap.find(fontId);
   if (fontIt == fontMap.end()) return 0;
   const auto& font = fontIt->second;
-  const EpdGlyph* spaceGlyph = font.getGlyph(' ', style);
+  EpdGlyph spaceGlyphScratch;
+  const EpdGlyph* spaceGlyph = font.getGlyph(' ', spaceGlyphScratch, style);
   const int32_t spaceAdvanceFP = spaceGlyph ? static_cast<int32_t>(spaceGlyph->advanceX) : 0;
   // Combine space advance + flanking kern into one fixed-point sum before snapping.
   // Snapping the combined value avoids the +/-1 px error from snapping each component separately.
@@ -2909,8 +3067,8 @@ int GfxRenderer::getTextAdvanceX(const int fontId, const char* text, EpdFontFami
       }
       int32_t advFP = sdIt->second->getAdvance(cp, styleIdx);
       if (advFP == 0 || (syntheticGlyph::isSolid(cp) && !font.hasCodepoint(cp, style))) {
-        EpdGlyph solidFallback;
-        const EpdGlyph* glyph = font.getGlyphMetrics(cp, solidFallback, style);
+        EpdGlyph glyphScratch;
+        const EpdGlyph* glyph = font.getGlyphMetrics(cp, glyphScratch, style);
         advFP = glyph ? glyph->advanceX : 0;
       }
       if (prevCp != 0) {
@@ -2951,8 +3109,8 @@ int GfxRenderer::getTextAdvanceX(const int fontId, const char* text, EpdFontFami
       widthPx += fp4::toPixel(prevAdvanceFP + kernFP) + trackingBetween(prevCp, cp, tracking);
     }
 
-    EpdGlyph solidFallback;
-    const EpdGlyph* glyph = font.getGlyphMetrics(cp, solidFallback, style);
+    EpdGlyph glyphScratch;
+    const EpdGlyph* glyph = font.getGlyphMetrics(cp, glyphScratch, style);
     prevAdvanceFP = glyph ? glyph->advanceX : 0;
     if ((style & (EpdFontFamily::SUP | EpdFontFamily::SUB)) != 0) {
       prevAdvanceFP = (prevAdvanceFP + 1) / 2;
@@ -3052,7 +3210,8 @@ void GfxRenderer::drawTextRotated90CW(const int fontId, const int x, const int y
     if (utf8IsCombiningMark(cp) || BidiUtils::isTransparentMark(cp)) {
       // getGlyph falls back to U+FFFD, which would be stamped over the base.
       if (!font.hasCodepoint(cp, style)) continue;
-      const EpdGlyph* combiningGlyph = font.getGlyph(cp, style);
+      EpdGlyph combiningGlyphScratch;
+      const EpdGlyph* combiningGlyph = font.getGlyph(cp, combiningGlyphScratch, style);
       if (!combiningGlyph) continue;
       const auto anchor = combiningMark::anchorFor(cp);
       const int raiseBy =
@@ -3073,8 +3232,8 @@ void GfxRenderer::drawTextRotated90CW(const int fontId, const int x, const int y
       lastBaseY -= fp4::toPixel(prevAdvanceFP + kernFP);       // snap 12.4 fixed-point to nearest pixel
     }
 
-    EpdGlyph solidFallback;
-    const EpdGlyph* glyph = font.getGlyphMetrics(cp, solidFallback, style);
+    EpdGlyph glyphScratch;
+    const EpdGlyph* glyph = font.getGlyphMetrics(cp, glyphScratch, style);
 
     lastBaseLeft = glyph ? glyph->left : 0;
     lastBaseWidth = glyph ? glyph->width : 0;
@@ -3112,7 +3271,8 @@ void GfxRenderer::drawTextRotated90CCW(const int fontId, const int x, const int 
       lastBaseY += fp4::toPixel(prevAdvanceFP + kernFP);
     }
 
-    const EpdGlyph* glyph = font.getGlyph(cp, style);
+    EpdGlyph glyphScratch;
+    const EpdGlyph* glyph = font.getGlyph(cp, glyphScratch, style);
     prevAdvanceFP = glyph ? glyph->advanceX : 0;
 
     renderCharImpl<TextRotation::Rotated90CCW>(*this, renderMode, font, cp, x, lastBaseY, black, style);
@@ -3143,7 +3303,8 @@ int GfxRenderer::getRenderAdvanceX(const int fontId, const char* text, const Epd
       const auto kernFP = font.getKerning(prevCp, cp, style);
       widthPx += fp4::toPixel(prevAdvanceFP + kernFP);
     }
-    const EpdGlyph* glyph = font.getGlyph(cp, style);
+    EpdGlyph glyphScratch;
+    const EpdGlyph* glyph = font.getGlyph(cp, glyphScratch, style);
     prevAdvanceFP = glyph ? glyph->advanceX : 0;
     if ((style & (EpdFontFamily::SUP | EpdFontFamily::SUB)) != 0) {
       prevAdvanceFP = (prevAdvanceFP + 1) / 2;
@@ -3162,7 +3323,8 @@ bool GfxRenderer::getGlyphMetrics(const int fontId, const uint32_t cp, const Epd
     LOG_ERR("GFX", "Font %d not found", fontId);
     return false;
   }
-  const EpdGlyph* glyph = fontIt->second.getGlyph(cp, style);
+  EpdGlyph glyphScratch;
+  const EpdGlyph* glyph = fontIt->second.getGlyph(cp, glyphScratch, style);
   if (!glyph) return false;
   *left = glyph->left;
   *width = glyph->width;
@@ -3190,7 +3352,8 @@ void GfxRenderer::drawCharVerticalCornerTopRight(const int fontId, const int cel
     return;
   }
   const auto& font = fontIt->second;
-  const EpdGlyph* glyph = font.getGlyph(cp, style);
+  EpdGlyph glyphScratch;
+  const EpdGlyph* glyph = font.getGlyph(cp, glyphScratch, style);
   if (!glyph) return;
 
   const int top = glyph->top;
@@ -3265,7 +3428,8 @@ void GfxRenderer::drawCharVerticalRotatedInCell(const int fontId, const int cell
     return;
   }
   const auto& font = fontIt->second;
-  const EpdGlyph* glyph = font.getGlyph(cp, style);
+  EpdGlyph glyphScratch;
+  const EpdGlyph* glyph = font.getGlyph(cp, glyphScratch, style);
   if (!glyph) return;
 
   // SUP/SUB render at 50% (renderCharScaled); halve the extents to match.
@@ -3330,6 +3494,7 @@ size_t GfxRenderer::getBufferSize() const { return frameBufferSize; }
 // void GfxRenderer::grayscaleRevert() const { display.grayscaleRevert(); }
 
 void GfxRenderer::displayGrayscaleBase(HalDisplay::RefreshMode fallback) const {
+  absoluteGrayPlanes = false;
   display.displayGrayscaleBase(fallback, fadingFix);
   doseTrace_.noteGlobal(PanelDoseTrace::Gray);
 }
@@ -3368,13 +3533,46 @@ void GfxRenderer::preconditionGrayscale(int x, int y, int w, int h) const {
   doseTrace_.noteGlobal(PanelDoseTrace::Gray);
 }
 
-void GfxRenderer::copyGrayscaleLsbBuffers() const { display.copyGrayscaleLsbBuffers(frameBuffer); }
+// Night mode on absolute planes: the plane is drawn as a normal page (pictures already
+// counter-inverted by preserveImagePolarity) and flipped here, so the glass shows a dark page
+// with the pictures in their own tones. Flipping both planes maps black<->white, dark<->light.
+void GfxRenderer::invertAbsolutePlaneForNight() const {
+  if (!absoluteGrayPlanes || !display.isInverted() || !frameBuffer) return;
+  for (uint32_t i = 0; i < frameBufferSize; i++) frameBuffer[i] = static_cast<uint8_t>(~frameBuffer[i]);
+}
 
-void GfxRenderer::copyGrayscaleMsbBuffers() const { display.copyGrayscaleMsbBuffers(frameBuffer); }
+void GfxRenderer::copyGrayscaleLsbBuffers() const {
+  invertAbsolutePlaneForNight();
+  display.copyGrayscaleLsbBuffers(frameBuffer);
+  invertAbsolutePlaneForNight();
+}
+
+void GfxRenderer::copyGrayscaleMsbBuffers() const {
+  invertAbsolutePlaneForNight();
+  display.copyGrayscaleMsbBuffers(frameBuffer);
+  invertAbsolutePlaneForNight();
+}
+
+bool GfxRenderer::displayGrayscaleBase(HalDisplay::GrayscaleMode mode, HalDisplay::RefreshMode fallback) const {
+  absoluteGrayPlanes = false;
+  if (!display.displayGrayscaleBase(mode, fallback, fadingFix)) return false;
+  absoluteGrayPlanes = mode != HalDisplay::GrayscaleMode::Overlay;
+  doseTrace_.noteGlobal(PanelDoseTrace::Gray);
+  return true;
+}
 
 void GfxRenderer::displayGrayBuffer() const {
   display.displayGrayBuffer(fadingFix);
+  absoluteGrayPlanes = false;
   doseTrace_.noteGlobal(PanelDoseTrace::Gray);
+}
+
+void GfxRenderer::setRenderMode(const RenderMode mode) {
+  if (mode == BW && absoluteGrayPlanes) {
+    display.cleanupGrayscaleBuffers(nullptr);  // cancel an unfinished absolute pass
+    absoluteGrayPlanes = false;
+  }
+  renderMode = mode;
 }
 
 void GfxRenderer::writeGrayscalePlaneStrip(bool lsbPlane, const uint8_t* scratch, int yStart, int numRows) const {

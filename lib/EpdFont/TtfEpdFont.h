@@ -124,6 +124,13 @@ class TtfEpdFont {
     size_t used = 0;
     size_t cap = 0;
     uint16_t maxGlyphs = 0;
+    // The first glyphs faulted after a flush, up to 3/4 of cap/maxGlyphs, are the core: the
+    // book's most frequent characters. When the face fills, only the glyphs after the core are
+    // dropped (trimTail), so the next page and a prewarmed one keep the common characters.
+    // Core glyphs are glyphs[0, coreCount) and bmp[0, coreUsed).
+    uint16_t coreCount = 0;
+    size_t coreUsed = 0;
+    bool coreSealed = false;
     bool twoBit = true;
     uint16_t sizePx = 0;
     uint8_t srcIndex = 0;      // which Source this face initializes from
@@ -158,6 +165,7 @@ class TtfEpdFont {
   };
 
   void noteDroppedGlyph(uint32_t cp, const char* why);
+  static void trimTail(Face& f);
   static inline std::atomic<uint32_t> droppedGlyphs_{0};
   unsigned long lastDropMs_ = 0;  // 0 = none yet
   static const EpdGlyph* missThunk(void* ctx, uint32_t codepoint);

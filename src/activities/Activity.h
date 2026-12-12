@@ -71,6 +71,9 @@ class Activity {
   // sleep starts while the button is still held.
   virtual bool wantsManualSleepPrompt() const { return false; }
   virtual bool isReaderActivity() const { return false; }
+  // Lays itself out in SETTINGS.displayOrientation (browse/list screens): the Control Center
+  // rotate tile turns this setting when opened over one, and onResume applies it.
+  virtual bool followsDisplayOrientation() const { return false; }
   // Whether a Footnotes action has anything to do here (a link on the page, or a footnote to
   // return from). A Back double click mapped to Footnotes falls back to Back when it does not.
   virtual bool hasFootnoteAction() const { return false; }
@@ -88,8 +91,9 @@ class Activity {
   virtual bool handleHomeGesture() { return false; }
   // Optional work for the render task, under RenderLock, once a render has been followed by a
   // short quiet spell. Work done here instead of in loop() leaves the main loop free to keep
-  // reading input. Must not paint.
-  virtual void renderIdleWork() {}
+  // reading input. Must not paint. Returns true to be called again after a short wait, which
+  // any render request preempts.
+  virtual bool renderIdleWork() { return false; }
   // True for a book's own page with nothing open over it. Anywhere else in a book (a screen
   // pushed over the reader, or the reader's own toolbar or popup) the Home key acts as Back.
   virtual bool homeKeyLeavesBook() const { return false; }

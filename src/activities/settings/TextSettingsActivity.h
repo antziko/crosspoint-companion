@@ -16,10 +16,9 @@
 #include "components/themes/BaseTheme.h"
 
 // Reader text settings with a shared live preview pane: tab bar
-// (Font | Size | Layout | Style | Dictionary) is position 0 of the Up/Down nav ring, same
-// idiom as SettingsActivity. Family/Size rows apply on Confirm; Layout/Style
-// rows toggle or open an OptionPopup picker. (Tab::Family/Style are the enum
-// names for the Font/Style tabs.)
+// (Font | Page | Style | Lang | Dict) is position 0 of the Up/Down nav ring, same
+// idiom as SettingsActivity. Font rows apply on Confirm; the other rows toggle or open an
+// OptionPopup picker. (Tab::Family/Layout are the enum names for the Font/Page tabs.)
 //
 // LOCAL(feat): the Font tab is NOT a FreeInkUI list. It is backed by
 // FontComparePane — the two-pane committed-vs-highlighted compare plus a
@@ -34,16 +33,20 @@
 // syncTabListViewport(); and navigation honours the pane's nav-lock.
 class TextSettingsActivity final : public UiTabListActivity {
  public:
-  enum class Tab : uint8_t { Family, Size, Layout, Style, Language, Dictionary, Cards, Count };
+  // FontEn/FontZh/FontJa are the Default Book Font screen's tabs: a Font tab each, editing the
+  // font a new book of that language starts with (SETTINGS.bookLangFont).
+  enum class Tab : uint8_t { Family, Layout, Style, Language, Dictionary, Cards, FontEn, FontZh, FontJa, Count };
   // Where edits land. Settings edits the global defaults with every tab. The Book modes are
   // opened from the reader's Text panel and edit that book's override, written to
   // `bookCachePath`. BookFont shows only the font list; BookMore shows the Layout, Style and
-  // Dictionary rows the Text panel does not already carry. Cards (flashcard style and review) is
-  // global only, so only Settings mode shows it. Both modes list the same rows in the
-  // same order; a book row offers "Global (value)" first.
+  // Dictionary rows the Text panel does not already carry. Both list the same rows in the
+  // same order; a book row offers "Global (value)" first. Cards shows only the Cards tab
+  // (flashcard style and review, global), opened from Settings > Reader > Dictionary.
   // BookLang shows the Lang tab for one book: its language, other-language style and dictionary,
-  // kept in the book's cjk.bin.
-  enum class Mode : uint8_t { Settings, BookFont, BookMore, BookLang };
+  // kept in the book's cjk.bin. Book is the reader's own Text Settings: the global screen's
+  // Font, Page, Style, Lang and Dict tabs, every edit landing on this book.
+  // BookFonts is Settings > Reader > Default Book Font.
+  enum class Mode : uint8_t { Settings, BookFont, BookMore, BookLang, Cards, Book, BookFonts };
 
   TextSettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const SdCardFontRegistry* registry,
                        Tab initialTab = Tab::Family, Mode mode = Mode::Settings, std::string bookCachePath = "");
@@ -59,6 +62,7 @@ class TextSettingsActivity final : public UiTabListActivity {
   // Row indices per tab. enum class (not plain enum) so a LayoutRow can't be
   // silently confused with a StyleRow of equal value.
   enum class LayoutRow {
+    FontSize,  // global only: a book's size is on the reader's Text panel
     LineSpacing,
     WordSpacing,
     CharacterSpacing,
@@ -66,6 +70,7 @@ class TextSettingsActivity final : public UiTabListActivity {
     ParaIndent,
     Alignment,
     ScreenMargin,
+    ScreenMarginVertical,
     Count
   };
   enum class StyleRow { FocusReading, Hyphenation, EmbeddedStyle, PublisherFonts, AntiAliasing, TextWeight, Count };
@@ -160,7 +165,9 @@ class TextSettingsActivity final : public UiTabListActivity {
   int dictRowAt(int index) const { return dictRows_[index]; }
   // Position of `tab` in the visible tab list, or -1 when this mode hides it.
   int tabIndex(Tab tab) const;
-  bool bookMode() const { return mode_ != Mode::Settings; }
+  bool bookMode() const { return mode_ != Mode::Settings && mode_ != Mode::Cards && mode_ != Mode::BookFonts; }
+  // The Lang tab edits the book's cjk.bin rather than the globals.
+  bool bookLangMode() const { return mode_ == Mode::BookLang || mode_ == Mode::Book; }
   // Makes the edited book override live (memory only) so the preview and font loader see it.
   void applyBook();
   // Saves the routed fields: the book's override file in a book mode, else the global settings.
@@ -175,7 +182,11 @@ class TextSettingsActivity final : public UiTabListActivity {
 
   // --- Font tab (compare pane) ---
 
-  bool onFamilyTab() const { return tab_ == Tab::Family; }
+  bool onFamilyTab() const { return tab_ == Tab::Family || defaultFontSlot() >= 0; }
+  // The CrossPointSettings::BOOK_FONT_LANG slot a Default Book Font tab edits, else -1.
+  int defaultFontSlot() const;
+  // Points the font list at what the current tab edits (Default Book Font switches per tab).
+  void syncFontPaneToTab();
   // Vertical layout of the preview / tab-bar / pane-list regions. Only the Font
   // tab needs it: the other tabs get their body rect from the FUI content
   // margin. Kept in one place so render() and touch agree on the list region.
@@ -238,6 +249,7 @@ class TextSettingsActivity final : public UiTabListActivity {
     uint8_t* textAntiAliasing;
     uint8_t* focusReadingEnabled;
     uint8_t* publisherFonts;
+    uint8_t* screenMarginVertical;
   } f_{};
   std::array<Tab, static_cast<size_t>(Tab::Count)> visibleTabs_{};
   int visibleTabCount_ = 0;

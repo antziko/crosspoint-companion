@@ -368,6 +368,17 @@ void FileBrowserActivity::onExit() {
   fileNameBuffer.reset();
 }
 
+// Re-applies SETTINGS.displayOrientation: the Control Center rotate tile may have changed it
+// while this screen sat under the panel. The pop that resumes us holds the render lock.
+void FileBrowserActivity::onResume() {
+  Activity::onResume();
+  const auto before = renderer.getOrientation();
+  ReaderUtils::applyOrientation(renderer, SETTINGS.displayOrientation);
+  if (renderer.getOrientation() == before) return;
+  reloadCurrentWindow();  // window capacity changed with orientation
+  requestUpdate();
+}
+
 // Delete prompt for files[selectorIndex]. Shared by the Confirm hold and the
 // touch hold, so both gestures ask the same question and take the same path.
 void FileBrowserActivity::promptDeleteSelectedEntry() {
@@ -411,10 +422,11 @@ void FileBrowserActivity::promptDeleteSelectedEntry() {
 void FileBrowserActivity::showEntryActions() {
   if (mode != Mode::Books || optionPopup.isActive() || selectorIndex >= files.size()) return;
 
-  const bool isDirectory = files[selectorIndex].name.back() == '/';
-  // The entry's own name titles the dialog, so each action reads as a sentence about it.
-  // Composed for display only -- files[] keeps the raw directory bytes.
-  const std::string title = utf8ComposeNfc(files[selectorIndex].name);
+  const std::string& entry = files[selectorIndex].name;
+  const bool isDirectory = entry.back() == '/';
+  // The entry's own name (a folder's without its '/') titles the dialog, so each action reads
+  // as a sentence about it. Composed for display only -- files[] keeps the raw directory bytes.
+  const std::string title = utf8ComposeNfc(isDirectory ? entry.substr(0, entry.size() - 1) : entry);
   const char* fileOptions[] = {tr(STR_OPEN), tr(STR_RENAME), tr(STR_DELETE)};
   const char* dirOptions[] = {tr(STR_OPEN), tr(STR_DELETE)};
   optionPopup.show(title.c_str(), isDirectory ? dirOptions : fileOptions, isDirectory ? 2 : 3, 0,
@@ -927,8 +939,12 @@ std::string getFileName(std::string filename) {
     static constexpr size_t SUFFIX = sizeof(".translations.md") - 1;
     return std::string(tr(STR_TRANSLATION_TAG)) + " " + filename.substr(0, filename.size() - SUFFIX);
   }
+  if (SETTINGS.showFileExtensions) return filename;
   const auto pos = filename.rfind('.');
-  return filename.substr(0, pos);  // pos==npos (no dot) -> whole name, which is correct
+  // pos==npos (no dot) -> whole name. A name that is only an extension (".epub") keeps it, or
+  // the row would have no visible text.
+  const std::string stem = filename.substr(0, pos);
+  return stem.find_first_not_of(' ') == std::string::npos ? filename : stem;
 }
 
 std::string getFileExtension(const std::string& filename) {

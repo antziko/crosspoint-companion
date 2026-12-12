@@ -8,8 +8,11 @@
 #include <SdDebugLog.h>
 #include <TtfEpdFont.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>
 
 #include <algorithm>
+#include <cstdarg>
+#include <cstdio>
 #include <iterator>
 
 #include "CrossPointSettings.h"
@@ -138,6 +141,29 @@ constexpr UiFontSize kUiFontSizes[] = {
     {UI_12_FONT_ID, 12},
 };
 
+// UI Font steps go to the SD log even before boot turns it on (sdCardLogging still gates).
+void uiFontLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// The last UIFONT line, shown to the user when a font is refused.
+char uiFontLastMsg[192] = "";
+}  // namespace
+
+const char* SdCardFontSystem::lastUiFontMessage() { return uiFontLastMsg; }
+
+namespace {
+
+void uiFontLog(const char* fmt, ...) {
+  char* msg = uiFontLastMsg;
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(msg, sizeof(uiFontLastMsg), fmt, args);
+  va_end(args);
+  LOG_INF("UIFONT", "%s", msg);
+  const bool wasEnabled = SdDebugLog::isEnabled();
+  SdDebugLog::setEnabled(true);
+  SdDebugLog::log("UIFONT", "%s", msg);
+  SdDebugLog::setEnabled(wasEnabled);
+}
+
 }  // namespace
 
 // Out-of-line ctor/dtor: TtfEpdFont is complete here, so unique_ptr<TtfEpdFont> can be
@@ -145,7 +171,11 @@ constexpr UiFontSize kUiFontSizes[] = {
 SdCardFontSystem::SdCardFontSystem() = default;
 SdCardFontSystem::~SdCardFontSystem() = default;
 
-void SdCardFontSystem::begin(GfxRenderer& renderer) {
+void SdCardFontSystem::begin(GfxRenderer& renderer, const EpdFontFamily& small, const EpdFontFamily& ui10,
+                             const EpdFontFamily& ui12) {
+  builtinUi_[0] = &small;
+  builtinUi_[1] = &ui10;
+  builtinUi_[2] = &ui12;
   registry_.discover();
 
   // Register this system as the SD font ID resolver in settings.
@@ -184,6 +214,17 @@ void SdCardFontSystem::begin(GfxRenderer& renderer) {
   }
 
   LOG_DBG("SDFS", "SD font system ready (%d families discovered)", registry_.getFamilyCount());
+
+  if (SETTINGS.uiFontFamilyName[0] != '\0') {
+    // A crash with the UI font bound would otherwise repeat on every boot: after a panic or a
+    // watchdog reset this boot uses the built-ins, and the next normal boot tries again.
+    const esp_reset_reason_t reason = esp_reset_reason();
+    if (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT || reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT) {
+      uiFontLog("skip '%s' after reset reason %d", SETTINGS.uiFontFamilyName, static_cast<int>(reason));
+    } else {
+      applyUiFont(renderer, SETTINGS.uiFontFamilyName);
+    }
+  }
 }
 
 void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
@@ -334,6 +375,9 @@ void SdCardFontSystem::setupUiFallbacks(GfxRenderer& renderer) {
       LOG_DBG("SDFS", "No %u pt SD glyphs for UI fallback in %s", ui.pointSize, familyName.c_str());
     }
   }
+#if CROSSPOINT_VECTOR_FONTS
+  registerStatusBarFallbacks(renderer);
+#endif
 }
 
 int SdCardFontSystem::resolveFontId(const char* familyName, uint8_t pointSize) const {
@@ -533,6 +577,7 @@ void SdCardFontSystem::freeTtfSources() {
     s.hits = s.misses = 0;
     s.bytes.clear();
     freeink::font::PsramVector<uint8_t>().swap(s.bytes);  // actually release
+    releaseBlob(s.blob);
     if (s.file) s.file.close();
     s.streamed = false;
     s.warmPending = false;
@@ -574,7 +619,10 @@ int SdCardFontSystem::ensureCardOtherSize(const char* familyName, const uint8_t 
     LOG_ERR("SDFS", "%s failed to load at %upt for flashcards", familyName, size);
     return 0;
   }
-  ttfCardOtherId_ = computeTtfFontId((ttfFamily_ + "\x02card").c_str(), size);
+  ttfCardOtherId_ = computeTtfFontId((ttfFamily_ + "\x02"
+                                                   "card")
+                                         .c_str(),
+                                     size);
   renderer.insertFont(ttfCardOtherId_, f->family());
   renderer.registerTtfFont(ttfCardOtherId_, f.get());
   ttfCardOther_ = std::move(f);
@@ -638,6 +686,10 @@ int SdCardFontSystem::loadBookSize(const uint8_t pt) {
     releaseFontBlockCaches();
     for (auto& f : ttfUi_) f->releaseResidentCaches();
     for (auto& f : ttfBook_) f->releaseResidentCaches();
+    for (auto& f : ttfBar_)
+      if (f) f->releaseResidentCaches();
+    for (auto& f : ttfBarBook_)
+      if (f) f->releaseResidentCaches();
     if (!enoughPsram()) ttf_->releaseResidentCaches();
     SdDebugLog::log("MEM", "book-size %upt: font caches released psram %u->%u", pt, (unsigned)before,
                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -691,6 +743,8 @@ void SdCardFontSystem::unloadTtf(GfxRenderer& renderer) {
   }
   ttfUiIds_.clear();
   ttfUi_.clear();
+  for (int i = 0; i < kBarFaceCount; ++i) dropTtfBarFallback(renderer, i);
+  for (int i = 0; i < 2; ++i) dropBookBarFace(renderer, i);
   renderer.clearFallbackFonts();
   if (readerId != 0) {
     renderer.unregisterTtfFont(readerId);
@@ -734,8 +788,10 @@ bool SdCardFontSystem::openTtfSource(const uint8_t style, const std::string& pat
   // otherwise it competes with everything else in internal DRAM. PsramAlloc
   // aborts on OOM, so this gate is load-bearing on no-PSRAM boards (X4/C3):
   // fall back to streaming instead of attempting an allocation that can fail.
-  bool resident = len <= kResidentMax;
-  if (resident && heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < len) {
+  // A file the UI font already holds costs nothing more to keep resident.
+  const bool held = findBlob(path.c_str(), len) >= 0;
+  bool resident = held || len <= kResidentMax;
+  if (resident && !held && heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < len) {
     const size_t internalFree = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (internalFree < len + kInternalHeadroom) {
       LOG_DBG("SDFS", "TTF %s (%u KB) too large for DRAM (largest block %u KB), streaming", path.c_str(),
@@ -743,9 +799,21 @@ bool SdCardFontSystem::openTtfSource(const uint8_t style, const std::string& pat
       resident = false;
     }
   }
+  // Into a shared PSRAM blob when PSRAM can hold it, or when the UI font already holds this file.
+  if (resident && (held || heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) >= len)) {
+    const int blob = acquireBlob(path.c_str(), f, len);
+    if (blob >= 0) {
+      f.close();
+      s.blob = static_cast<int8_t>(blob);
+      s.streamed = false;
+      s.size = static_cast<unsigned long>(len);
+      s.present = true;
+      return true;
+    }
+  }
   if (resident) {
     s.bytes.resize(len);
-    const int got = f.read(s.bytes.data(), len);
+    const int got = f.seek(0) ? f.read(s.bytes.data(), len) : -1;
     f.close();
     if (static_cast<size_t>(got) != len) {
       LOG_ERR("SDFS", "Short read on TTF %s (%d/%u)", path.c_str(), got, static_cast<unsigned>(len));
@@ -901,6 +969,8 @@ void SdCardFontSystem::addTtfSources(TtfEpdFont& font) {
     if (!s.present) continue;
     if (s.streamed) {
       font.addStreamSource(st, &SdCardFontSystem::prefixRead, &s, s.size);
+    } else if (s.blob >= 0) {
+      font.addResidentSource(st, blobs_[s.blob].data.get(), blobs_[s.blob].len);
     } else {
       font.addResidentSource(st, s.bytes.data(), static_cast<uint32_t>(s.bytes.size()));
     }
@@ -946,6 +1016,8 @@ void SdCardFontSystem::setupTtfUiFallbacks(GfxRenderer& renderer) {
     ttfUiIds_.push_back(id);
     ttfUi_.push_back(std::move(f));
   }
+  bindTtfBarFallbacks(renderer);
+  syncBookBarFaces(renderer);
 }
 
 void SdCardFontSystem::loadTtfFamily(const SdCardFontFamilyInfo& family, GfxRenderer& renderer,
@@ -1093,7 +1165,7 @@ void SdCardFontSystem::logFontMemory(const char* tag) const {
   }
   uint32_t hits = 0, misses = 0, blockKb = 0;
   for (const auto& s : ttfSources_) {
-    src += s.bytes.capacity();
+    src += s.blob >= 0 ? blobs_[s.blob].len : s.bytes.capacity();
     hits += s.hits;
     misses += s.misses;
     blockKb += s.blockSets * kFontBlockWays * kFontBlockBytes / 1024;
@@ -1122,3 +1194,426 @@ void SdCardFontSystem::releaseFontBlockCaches() {}
 int SdCardFontSystem::ensureCardOtherSize(const char*, uint8_t, GfxRenderer&) { return 0; }
 int SdCardFontSystem::cardOtherFontId(uint8_t) const { return 0; }
 #endif
+
+bool SdCardFontSystem::applyUiFont(GfxRenderer& renderer, const char* name) {
+#if CROSSPOINT_VECTOR_FONTS
+  unloadUiFont(renderer);
+  if (name == nullptr || *name == '\0') return true;
+  if (!uiFontSupported()) {
+    uiFontLog("'%s' ignored: this board has no PSRAM", name);
+    return false;
+  }
+  if (loadUiFont(renderer, name)) {
+    syncStatusBarFonts(renderer);
+    return true;
+  }
+  unloadUiFont(renderer);  // drops whatever the failed attempt had loaded
+  return false;
+#else
+  (void)renderer;
+  return name == nullptr || *name == '\0';
+#endif
+}
+
+#if CROSSPOINT_VECTOR_FONTS
+void SdCardFontSystem::PsramFree::operator()(uint8_t* p) const { heap_caps_free(p); }
+
+int SdCardFontSystem::findBlob(const char* path, const size_t len) const {
+  for (int i = 0; i < kMaxBlobs; ++i) {
+    if (blobs_[i].refs > 0 && blobs_[i].len == len && blobs_[i].path == path) return i;
+  }
+  return -1;
+}
+
+int SdCardFontSystem::acquireBlob(const char* path, HalFile& f, const size_t len) {
+  const int found = findBlob(path, len);
+  if (found >= 0) {
+    ++blobs_[found].refs;
+    SdDebugLog::log("SDFS", "font file shared (%u holders, %u KB): %s", blobs_[found].refs,
+                    static_cast<unsigned>(len / 1024), path);
+    return found;
+  }
+  int slot = -1;
+  for (int i = 0; i < kMaxBlobs && slot < 0; ++i) {
+    if (blobs_[i].refs == 0) slot = i;
+  }
+  if (slot < 0) {
+    LOG_ERR("SDFS", "No font blob slot for %s", path);
+    return -1;
+  }
+  std::unique_ptr<uint8_t, PsramFree> data(static_cast<uint8_t*>(heap_caps_malloc(len, MALLOC_CAP_SPIRAM)));
+  if (!data) {
+    LOG_ERR("SDFS", "OOM: font file %u bytes PSRAM", static_cast<unsigned>(len));
+    return -1;
+  }
+  if (!f.seek(0) || f.read(data.get(), len) != static_cast<int>(len)) {
+    LOG_ERR("SDFS", "Short read on font file %s", path);
+    return -1;
+  }
+  FontBlob& b = blobs_[slot];
+  b.data = std::move(data);
+  b.len = static_cast<uint32_t>(len);
+  b.refs = 1;
+  b.path = path;
+  return slot;
+}
+
+void SdCardFontSystem::releaseBlob(int8_t& index) {
+  if (index < 0 || index >= kMaxBlobs) {
+    index = -1;
+    return;
+  }
+  FontBlob& b = blobs_[index];
+  index = -1;
+  if (b.refs == 0 || --b.refs > 0) return;
+  b.data.reset();
+  b.len = 0;
+  std::string().swap(b.path);
+}
+
+void SdCardFontSystem::unloadUiFont(GfxRenderer& renderer) {
+  unloadStatusBarFonts(renderer);
+  for (size_t i = 0; i < std::size(kUiFontSizes); ++i) {
+    if (!uiTtf_[i]) continue;
+    const int id = kUiFontSizes[i].fontId;
+    renderer.setUiBuiltinFallback(id, 0);
+    renderer.unregisterTtfFont(id);
+    renderer.removeFont(id);
+    renderer.insertFont(id, *builtinUi_[i]);
+    if (uiBuiltinIds_[i] != 0) renderer.removeFont(uiBuiltinIds_[i]);
+    uiBuiltinIds_[i] = 0;
+  }
+  // The faces read the resident bytes: faces first.
+  for (auto& f : uiTtf_) f.reset();
+  for (auto& b : uiBlob_) releaseBlob(b);
+  if (!activeUiFontName_.empty()) uiFontLog("unbound '%s'", activeUiFontName_.c_str());
+  activeUiFontName_.clear();
+}
+
+void SdCardFontSystem::dropStatusBarFace(GfxRenderer& renderer, const int i) {
+  dropTtfBarFallback(renderer, i);
+  if (barIds_[i] == 0) return;
+  renderer.setUiBuiltinFallback(barIds_[i], 0);
+  renderer.unregisterTtfFont(barIds_[i]);
+  renderer.removeFont(barIds_[i]);
+  barIds_[i] = 0;
+  barTtf_[i].reset();
+}
+
+void SdCardFontSystem::dropTtfBarFallback(GfxRenderer& renderer, const int i) {
+  if (ttfBarIds_[i] == 0) return;
+  renderer.unregisterTtfFont(ttfBarIds_[i]);
+  renderer.removeFont(ttfBarIds_[i]);
+  ttfBarIds_[i] = 0;
+  ttfBar_[i].reset();
+}
+
+void SdCardFontSystem::bindTtfBarFallbacks(GfxRenderer& renderer) {
+  if (ttfFamily_.empty() || ttfFontId_ == 0) return;
+  // A Latin-only book font would add nothing the UI Font lacks.
+  const auto readerIt = renderer.getFontMap().find(ttfFontId_);
+  if (readerIt == renderer.getFontMap().end()) return;
+  static constexpr uint32_t kCjkProbes[] = {0x4E00, 0x3042, 0x30A2, 0xAC00};
+  bool hasCjk = false;
+  for (const uint32_t cp : kCjkProbes) hasCjk = hasCjk || readerIt->second.hasCodepoint(cp);
+  for (int i = 0; i < kBarFaceCount; ++i) {
+    if (barIds_[i] == 0 || !hasCjk) {
+      dropTtfBarFallback(renderer, i);
+      continue;
+    }
+    const auto pt = static_cast<uint8_t>(kBarMinPt + i);
+    if (ttfBarIds_[i] == 0) {
+      auto f = makeUniqueNoThrow<TtfEpdFont>();
+      if (!f) {
+        uiFontLog("bar %upt book CJK fallback OOM", pt);
+        continue;
+      }
+      addTtfSources(*f);
+      if (!f->load(pt, /*twoBit=*/true, /*glyphCacheBytes=*/8 * 1024, /*maxGlyphs=*/160)) {
+        uiFontLog("bar %upt book CJK fallback: FreeType could not load '%s'", pt, ttfFamily_.c_str());
+        continue;
+      }
+      const int id = computeTtfFontId((ttfFamily_ + "\x01bar").c_str(), pt);
+      renderer.insertFont(id, f->family());
+      renderer.registerTtfFont(id, f.get());
+      ttfBar_[i] = std::move(f);
+      ttfBarIds_[i] = id;
+      uiFontLog("bar %upt book CJK fallback bound ('%s')", pt, ttfFamily_.c_str());
+    }
+    renderer.setFallbackFont(barIds_[i], ttfBarIds_[i]);
+  }
+}
+
+void SdCardFontSystem::dropBookBarFace(GfxRenderer& renderer, const int i) {
+  if (ttfBarBookIds_[i] == 0) return;
+  renderer.unregisterTtfFont(ttfBarBookIds_[i]);
+  renderer.removeFont(ttfBarBookIds_[i]);
+  ttfBarBookIds_[i] = 0;
+  ttfBarBookPt_[i] = 0;
+  ttfBarBook_[i].reset();
+}
+
+void SdCardFontSystem::syncBookBarFaces(GfxRenderer& renderer) {
+  // Point sizes wanted, one slot per bar; top and bottom at the same size share slot 0.
+  uint8_t wanted[2] = {};
+  if (uiFontSupported() && ttf_ && ttfFontId_ != 0) {
+    int n = 0;
+    for (const ReaderStatusBarConfig* bar : {&SETTINGS.topStatusBar, &SETTINGS.bottomStatusBar}) {
+      if (bar->font != ReaderStatusBarConfig::FONT_BOOK) continue;
+      if (n == 1 && wanted[0] == bar->textSize) continue;
+      wanted[n++] = bar->textSize;
+    }
+  }
+  // Keep a face whose size is still wanted, in whichever slot it sits.
+  for (int i = 0; i < 2; ++i) {
+    if (ttfBarBookIds_[i] != 0 && ttfBarBookPt_[i] != wanted[0] && ttfBarBookPt_[i] != wanted[1]) {
+      uiFontLog("bar book %upt face dropped", ttfBarBookPt_[i]);
+      dropBookBarFace(renderer, i);
+    }
+  }
+  for (const uint8_t pt : wanted) {
+    if (pt == 0 || bookBarFontId(pt) != 0) continue;
+    const int slot = ttfBarBookIds_[0] == 0 ? 0 : 1;
+    auto f = makeUniqueNoThrow<TtfEpdFont>();
+    if (!f) {
+      uiFontLog("bar book %upt OOM -> UI font", pt);
+      continue;
+    }
+    addTtfSources(*f);
+    f->setTextWeight(ttfTextWeight_);
+    if (!f->load(pt, /*twoBit=*/true, /*glyphCacheBytes=*/8 * 1024, /*maxGlyphs=*/160)) {
+      uiFontLog("bar book %upt: FreeType could not load '%s' -> UI font", pt, ttfFamily_.c_str());
+      continue;
+    }
+    const int id = computeTtfFontId((ttfFamily_ + "\x01barbook").c_str(), pt);
+    renderer.insertFont(id, f->family());
+    renderer.registerTtfFont(id, f.get());
+    ttfBarBook_[slot] = std::move(f);
+    ttfBarBookIds_[slot] = id;
+    ttfBarBookPt_[slot] = pt;
+    uiFontLog("bar book %upt face bound ('%s') line %d px", pt, ttfFamily_.c_str(), renderer.getLineHeight(id));
+  }
+}
+
+int SdCardFontSystem::bookBarFontId(const uint8_t pointSize) const {
+  for (int i = 0; i < 2; ++i)
+    if (ttfBarBookIds_[i] != 0 && ttfBarBookPt_[i] == pointSize) return ttfBarBookIds_[i];
+  return 0;
+}
+
+void SdCardFontSystem::unloadStatusBarFonts(GfxRenderer& renderer) {
+  for (int i = 0; i < kBarFaceCount; ++i) dropStatusBarFace(renderer, i);
+}
+
+void SdCardFontSystem::registerStatusBarFallbacks(GfxRenderer& renderer) {
+  // Only when the UI ids got a CJK fallback: the book family has CJK and is resident.
+  if (uiFallbacksFamily_.empty() || !renderer.hasFallbackFont(SMALL_FONT_ID)) return;
+  const auto* family = registry_.familyWithFiles(uiFallbacksFamily_);
+  if (!family) return;
+  for (int i = 0; i < kBarFaceCount; ++i) {
+    if (barIds_[i] == 0) continue;
+    const auto pt = static_cast<uint8_t>(kBarMinPt + i);
+    const int sdFontId = manager_.loadFamilyExtraSize(*family, renderer, pt);
+    if (sdFontId != 0) renderer.setFallbackFont(barIds_[i], sdFontId);
+    SdDebugLog::log("UIFONT", "bar %upt CJK fallback %s", pt, sdFontId != 0 ? "bound" : "missing");
+  }
+}
+
+void SdCardFontSystem::syncStatusBarFonts(GfxRenderer& renderer) {
+  static constexpr size_t kGlyphCacheBytes = 8 * 1024;
+  static constexpr uint16_t kMaxGlyphs = 160;
+  bool wanted[kBarFaceCount] = {};
+  if (uiBlob_[0] >= 0 && uiBuiltinIds_[0] != 0) {
+    for (const ReaderStatusBarConfig* bar : {&SETTINGS.topStatusBar, &SETTINGS.bottomStatusBar}) {
+      const int i = static_cast<int>(bar->textSize) - kBarMinPt;
+      if (i >= 0 && i < kBarFaceCount) wanted[i] = true;
+    }
+  }
+  bool loaded = false;
+  for (int i = 0; i < kBarFaceCount; ++i) {
+    const auto pt = static_cast<uint8_t>(kBarMinPt + i);
+    if (!wanted[i]) {
+      if (barIds_[i] != 0) {
+        dropStatusBarFace(renderer, i);
+        uiFontLog("bar %upt face dropped", pt);
+      }
+      continue;
+    }
+    if (barIds_[i] != 0) continue;
+    auto face = makeUniqueNoThrow<TtfEpdFont>();
+    if (!face) {
+      uiFontLog("bar %upt OOM: TtfEpdFont", pt);
+      continue;
+    }
+    for (int role = 0; role < 2; ++role) {
+      if (uiBlob_[role] >= 0)
+        face->addResidentSource(role, blobs_[uiBlob_[role]].data.get(), blobs_[uiBlob_[role]].len);
+    }
+    if (!face->load(pt, /*twoBit=*/true, kGlyphCacheBytes, kMaxGlyphs)) {
+      uiFontLog("bar %upt: FreeType could not load '%s'", pt, activeUiFontName_.c_str());
+      continue;
+    }
+    const int id = computeTtfFontId("\x03status-bar", pt);
+    renderer.insertFont(id, face->family());
+    renderer.registerTtfFont(id, face.get());
+    // A character the face lacks draws from the built-in small font, as the UI ids do.
+    renderer.setUiBuiltinFallback(id, uiBuiltinIds_[0]);
+    barTtf_[i] = std::move(face);
+    barIds_[i] = id;
+    loaded = true;
+    uiFontLog("bar %upt face bound, line %d px", pt, renderer.getLineHeight(id));
+  }
+  if (loaded) registerStatusBarFallbacks(renderer);
+  bindTtfBarFallbacks(renderer);
+  syncBookBarFaces(renderer);
+}
+
+int SdCardFontSystem::statusBarFontId(const uint8_t pointSize) const {
+  const int i = static_cast<int>(pointSize) - kBarMinPt;
+  return i >= 0 && i < kBarFaceCount ? barIds_[i] : 0;
+}
+
+bool SdCardFontSystem::loadUiFont(GfxRenderer& renderer, const char* name) {
+  // Room for a subset CJK face (the Font Browser's run 5-6 MB); full collections run to 16+ MB.
+  // The PSRAM headroom check below is the real limit.
+  static constexpr uint32_t kMaxFileBytes = 6u * 1024 * 1024;
+  // PSRAM kept free after the files are read: book images, glyph arenas and Wi-Fi need it.
+  static constexpr size_t kPsramHeadroom = 1536 * 1024;
+  // Smallest step below the built-in point size a face may take to fit its line height.
+  static constexpr uint8_t kMaxShrinkPt = 4;
+  static constexpr size_t kGlyphCacheBytes = 16 * 1024;
+  static constexpr uint16_t kMaxGlyphs = 384;
+
+  for (const auto* builtin : builtinUi_) {
+    if (builtin == nullptr) {
+      uiFontLog("'%s' refused: built-in UI fonts not registered", name);
+      return false;
+    }
+  }
+  const auto* catalogued = registry_.findFamily(name);
+  if (catalogued == nullptr || !catalogued->vector) {
+    uiFontLog("'%s' refused: not an installed TTF/OTF family", name);
+    return false;
+  }
+  // familyWithFiles() fills a one-entry cache the next call overwrites: take the paths now.
+  const auto* family = registry_.familyWithFiles(name);
+  if (family == nullptr) {
+    uiFontLog("'%s' refused: family lists no files", name);
+    return false;
+  }
+  char paths[2][256] = {};
+  for (const auto& file : family->files) {
+    const uint8_t role = file.style;
+    if (role > 1 || paths[role][0] != '\0') continue;  // italics derive from regular
+    SdCardFontRegistry::buildPath(*family, file, paths[role], sizeof(paths[role]));
+  }
+  if (paths[0][0] == '\0') {
+    uiFontLog("'%s' refused: no regular file", name);
+    return false;
+  }
+
+  const size_t psramBefore = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  for (int role = 0; role < 2; ++role) {
+    if (paths[role][0] == '\0') continue;
+    HalFile f = Storage.open(paths[role]);
+    const size_t len = f ? f.size() : 0;
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+    // A file the book font already holds costs no PSRAM.
+    const bool shared = f && findBlob(paths[role], len) >= 0;
+    const char* refusal = !f                                          ? "cannot open"
+                          : len == 0                                  ? "empty file"
+                          : len > kMaxFileBytes                       ? "file over 6 MB"
+                          : !shared && largest < len + kPsramHeadroom ? "not enough PSRAM"
+                                                                      : nullptr;
+    if (refusal != nullptr) {
+      uiFontLog("'%s' %s %s: %s (%u KB, PSRAM largest %u KB)", name, role == 0 ? "regular" : "bold", paths[role],
+                refusal, static_cast<unsigned>(len / 1024), static_cast<unsigned>(largest / 1024));
+      if (role == 0) return false;
+      continue;  // bold is then derived from regular
+    }
+    const int blob = acquireBlob(paths[role], f, len);
+    if (blob < 0) {
+      uiFontLog("'%s' could not read %s into PSRAM (%u KB)", name, paths[role], static_cast<unsigned>(len / 1024));
+      if (role == 0) return false;
+      continue;
+    }
+    uiBlob_[role] = static_cast<int8_t>(blob);
+  }
+
+  for (size_t i = 0; i < std::size(kUiFontSizes); ++i) {
+    const auto& ui = kUiFontSizes[i];
+    const EpdFontData* builtinData = builtinUi_[i]->getData(EpdFontFamily::REGULAR);
+    const int builtinLine = builtinData->advanceY;
+    std::unique_ptr<TtfEpdFont> chosen;
+    int chosenLine = 0;
+    uint8_t chosenPt = 0;
+    // UI layouts are sized to the built-in line height: step the face down until it fits, so
+    // no row, bar or button clips it.
+    for (int pt = ui.pointSize; pt >= ui.pointSize - kMaxShrinkPt && pt >= 6; --pt) {
+      auto f = makeUniqueNoThrow<TtfEpdFont>();
+      if (!f) {
+        uiFontLog("'%s' OOM: TtfEpdFont", name);
+        return false;
+      }
+      for (int role = 0; role < 2; ++role) {
+        if (uiBlob_[role] >= 0) {
+          const FontBlob& b = blobs_[uiBlob_[role]];
+          f->addResidentSource(role, b.data.get(), b.len);
+        }
+      }
+      if (!f->load(static_cast<uint16_t>(pt), /*twoBit=*/true, kGlyphCacheBytes, kMaxGlyphs)) {
+        uiFontLog("'%s' refused: FreeType could not load it at %dpt", name, pt);
+        return false;
+      }
+      const int line = f->family().getData(EpdFontFamily::REGULAR)->advanceY;
+      if (line <= builtinLine) {
+        chosen = std::move(f);
+        chosenLine = line;
+        chosenPt = static_cast<uint8_t>(pt);
+        break;
+      }
+    }
+    if (!chosen) {
+      uiFontLog("'%s' refused: line height over built-in %dpx even at %dpt", name, builtinLine,
+                ui.pointSize - kMaxShrinkPt);
+      return false;
+    }
+    if (i == 0) {
+      // Menus, numbers and file names are ASCII: a face missing any of it is not a UI font.
+      const EpdFontFamily face = chosen->family();
+      for (uint32_t cp = 0x21; cp < 0x7F; ++cp) {
+        if (!face.hasCodepoint(cp)) {
+          uiFontLog("'%s' refused: no glyph for U+%04X '%c'", name, static_cast<unsigned>(cp), static_cast<char>(cp));
+          return false;
+        }
+      }
+    }
+    uiFontLog("'%s' %upt -> %upt line %d/%d px (built-in)", name, ui.pointSize, chosenPt, chosenLine, builtinLine);
+    uiTtf_[i] = std::move(chosen);
+  }
+
+  // Every face loaded: only now swap the ids, so a failure above never leaves one unbound.
+  for (size_t i = 0; i < std::size(kUiFontSizes); ++i) {
+    const auto& ui = kUiFontSizes[i];
+    // The built-in stays reachable under its own id for strings the face cannot draw.
+    const int builtinId = computeTtfFontId("\x02ui-builtin", ui.pointSize);
+    renderer.insertFont(builtinId, *builtinUi_[i]);
+    uiBuiltinIds_[i] = builtinId;
+    renderer.removeFont(ui.fontId);
+    renderer.insertFont(ui.fontId, uiTtf_[i]->family());
+    renderer.registerTtfFont(ui.fontId, uiTtf_[i].get());
+    renderer.setUiBuiltinFallback(ui.fontId, builtinId);
+  }
+  activeUiFontName_ = name;
+  const size_t psramAfter = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  uiFontLog("bound '%s' (regular %u KB, bold %s) PSRAM %u -> %u KB, internal free %u KB", name,
+            static_cast<unsigned>(blobs_[uiBlob_[0]].len / 1024), uiBlob_[1] >= 0 ? "file" : "derived",
+            static_cast<unsigned>(psramBefore / 1024), static_cast<unsigned>(psramAfter / 1024),
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024));
+  return true;
+}
+#else
+void SdCardFontSystem::syncStatusBarFonts(GfxRenderer&) {}
+int SdCardFontSystem::statusBarFontId(uint8_t) const { return 0; }
+int SdCardFontSystem::bookBarFontId(uint8_t) const { return 0; }
+#endif  // CROSSPOINT_VECTOR_FONTS

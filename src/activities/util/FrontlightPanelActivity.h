@@ -8,7 +8,7 @@
 // Top-anchored control center opened by a top-edge down-swipe, a status-bar tap,
 // or a button bound to "Control Center" (iOS Control Center style): a grabber,
 // the frontlight brightness/warmth sliders (on boards with a light), and a row
-// of four user-chosen quick-setting icons (night mode, ghost-cleanup refresh,
+// of five user-chosen quick-setting icons (night mode, ghost-cleanup refresh,
 // reading orientation, touch controls, or a reader action such as footnotes).
 // The frontlight controls are always there: they are what the panel is for.
 // Pure 1-bit: a toggle that is on draws a filled circle. The grabber sits
@@ -44,12 +44,14 @@ class FrontlightPanelActivity final : public Activity, private UiAppHost {
   int panelBottom = 0;
 
   // Quick-setting icons, one row. Each slot shows the tile chosen in Settings -> Controls
-  // (panelTile1-4): one of the panel's toggles, or a reader action that closes the panel and
+  // (panelTile1-5): one of the panel's toggles, or a reader action that closes the panel and
   // runs underneath. Shown on touch boards, absent elsewhere.
-  static constexpr int kTileCount = 4;
+  static int tileCount();
   // Reader-action tiles act on the book underneath; away from one they stay in their slot but
   // draw dimmed and take no taps. Set in onEnter().
   bool overBook = false;
+  // Opened over a browse/list screen: the rotate tile turns SETTINGS.displayOrientation.
+  bool overList = false;
 
   // fui::SliderRowProps embeds a 324-byte fui::StyleSet, so the props the render
   // path fills in live here instead of on the stack (AGENTS.md: locals stay under
@@ -73,6 +75,10 @@ class FrontlightPanelActivity final : public Activity, private UiAppHost {
   void addSliderRow(UiScreen& screen, const char* label, uint8_t value, freeink::ui::ActionId sliderAction,
                     freeink::ui::ActionId stepAction, bool showToggle);
   void addQuickRow(UiScreen& screen);
+  void drawTileBox(UiScreen& screen, const freeink::ui::Rect& box, uint8_t kind, bool pressed);
+  bool tileIsToggle(uint8_t kind) const;
+  bool tileIsOn(uint8_t kind) const;
+  const char* tileLabel(uint8_t kind) const;
   int computePanelBottom() const;
   void adjustBrightness(int delta);
   void adjustWarmth(int delta);

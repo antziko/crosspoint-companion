@@ -16,7 +16,8 @@ enum class HomeButtonAction : uint8_t {
   ReaderMenu,
   ToggleFrontlight,
   ToggleStatusBar,
-  Translation,  // the page's saved translation, or a new one
+  Translation,   // the page's saved translation, or a new one
+  ToggleTopBar,  // ToggleStatusBar is the bottom bar
   Count
 };
 

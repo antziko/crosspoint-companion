@@ -34,9 +34,6 @@ void formatDurationCompact(uint32_t seconds, char* buf, size_t len) {
   snprintf(buf, len, "%lu'%02lu", static_cast<unsigned long>(hours), static_cast<unsigned long>(minutes));
 }
 
-// Columns in the Yearly/Monthly grid sections.
-constexpr int GRID_COLUMNS = 3;
-
 // A stored week (keyed by its Monday) overlaps the given calendar month if either
 // its Monday or its Sunday (Monday + 6 days) falls in that month/year. A 7-day
 // week spans at most two adjacent months, so checking both ends covers every
@@ -54,20 +51,43 @@ bool weekOverlapsMonth(const ReadingTimeHistory::WeekEntry& w, uint16_t year, ui
 }
 }  // namespace
 
+void StatsTimelineView::refreshToday(const ReadingTimeHistory& history) {
+  uint8_t dow = 0, date = 0, month = 0;
+  uint16_t year = 0;
+  if (halClock.isAvailable() && halClock.getDate(dow, date, month, year) && year >= 2000 && month >= 1 && month <= 12) {
+    todayYear_ = year;
+    todayMonth_ = month;
+    return;
+  }
+  // No clock: the newest recorded day stands in for today.
+  if (history.heatmapAnchorDay != 0) {
+    uint8_t d = 0;
+    readingHistoryDateFromDayIndex(history.heatmapAnchorDay, todayYear_, todayMonth_, d);
+  } else if (history.monthly[0].year != 0) {
+    todayYear_ = history.monthly[0].year;
+    todayMonth_ = history.monthly[0].month;
+  } else {
+    todayYear_ = history.yearly[0].year;
+    todayMonth_ = 12;
+  }
+  if (todayMonth_ < 1 || todayMonth_ > 12) todayMonth_ = 12;
+}
+
 void StatsTimelineView::initSelection(const ReadingTimeHistory& history) {
-  selYear_ = 0;
-  selMonth_ = 0;
-  // Latest recorded month (monthly[0] is newest); fall back to the latest year
-  // when there's no monthly data at all.
+  // Latest recorded month (monthly[0] is newest); fall back to the latest year.
+  selYear_ = todayYear_;
+  selMonth_ = todayMonth_;
   if (history.monthly[0].year != 0) {
     selYear_ = history.monthly[0].year;
     selMonth_ = history.monthly[0].month;
   } else if (history.yearly[0].year != 0) {
     selYear_ = history.yearly[0].year;
+    selMonth_ = static_cast<uint8_t>(lastMonthOf(selYear_));
   }
 }
 
 void StatsTimelineView::build(const ReadingTimeHistory& history) {
+  refreshToday(history);
   if (!selectionInit) {
     initSelection(history);
     selectionInit = true;
@@ -100,166 +120,185 @@ bool StatsTimelineView::focusOut() {
 }
 
 bool StatsTimelineView::selectNext(const ReadingTimeHistory& history) {
-  if (focus_ == Focus::Yearly) return moveYear(history, +1);
+  if (focus_ == Focus::Yearly) return moveYear(history, -1);
   if (focus_ == Focus::Monthly) return moveMonth(history, +1);
   return false;
 }
 
 bool StatsTimelineView::selectPrev(const ReadingTimeHistory& history) {
-  if (focus_ == Focus::Yearly) return moveYear(history, -1);
+  if (focus_ == Focus::Yearly) return moveYear(history, +1);
   if (focus_ == Focus::Monthly) return moveMonth(history, -1);
   return false;
 }
 
-bool StatsTimelineView::moveYear(const ReadingTimeHistory& history, int delta) {
-  // All recorded years, newest-first (yearly[] is already ordered).
-  uint16_t years[ReadingTimeHistory::YEARLY_COUNT];
-  int n = 0;
-  for (size_t i = 0; i < ReadingTimeHistory::YEARLY_COUNT; ++i)
-    if (history.yearly[i].year != 0) years[n++] = history.yearly[i].year;
-  if (n <= 1) return false;
+bool StatsTimelineView::stepYear(const ReadingTimeHistory& history, const int delta) {
+  return moveYear(history, delta);
+}
 
-  int pos = 0;
+int StatsTimelineView::yearList(const ReadingTimeHistory& history, uint16_t* out, const int cap) const {
+  int n = 0;
+  const auto add = [&](uint16_t y) {
+    if (y == 0 || n >= cap) return;
+    for (int i = 0; i < n; ++i)
+      if (out[i] == y) return;
+    out[n++] = y;
+  };
+  for (size_t i = 0; i < ReadingTimeHistory::YEARLY_COUNT; ++i) add(history.yearly[i].year);
+  add(todayYear_);
+  add(selYear_);
+  std::sort(out, out + n, [](uint16_t a, uint16_t b) { return a > b; });
+  return n;
+}
+
+// delta > 0 = older. Keeps the month, clamped to the new year's last selectable month.
+bool StatsTimelineView::moveYear(const ReadingTimeHistory& history, const int delta) {
+  uint16_t years[ReadingTimeHistory::YEARLY_COUNT + 2];
+  const int n = yearList(history, years, static_cast<int>(sizeof(years) / sizeof(years[0])));
+  int pos = -1;
   for (int p = 0; p < n; ++p)
-    if (years[p] == selYear_) {
-      pos = p;
-      break;
-    }
-  const int np = ((pos + delta) % n + n) % n;  // wrap
-  if (np == pos) return false;
+    if (years[p] == selYear_) pos = p;
+  const int np = pos + delta;
+  if (pos < 0 || np < 0 || np >= n) return false;
   selYear_ = years[np];
-
-  // Re-point the month to the newest month of the newly-selected year (monthly[]
-  // is newest-first, so the first match is the newest).
-  selMonth_ = 0;
-  for (size_t i = 0; i < ReadingTimeHistory::MONTHLY_COUNT; ++i)
-    if (history.monthly[i].year == selYear_) {
-      selMonth_ = history.monthly[i].month;
-      break;
-    }
+  selMonth_ = static_cast<uint8_t>(std::min<int>(selMonth_, lastMonthOf(selYear_)));
   rebuild(history);
   return true;
 }
 
-bool StatsTimelineView::moveMonth(const ReadingTimeHistory& history, int delta) {
-  // The selected year's months, newest-first.
-  uint8_t months[ReadingTimeHistory::MONTHLY_COUNT];
-  int n = 0;
-  for (size_t i = 0; i < ReadingTimeHistory::MONTHLY_COUNT; ++i)
-    if (history.monthly[i].year == selYear_) months[n++] = history.monthly[i].month;
-  if (n <= 1) return false;
-
-  int pos = 0;
-  for (int p = 0; p < n; ++p)
-    if (months[p] == selMonth_) {
-      pos = p;
-      break;
-    }
-  const int np = ((pos + delta) % n + n) % n;  // wrap
-  if (np == pos) return false;
-  selMonth_ = months[np];
+// delta > 0 = later. Past either end of the year it moves into the neighbouring listed year.
+bool StatsTimelineView::moveMonth(const ReadingTimeHistory& history, const int delta) {
+  const int next = static_cast<int>(selMonth_) + delta;
+  if (next >= 1 && next <= lastMonthOf(selYear_)) {
+    selMonth_ = static_cast<uint8_t>(next);
+    rebuild(history);
+    return true;
+  }
+  const uint16_t prevYear = selYear_;
+  if (!moveYear(history, next < 1 ? +1 : -1)) return false;
+  // moveYear rebuilt with the clamped month; land on the near edge of the new year instead.
+  selMonth_ = static_cast<uint8_t>(selYear_ < prevYear ? lastMonthOf(selYear_) : 1);
   rebuild(history);
   return true;
 }
 
-void StatsTimelineView::rebuild(const ReadingTimeHistory& history) {
+bool StatsTimelineView::goToday(const ReadingTimeHistory& history) {
+  refreshToday(history);
+  if (atToday(history)) return false;
+  selYear_ = todayYear_;
+  selMonth_ = todayMonth_;
+  rebuild(history);
+  return true;
+}
+
+bool StatsTimelineView::atToday(const ReadingTimeHistory& history) const {
+  (void)history;
+  return selYear_ == todayYear_ && selMonth_ == todayMonth_;
+}
+
+void StatsTimelineView::syncColumns(GfxRenderer& renderer, const Rect& rect) const {
+  // Six columns when a "Sep  99'59" cell still fits six times across, else three.
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int width = rect.width - 2 * metrics.contentSidePadding;
+  const int cellW = renderer.getTextWidth(UI_10_FONT_ID, "Sep  99'59") + 2 * 8 + 6 + 4;
+  const int cols = width >= MAX_GRID_COLUMNS * cellW ? MAX_GRID_COLUMNS : 3;
+  if (cols == gridColumns_) return;
+  gridColumns_ = cols;
+  if (history_) rebuild(*history_);
+}
+
+void StatsTimelineView::rebuild(const ReadingTimeHistory& history) const {
+  history_ = &history;
   rows.clear();
-  scrollOffset = 0;
   selectedMonthRow_ = 0;
   if (!history.hasAnyData()) return;
 
-  // Count for an exact reserve: all years, the selected year's months, and the
-  // selected month's weeks. Yearly/Monthly pack GRID_COLUMNS cells per row.
-  size_t yearlyEntries = 0, monthlyInSel = 0, weeklyInSel = 0;
-  for (size_t i = 0; i < ReadingTimeHistory::YEARLY_COUNT; ++i)
-    if (history.yearly[i].year != 0) ++yearlyEntries;
-  for (size_t i = 0; i < ReadingTimeHistory::MONTHLY_COUNT; ++i)
-    if (history.monthly[i].year == selYear_) ++monthlyInSel;
-  for (size_t i = 0; i < ReadingTimeHistory::WEEKLY_COUNT; ++i)
-    if (weekOverlapsMonth(history.weekly[i], selYear_, selMonth_)) ++weeklyInSel;
-  const size_t gridRows =
-      (yearlyEntries + GRID_COLUMNS - 1) / GRID_COLUMNS + (monthlyInSel + GRID_COLUMNS - 1) / GRID_COLUMNS;
-  rows.reserve(gridRows + weeklyInSel + 3);
+  const int cols = gridColumns_;
+  const int lastMonth = lastMonthOf(selYear_);
+  rows.reserve(1 + (12 + cols - 1) / cols + 2 + 6 + 1);
 
   char cell[24];
   char dur[16];
 
-  auto pushHeader = [&](const char* text) {
-    Row header;
-    header.kind = Row::Kind::Header;
-    header.text[0] = text;
-    rows.push_back(std::move(header));
-  };
-
-  // Grid accumulator shared by the Yearly and Monthly sections: buffers up to
-  // GRID_COLUMNS dash-joined cells, then emits one row. `highlight` marks the
-  // selected cell (drawn inverted); gridSectionTag tags the row's section so
-  // renderList knows whether to frame it as the cursor.
-  Row gridRow;
-  int gridCol = 0;
-  uint8_t gridSectionTag = 0;  // 1 = Yearly, 2 = Monthly
-  auto flushGrid = [&]() {
-    if (gridCol == 0) return;
-    gridRow.kind = Row::Kind::Grid;
-    gridRow.count = static_cast<uint8_t>(gridCol);
-    rows.push_back(std::move(gridRow));
-    gridRow = Row{};
-    gridCol = 0;
-  };
-  auto pushGridCell = [&](const char* text, bool highlight) {
-    gridRow.gridSection = gridSectionTag;
-    if (highlight) gridRow.highlightCell = static_cast<int8_t>(gridCol);
-    gridRow.text[gridCol] = text;
-    ++gridCol;
-    if (gridCol == GRID_COLUMNS) flushGrid();
-  };
-
-  // Yearly: all years, the selected year boxed. Label and value grouped ("2026
-  // 99'15") so each cell reads as a unit; fixed-width labels keep them aligned.
-  gridSectionTag = 1;
-  bool sectionStarted = false;
-  for (size_t i = 0; i < ReadingTimeHistory::YEARLY_COUNT; ++i) {
-    const auto& y = history.yearly[i];
-    if (y.year == 0) continue;
-    if (!sectionStarted) {
-      pushHeader(tr(STR_STATS_YEARLY));
-      sectionStarted = true;
+  // Year stepper.
+  {
+    uint16_t years[ReadingTimeHistory::YEARLY_COUNT + 2];
+    const int n = yearList(history, years, static_cast<int>(sizeof(years) / sizeof(years[0])));
+    Row bar;
+    bar.kind = Row::Kind::YearBar;
+    for (int p = 0; p < n; ++p) {
+      if (years[p] != selYear_) continue;
+      bar.hasNewer = p > 0;
+      bar.hasOlder = p + 1 < n;
     }
-    formatDurationCompact(y.seconds, dur, sizeof(dur));
-    snprintf(cell, sizeof(cell), "%u  %s", static_cast<unsigned>(y.year), dur);
-    pushGridCell(cell, y.year == selYear_);
+    uint32_t yearSeconds = 0;
+    for (size_t i = 0; i < ReadingTimeHistory::YEARLY_COUNT; ++i)
+      if (history.yearly[i].year == selYear_) yearSeconds = history.yearly[i].seconds;
+    formatDurationCompact(yearSeconds, dur, sizeof(dur));
+    snprintf(cell, sizeof(cell), "%u  %s", static_cast<unsigned>(selYear_), dur);
+    bar.text[0] = cell;
+    rows.push_back(std::move(bar));
   }
-  flushGrid();
 
-  // Monthly: only the selected year's months, the selected month boxed ("Jul 8'14").
-  gridSectionTag = 2;
-  sectionStarted = false;
-  for (size_t i = 0; i < ReadingTimeHistory::MONTHLY_COUNT; ++i) {
-    const auto& m = history.monthly[i];
-    if (m.year != selYear_) continue;
-    if (!sectionStarted) {
-      pushHeader(tr(STR_STATS_MONTHLY));
-      sectionStarted = true;
+  // Months: monthly[] holds only months with reading, newest first; once the ring is full,
+  // months older than its last entry are simply not stored.
+  const auto& oldestMonth = history.monthly[ReadingTimeHistory::MONTHLY_COUNT - 1];
+  const bool monthRingFull = oldestMonth.year != 0;
+  const auto monthKept = [&](int m) {
+    return !monthRingFull || selYear_ > oldestMonth.year || (selYear_ == oldestMonth.year && m >= oldestMonth.month);
+  };
+  bool anyMonthMissing = false;
+  Row grid;
+  for (int m = 1; m <= 12; ++m) {
+    if (grid.count == 0) {
+      grid = Row{};
+      grid.kind = Row::Kind::Grid;
+      grid.firstMonth = static_cast<uint8_t>(m);
     }
-    formatDurationCompact(m.seconds, dur, sizeof(dur));
-    snprintf(cell, sizeof(cell), "%s  %s", monthAbbr(m.month), dur);
-    const bool selected = m.month == selMonth_;
-    // The in-progress grid row is inserted at rows.size() on its next flush, and
-    // nothing else is pushed in between — so record that as the selected row now.
-    if (selected) selectedMonthRow_ = static_cast<int>(rows.size());
-    pushGridCell(cell, selected);
+    if (m > lastMonth) {
+      cell[0] = '\0';  // the future: a blank cell
+    } else {
+      uint32_t secs = 0;
+      bool stored = false;
+      for (size_t i = 0; i < ReadingTimeHistory::MONTHLY_COUNT; ++i)
+        if (history.monthly[i].year == selYear_ && history.monthly[i].month == m) {
+          secs = history.monthly[i].seconds;
+          stored = true;
+        }
+      if (stored) {
+        formatDurationCompact(secs, dur, sizeof(dur));
+        snprintf(cell, sizeof(cell), "%s  %s", monthAbbr(static_cast<uint8_t>(m)), dur);
+      } else {
+        snprintf(cell, sizeof(cell), "%s", monthAbbr(static_cast<uint8_t>(m)));
+        if (!monthKept(m)) anyMonthMissing = true;
+      }
+    }
+    if (m == selMonth_) {
+      grid.highlightCell = static_cast<int8_t>(grid.count);
+      selectedMonthRow_ = static_cast<int>(rows.size());
+    }
+    grid.text[grid.count++] = cell;
+    if (grid.count == cols || m == 12) {
+      rows.push_back(std::move(grid));
+      grid = Row{};
+    }
   }
-  flushGrid();
+  if (anyMonthMissing) {
+    Row note;
+    note.kind = Row::Kind::Note;
+    note.text[0] = tr(STR_STATS_MONTHS_NOT_KEPT);
+    rows.push_back(std::move(note));
+  }
 
   // Weekly: the selected month's weeks.
-  sectionStarted = false;
+  Row header;
+  header.kind = Row::Kind::Header;
+  snprintf(cell, sizeof(cell), "%s  %s", tr(STR_STATS_WEEKLY), monthAbbr(selMonth_));
+  header.text[0] = cell;
+  rows.push_back(std::move(header));
+  int weeks = 0;
   for (size_t i = 0; i < ReadingTimeHistory::WEEKLY_COUNT; ++i) {
     const auto& w = history.weekly[i];
     if (!weekOverlapsMonth(w, selYear_, selMonth_)) continue;
-    if (!sectionStarted) {
-      pushHeader(tr(STR_STATS_WEEKLY));
-      sectionStarted = true;
-    }
     Row row;
     row.kind = Row::Kind::Week;
     snprintf(cell, sizeof(cell), "%s %u", monthAbbr(w.month), static_cast<unsigned>(w.day));
@@ -267,6 +306,16 @@ void StatsTimelineView::rebuild(const ReadingTimeHistory& history) {
     formatDurationCompact(w.seconds, dur, sizeof(dur));
     row.text[1] = dur;
     rows.push_back(std::move(row));
+    ++weeks;
+  }
+  // Once the week ring is full, a month ending before its oldest week was never kept.
+  const auto& oldestWeek = history.weekly[ReadingTimeHistory::WEEKLY_COUNT - 1];
+  if (weeks == 0 && oldestWeek.seconds != 0 &&
+      (selYear_ < oldestWeek.year || (selYear_ == oldestWeek.year && selMonth_ < oldestWeek.month))) {
+    Row note;
+    note.kind = Row::Kind::Note;
+    note.text[0] = tr(STR_STATS_WEEKS_NOT_KEPT);
+    rows.push_back(std::move(note));
   }
 }
 
@@ -279,17 +328,56 @@ int StatsTimelineView::maxOffset(GfxRenderer& renderer, const Rect& rect) const 
 }
 
 void StatsTimelineView::scrollToSelection(GfxRenderer& renderer, const Rect& rect) {
+  syncColumns(renderer, rect);
   if (static_cast<int>(rows.size()) <= visibleRows(renderer, rect) || focus_ != Focus::Monthly) {
-    scrollOffset = 0;  // fits, or focus is up top (Yearly/tab) — show from the top
+    scrollOffset = 0;  // fits, or focus is up top (Year/tab) — show from the top
     return;
   }
-  // Monthly focus, overflow: keep the selected month (and the Weekly rows below
-  // it) on screen by parking the selected row a line from the top.
+  // Month focus, overflow: keep the selected month's row (and the weeks below it) on
+  // screen by parking it a line from the top.
   scrollOffset = std::max(0, std::min(selectedMonthRow_ - 1, maxOffset(renderer, rect)));
 }
 
+bool StatsTimelineView::scrollBy(GfxRenderer& renderer, const Rect& rect, const int delta) {
+  syncColumns(renderer, rect);
+  const int next = std::clamp(scrollOffset + delta, 0, maxOffset(renderer, rect));
+  if (next == scrollOffset) return false;
+  scrollOffset = next;
+  return true;
+}
+
+namespace {
+// Year stepper geometry, shared by the draw and the tap test: "< 2026 134'17 >" as one group
+// centred on the row (over the month grid), the Today chip at the right edge. The arrow slots
+// are always reserved so the label never moves when one of them is hidden.
+struct YearBarLayout {
+  int olderX = 0, olderW = 0, newerX = 0, newerW = 0, labelLeft = 0, labelRight = 0;
+  Rect chip;
+};
+
+YearBarLayout yearBarLayout(GfxRenderer& renderer, const int left, const int right, const int rowY, const int rowH,
+                            const char* label) {
+  YearBarLayout l;
+  l.chip = StatsTimelineView::todayChipAt(renderer, right, rowY, rowH);
+  const int arrowW = renderer.getTextWidth(UI_10_FONT_ID, "<") + 32;  // generous tap target
+  const int textW = renderer.getTextWidth(UI_10_FONT_ID, label, EpdFontFamily::BOLD) + 16;
+  const int groupW = arrowW + textW + arrowW;
+  int groupX = left + (right - left - groupW) / 2;
+  // Narrow rows: keep the newer arrow clear of the chip, then of the left edge.
+  groupX = std::max(left, std::min(groupX, l.chip.x - 8 - groupW));
+  l.olderX = groupX;
+  l.olderW = arrowW;
+  l.labelLeft = groupX + arrowW;
+  l.labelRight = l.labelLeft + textW;
+  l.newerX = l.labelRight;
+  l.newerW = arrowW;
+  return l;
+}
+}  // namespace
+
 bool StatsTimelineView::selectAtPoint(const ReadingTimeHistory& history, GfxRenderer& renderer, const Rect& rect,
                                       const int x, const int y) {
+  syncColumns(renderer, rect);
   if (rows.empty()) return false;
   const int rowHeight = timelineRowHeight(renderer);
   if (rowHeight <= 0 || y < rect.y) return false;
@@ -299,40 +387,42 @@ bool StatsTimelineView::selectAtPoint(const ReadingTimeHistory& history, GfxRend
   const size_t idx = static_cast<size_t>(scrollOffset) + offsetRow;
   if (idx >= rows.size()) return false;
   const Row& row = rows[idx];
-  if (row.kind != Row::Kind::Grid || row.count == 0) return false;
 
   const auto& metrics = UITheme::getInstance().getMetrics();
   const int gridLeft = rect.x + metrics.contentSidePadding;
   const int gridRight = rect.x + rect.width - metrics.contentSidePadding;
-  const int colWidth = std::max(1, (gridRight - gridLeft) / GRID_COLUMNS);
+
+  if (row.kind == Row::Kind::YearBar) {
+    const int rowY = rect.y + offsetRow * rowHeight;
+    const YearBarLayout l = yearBarLayout(renderer, gridLeft, gridRight, rowY, rowHeight, row.text[0].c_str());
+    if (!atToday(history) && chipContains(l.chip, x, y)) return goToday(history);
+    if (x >= l.olderX && x < l.olderX + l.olderW) return row.hasOlder && moveYear(history, +1);
+    if (x >= l.newerX && x < l.newerX + l.newerW) return row.hasNewer && moveYear(history, -1);
+    if (x >= l.labelLeft && x < l.labelRight && focus_ != Focus::Yearly) {
+      focus_ = Focus::Yearly;
+      return true;
+    }
+    return false;
+  }
+
+  if (row.kind != Row::Kind::Grid || row.count == 0) return false;
+  const int colWidth = std::max(1, (gridRight - gridLeft) / gridColumns_);
   if (x < gridLeft) return false;
   const int col = (x - gridLeft) / colWidth;
   if (col >= row.count) return false;
-
-  // Cells are emitted in the same order moveYear()/moveMonth() walk their
-  // entries, so a cell's flat position within its section is the index they
-  // step to -- no second copy of the year/month ordering.
-  int target = 0;
-  int current = -1;
-  int seen = 0;
-  for (size_t i = 0; i < rows.size(); ++i) {
-    if (rows[i].kind != Row::Kind::Grid || rows[i].gridSection != row.gridSection) continue;
-    if (i == idx) target = seen + col;
-    if (rows[i].highlightCell >= 0) current = seen + rows[i].highlightCell;
-    seen += rows[i].count;
-  }
-
-  const Focus wanted = (row.gridSection == 1) ? Focus::Yearly : Focus::Monthly;
-  bool changed = focus_ != wanted;
-  focus_ = wanted;
-  if (current >= 0 && target != current) {
-    const int delta = target - current;
-    changed = ((row.gridSection == 1) ? moveYear(history, delta) : moveMonth(history, delta)) || changed;
+  const int month = row.firstMonth + col;
+  if (month > lastMonthOf(selYear_)) return false;  // a future month
+  const bool changed = focus_ != Focus::Monthly || month != selMonth_;
+  focus_ = Focus::Monthly;
+  if (month != selMonth_) {
+    selMonth_ = static_cast<uint8_t>(month);
+    rebuild(history);
   }
   return changed;
 }
 
 void StatsTimelineView::renderList(GfxRenderer& renderer, const Rect& rect) const {
+  syncColumns(renderer, rect);
   if (rows.empty()) {
     renderEmptyState(renderer, rect);
     return;
@@ -343,8 +433,13 @@ void StatsTimelineView::renderList(GfxRenderer& renderer, const Rect& rect) cons
   const int lineHeight = renderer.getLineHeight(UI_10_FONT_ID);
   const int gridLeft = rect.x + metrics.contentSidePadding;
   const int gridRight = rect.x + rect.width - metrics.contentSidePadding;
-  // Fixed GRID_COLUMNS so cells line up vertically even on a partially-filled row.
-  const int colWidth = std::max(1, (gridRight - gridLeft) / GRID_COLUMNS);
+  // Fixed columns so cells line up vertically even on a partially-filled row.
+  const int colWidth = std::max(1, (gridRight - gridLeft) / gridColumns_);
+  // The selected cell: a rounded box as the selected tab (Lyra drawTabBar) draws it,
+  // filled with white text while its level has the focus, outlined otherwise.
+  constexpr int CELL_GAP = 6;
+  constexpr int BOX_PAD_X = 8;
+  constexpr int CORNER_RADIUS = 6;
 
   int rowY = rect.y;
   for (size_t i = static_cast<size_t>(scrollOffset); i < rows.size() && rowY + rowHeight <= rect.y + rect.height; ++i) {
@@ -353,33 +448,43 @@ void StatsTimelineView::renderList(GfxRenderer& renderer, const Rect& rect) cons
       case Row::Kind::Header:
         renderer.drawText(UI_10_FONT_ID, gridLeft, rowY + 5, row.text[0].c_str(), true, EpdFontFamily::BOLD);
         break;
+      case Row::Kind::Note:
+        renderer.drawText(SMALL_FONT_ID, gridLeft, rowY + 5, row.text[0].c_str());
+        break;
+      case Row::Kind::YearBar: {
+        const YearBarLayout l = yearBarLayout(renderer, gridLeft, gridRight, rowY, rowHeight, row.text[0].c_str());
+        // Each arrow sits on the label side of its slot.
+        if (row.hasOlder) {
+          renderer.drawText(UI_10_FONT_ID, l.olderX + l.olderW - 8 - renderer.getTextWidth(UI_10_FONT_ID, "<"),
+                            rowY + 5, "<", true, EpdFontFamily::BOLD);
+        }
+        if (row.hasNewer) renderer.drawText(UI_10_FONT_ID, l.newerX + 8, rowY + 5, ">", true, EpdFontFamily::BOLD);
+        const char* label = row.text[0].c_str();
+        const int textW = renderer.getTextWidth(UI_10_FONT_ID, label, EpdFontFamily::BOLD);
+        const int textX = l.labelLeft + std::max(0, (l.labelRight - l.labelLeft - textW) / 2);
+        const bool cursor = focus_ == Focus::Yearly;
+        if (cursor) {
+          renderer.fillRoundedRect(textX - BOX_PAD_X, rowY + 2, textW + 2 * BOX_PAD_X, lineHeight + 6, CORNER_RADIUS,
+                                   Color::Black);
+        }
+        renderer.drawText(UI_10_FONT_ID, textX, rowY + 5, label, !cursor, EpdFontFamily::BOLD);
+        if (history_ && !atToday(*history_)) drawTodayChip(renderer, l.chip);
+        break;
+      }
       case Row::Kind::Grid: {
-        // Yearly/Monthly: up to GRID_COLUMNS grouped "label  value" cells. The
-        // selection highlight matches the selected tab (Lyra drawTabBar): a
-        // rounded rect at cornerRadius 6 with 8px horizontal padding. The FOCUSED
-        // section's selected cell is filled + white text (the cursor, only one on
-        // screen); a selected cell in a non-focused section gets the same shape as
-        // an outline. CELL_GAP leaves space before the box within the column.
-        constexpr int CELL_GAP = 6;       // gap before the box within the column
-        constexpr int BOX_PAD_X = 8;      // horizontal padding inside the box (matches the tab)
-        constexpr int CORNER_RADIUS = 6;  // matches the tab's cornerRadius
-        const bool sectionFocused =
-            (row.gridSection == 1 && focus_ == Focus::Yearly) || (row.gridSection == 2 && focus_ == Focus::Monthly);
+        const bool sectionFocused = focus_ == Focus::Monthly;
         for (int c = 0; c < row.count; ++c) {
+          if (row.text[c].empty()) continue;  // future month
           const int boxX = gridLeft + c * colWidth + CELL_GAP;
           const int textX = boxX + BOX_PAD_X;
           const int textW = renderer.getTextWidth(UI_10_FONT_ID, row.text[c].c_str());
-          const int boxY = rowY + 2;
-          const int boxW = textW + 2 * BOX_PAD_X;
-          const int boxH = lineHeight + 6;
-          // Only surface the year/month selection once the user has drilled in from
-          // the tab bar; on open (focus None) the timeline shows no boxed cell.
-          const bool selected = focus_ != Focus::None && c == row.highlightCell;
+          const bool selected = c == row.highlightCell;
           const bool cursor = selected && sectionFocused;
           if (cursor) {
-            renderer.fillRoundedRect(boxX, boxY, boxW, boxH, CORNER_RADIUS, Color::Black);
+            renderer.fillRoundedRect(boxX, rowY + 2, textW + 2 * BOX_PAD_X, lineHeight + 6, CORNER_RADIUS,
+                                     Color::Black);
           } else if (selected) {
-            renderer.drawRoundedRect(boxX, boxY, boxW, boxH, 1, CORNER_RADIUS, true);
+            renderer.drawRoundedRect(boxX, rowY + 2, textW + 2 * BOX_PAD_X, lineHeight + 6, 1, CORNER_RADIUS, true);
           }
           renderer.drawText(UI_10_FONT_ID, textX, rowY + 5, row.text[c].c_str(), !cursor);
         }
@@ -395,6 +500,31 @@ void StatsTimelineView::renderList(GfxRenderer& renderer, const Rect& rect) cons
     }
     rowY += rowHeight;
   }
+}
+
+Rect StatsTimelineView::todayChipAt(GfxRenderer& renderer, const int rightX, const int bandY, const int bandH) {
+  const int w = renderer.getTextWidth(SMALL_FONT_ID, tr(STR_STATS_TODAY)) + 20;
+  const int h = std::min(bandH, renderer.getLineHeight(SMALL_FONT_ID) + 8);
+  return Rect{rightX - w, bandY + std::max(0, (bandH - h) / 2), w, h};
+}
+
+void StatsTimelineView::drawTodayChip(GfxRenderer& renderer, const Rect& chip) {
+  renderer.drawRoundedRect(chip.x, chip.y, chip.width, chip.height, 1, 6, true);
+  const char* label = tr(STR_STATS_TODAY);
+  const int textW = renderer.getTextWidth(SMALL_FONT_ID, label);
+  const int lineH = renderer.getLineHeight(SMALL_FONT_ID);
+  renderer.drawText(SMALL_FONT_ID, chip.x + (chip.width - textW) / 2, chip.y + (chip.height - lineH) / 2, label);
+}
+
+bool StatsTimelineView::chipContains(const Rect& chip, const int x, const int y) {
+  // A little slack around the small chip so a fingertip lands.
+  constexpr int SLACK = 8;
+  return x >= chip.x - SLACK && x < chip.x + chip.width + SLACK && y >= chip.y - SLACK &&
+         y < chip.y + chip.height + SLACK;
+}
+
+bool StatsTimelineView::compactLayout(const GfxRenderer& renderer) {
+  return renderer.getScreenWidth() > renderer.getScreenHeight();
 }
 
 void StatsTimelineView::renderEmptyState(GfxRenderer& renderer, const Rect& rect) {
@@ -413,6 +543,9 @@ constexpr int HEATMAP_MAX_COLUMNS =
 constexpr int HEATMAP_MIN_CELL_SIZE = 8;
 constexpr int HEATMAP_MARGIN = 4;
 constexpr int HEATMAP_CELL_GAP = 2;
+// A rect with height to spare (landscape, chart beside the grid) grows its cells to fill it,
+// but never so far that fewer than this many weeks fit.
+constexpr int HEATMAP_FILL_MIN_COLUMNS = 13;
 
 // Grid geometry for a heatmap drawn in `rect`; shared by the draw and the tap hit test.
 struct HeatmapLayout {
@@ -432,12 +565,14 @@ HeatmapLayout heatmapLayout(GfxRenderer& renderer, const Rect& rect) {
   const int gridAreaWidth = std::max(HEATMAP_ROWS * l.cellFloor, rect.width - HEATMAP_MARGIN * 2 - l.dayLabelW);
   const int gridAreaHeight = std::max(HEATMAP_ROWS * l.cellFloor, rect.height - HEATMAP_MARGIN * 2 - l.headerH);
   l.cellSize = std::max(l.cellFloor, gridAreaWidth / HEATMAP_MAX_COLUMNS);
+  l.cellSize = std::max(l.cellSize, std::min(gridAreaHeight / HEATMAP_ROWS, gridAreaWidth / HEATMAP_FILL_MIN_COLUMNS));
   l.cellSize = std::min(l.cellSize, std::max(l.cellFloor, gridAreaHeight / HEATMAP_ROWS));
   l.columns = std::min(HEATMAP_MAX_COLUMNS, std::max(1, gridAreaWidth / l.cellSize));
   l.gridWidth = l.columns * l.cellSize;
   l.gridHeight = HEATMAP_ROWS * l.cellSize;
   l.gridX = gridAreaX + std::max(0, (gridAreaWidth - l.gridWidth) / 2);
-  l.gridY = gridAreaY + std::max(0, (gridAreaHeight - l.gridHeight) / 2);
+  // Bottom-aligned: beside the week chart, the last row sits on the chart's baseline.
+  l.gridY = gridAreaY + std::max(0, gridAreaHeight - l.gridHeight);
   return l;
 }
 }  // namespace
@@ -461,26 +596,26 @@ void StatsTimelineView::renderWeekChart(GfxRenderer& renderer, const Rect& rect,
     maxSecs = std::max<uint32_t>(maxSecs, seconds[i]);
   }
 
-  // Title: "Week of 16 Nov '26  5'12", with "This device" on the right when the heatmap
-  // above also counts other devices.
+  // Title: "Week of 16 Nov · 5'12" (the heatmap above already shows the year), with "This device" on the right when the
+  // heatmap above also counts other devices.
   uint16_t y;
   uint8_t m, d;
   readingHistoryDateFromDayIndex(monday, y, m, d);
-  char date[24];
-  snprintf(date, sizeof(date), "%u %s '%02u", static_cast<unsigned>(d), monthAbbr(m), static_cast<unsigned>(y % 100));
+  char date[16];
+  snprintf(date, sizeof(date), "%u %s", static_cast<unsigned>(d), monthAbbr(m));
   char title[64];
   snprintf(title, sizeof(title), tr(STR_STATS_WEEK_OF_FORMAT), date);
   char totalBuf[16];
   formatDurationCompact(total, totalBuf, sizeof(totalBuf));
   char line[96];
-  snprintf(line, sizeof(line), "%s  %s", title, totalBuf);
+  snprintf(line, sizeof(line), "%s \xC2\xB7 %s", title, totalBuf);  // "Week of 30 Nov · 8'50"
   const int titleY = rect.y + 4;
-  renderer.drawText(SMALL_FONT_ID, rect.x + pad, titleY, line, true, EpdFontFamily::BOLD);
-  if (deviceNote) {
-    const char* note = tr(STR_STATS_THIS_DEVICE);
-    renderer.drawText(SMALL_FONT_ID, rect.x + rect.width - pad - renderer.getTextWidth(SMALL_FONT_ID, note), titleY,
-                      note);
-  }
+  const char* note = deviceNote ? tr(STR_STATS_THIS_DEVICE) : nullptr;
+  const int noteW = note ? renderer.getTextWidth(SMALL_FONT_ID, note) : 0;
+  const int room = rect.width - 2 * pad - (note ? noteW + 12 : 0);
+  const std::string fitted = renderer.truncatedText(SMALL_FONT_ID, line, std::max(0, room), EpdFontFamily::BOLD);
+  renderer.drawText(SMALL_FONT_ID, rect.x + pad, titleY, fitted.c_str(), true, EpdFontFamily::BOLD);
+  if (note) renderer.drawText(SMALL_FONT_ID, rect.x + rect.width - pad - noteW, titleY, note);
 
   // Bars between the value labels (one line above the tallest) and two label lines below
   // the baseline (day initial, day of month).
@@ -555,8 +690,13 @@ int StatsTimelineView::heatmapWeekAtPoint(GfxRenderer& renderer, const Rect& rec
   return back <= heatmapMaxWeeksBack(history) ? back : -1;
 }
 
+Rect StatsTimelineView::heatmapTodayChip(GfxRenderer& renderer, const Rect& rect) {
+  const int lineH = renderer.getLineHeight(SMALL_FONT_ID);
+  return todayChipAt(renderer, rect.x + rect.width - HEATMAP_MARGIN, rect.y + HEATMAP_MARGIN - 1, lineH + 2);
+}
+
 void StatsTimelineView::renderHeatmap(GfxRenderer& renderer, const Rect& rect, const ReadingTimeHistory& history,
-                                      int endWeeksBack, int selectedWeeksBack, bool focused) {
+                                      int endWeeksBack, int selectedWeeksBack, bool focused, bool todayChip) {
   if (!history.hasAnyData()) {
     renderEmptyState(renderer, rect);
     return;
@@ -598,7 +738,7 @@ void StatsTimelineView::renderHeatmap(GfxRenderer& renderer, const Rect& rect, c
     return anchorWeekMonday >= back ? anchorWeekMonday - back : 0;
   };
 
-  // Summary line: the visible date range plus how many tracked days had any
+  // Summary line: the visible date range plus how many tracked days in it had any
   // reading, e.g. "Jun '24 - Jun '26  |  142 days active". The tally walks the
   // same in-range test the grid below uses, so the count matches what's drawn.
   size_t activeDays = 0;
@@ -613,13 +753,26 @@ void StatsTimelineView::renderHeatmap(GfxRenderer& renderer, const Rect& rect, c
   uint16_t oldYear, newYear;
   uint8_t oldMonth, oldDay, newMonth, newDay;
   readingHistoryDateFromDayIndex(weekMonday(0), oldYear, oldMonth, oldDay);
-  readingHistoryDateFromDayIndex(anchorDay, newYear, newMonth, newDay);
+  readingHistoryDateFromDayIndex(std::min(anchorDay, weekMonday(columns - 1) + 6U), newYear, newMonth, newDay);
 
   char summary[64];
   snprintf(summary, sizeof(summary), "%s '%02u - %s '%02u  |  %u %s", monthAbbr(oldMonth),
            static_cast<unsigned>(oldYear % 100), monthAbbr(newMonth), static_cast<unsigned>(newYear % 100),
            static_cast<unsigned>(activeDays), tr(STR_STATS_DAYS_ACTIVE));
-  renderer.drawCenteredText(SMALL_FONT_ID, rect.y + MARGIN, summary);
+  if (todayChip) {
+    // Scrolled back: the range moves left to make room for the chip on the right.
+    const Rect chip = heatmapTodayChip(renderer, rect);
+    const int summaryW = renderer.getTextWidth(SMALL_FONT_ID, summary);
+    const int summaryX =
+        std::max(rect.x + MARGIN, std::min(rect.x + (rect.width - summaryW) / 2, chip.x - 8 - summaryW));
+    renderer.drawText(SMALL_FONT_ID, summaryX, rect.y + MARGIN, summary);
+    drawTodayChip(renderer, chip);
+  } else {
+    // Centred on the heatmap's own rect, not the screen: the week chart may sit beside it.
+    const std::string fitted = renderer.truncatedText(SMALL_FONT_ID, summary, rect.width - 2 * MARGIN);
+    const int summaryW = renderer.getTextWidth(SMALL_FONT_ID, fitted.c_str());
+    renderer.drawText(SMALL_FONT_ID, rect.x + (rect.width - summaryW) / 2, rect.y + MARGIN, fitted.c_str());
+  }
 
   // Month ticks along the top of the grid, drawn wherever a column's Monday
   // crosses into a new calendar month. A tick is only drawn if the label fits

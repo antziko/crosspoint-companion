@@ -458,6 +458,10 @@ void WifiSelectionActivity::appendHiddenNetworkEntry() {
   placeholder.isEncrypted = true;  // Treated as encrypted; an empty password still connects open APs
   placeholder.hasSavedPassword = false;
   placeholder.isHiddenPlaceholder = true;
+  networks.push_back(placeholder);
+  // Rescan as a row too, so touch has it (buttons also rescan with Right).
+  placeholder.isHiddenPlaceholder = false;
+  placeholder.isRescanPlaceholder = true;
   networks.push_back(std::move(placeholder));
 }
 
@@ -471,12 +475,14 @@ void WifiSelectionActivity::rebuildNetworkRowItems() {
   networkRowItems.reserve(networks.size());
   for (size_t i = 0; i < networks.size(); i++) {
     const auto& network = networks[i];
-    if (!network.isHiddenPlaceholder) {
+    if (!network.isHiddenPlaceholder && !network.isRescanPlaceholder) {
       networkStatuses[i] = std::string(network.hasSavedPassword ? "+ " : "") + (network.isEncrypted ? "* " : "") +
                            getSignalStrengthIndicator(network.rssi);
     }
     fui::ListItem item;
-    item.label = network.isHiddenPlaceholder ? tr(STR_ADD_HIDDEN_NETWORK) : network.ssid.c_str();
+    item.label = network.isHiddenPlaceholder   ? tr(STR_ADD_HIDDEN_NETWORK)
+                 : network.isRescanPlaceholder ? tr(STR_RESCAN_NETWORKS)
+                                               : network.ssid.c_str();
     if (!networkStatuses[i].empty()) item.value = networkStatuses[i].c_str();
     item.actionValue = static_cast<int16_t>(i);
     networkRowItems.push_back(item);
@@ -493,6 +499,10 @@ void WifiSelectionActivity::selectNetwork(const int index) {
   // Synthetic "Add hidden network..." entry: prompt the user to type the SSID first
   if (network.isHiddenPlaceholder) {
     promptHiddenSsid();
+    return;
+  }
+  if (network.isRescanPlaceholder) {
+    startWifiScan();
     return;
   }
 

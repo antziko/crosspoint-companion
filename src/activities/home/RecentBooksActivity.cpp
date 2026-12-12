@@ -6,11 +6,14 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <LibraryText.h>
 #include <SdDebugLog.h>
+#include <Utf8.h>
 #include <Xtc.h>
 #include <esp_heap_caps.h>
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <memory>
 
@@ -21,16 +24,19 @@
 #include "RecentBooksStore.h"
 #include "activities/reader/ReaderUtils.h"
 #include "activities/util/ChoicePromptActivity.h"
+#include "activities/util/KeyboardEntryActivity.h"
 #include "components/ListCursor.h"
 #include "components/TranslationBadge.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
 #include "components/UiAppHelpers.h"
+#include "components/icons/libraryHeaderIcons.h"
 #include "util/BookDelete.h"
 #include "util/LoanExpiry.h"
 #include "util/PageTranslationStore.h"
 #include "util/RecentBooksLine.h"
 #include "util/StringUtils.h"
+#include "util/UnreadBooks.h"
 
 namespace fui = freeink::ui;
 
@@ -136,6 +142,142 @@ int RecentBooksActivity::pickShelfCoverHeight(const int bodyHeight, const int ce
   return SHELF_COVER_LADDER[std::size(SHELF_COVER_LADDER) - 1];
 }
 
+namespace {
+// "Library" where the screen also lists unread books (PSRAM boards), "Recent Books" elsewhere.
+StrId screenTitleId() { return unreadbooks::supported() ? StrId::STR_LIBRARY : StrId::STR_MENU_RECENT_BOOKS; }
+
+// List order is recency for the history and card path order for the Unread list.
+void formatSortLabel(char* buf, const size_t size, const libraryorder::Sort sort, const bool reverse,
+                     const bool unread) {
+  switch (sort) {
+    case libraryorder::Sort::Title:
+      snprintf(buf, size, "%s %s", tr(STR_TITLE), reverse ? "Z-A" : "A-Z");
+      break;
+    case libraryorder::Sort::Author:
+      snprintf(buf, size, "%s %s", tr(STR_AUTHOR), reverse ? "Z-A" : "A-Z");
+      break;
+    case libraryorder::Sort::Recent:
+    default:
+      if (unread) {
+        snprintf(buf, size, "%s %s", tr(STR_SORT_FOLDER), reverse ? "Z-A" : "A-Z");
+      } else {
+        snprintf(buf, size, "%s", reverse ? tr(STR_SORT_OLDEST) : tr(STR_SORT_NEWEST));
+      }
+      break;
+  }
+}
+}  // namespace
+
+libraryorder::Sort RecentBooksActivity::sortOrder() const {
+  const uint8_t sort = APP_STATE.recentBooksSort;
+  return sort < libraryorder::SORT_COUNT ? static_cast<libraryorder::Sort>(sort) : libraryorder::Sort::Recent;
+}
+
+bool RecentBooksActivity::unreadMode() const {
+  return unreadbooks::supported() && APP_STATE.recentBooksFolder == unreadbooks::FILTER;
+}
+
+const char* RecentBooksActivity::listFile() const {
+  return unreadMode() ? unreadbooks::LIST_FILE : RecentBooksStore::HISTORY_FILE;
+}
+
+bool RecentBooksActivity::canReorder() const {
+  return sortOrder() == libraryorder::Sort::Recent && !APP_STATE.recentBooksSortReverse && searchQuery.empty() &&
+         !unreadMode();
+}
+
+bool RecentBooksActivity::isHeaderRow(const int index) const {
+  return index >= 0 && index < listCount() && (offsets[index] & HEADER_ROW) != 0;
+}
+
+RecentBook RecentBooksActivity::headerBook(const uint32_t group) const {
+  RecentBook book;
+  if (group >= groups.size()) return book;
+  const libraryorder::Group& g = groups[group];
+  if (g.authorHash != 0 && g.first < bookOrder.size()) {
+    RecentBook first;
+    if (RecentBooksStore::readAtFile(listFile(), bookOrder[g.first], first)) {
+      book.title = library::cleanPersonName(first.author);
+    }
+  }
+  if (book.title.empty()) book.title = tr(STR_UNKNOWN_AUTHOR);
+  char count[32];
+  snprintf(count, sizeof(count), tr(STR_BOOKS_COUNT), static_cast<int>(g.count));
+  book.author = std::string(g.collapsed ? "+ " : "- ") + count;
+  return book;
+}
+
+void RecentBooksActivity::rebuildRows() {
+  const bool grouped = groupsShown();
+  offsets.clear();
+  offsets.reserve(bookOrder.size() + (grouped ? groups.size() : 0));
+  size_t group = 0;
+  for (size_t pos = 0; pos < bookOrder.size();) {
+    if (grouped && group < groups.size() && groups[group].first == pos) {
+      const libraryorder::Group& g = groups[group];
+      offsets.push_back(HEADER_ROW | static_cast<uint32_t>(group));
+      if (!g.collapsed) {
+        for (size_t k = 0; k < g.count; k++) offsets.push_back(bookOrder[pos + k]);
+      }
+      pos += g.count;
+      group++;
+      continue;
+    }
+    offsets.push_back(bookOrder[pos++]);
+  }
+  rowItems.clear();  // aliases recentBooks
+  recentBooks.clear();
+  windowValid = false;
+}
+
+void RecentBooksActivity::toggleGroup(const int index) {
+  {
+    RenderLock lock(*this);  // the render task reads offsets and the window
+    if (!isHeaderRow(index)) return;
+    const uint32_t group = offsets[index] & ~HEADER_ROW;
+    if (group >= groups.size()) return;
+    libraryorder::Group& g = groups[group];
+    g.collapsed = !g.collapsed;
+    const auto it = std::find(expandedGroups.begin(), expandedGroups.end(), g.authorHash);
+    if (!g.collapsed && it == expandedGroups.end()) expandedGroups.push_back(g.authorHash);
+    if (g.collapsed && it != expandedGroups.end()) expandedGroups.erase(it);
+    closeRouting();
+    rebuildRows();
+    // Rows above the header are unchanged, so the header keeps its index.
+    nav.selected = index;
+    nav.follow(listCount());
+  }
+  requestUpdate(true);
+}
+
+void RecentBooksActivity::reloadKeepingSelection() {
+  {
+    RenderLock lock(*this);
+    closeRouting();
+    rescan();
+    if (listCount() == 0) {
+      nav.selected = 0;
+    } else if (nav.selected >= listCount()) {
+      nav.selected = listCount() - 1;
+    }
+    nav.follow(listCount());
+  }
+  requestUpdate(true);
+}
+
+void RecentBooksActivity::reloadFromTop() {
+  {
+    RenderLock lock(*this);
+    closeRouting();
+    rescan();
+    nav.selected = 0;
+    nav.top = 0;
+    shelfCoversPage = -1;
+    nav.follow(listCount());
+  }
+  requestUpdate(true);
+}
+
 RecentBooksActivity::RecentBooksActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
     : UiListActivity("RecentBooks", renderer, mappedInput, /*wantsTouchLongPress=*/true) {}
 
@@ -145,43 +287,87 @@ void RecentBooksActivity::rescan() {
   folders = filterFolders();
   // A filter for a server since renamed or removed falls back to every book.
   std::string& filter = APP_STATE.recentBooksFolder;
-  if (!filter.empty() && std::find(folders.begin(), folders.end(), filter) == folders.end()) {
+  const bool unread = unreadMode();
+  if (!unread && !filter.empty() && std::find(folders.begin(), folders.end(), filter) == folders.end()) {
     filter.clear();
     APP_STATE.saveToFile();
   }
+  if (unread && !unreadbooks::scannedThisSession()) pendingUnreadScan = true;
 
+  // Two passes over the list: the first counts what the folder filter shows, so the sort
+  // keys are one allocation of exactly that many entries.
+  libraryorder::Builder builder;
   struct ScanContext {
-    std::vector<uint32_t>& offsets;
-    const std::string& filter;
-  } ctx{offsets, filter};
-  offsets.clear();
-  offsets.reserve(RecentBooksStore::MAX_RECENT_BOOKS);
-  RECENT_BOOKS.scan(
-      [](void* raw, const std::string_view path, const uint32_t offset) {
-        auto& c = *static_cast<ScanContext*>(raw);
-        const bool shown = c.filter.empty() || recentline::topFolder(path) == c.filter;
-        if (shown && c.offsets.size() < static_cast<size_t>(RecentBooksStore::MAX_RECENT_BOOKS)) {
-          c.offsets.push_back(offset);
-        }
-        return true;
-      },
-      &ctx);
-
-  rowItems.clear();  // aliases recentBooks
-  recentBooks.clear();
-  windowValid = false;
-
-  // Header count. Empty stays bare -- the body already says "no recent books",
-  // so a "(0)" in the title only repeats it.
-  // The filter stays in the title even when it empties the list.
-  if (!filter.empty()) {
-    snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s · %s (%d)", tr(STR_MENU_RECENT_BOOKS), filter.c_str(),
-             listCount());
-  } else if (offsets.empty()) {
-    snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s", tr(STR_MENU_RECENT_BOOKS));
-  } else {
-    snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s (%d)", tr(STR_MENU_RECENT_BOOKS), listCount());
+    libraryorder::Builder& builder;
+    const std::string* folder;
+    size_t count;
+    bool counting;
+  } ctx{builder, unread || filter.empty() ? nullptr : &filter, 0, true};
+  const RecentBooksStore::BookScanFn visit = [](void* raw, const recentline::Fields& fields, const uint32_t offset) {
+    auto& c = *static_cast<ScanContext*>(raw);
+    if (c.folder && recentline::topFolder(fields.path) != *c.folder) return true;
+    if (c.counting) {
+      c.count++;
+    } else {
+      c.builder.add(offset, fields.path, fields.title, fields.author);
+    }
+    return true;
+  };
+  const auto scanList = [&] {
+    if (unread) {
+      unreadbooks::forEachUnread(visit, &ctx);
+    } else {
+      RecentBooksStore::scanFile(RecentBooksStore::HISTORY_FILE, visit, &ctx);
+    }
+  };
+  scanList();
+  const size_t limit = unread ? unreadbooks::MAX_BOOKS : static_cast<size_t>(RecentBooksStore::MAX_RECENT_BOOKS);
+  const size_t capacity = std::min(ctx.count, limit);
+  const bool reverse = APP_STATE.recentBooksSortReverse;
+  libraryorder::Sort sort = sortOrder();
+#ifndef BOARD_HAS_PSRAM
+  // The build's vectors use plain new, which aborts on OOM: check the internal heap first.
+  // The margin covers the per-book fold strings and the row lists.
+  constexpr size_t SORT_HEAP_MARGIN = 12 * 1024;
+  if (sort != libraryorder::Sort::Recent && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) <
+                                                libraryorder::Builder::bytesFor(capacity) + SORT_HEAP_MARGIN) {
+    LOG_ERR("RBA", "Low heap for sorting %u books, showing list order", static_cast<unsigned>(capacity));
+    sort = libraryorder::Sort::Recent;
   }
+#endif
+  if (!builder.begin(sort, searchQuery, capacity)) {
+    LOG_ERR("RBA", "OOM: sort keys for %u books, showing list order", static_cast<unsigned>(capacity));
+    sort = libraryorder::Sort::Recent;
+    builder.begin(sort, searchQuery, capacity);
+  }
+  ctx.counting = false;
+  scanList();
+  builder.finish(reverse, bookOrder, sort == libraryorder::Sort::Author ? &groups : nullptr);
+  if (sort != libraryorder::Sort::Author) groups.clear();
+  for (auto& g : groups) {
+    g.collapsed = std::find(expandedGroups.begin(), expandedGroups.end(), g.authorHash) == expandedGroups.end();
+  }
+  rebuildRows();
+
+  formatSortLabel(sortLabelBuf, sizeof(sortLabelBuf), sort, reverse, unread);
+  // Header count, in books (group headers are not books). Empty stays bare -- the body
+  // already says the list is empty, so a "(0)" in the title only repeats it.
+  // The filter stays in the title even when it empties the list.
+  const char* name = I18N.get(screenTitleId());
+  const int books = static_cast<int>(bookOrder.size());
+  if (!searchQuery.empty()) {
+    snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s \xc2\xb7 \"%s\" (%d)", name, searchQuery.c_str(), books);
+  } else if (unread) {
+    snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s \xc2\xb7 %s (%d)", name, tr(STR_UNREAD), books);
+  } else if (!filter.empty()) {
+    snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s \xc2\xb7 %s (%d)", name, filter.c_str(), books);
+  } else if (books == 0) {
+    snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s", name);
+  } else {
+    snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s (%d)", name, books);
+  }
+  // A long search or folder name can be cut mid-character; drop the partial sequence.
+  headerTitleBuf[utf8SafeTruncateBuffer(headerTitleBuf, static_cast<int>(strlen(headerTitleBuf)))] = '\0';
 }
 
 // Loans (Libby and /Expired only, to keep the key-file reads off every other row) whose
@@ -214,7 +400,12 @@ void RecentBooksActivity::ensureWindow(const int first, const int count) {
   recentBooks.reserve(WINDOW_SIZE);
   for (int i = 0; i < size; i++) {
     RecentBook book;
-    if (!RECENT_BOOKS.readAt(offsets[start + i], book)) LOG_ERR("RBA", "Unreadable recent entry %d", start + i);
+    const uint32_t offset = offsets[start + i];
+    if (offset & HEADER_ROW) {
+      book = headerBook(offset & ~HEADER_ROW);
+    } else if (!RecentBooksStore::readAtFile(listFile(), offset, book)) {
+      LOG_ERR("RBA", "Unreadable list entry %d", start + i);
+    }
     markIfExpired(book);
     recentBooks.push_back(std::move(book));
   }
@@ -237,8 +428,9 @@ RecentBook RecentBooksActivity::entryAt(const int index) {
     if (const RecentBook* cached = windowBook(index)) return *cached;
     if (index < 0 || index >= listCount()) return book;
     offset = offsets[index];
+    if (offset & HEADER_ROW) return headerBook(offset & ~HEADER_ROW);
   }
-  RECENT_BOOKS.readAt(offset, book);
+  RecentBooksStore::readAtFile(listFile(), offset, book);
   return book;
 }
 
@@ -252,7 +444,11 @@ void RecentBooksActivity::rebuildRowItems() {
     fui::ListItem item;
     item.label = book.title.c_str();
     if (!book.author.empty()) item.subtitle = book.author.c_str();
-    item.icon = listIconFor(UITheme::getFileIcon(book.path), 32);  // subtitle rows carry the larger icon
+    // Group headers carry no path: they take the folder icon and a bold name.
+    const bool header = book.path.empty();
+    item.icon =
+        listIconFor(UITheme::getFileIcon(header ? std::string("/") : book.path), 32);  // subtitle rows: larger icon
+    item.bold = header;
     item.actionValue = static_cast<int16_t>(windowStart + rowItems.size());
     rowItems.push_back(item);
   }
@@ -287,6 +483,7 @@ void RecentBooksActivity::rebuildRowItems() {
 // Swaps with the neighbour in the FILTERED order, which may sit several books
 // away in the full history; the books between keep their places.
 bool RecentBooksActivity::moveSelectedUp() {
+  if (!canReorder()) return false;
   const int index = nav.selected;
   if (index <= 0 || index >= listCount()) return false;
   if (!RECENT_BOOKS.swapEntries(entryAt(index - 1).path, entryAt(index).path)) return false;
@@ -309,6 +506,7 @@ bool RecentBooksActivity::moveSelectedUp() {
 }
 
 bool RecentBooksActivity::moveSelectedDown() {
+  if (!canReorder()) return false;
   const int index = nav.selected;
   if (index < 0 || index + 1 >= listCount()) return false;
   if (!RECENT_BOOKS.swapEntries(entryAt(index).path, entryAt(index + 1).path)) return false;
@@ -378,6 +576,11 @@ void RecentBooksActivity::paintShelfCell(const int index, const bool selected) {
   if (selected) renderer.drawRect(ringX, ringY, ringW, ringH, SHELF_RING_WIDTH, true);
 }
 
+void RecentBooksActivity::presentListFrame() {
+  if (isShelf() && GrayCovers::present(renderer, HalDisplay::FAST_REFRESH)) return;
+  renderer.displayBuffer();
+}
+
 bool RecentBooksActivity::repaintShelfSelection(const int previous, const int next) {
   if (!isShelf()) return false;
 
@@ -399,33 +602,30 @@ bool RecentBooksActivity::repaintShelfSelection(const int previous, const int ne
   if (nextSlot < 0 || nextSlot >= shelfCellCount) return false;
 
   const unsigned long drawStart = millis();
+  // The two cells' cover pixels do not change: gray them again where they were.
+  GrayCovers::beginFrame();
+  GrayCovers::keepCovers();
   nav.selected = next;
   paintShelfCell(previous, false);
   paintShelfCell(next, true);
   const unsigned long drawMs = millis() - drawStart;
 
-  const fui::Rect& from = shelfCellRects[previousSlot];
-  const fui::Rect& to = shelfCellRects[nextSlot];
-  constexpr int ring = SHELF_RING_GAP;
+  // One FAST paint for both cells: two windows would be two full-frame paints on every board
+  // without a proven windowed refresh. The saved cover decodes are the win.
   const unsigned long displayStart = millis();
-  if (renderer.isX3()) {
-    // The X3 panel has no windowed refresh -- HalDisplay::displayWindow falls back to a full
-    // FAST one -- so asking for two windows would cost two full-frame refreshes. One is
-    // strictly better, and the saved cover decodes are the win on that board.
-    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
-  } else {
-    renderer.displayWindowRegion(from.x - ring, from.y - ring, from.width + ring * 2, from.height + ring * 2);
-    renderer.displayWindowRegion(to.x - ring, to.y - ring, to.width + ring * 2, to.height + ring * 2);
-  }
-  SdDebugLog::log("RBA", "shelf step %d->%d draw=%lu display=%lu windowed=%d", previous, next, drawMs,
-                  millis() - displayStart, renderer.isX3() ? 0 : 1);
+  if (!GrayCovers::present(renderer, HalDisplay::FAST_REFRESH)) renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  SdDebugLog::log("RBA", "shelf step %d->%d draw=%lu display=%lu", previous, next, drawMs, millis() - displayStart);
   return true;
 }
 
 void RecentBooksActivity::onEnter() {
+  GrayCovers::syncThumbMode(renderer);
   UiListActivity::onEnter();
 
   app.on(ACTION_HEADER, &RecentBooksActivity::headerActionTrampoline, this);
+  app.on(ACTION_SORT_FLIP, &RecentBooksActivity::sortFlipTrampoline, this);
+  app.on(ACTION_SEARCH_ICON, &RecentBooksActivity::searchIconTrampoline, this);
+  app.on(ACTION_RESCAN_ICON, &RecentBooksActivity::rescanIconTrampoline, this);
 
   // One of the few non-reader screens that follows SETTINGS.displayOrientation
   // (the hold-to-rotate gesture is handled in loop(), see resolveSideNavAction).
@@ -447,14 +647,31 @@ void RecentBooksActivity::onExit() {
   rowItems.clear();
   recentBooks.clear();
   offsets.clear();
+  bookOrder.clear();
+  groups.clear();
   folders.clear();
   windowValid = false;
+}
+
+// Re-applies SETTINGS.displayOrientation: the Control Center rotate tile may have changed it
+// while this screen sat under the panel. The pop that resumes us holds the render lock.
+void RecentBooksActivity::onResume() {
+  Activity::onResume();
+  const auto before = renderer.getOrientation();
+  ReaderUtils::applyOrientation(renderer, SETTINGS.displayOrientation);
+  if (renderer.getOrientation() == before) return;
+  requestUpdate();
 }
 
 void RecentBooksActivity::activateIndex(const int index) {
   // The interaction table can deliver a row index captured before a removal
   // shrank the list; the next render re-registers the rows.
   if (index < 0 || index >= listCount()) return;
+  if (isHeaderRow(index)) {
+    app.clearTapFlash();
+    toggleGroup(index);
+    return;
+  }
   // Opening the book leaves this screen; a lingering flash would gray an
   // unrelated row when the list next appears.
   app.clearTapFlash();
@@ -463,7 +680,11 @@ void RecentBooksActivity::activateIndex(const int index) {
   if (RecentBooksStore::isMissing(book)) {
     // Moved or deleted outside the File Browser: drop it rather than open nothing.
     LOG_DBG("RBA", "Recent book is gone, removing: %s", book.path.c_str());
-    RECENT_BOOKS.removeByPath(book.path);
+    if (unreadMode()) {
+      unreadbooks::forget(book.path);
+    } else {
+      RECENT_BOOKS.removeByPath(book.path);
+    }
     {
       RenderLock lock(*this);
       closeRouting();
@@ -479,13 +700,15 @@ void RecentBooksActivity::activateIndex(const int index) {
 }
 
 void RecentBooksActivity::onRowLongPress(const int index) {
-  if (index < 0 || index >= listCount()) return;
+  if (index < 0 || index >= listCount() || isHeaderRow(index)) return;
   app.clearTapFlash();
   promptBookActions(index);
 }
 
 // List view only: the bookshelf's covers are not rows, and reorder mode owns the gestures.
-bool RecentBooksActivity::canSwipeDelete(const int /*index*/) const { return !isShelf() && !reorderMode; }
+bool RecentBooksActivity::canSwipeDelete(const int index) const {
+  return !isShelf() && !reorderMode && !isHeaderRow(index);
+}
 
 void RecentBooksActivity::swipeDelete(const int index) {
   const RecentBook book = entryAt(index);
@@ -500,28 +723,52 @@ bool RecentBooksActivity::holdOffersReorder() const {
 }
 
 void RecentBooksActivity::promptBookActions(const int index) {
-  if (index < 0 || index >= listCount()) return;
+  if (index < 0 || index >= listCount() || isHeaderRow(index)) return;
   const RecentBook book = entryAt(index);
-  const std::string path = book.path;
-  const std::string title = book.title;
-  if (!holdOffersReorder()) {
-    promptRemoveBook(path, title);
+  if (book.path.empty()) return;
+  const bool offerMove = holdOffersReorder() && canReorder();
+  const bool offerUnread = unreadbooks::supported() && !unreadMode();
+  if (!offerMove && !offerUnread) {
+    promptRemoveBook(book.path, book.title);
     return;
   }
-  // The book's own title is the dialog title: the two actions read as a sentence about it,
+  enum : uint8_t { MOVE, MARK_UNREAD, REMOVE };
+  const char* options[3];
+  std::array<uint8_t, 3> actions{};
+  int count = 0;
+  if (offerMove) {
+    options[count] = tr(STR_MOVE_BOOK);
+    actions[count++] = MOVE;
+  }
+  if (offerUnread) {
+    options[count] = tr(STR_MARK_UNREAD);
+    actions[count++] = MARK_UNREAD;
+  }
+  options[count] = tr(STR_REMOVE_BUTTON);
+  actions[count++] = REMOVE;
+  // The book's own title is the dialog title: the actions read as a sentence about it,
   // and the removal prompt that may follow names it again anyway.
-  const char* options[] = {tr(STR_MOVE_BOOK), tr(STR_REMOVE_BUTTON)};
-  optionPopup.show(title.c_str(), options, 2, 0, [this, index, path, title](const int choice) {
-    if (choice == 0) {
-      if (index >= listCount()) return;
-      // Move what the user held, not whatever the cursor was on: on a touch board the
-      // cursor is still withheld (ListCursor) and sits wherever the last button press left it.
-      moveSelectionTo(index);
-      reorderMode = true;
-      requestUpdate();
-      return;
+  optionPopup.show(book.title.c_str(), options, count, 0, [this, index, book, actions, count](const int choice) {
+    if (choice < 0 || choice >= count) return;
+    switch (actions[choice]) {
+      case MOVE:
+        if (index >= listCount()) return;
+        // Move what the user held, not whatever the cursor was on: on a touch board the
+        // cursor is still withheld (ListCursor) and sits wherever the last button press left it.
+        moveSelectionTo(index);
+        reorderMode = true;
+        requestUpdate();
+        return;
+      case MARK_UNREAD:
+        if (unreadbooks::markUnread(book)) {
+          LOG_DBG("RBA", "Marked unread: %s", book.path.c_str());
+          reloadKeepingSelection();
+        }
+        return;
+      default:
+        promptRemoveBook(book.path, book.title);
+        return;
     }
-    promptRemoveBook(path, title);
   });
   requestUpdate();
 }
@@ -612,7 +859,7 @@ bool RecentBooksActivity::handleButtons() {
   if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
     if (isShelf()) {
       stepShelfSelection(-1);
-    } else {
+    } else if (canReorder()) {
       moveSelectedUp();
     }
     return true;
@@ -620,7 +867,7 @@ bool RecentBooksActivity::handleButtons() {
   if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
     if (isShelf()) {
       stepShelfSelection(1);
-    } else {
+    } else if (canReorder()) {
       moveSelectedDown();
     }
     return true;
@@ -726,6 +973,7 @@ void RecentBooksActivity::render(RenderLock&& lock) {
   // incrementally: this path redraws every visible cover from SD and refreshes the whole
   // panel, that one touches two cells.
   const unsigned long renderStart = millis();
+  GrayCovers::beginFrame();
   UiListActivity::render(std::move(lock));
   if (isShelf()) {
     SdDebugLog::log("RBA", "shelf full ms=%lu cells=%d sel=%d", millis() - renderStart, shelfCellCount,
@@ -761,34 +1009,196 @@ void RecentBooksActivity::applyView(const int view) {
     // rowItems' label pointers are what the render task dereferences, and the
     // prewarm inside depends on the new view -- both must move under the lock,
     // like moveSelectedUp's reload does.
-    rebuildRowItems();
+    rebuildRows();
+    if (nav.selected >= listCount()) nav.selected = std::max(0, listCount() - 1);
     nav.follow(listCount());
     SETTINGS.saveToFile();
   }
   requestUpdate(true);
 }
 
-// View / Folder. Opened by a Back hold or a header tap.
+// View / Folder / Sort, then Search and Rescan card where offered. Opened by a Back hold or a
+// header tap.
 void RecentBooksActivity::showOptionsMenu() {
-  static constexpr StrId OPTIONS[] = {StrId::STR_RECENT_MENU_VIEW, StrId::STR_RECENT_MENU_FOLDER};
-  optionPopup.show(StrId::STR_MENU_RECENT_BOOKS, OPTIONS, 2, 0,
-                   [this](const int idx) { pendingPicker = idx == 0 ? PendingPicker::View : PendingPicker::Folder; });
+  menuActions.clear();
+  menuActions.reserve(6);
+  std::vector<std::string> options;
+  options.reserve(6);
+  const auto add = [&](const MenuAction action, const char* label) {
+    menuActions.push_back(action);
+    options.emplace_back(label);
+  };
+  add(MenuAction::View, tr(STR_RECENT_MENU_VIEW));
+  add(MenuAction::Folder, tr(STR_RECENT_MENU_FOLDER));
+  add(MenuAction::Sort, tr(STR_LIBRARY_SORT));
+  // Typing a query is a touch-keyboard job; on the button boards it would be a long walk
+  // through the on-screen keys.
+  if (mappedInput.hasTouch()) add(MenuAction::Search, tr(STR_SEARCH));
+  if (!searchQuery.empty()) add(MenuAction::ClearSearch, tr(STR_CLEAR_SEARCH));
+  if (unreadbooks::supported()) add(MenuAction::Rescan, tr(STR_RESCAN_CARD));
+  optionPopup.show(screenTitleId(), options, 0, [this](const int idx) {
+    if (idx < 0 || idx >= static_cast<int>(menuActions.size())) return;
+    switch (menuActions[idx]) {
+      case MenuAction::View:
+        pendingPicker = PendingPicker::View;
+        break;
+      case MenuAction::Folder:
+        pendingPicker = PendingPicker::Folder;
+        break;
+      case MenuAction::Sort:
+        pendingPicker = PendingPicker::Sort;
+        break;
+      case MenuAction::Search:
+        pendingPicker = PendingPicker::Search;
+        break;
+      case MenuAction::ClearSearch:
+        applySearch("");
+        break;
+      case MenuAction::Rescan:
+        // The walk rebuilds the Unread list, so show it.
+        if (!unreadMode()) applyFolder(unreadbooks::FILTER);
+        pendingUnreadScan = true;
+        break;
+    }
+  });
   requestUpdate();
 }
 
-// All / each OPDS server's folder / Libby.
-void RecentBooksActivity::showFolderPicker() {
+// Recent / Title / Author, the current one marked with its direction. Choosing it again flips it.
+// Unread books have no read date, so there the first entry is Folder and a trailing Recent leaves
+// the Unread list for the reading history, newest first.
+void RecentBooksActivity::showSortPicker() {
+  const bool unread = unreadMode();
   std::vector<std::string> options;
-  options.reserve(folders.size() + 1);
+  options.reserve(libraryorder::SORT_COUNT + 1);
+  options.emplace_back(unread ? tr(STR_SORT_FOLDER) : tr(STR_SORT_RECENT));
+  options.emplace_back(tr(STR_TITLE));
+  options.emplace_back(tr(STR_AUTHOR));
+  if (unread) options.emplace_back(tr(STR_SORT_RECENT));
+  const auto current = static_cast<int>(sortOrder());
+  options[current] += " (";
+  options[current] += sortLabelBuf;
+  options[current] += ")";
+  optionPopup.show(StrId::STR_LIBRARY_SORT, options, current, [this](const int idx) {
+    if (idx == libraryorder::SORT_COUNT) {
+      APP_STATE.recentBooksSort = static_cast<uint8_t>(libraryorder::Sort::Recent);
+      APP_STATE.recentBooksSortReverse = false;
+      APP_STATE.recentBooksFolder.clear();
+      APP_STATE.saveToFile();
+      SdDebugLog::log("RBA", "sort recent: left unread list");
+      reloadFromTop();
+      return;
+    }
+    applySort(static_cast<libraryorder::Sort>(idx));
+  });
+  requestUpdate();
+}
+
+void RecentBooksActivity::applySort(const libraryorder::Sort sort) {
+  if (static_cast<uint8_t>(sort) >= libraryorder::SORT_COUNT) return;
+  if (sort == sortOrder()) {
+    APP_STATE.recentBooksSortReverse = !APP_STATE.recentBooksSortReverse;
+  } else {
+    APP_STATE.recentBooksSort = static_cast<uint8_t>(sort);
+    APP_STATE.recentBooksSortReverse = false;
+  }
+  APP_STATE.saveToFile();
+  reloadFromTop();
+}
+
+void RecentBooksActivity::flipSortDirection() { applySort(sortOrder()); }
+
+void RecentBooksActivity::startSearch() {
+  startActivityForResultNoThrow<KeyboardEntryActivity>(
+      [this](const ActivityResult& result) {
+        if (result.isCancelled) return;
+        applySearch(std::get<KeyboardResult>(result.data).text);
+      },
+      renderer, mappedInput, tr(STR_SEARCH), searchQuery, 32);
+}
+
+void RecentBooksActivity::applySearch(const std::string& query) {
+  const size_t first = query.find_first_not_of(' ');
+  const std::string trimmed =
+      first == std::string::npos ? std::string() : query.substr(first, query.find_last_not_of(' ') - first + 1);
+  if (trimmed == searchQuery) return;
+  searchQuery = trimmed;
+  reloadFromTop();
+}
+
+void RecentBooksActivity::runUnreadScan() {
+  pendingUnreadScan = false;
+  if (!unreadMode()) return;  // left the Unread filter before the scan started
+  struct Progress {
+    RecentBooksActivity* self;
+    Rect rect;
+    int last;
+    bool stopped;
+    bool goHome;
+  };
+  Progress progress{this, Rect{}, -1, false, false};
+  {
+    // The popup is drawn and flushed from here, like repaintShelfSelection; the lock keeps
+    // the render task off the framebuffer for the whole walk.
+    RenderLock lock(*this);
+    progress.rect = GUI.drawPopup(renderer, tr(STR_SCANNING));
+    unreadbooks::rebuild(
+        [](void* raw, const int done, const int total) {
+          auto& p = *static_cast<Progress*>(raw);
+          // Back, a tap or Home stops the scan; what it has read so far is kept.
+          const MappedInputManager& input = p.self->mappedInput;
+          input.update(/*deferHomeButtonAction=*/true);
+          int x = 0;
+          int y = 0;
+          if (input.wasPressed(MappedInputManager::Button::Back) || input.wasScreenTapped(x, y)) p.stopped = true;
+          if (input.wasHomeGesture()) p.stopped = p.goHome = true;
+          if (p.stopped) return false;
+          const int pct = total <= 0 ? 5 : 5 + done * 95 / total;
+          if (pct / 5 == p.last / 5) return true;  // a panel refresh per 5%
+          p.last = pct;
+          GUI.fillPopupProgress(p.self->renderer, p.rect, pct);
+          return true;
+        },
+        &progress);
+    closeRouting();
+    rescan();
+    nav.selected = 0;
+    nav.top = 0;
+    shelfCoversPage = -1;
+    nav.follow(listCount());
+  }
+  if (progress.goHome) {
+    onGoHome();
+    return;
+  }
+  // The Back press that stopped the scan must not also leave the screen on its release.
+  if (progress.stopped) swallowReleaseAfterPopup = true;
+  requestUpdate(true);
+}
+
+// All / Unread (PSRAM boards) / each OPDS server's folder / Libby.
+void RecentBooksActivity::showFolderPicker() {
+  const bool offerUnread = unreadbooks::supported();
+  const int firstFolder = offerUnread ? 2 : 1;
+  std::vector<std::string> options;
+  options.reserve(folders.size() + 2);
   options.emplace_back(tr(STR_RECENT_FOLDER_ALL));
+  if (offerUnread) options.emplace_back(tr(STR_UNREAD));
   for (const auto& folder : folders) options.push_back(folder);
-  const auto it = std::find(folders.begin(), folders.end(), APP_STATE.recentBooksFolder);
-  const int selected = it == folders.end() ? 0 : 1 + static_cast<int>(it - folders.begin());
-  optionPopup.show(StrId::STR_RECENT_MENU_FOLDER, options, selected, [this](const int idx) {
+  int selected = 0;
+  if (unreadMode()) {
+    selected = 1;
+  } else {
+    const auto it = std::find(folders.begin(), folders.end(), APP_STATE.recentBooksFolder);
+    if (it != folders.end()) selected = firstFolder + static_cast<int>(it - folders.begin());
+  }
+  optionPopup.show(StrId::STR_RECENT_MENU_FOLDER, options, selected, [this, offerUnread, firstFolder](const int idx) {
     if (idx == 0) {
       applyFolder("");
-    } else if (idx - 1 < static_cast<int>(folders.size())) {
-      applyFolder(folders[idx - 1]);
+    } else if (offerUnread && idx == 1) {
+      applyFolder(unreadbooks::FILTER);
+    } else if (idx - firstFolder >= 0 && idx - firstFolder < static_cast<int>(folders.size())) {
+      applyFolder(folders[idx - firstFolder]);
     }
   });
   requestUpdate();
@@ -798,16 +1208,7 @@ void RecentBooksActivity::applyFolder(const std::string& folder) {
   if (APP_STATE.recentBooksFolder == folder) return;
   APP_STATE.recentBooksFolder = folder;
   APP_STATE.saveToFile();
-  {
-    RenderLock lock(*this);  // the render task reads offsets and the window
-    closeRouting();
-    rescan();
-    nav.selected = 0;
-    nav.top = 0;
-    shelfCoversPage = -1;
-    nav.follow(listCount());
-  }
-  requestUpdate(true);
+  reloadFromTop();
 }
 
 // List / Bookshelf 2x2 / Bookshelf 3x3. Opened from the View / Folder menu; the
@@ -828,15 +1229,96 @@ void RecentBooksActivity::headerActionTrampoline(const fui::ActionEvent&, void* 
   self->showOptionsMenu();
 }
 
+void RecentBooksActivity::sortFlipTrampoline(const fui::ActionEvent&, void* user) {
+  auto* self = static_cast<RecentBooksActivity*>(user);
+  self->app.clearTapFlash();
+  self->flipSortDirection();
+}
+
+void RecentBooksActivity::searchIconTrampoline(const fui::ActionEvent&, void* user) {
+  auto* self = static_cast<RecentBooksActivity*>(user);
+  self->app.clearTapFlash();
+  self->pendingPicker = PendingPicker::Search;  // the keyboard opens from loop(), like the menu's
+}
+
+void RecentBooksActivity::rescanIconTrampoline(const fui::ActionEvent&, void* user) {
+  auto* self = static_cast<RecentBooksActivity*>(user);
+  self->app.clearTapFlash();
+  self->pendingUnreadScan = true;  // the icon exists only in the Unread view
+}
+
+int RecentBooksActivity::headerIconCells(const Rect& header, Rect cells[HEADER_ICON_CELLS],
+                                         fui::ActionId actions[HEADER_ICON_CELLS]) const {
+  // Move mode owns every tap, and the header names the mode then.
+  if (!mappedInput.hasTouch() || reorderMode) return 0;
+  constexpr int CELL = 48;  // a 24 px icon with a finger-sized target around it
+  const int pad = UITheme::getInstance().getMetrics().headerSidePadding + BaseTheme::headerCornerClearance(renderer);
+  // The rightmost icon's edge sits on the header's side padding, clear of the rounded corner.
+  int right = header.x + header.width - pad + (CELL - 24) / 2;
+  int count = 0;
+  const auto add = [&](const fui::ActionId action) {
+    right -= CELL;
+    cells[count] = Rect{right, header.y, CELL, header.height};
+    actions[count++] = action;
+  };
+  add(ACTION_SEARCH_ICON);
+  if (unreadMode()) add(ACTION_RESCAN_ICON);
+  return count;
+}
+
+namespace {
+// Generated icons are stored upright (bit 0 = ink); drawPixel applies the screen orientation.
+void drawUprightIcon(const GfxRenderer& renderer, const freeink::Icon& icon, const int x, const int y) {
+  const int rowBytes = (icon.w + 7) / 8;
+  for (int row = 0; row < icon.h; row++) {
+    for (int col = 0; col < icon.w; col++) {
+      if (((icon.bits[row * rowBytes + (col >> 3)] >> (7 - (col & 7))) & 1) == 0) {
+        renderer.drawPixel(x + col, y + row, true);
+      }
+    }
+  }
+}
+}  // namespace
+
+void RecentBooksActivity::drawChrome() {
+  Rect header = UITheme::getInstance().getSafeHeaderRect(renderer);
+  Rect cells[HEADER_ICON_CELLS];
+  fui::ActionId actions[HEADER_ICON_CELLS];
+  const int icons = headerIconCells(header, cells, actions);
+  const Rect text = icons > 0 ? Rect{header.x, header.y, cells[icons - 1].x - header.x, header.height} : header;
+  // Move mode renames the header; the order is not what the user reads then.
+  GUI.drawHeader(renderer, text, headerTitle(), reorderMode ? nullptr : sortLabelBuf);
+  for (int i = 0; i < icons; i++) {
+    const freeink::Icon& icon = actions[i] == ACTION_SEARCH_ICON ? icon_library_search_24 : icon_library_rescan_24;
+    drawUprightIcon(renderer, icon, cells[i].x + (cells[i].width - icon.w) / 2,
+                    cells[i].y + (cells[i].height - icon.h) / 2);
+  }
+}
+
 bool RecentBooksActivity::handleCustomInput() {
   if (pendingPicker != PendingPicker::None && !optionPopup.isActive()) {
     const PendingPicker picker = pendingPicker;
     pendingPicker = PendingPicker::None;
-    if (picker == PendingPicker::View) {
-      showViewPicker();
-    } else {
-      showFolderPicker();
+    switch (picker) {
+      case PendingPicker::View:
+        showViewPicker();
+        break;
+      case PendingPicker::Folder:
+        showFolderPicker();
+        break;
+      case PendingPicker::Sort:
+        showSortPicker();
+        break;
+      case PendingPicker::Search:
+        startSearch();
+        break;
+      case PendingPicker::None:
+        break;
     }
+    return true;
+  }
+  if (pendingUnreadScan && !optionPopup.isActive()) {
+    runUnreadScan();
     return true;
   }
   if (optionPopup.isActive()) {
@@ -895,8 +1377,9 @@ void RecentBooksActivity::promptRemoveBook(const std::string& path, const std::s
       onSelectBook(PageTranslationStore::companionPath(path));
       return;
     }
-    const bool removed = choice->action == ChoicePromptActivity::ACTION_SKIP ? deleteBookFromDevice(path)
-                                                                             : RECENT_BOOKS.removeByPath(path);
+    const bool deleting = choice->action == ChoicePromptActivity::ACTION_SKIP;
+    const bool removed = deleting ? deleteBookFromDevice(path) : RECENT_BOOKS.removeByPath(path);
+    if (removed && deleting && unreadbooks::supported()) unreadbooks::forget(path);
     if (removed) {
       LOG_DBG("RBA", "Removed from recents: %s", path.c_str());
       {
@@ -953,7 +1436,12 @@ void RecentBooksActivity::loadShelfCovers() {
   for (const RecentBook& book : page) {
     progress++;
     if (book.coverBmpPath.empty()) continue;
-    if (Storage.exists(UITheme::getCoverThumbPath(book.coverBmpPath, coverHeight).c_str())) continue;
+    const std::string thumbPath = UITheme::getCoverThumbPath(book.coverBmpPath, coverHeight);
+    if (Storage.exists(thumbPath.c_str())) continue;
+    // Failed already this session (e.g. an expired loan): no popup, no repaint.
+    if (Epub::thumbGenFailed(thumbPath)) continue;
+    // An expired loan cannot be unlocked: skip it before any popup (date read from its key file).
+    if (loanexpiry::inExpiredFolder(book.path) || loanexpiry::isExpired(book.path)) continue;
 
     if (!showingLoading) {
       showingLoading = true;
@@ -970,10 +1458,12 @@ void RecentBooksActivity::loadShelfCovers() {
     bool ok = false;
     if (FsHelpers::hasReflowableBookExtension(book.path)) {
       Epub epub(book.path, "/.crosspoint");
-      // Metadata only -- generateThumbBmp needs the cache loaded, nothing else.
-      epub.load(/*buildIfMissing=*/false, /*skipLoadingCss=*/true);
+      // Metadata only -- generateThumbBmp needs the cache loaded, nothing else. A book never
+      // opened has no cache: read the cover straight from its package, as Home does.
+      const bool cached = epub.load(/*buildIfMissing=*/false, /*skipLoadingCss=*/true);
       GfxRenderer::FrameBufferLoan loan(renderer);
-      ok = epub.generateThumbBmp(coverHeight);
+      ok = cached ? epub.generateThumbBmp(coverHeight) : epub.generateThumbBmpFromSource(coverHeight);
+      if (!ok) SdDebugLog::log("RBA", "shelf thumb fail cached=%d", cached ? 1 : 0);
     } else if (FsHelpers::hasXtcExtension(book.path)) {
       Xtc xtc(book.path, "/.crosspoint");
       if (xtc.load()) {
@@ -1054,6 +1544,7 @@ bool RecentBooksActivity::shelfCoverPainter(fui::DrawTarget&, const fui::Rect re
         int drawX = rect.x;
         if (bitmap.getWidth() < rect.width) drawX = rect.x + (rect.width - bitmap.getWidth()) / 2;
         renderer.drawBitmap(bitmap, drawX, rect.y, rect.width, rect.height, cropX, cropY);
+        GrayCovers::noteBitmap(thumbPath, drawX, rect.y, rect.width, rect.height, cropX, cropY);
         drawTranslationBadge(renderer, book->path, rect.x, rect.y, rect.width, rect.height);
         return true;
       }
@@ -1261,7 +1752,7 @@ void RecentBooksActivity::buildScreen(UiScreen& screen) {
   // separation, and on a tall-header theme those pixels are a whole ladder rung.
   if (!isShelf()) screen.spacer(static_cast<int16_t>(metrics.verticalSpacing));
 
-  // Tap the title to cycle List -> 2x2 -> 3x3. drawChrome() paints the header
+  // Tap the title for the options menu. drawChrome() paints the header
   // straight to the renderer, outside the frame, so the band carries no hit
   // rect of its own -- this publishes one over exactly the rect drawChrome()
   // draws into. Registered before the empty-list return so the view is still
@@ -1269,15 +1760,32 @@ void RecentBooksActivity::buildScreen(UiScreen& screen) {
   //
   // Touch only: a button board reaches the picker through the Back hold, and an
   // unreachable rect would just spend one of the frame's interaction slots.
+  // The right half, where drawChrome() puts the order, flips its direction; the icon cells
+  // at the right end search and (in the Unread view) rescan.
   if (mappedInput.hasTouch()) {
-    screen.frame().hit(
-        fui::Rect{0, static_cast<int16_t>(metrics.topPadding), static_cast<int16_t>(renderer.getScreenWidth()),
-                  static_cast<int16_t>(metrics.headerHeight)},
-        ACTION_HEADER, 0, fui::InputTouch);
+    const auto top = static_cast<int16_t>(metrics.topPadding);
+    const auto height = static_cast<int16_t>(metrics.headerHeight);
+    Rect cells[HEADER_ICON_CELLS];
+    fui::ActionId actions[HEADER_ICON_CELLS];
+    const int icons = headerIconCells(UITheme::getInstance().getSafeHeaderRect(renderer), cells, actions);
+    const int width = icons > 0 ? cells[icons - 1].x : renderer.getScreenWidth();
+    const auto half = static_cast<int16_t>(std::min(renderer.getScreenWidth() / 2, width));
+    screen.frame().hit(fui::Rect{0, top, half, height}, ACTION_HEADER, 0, fui::InputTouch);
+    if (width > half) {
+      screen.frame().hit(fui::Rect{half, top, static_cast<int16_t>(width - half), height}, ACTION_SORT_FLIP, 0,
+                         fui::InputTouch);
+    }
+    for (int i = 0; i < icons; i++) {
+      screen.frame().hit(fui::Rect{static_cast<int16_t>(cells[i].x), top, static_cast<int16_t>(cells[i].width), height},
+                         actions[i], 0, fui::InputTouch);
+    }
   }
 
   if (listCount() == 0) {
-    screen.centeredText(tr(STR_NO_RECENT_BOOKS), screen.theme().smallText);
+    const StrId empty = !searchQuery.empty() ? StrId::STR_NO_MATCHING_BOOKS
+                        : unreadMode()       ? StrId::STR_NO_UNREAD_BOOKS
+                                             : StrId::STR_NO_RECENT_BOOKS;
+    screen.centeredText(I18N.get(empty), screen.theme().smallText);
     return;
   }
 
@@ -1295,10 +1803,10 @@ void RecentBooksActivity::buildScreen(UiScreen& screen) {
   // Book rows read exactly like the OPDS browser's (buildBrowsingScreen): the
   // title on the first line, the author under it, and only the SHORT line bold
   // — bold glyphs are wider, so the title stays regular and fits more
-  // characters before it ellipsizes. Both lines keep the default maxLines, so
-  // a row is exactly two lines, never three (a wrapped title would collide
-  // with the author anyway: the label band is one line tall).
+  // characters. A long title wraps to a second line and then ellipsizes; the
+  // row grows to fit it (UiListActivity::renderListFrame settles the viewport).
   props.labelText = usesBodyLabel() ? screen.theme().bodyText : screen.theme().smallText;
+  props.labelText.maxLines = 2;
   props.subtitleText = screen.theme().smallText;
   props.subtitleText.bold = true;
   // Both styles are final from here: textStylesExplicit stops Screen::list()
@@ -1338,7 +1846,8 @@ void RecentBooksActivity::drawFooter() {
 
   // No rows: blank the row-action hints, same as FileBrowserActivity.
   const bool empty = listCount() == 0;
-  const auto labels = mappedInput.mapLabels(tr(STR_HOME), empty ? "" : tr(STR_OPEN), empty ? "" : tr(STR_DIR_UP),
-                                            empty ? "" : tr(STR_DIR_DOWN));
+  const bool reorder = !empty && canReorder();
+  const auto labels = mappedInput.mapLabels(tr(STR_HOME), empty ? "" : tr(STR_OPEN), reorder ? tr(STR_DIR_UP) : "",
+                                            reorder ? tr(STR_DIR_DOWN) : "");
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 }

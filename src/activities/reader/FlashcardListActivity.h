@@ -33,13 +33,14 @@ class FlashcardListActivity final : public Activity {
   // Mastered level): the review overview's chart bars.
   explicit FlashcardListActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string bookCachePath,
                                  const Epub* book = nullptr, const int openCard = -1, std::string openWord = {},
-                                 const int boxFilter = -1)
+                                 const int boxFilter = -1, const int openPlace = 0)
       : Activity("FlashcardList", renderer, mappedInput),
         book(book),
         cachePath(std::move(bookCachePath)),
         openCard_(openCard),
         openWord_(std::move(openWord)),
         boxFilter_(boxFilter),
+        openPlace_(openPlace),
         controller(renderer, mappedInput, *this, cachePath) {}
 
   void onEnter() override;
@@ -65,13 +66,15 @@ class FlashcardListActivity final : public Activity {
   int totalCount = 0;
   static constexpr int WINDOW_CAP = 16;  // >= max rows per page; bounded RAM
   FlashcardDeck::Entry window[WINDOW_CAP];
-  int windowStart = -1;  // newest-first index of window[0]; -1 = invalid
+  uint8_t windowPlaces[WINDOW_CAP] = {};  // places per window row (1 = the card's own only)
+  int windowStart = -1;                   // newest-first index of window[0]; -1 = invalid
   int windowLen = 0;
   int selectedIndex = 0;
   int openCard_ = -1;
   std::string openWord_;
   // A box-filtered list: list row i is the card at newest-first deck index filtered_[i].
   int boxFilter_ = -1;
+  int openPlace_ = 0;  // the place openCard_ opens on
   std::vector<uint16_t> filtered_;
   int deckTotal_ = 0;
   int deckIndex(int uiIndex) const { return boxFilter_ >= 0 ? filtered_[uiIndex] : uiIndex; }
@@ -83,6 +86,10 @@ class FlashcardListActivity final : public Activity {
   FlashcardDeck::Entry detail;  // the one resident full card (word+excerpt+chapter)
   int detailSpine = -1;         // spine the detail card was saved on, -1 = unknown (no Go to page)
   float detailProgress = 0.0f;  // its page as a fraction of that chapter
+  // The detail card's place on show (FlashcardDeck::placeCount); detail.chapter/excerpt hold it.
+  int placeIndex_ = 0;
+  int placeCount_ = 1;
+  bool placeHoldFired_ = false;  // a Left/Up hold opened Remove Place: swallow its release
   // Shortest saved title matched by prefix against the TOC, so a short stub cannot pick a
   // chapter at random.
   static constexpr size_t kMinTitlePrefix = 16;
@@ -104,6 +111,8 @@ class FlashcardListActivity final : public Activity {
   void openDetail();  // load the selected card full -> phase = Detail
   void flipDetail();  // look the detail card up in the dictionary
   void jumpToDetailPage();
+  void showPlace(int index);  // load place `index` of the detail card and repaint
+  void promptRemovePlace();
   void deleteSelected();
   void resolveDetailPosition();
   void renderList();
@@ -119,7 +128,7 @@ class FlashcardListActivity final : public Activity {
 
   // Touch boards draw no button-hint strip, so each hint gets an on-screen button instead
   // (same bar as FlashcardReviewActivity's).
-  enum class Tap : uint8_t { Back, Flip, GoToPage, Delete, Cancel, ConfirmDelete };
+  enum class Tap : uint8_t { Back, Flip, GoToPage, Delete, Cancel, ConfirmDelete, NextPlace, RemovePlace };
   static constexpr int MAX_TAP_ACTIONS = 4;
   static constexpr int TAP_BUTTON_PADDING_Y = 12;
   static constexpr int TAP_BUTTON_GAP = 10;

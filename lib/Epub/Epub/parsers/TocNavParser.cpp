@@ -73,7 +73,15 @@ void XMLCALL TocNavParser::startElement(void* userData, const XML_Char* name, co
     for (int i = 0; atts[i]; i += 2) {
       if ((strcmp(atts[i], "epub:type") == 0 || strcmp(atts[i], "type") == 0) && strcmp(atts[i + 1], "toc") == 0) {
         self->state = IN_NAV_TOC;
+        self->pageListNav = false;
         LOG_DBG("NAV", "Found nav toc element");
+        return;
+      }
+      if ((strcmp(atts[i], "epub:type") == 0 || strcmp(atts[i], "type") == 0) &&
+          strcmp(atts[i + 1], "page-list") == 0) {
+        self->state = IN_NAV_TOC;
+        self->pageListNav = true;
+        LOG_DBG("NAV", "Found nav page-list element");
         return;
       }
     }
@@ -136,7 +144,9 @@ void XMLCALL TocNavParser::endElement(void* userData, const XML_Char* name) {
         anchor = FsHelpers::decodeUriEscapes(rawTarget.substr(pos + 1));
       }
 
-      if (self->cache) {
+      if (self->cache && self->pageListNav) {
+        self->cache->createPageListEntry(self->currentLabel, href, anchor);
+      } else if (self->cache) {
         // olDepth gives us the nesting level (1-based from the outer ol)
         self->cache->createTocEntry(self->currentLabel, href, anchor, self->olDepth);
       }
@@ -165,6 +175,7 @@ void XMLCALL TocNavParser::endElement(void* userData, const XML_Char* name) {
 
   if (strcmp(name, "nav") == 0 && self->state >= IN_NAV_TOC) {
     self->state = IN_BODY;
+    self->pageListNav = false;
     LOG_DBG("NAV", "Finished parsing nav toc");
     return;
   }

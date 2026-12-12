@@ -42,6 +42,12 @@ class GfxRenderer {
     return trackingBetween(left, right, tracking);
   }
   int getSpaceAdvance(int, uint32_t, uint32_t, EpdFontFamily::Style) const { return 4; }
+  // Every glyph: 8 px advance, ink 10 px above the baseline.
+  bool getCodepointMetrics(int, uint32_t, EpdFontFamily::Style, int32_t& advanceFP, int& top) const {
+    advanceFP = 8 << 4;
+    top = 10;
+    return true;
+  }
   bool isSdCardFont(int) const { return false; }
   void ensureSdCardFontReady(int, const std::deque<std::string>&, bool, uint8_t) const {}
   // Packed variant: WordStore arena chunks of NUL-separated words.

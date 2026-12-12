@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <string>
@@ -27,14 +28,15 @@
 namespace fui = freeink::ui;
 
 namespace {
-// Tab labels for Font | Size | Layout | Style | Dictionary | Cards.
-constexpr StrId TAB_NAME_IDS[] = {StrId::STR_FONT,        StrId::STR_SIZE,        StrId::STR_LAYOUT,
-                                  StrId::STR_STYLE,       StrId::STR_TS_TAB_LANG, StrId::STR_READER_DICTIONARY,
-                                  StrId::STR_TS_TAB_CARDS};
+// Tab labels, in Tab order: Font | Page | Style | Lang | Dict | Cards.
+constexpr StrId TAB_NAME_IDS[] = {StrId::STR_FONT,         StrId::STR_TS_TAB_PAGE,  StrId::STR_STYLE,
+                                  StrId::STR_TS_TAB_LANG,  StrId::STR_TS_TAB_DICT,  StrId::STR_TS_TAB_CARDS,
+                                  StrId::STR_LANG_ENGLISH, StrId::STR_LANG_CHINESE, StrId::STR_LANG_JAPANESE};
 
 constexpr StrId LAYOUT_ROW_NAME_IDS[] = {
-    StrId::STR_LINE_SPACING, StrId::STR_WORD_SPACING, StrId::STR_TS_LETTER_SPACING, StrId::STR_TS_PARA_SPACING,
-    StrId::STR_TS_INDENT,    StrId::STR_ALIGNMENT,    StrId::STR_TS_MARGIN};
+    StrId::STR_TS_FONT_SIZE,      StrId::STR_LINE_SPACING,    StrId::STR_WORD_SPACING,
+    StrId::STR_TS_LETTER_SPACING, StrId::STR_TS_PARA_SPACING, StrId::STR_TS_INDENT,
+    StrId::STR_ALIGNMENT,         StrId::STR_TS_MARGIN,       StrId::STR_TS_MARGIN_VERTICAL};
 constexpr StrId STYLE_ROW_NAME_IDS[] = {StrId::STR_FOCUS_READING,    StrId::STR_TS_HYPHENS,
                                         StrId::STR_TS_BOOK_STYLE,    StrId::STR_PUBLISHER_FONTS,
                                         StrId::STR_TS_ANTI_ALIASING, StrId::STR_TS_TEXT_WEIGHT};
@@ -137,13 +139,35 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
       addTab(Tab::Style);
       addTab(Tab::Dictionary);
       break;
+    case Mode::Cards:
+      addTab(Tab::Cards);
+      break;
+    case Mode::BookFonts:
+      addTab(Tab::FontEn);
+      addTab(Tab::FontZh);
+      addTab(Tab::FontJa);
+      break;
+    case Mode::Book:
+      addTab(Tab::Family);
+      addTab(Tab::Layout);
+      addTab(Tab::Style);
+      addTab(Tab::Language);
+      addTab(Tab::Dictionary);
+      break;
     default:
-      for (int t = 0; t < static_cast<int>(Tab::Count); t++) addTab(static_cast<Tab>(t));
+      for (int t = 0; t < static_cast<int>(Tab::Count); t++) {
+        if (static_cast<Tab>(t) == Tab::Cards || static_cast<Tab>(t) >= Tab::FontEn) continue;
+        addTab(static_cast<Tab>(t));
+      }
       break;
   }
   for (int r = 0; r < static_cast<int>(LayoutRow::Count); r++) {
     const auto row = static_cast<LayoutRow>(r);
-    if (bookMode() && (row == LayoutRow::LineSpacing || row == LayoutRow::Alignment)) continue;
+    // The Text panel carries these for the narrower book screens; the full one has them all.
+    if (bookMode() && mode_ != Mode::Book &&
+        (row == LayoutRow::FontSize || row == LayoutRow::LineSpacing || row == LayoutRow::Alignment)) {
+      continue;
+    }
     addLayout(row);
   }
   for (int r = 0; r < static_cast<int>(StyleRow::Count); r++) {
@@ -167,27 +191,28 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
   // dictionary are per-book only.
   for (int r = 0; r < static_cast<int>(LangRow::Count); r++) {
     const auto row = static_cast<LangRow>(r);
-    const bool show = mode_ == Mode::BookLang ? row == LangRow::Language || row == LangRow::OtherSize ||
-                                                    row == LangRow::OtherLines || (row == LangRow::OtherDict && cjkBook)
-                                              : row != LangRow::Language && row != LangRow::OtherDict;
+    const bool show = bookLangMode() ? row == LangRow::Language || row == LangRow::OtherSize ||
+                                           row == LangRow::OtherLines || (row == LangRow::OtherDict && cjkBook)
+                                     : row != LangRow::Language && row != LangRow::OtherDict;
     if (show) langRows_[langRowCount_++] = static_cast<uint8_t>(r);
   }
-  if (mode_ == Mode::BookLang) langPrefs_.load(bookCachePath_);
+  if (bookLangMode()) langPrefs_.load(bookCachePath_);
   if (tabIndex(tab_) < 0) tab_ = visibleTabs_[0];
 
   if (bookMode()) {
     book_ = SETTINGS.getReaderOverride();
-    f_ = {&book_.fontFamily,       &book_.fontPointSize,    &book_.lineSpacing,         &book_.paragraphAlignment,
-          &book_.paragraphSpacing, &book_.paragraphIndent,  &book_.screenMargin,        &book_.hyphenationEnabled,
-          book_.sdFontFamilyName,  &book_.wordSpacing,      &book_.characterSpacing,    &book_.textWeight,
-          &book_.embeddedStyle,    &book_.textAntiAliasing, &book_.focusReadingEnabled, &book_.publisherFonts};
+    f_ = {&book_.fontFamily,          &book_.fontPointSize,    &book_.lineSpacing,         &book_.paragraphAlignment,
+          &book_.paragraphSpacing,    &book_.paragraphIndent,  &book_.screenMargin,        &book_.hyphenationEnabled,
+          book_.sdFontFamilyName,     &book_.wordSpacing,      &book_.characterSpacing,    &book_.textWeight,
+          &book_.embeddedStyle,       &book_.textAntiAliasing, &book_.focusReadingEnabled, &book_.publisherFonts,
+          &book_.screenMarginVertical};
   } else {
-    f_ = {&SETTINGS.fontFamily,         &SETTINGS.fontPointSize,      &SETTINGS.lineSpacing,
-          &SETTINGS.paragraphAlignment, &SETTINGS.paragraphSpacing,   &SETTINGS.paragraphIndent,
-          &SETTINGS.screenMargin,       &SETTINGS.hyphenationEnabled, SETTINGS.sdFontFamilyName,
-          &SETTINGS.wordSpacing,        &SETTINGS.characterSpacing,   &SETTINGS.textWeight,
-          &SETTINGS.embeddedStyle,      &SETTINGS.textAntiAliasing,   &SETTINGS.focusReadingEnabled,
-          &SETTINGS.publisherFonts};
+    f_ = {&SETTINGS.fontFamily,         &SETTINGS.fontPointSize,       &SETTINGS.lineSpacing,
+          &SETTINGS.paragraphAlignment, &SETTINGS.paragraphSpacing,    &SETTINGS.paragraphIndent,
+          &SETTINGS.screenMargin,       &SETTINGS.hyphenationEnabled,  SETTINGS.sdFontFamilyName,
+          &SETTINGS.wordSpacing,        &SETTINGS.characterSpacing,    &SETTINGS.textWeight,
+          &SETTINGS.embeddedStyle,      &SETTINGS.textAntiAliasing,    &SETTINGS.focusReadingEnabled,
+          &SETTINGS.publisherFonts,     &SETTINGS.screenMarginVertical};
   }
 }
 
@@ -219,6 +244,36 @@ const char* TextSettingsActivity::tabLabel(const int index) const {
   return I18N.get(TAB_NAME_IDS[static_cast<int>(visibleTabs_[index])]);
 }
 
+int TextSettingsActivity::defaultFontSlot() const {
+  switch (tab_) {
+    case Tab::FontEn:
+      return CrossPointSettings::BOOK_FONT_LANG_OTHER;
+    case Tab::FontZh:
+      return CrossPointSettings::BOOK_FONT_LANG_ZH;
+    case Tab::FontJa:
+      return CrossPointSettings::BOOK_FONT_LANG_JA;
+    default:
+      return -1;
+  }
+}
+
+void TextSettingsActivity::syncFontPaneToTab() {
+  const int slot = defaultFontSlot();
+  if (slot < 0) return;
+  // A slot key is "@b<index>", "@s<family>", or empty for the Text Settings font.
+  const char* key = SETTINGS.bookLangFont[slot];
+  uint8_t builtin = SETTINGS.fontFamily;
+  const char* sdName = SETTINGS.sdFontFamilyName;
+  if (key[0] == '@' && key[1] == 'b') {
+    builtin = static_cast<uint8_t>(atoi(key + 2));
+    sdName = "";
+  } else if (key[0] == '@' && key[1] == 's') {
+    sdName = key + 2;
+  }
+  fontPane_.build(registry_, builtin, sdName);
+  tabNavs[tabIndex(tab_)].selected = fontPane_.highlightedIndex() + 1;
+}
+
 void TextSettingsActivity::onEnter() {
   UiTabListActivity::onEnter();
 
@@ -241,10 +296,19 @@ void TextSettingsActivity::onEnter() {
 
   // Per-tab ring positions (0 = tab bar, 1..N = row). The base reset each tab's
   // nav with followOnBuild armed, so each tab's first build shows its remembered
-  // selection (Family/Size open on the current item).
+  // selection (Family opens on the current item).
   for (auto& n : tabNavs) n.selected = 1;  // default to the first list row
   if (tabIndex(Tab::Family) >= 0) tabNavs[tabIndex(Tab::Family)].selected = fontPane_.highlightedIndex() + 1;
-  if (tabIndex(Tab::Size) >= 0) tabNavs[tabIndex(Tab::Size)].selected = currentSizeIndex_ + 1;
+  if (mode_ == Mode::BookFonts) {
+    // Each language tab opens on its own font; the pane is rebuilt per tab as it is shown.
+    const Tab shown = tab_;
+    for (int i = 0; i < visibleTabCount_; i++) {
+      tab_ = visibleTabs_[i];
+      syncFontPaneToTab();
+    }
+    tab_ = shown;
+    syncFontPaneToTab();
+  }
   // Opens with the tab bar focused; a single-tab book screen opens on its list instead.
   if (visibleTabCount_ > 1) tabNavs[tabIndex(tab_)].selected = 0;
 
@@ -289,9 +353,6 @@ void TextSettingsActivity::rebuildRowItems() {
   for (int i = 0; i < count; i++) {
     fui::ListItem item;
     switch (tab_) {
-      case Tab::Size:
-        item.label = sizes_[i].name.c_str();
-        break;
       case Tab::Layout:
         item.label = I18N.get(LAYOUT_ROW_NAME_IDS[layoutRowAt(i)]);
         break;
@@ -357,6 +418,7 @@ void TextSettingsActivity::onTabAction(const int index) {
   if (index < 0 || index >= visibleTabCount_) return;
   if (tab_ != visibleTabs_[index]) {
     tab_ = visibleTabs_[index];
+    syncFontPaneToTab();
     rebuildRowItems();
     auto& n = activeNav();
     n.selected = 0;          // tab taps land with the tab bar focused (legacy tap behavior)
@@ -519,14 +581,17 @@ bool TextSettingsActivity::handleFamilyTouch() {
   const int pageItems = GUI.getListPageItems(geo.listHeight, /*hasSubtitle=*/false);
   const int ringSize = count + 1;  // +1 for the tab bar at ring position 0
   const auto swipe = mappedInput.wasSwipe();
+  // With the tab bar focused the list still shows the page around the highlighted font, so a
+  // swipe pages from there rather than from the first font.
+  const int from = ringPos() == 0 ? fontPane_.highlightedIndex() + 1 : ringPos();
   if (swipe == MappedInputManager::SwipeDir::Up) {
-    activeNav().selected = ringPos() == 0 ? 1 : ButtonNavigator::nextPageIndex(ringPos(), ringSize, pageItems);
+    activeNav().selected = ButtonNavigator::nextPageIndex(from, ringSize, pageItems);
     syncFamilyPaneHighlight();
     requestUpdate();
     return true;
   }
   if (swipe == MappedInputManager::SwipeDir::Down) {
-    activeNav().selected = ButtonNavigator::previousPageIndex(ringPos(), ringSize, pageItems);
+    activeNav().selected = ButtonNavigator::previousPageIndex(from, ringSize, pageItems);
     syncFamilyPaneHighlight();
     requestUpdate();
     return true;
@@ -563,9 +628,6 @@ void TextSettingsActivity::buildScreen(UiScreen& screen) {
   const int count = listCount();
   for (int i = 0; i < count; i++) {
     switch (tab_) {
-      case Tab::Size:
-        rowValues_[i] = (i == currentSizeIndex_) ? tr(STR_SELECTED) : "";
-        break;
       case Tab::Layout:
         rowValues_[i] = layoutValueText(layoutRowAt(i));
         break;
@@ -667,9 +729,11 @@ const char* TextSettingsActivity::confirmLabelText() const {
 
 void TextSettingsActivity::drawChrome() {
   GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer),
-                 mode_ == Mode::BookFont   ? tr(STR_FONT)
-                 : mode_ == Mode::BookLang ? tr(STR_TS_LANGUAGE)
-                                           : tr(STR_TEXT_SETTINGS));
+                 mode_ == Mode::BookFont    ? tr(STR_FONT)
+                 : mode_ == Mode::BookLang  ? tr(STR_TS_LANGUAGE)
+                 : mode_ == Mode::Cards     ? tr(STR_SYNC_SCOPE_FLASHCARDS)
+                 : mode_ == Mode::BookFonts ? tr(STR_DEFAULT_BOOK_FONT)
+                                            : tr(STR_TEXT_SETTINGS));
 
   if (onFamilyTab()) {
     // LOCAL(feat): the Font tab shows the two-pane live compare (committed vs highlighted)
@@ -733,6 +797,20 @@ void TextSettingsActivity::applyFamily() {
   RenderLock lock;
   // LOCAL(feat): apply the compare pane's highlighted font live to global settings.
   const auto& font = fontPane_.highlighted();
+  if (const int slot = defaultFontSlot(); slot >= 0) {
+    // Picking the Text Settings font itself stores "follow Text Settings", so the default keeps
+    // tracking it rather than pinning today's choice.
+    char globalKey[CrossPointSettings::BOOK_FONT_KEY_SIZE];
+    if (SETTINGS.sdFontFamilyName[0] != '\0') {
+      snprintf(globalKey, sizeof(globalKey), "@s%s", SETTINGS.sdFontFamilyName);
+    } else {
+      snprintf(globalKey, sizeof(globalKey), "@b%u", static_cast<unsigned>(SETTINGS.fontFamily));
+    }
+    const char* key = font.key == globalKey ? "" : font.key.c_str();
+    snprintf(SETTINGS.bookLangFont[slot], CrossPointSettings::BOOK_FONT_KEY_SIZE, "%s", key);
+    fontPane_.commitHighlighted();
+    return;
+  }
   constexpr size_t kNameSize = sizeof(SETTINGS.sdFontFamilyName);
   static_assert(sizeof(book_.sdFontFamilyName) == kNameSize, "sdFontFamilyName size mismatch");
   if (font.isBuiltin) {
@@ -756,17 +834,18 @@ void TextSettingsActivity::applyFamily() {
   fontPane_.commitHighlighted();        // move the top (committed) pane onto the applied font
 
   // The new family ships its own set of point sizes, and ensureLoaded() may have
-  // snapped the selection into it, so the Size tab's list and its nav position
-  // both have to be rebuilt.
+  // snapped the selection into it, so the size list has to be rebuilt.
   rebuildSizeList();
-  if (tabIndex(Tab::Size) >= 0) tabNavs[tabIndex(Tab::Size)].selected = currentSizeIndex_ + 1;
 }
 
 void TextSettingsActivity::activateRow(int row) {
   switch (tab_) {
+    case Tab::FontEn:
+    case Tab::FontZh:
+    case Tab::FontJa:
     case Tab::Family:
       // Re-applying the font already in use costs a settings write and a re-pagination for
-      // no visible change, so skip it — the same guard Tab::Size carries below. applyFamily()
+      // no visible change, so skip it — the same guard the size picker carries. applyFamily()
       // ends in commitHighlighted(), so the pane's committed entry is what is really in use.
       if (fontPane_.empty() || fontPane_.highlighted().key == fontPane_.committed().key) break;
       // LOCAL(feat): `row` is the pane's highlighted index; apply it live.
@@ -777,13 +856,6 @@ void TextSettingsActivity::activateRow(int row) {
       // return), so the SD write does not happen under it.
       persist();
       requestUpdate();
-      break;
-    case Tab::Size:
-      if (row != currentSizeIndex_) {
-        applySize(row);
-        persist();  // persist immediately (#2806); outside applySize()'s RenderLock
-        requestUpdate();
-      }
       break;
     case Tab::Layout:
       confirmLayoutRow(layoutRowAt(row));
@@ -818,6 +890,18 @@ void TextSettingsActivity::applySize(int listIndex) {
 
 void TextSettingsActivity::confirmLayoutRow(int row) {
   switch (static_cast<LayoutRow>(row)) {
+    case LayoutRow::FontSize: {
+      std::vector<std::string> names;
+      names.reserve(sizes_.size());
+      for (const auto& size : sizes_) names.push_back(size.name);
+      optionPopup_.show(StrId::STR_TS_FONT_SIZE, names, currentSizeIndex_, [this](int idx) {
+        if (idx == currentSizeIndex_ || idx < 0 || idx >= static_cast<int>(sizes_.size())) return;
+        applySize(idx);
+        persist();  // persist immediately (#2806); outside applySize()'s RenderLock
+      });
+      requestUpdate();
+      break;
+    }
     case LayoutRow::ParaSpacing:
       optionPopup_.show(StrId::STR_TS_PARA_SPACING, PARA_SPACING_IDS, static_cast<int>(std::size(PARA_SPACING_IDS)),
                         *f_.paragraphSpacing, [this](int idx) {
@@ -883,6 +967,25 @@ void TextSettingsActivity::confirmLayoutRow(int row) {
       requestUpdate();
       break;
     }
+    case LayoutRow::ScreenMarginVertical: {
+      // "Same as sides" first, then the side margin's choices.
+      std::vector<std::string> options;
+      options.reserve(CrossPointSettings::SCREEN_MARGIN_OPTION_COUNT + 1);
+      options.emplace_back(tr(STR_SAME_AS_SIDES));
+      for (int i = 0; i < CrossPointSettings::SCREEN_MARGIN_OPTION_COUNT; ++i) {
+        options.push_back(std::to_string(CrossPointSettings::screenMarginOption(i)));
+      }
+      const uint8_t v = *f_.screenMarginVertical;
+      const int cur =
+          v == CrossPointSettings::SCREEN_MARGIN_SAME_AS_SIDES ? 0 : 1 + CrossPointSettings::screenMarginIndex(v);
+      optionPopup_.show(StrId::STR_TS_MARGIN_VERTICAL, options, cur, [this](int idx) {
+        *f_.screenMarginVertical = idx <= 0 ? CrossPointSettings::SCREEN_MARGIN_SAME_AS_SIDES
+                                            : CrossPointSettings::screenMarginOption(idx - 1);
+        persist();
+      });
+      requestUpdate();
+      break;
+    }
 
     default:
       break;
@@ -891,6 +994,10 @@ void TextSettingsActivity::confirmLayoutRow(int row) {
 
 std::string TextSettingsActivity::layoutValueText(int row) const {
   switch (static_cast<LayoutRow>(row)) {
+    case LayoutRow::FontSize:
+      return currentSizeIndex_ >= 0 && currentSizeIndex_ < static_cast<int>(sizes_.size())
+                 ? sizes_[currentSizeIndex_].name
+                 : std::string();
     case LayoutRow::LineSpacing: {
       const uint8_t v = *f_.lineSpacing;
       return I18N.get(LINE_SPACING_IDS[v < std::size(LINE_SPACING_IDS) ? v : CrossPointSettings::LINE_SPACING_120]);
@@ -916,6 +1023,10 @@ std::string TextSettingsActivity::layoutValueText(int row) const {
     }
     case LayoutRow::ScreenMargin:
       return std::to_string(*f_.screenMargin);
+    case LayoutRow::ScreenMarginVertical:
+      return *f_.screenMarginVertical == CrossPointSettings::SCREEN_MARGIN_SAME_AS_SIDES
+                 ? std::string(tr(STR_SAME_AS_SIDES))
+                 : std::to_string(*f_.screenMarginVertical);
 
     default:
       return "";
@@ -1541,6 +1652,7 @@ void TextSettingsActivity::switchTab(int direction) {
   const bool onTabBar = ringPos() == 0;
   const int count = visibleTabCount_;
   tab_ = visibleTabs_[(tabIndex(tab_) + direction + count) % count];
+  syncFontPaneToTab();
   rebuildRowItems();
   auto& n = activeNav();
   if (onTabBar) n.selected = 0;
@@ -1550,10 +1662,11 @@ void TextSettingsActivity::switchTab(int direction) {
 
 int TextSettingsActivity::listCount() const {
   switch (tab_) {
+    case Tab::FontEn:
+    case Tab::FontZh:
+    case Tab::FontJa:
     case Tab::Family:
       return fontPane_.size();  // LOCAL(feat): pane owns the font list
-    case Tab::Size:
-      return static_cast<int>(sizes_.size());
     case Tab::Layout:
       return layoutRowCount_;
     case Tab::Style:
@@ -1575,7 +1688,7 @@ int TextSettingsActivity::listCount() const {
 // "Global (x)" first (option 0) and then the same values.
 
 int TextSettingsActivity::langOptionCount(const LangRow row) const {
-  const int prefix = mode_ == Mode::BookLang ? 1 : 0;
+  const int prefix = bookLangMode() ? 1 : 0;
   switch (row) {
     case LangRow::Language:
       return cjk::LANGUAGE_CHOICE_COUNT;
@@ -1600,7 +1713,7 @@ int TextSettingsActivity::langOptionCount(const LangRow row) const {
 }
 
 std::string TextSettingsActivity::langOptionLabel(const LangRow row, int option) const {
-  const bool book = mode_ == Mode::BookLang;
+  const bool book = bookLangMode();
   if (book && (row == LangRow::OtherSize || row == LangRow::OtherLines)) {
     if (option == 0) {
       char buf[64];
@@ -1640,7 +1753,7 @@ std::string TextSettingsActivity::langOptionLabel(const LangRow row, int option)
 }
 
 int TextSettingsActivity::langCurrent(const LangRow row) const {
-  const bool book = mode_ == Mode::BookLang;
+  const bool book = bookLangMode();
   switch (row) {
     case LangRow::Language:
       return langPrefs_.languageOverride % cjk::LANGUAGE_CHOICE_COUNT;
@@ -1677,7 +1790,7 @@ int TextSettingsActivity::langCurrent(const LangRow row) const {
 }
 
 void TextSettingsActivity::setLangOption(const LangRow row, const int option) {
-  const bool book = mode_ == Mode::BookLang;
+  const bool book = bookLangMode();
   switch (row) {
     case LangRow::Language:
       if (option >= 0 && option < cjk::LANGUAGE_CHOICE_COUNT)
@@ -1724,7 +1837,7 @@ void TextSettingsActivity::setLangOption(const LangRow row, const int option) {
 }
 
 void TextSettingsActivity::persistLang() {
-  if (mode_ == Mode::BookLang) {
+  if (bookLangMode()) {
     langPrefs_.save(bookCachePath_);
   } else {
     SETTINGS.saveToFile();

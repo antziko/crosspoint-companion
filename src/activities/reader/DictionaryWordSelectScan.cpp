@@ -54,10 +54,13 @@ constexpr unsigned long kScanQuietAfterStepMs = 1500;
 
 // The scan's words as the merge takes them: first cell and length, in cells. The scan counts a
 // number before a word into it (15人, 14威力), but the dictionary holds the word alone, so the
-// digits are left out: the page keeps them as their own token.
-bool collectScanWords(const WordSelectionScan& scan, std::vector<CjkWordMerge::ScanWord>& out) {
+// digits are left out: the page keeps them as their own token. `grammar` receives the grammar
+// stops among them (WordSelectionScan::isGrammarCell).
+bool collectScanWords(const WordSelectionScan& scan, std::vector<CjkWordMerge::ScanWord>& out,
+                      std::vector<CjkWordMerge::ScanWord>& grammar) {
   const size_t found = scan.selectableGlyphs.size();
   if (!reserveNoThrow(out, found)) return false;
+  grammar.clear();
   for (size_t i = 0; i < found && i < scan.selectToAllIdx.size(); i++) {
     size_t cell = scan.selectToAllIdx[i];
     if (cell >= CjkWordMerge::TokenGlyphs::kNoGlyph) continue;
@@ -69,6 +72,10 @@ bool collectScanWords(const WordSelectionScan& scan, std::vector<CjkWordMerge::S
     }
     if (cell >= CjkWordMerge::TokenGlyphs::kNoGlyph) continue;
     out.push_back({static_cast<uint16_t>(cell), static_cast<uint8_t>(len)});
+    if (scan.grammarStopsEnabled() && scan.isGrammarCell(cell) &&
+        (grammar.size() < grammar.capacity() || reserveNoThrow(grammar, grammar.size() + 8))) {
+      grammar.push_back(out.back());
+    }
   }
   return true;
 }
@@ -148,7 +155,7 @@ bool DictionaryWordSelectActivity::remergeWords(int cursorChar) {
   const size_t found = scan_ ? scan_->selectableGlyphs.size() : pendingFound_;
   const size_t onPage = scan_ ? scan_->onPageGlyphCount() : pendingOnPage_;
   std::vector<CjkWordMerge::ScanWord> collected;
-  if (scan_ && !collectScanWords(*scan_, collected)) return false;
+  if (scan_ && !collectScanWords(*scan_, collected, grammarWords_)) return false;
   const auto& scanWords = scan_ ? collected : pendingScanWords_;
   // The merge runs over the list the navigator holds now, words already merged included: each
   // token's cells are the union of its characters' (contiguous by construction), and a new scan
@@ -224,6 +231,7 @@ bool DictionaryWordSelectActivity::remergeWords(int cursorChar) {
     navigator.setSkipRanges(nullptr, 0);
     navigator.replaceWords(std::move(words), std::move(rows), std::move(pool), cursor);
     spans_ = std::move(spans);
+    mapGrammarStops();
     applyNavRanges();
     // allowSkipped: a word only a tap reaches (other-language line, gloss on) keeps the cursor.
     if (navigator.getCurrentFlatIndex() != cursor && !navigator.selectFlatIndex(cursor, /*allowSkipped=*/true)) {
@@ -264,6 +272,33 @@ bool DictionaryWordSelectActivity::remergeWords(int cursorChar) {
                   static_cast<unsigned>(found), static_cast<unsigned>(onPage),
                   static_cast<int>(!scan_ || scan_->isDone()), scan_ ? "scan" : "list");
   return true;
+}
+
+void DictionaryWordSelectActivity::mapGrammarStops() {
+  navigator.setKeptWords(nullptr, 0);
+  grammarFlat_.clear();
+  if (grammarWords_.empty() || !reserveNoThrow(grammarFlat_, grammarWords_.size())) return;
+  for (const CjkWordMerge::ScanWord& gw : grammarWords_) {
+    for (size_t c = 0; c < tokenGlyphs_.size(); c++) {
+      if (tokenGlyphs_[c].start != gw.start) continue;
+      const int flat = flatOfChar(static_cast<int>(c));
+      int cells = 0;
+      for (int k = charLoOf(flat); k >= 0 && k <= charHiOf(flat) && k < static_cast<int>(tokenGlyphs_.size()); k++) {
+        cells += tokenGlyphs_[k].count;
+      }
+      // Only a token that is exactly the pattern: a merge that left it per character is no stop.
+      if (cells == gw.length) grammarFlat_.push_back(static_cast<int16_t>(flat));
+      break;
+    }
+  }
+  if (!grammarFlat_.empty()) {
+    navigator.setKeptWords(grammarFlat_.data(), grammarFlat_.size());
+    SdDebugLog::log("DWS", "grammar stops=%u", static_cast<unsigned>(grammarFlat_.size()));
+  }
+}
+
+bool DictionaryWordSelectActivity::isGrammarStopAt(const int flat) const {
+  return std::find(grammarFlat_.begin(), grammarFlat_.end(), static_cast<int16_t>(flat)) != grammarFlat_.end();
 }
 
 void DictionaryWordSelectActivity::setGlossNote(const uint8_t note, const char* why) {
@@ -355,7 +390,7 @@ void DictionaryWordSelectActivity::compactFinishedScan() {
   scanCacheSaved_ = true;
   const uint32_t freeBefore = ESP.getFreeHeap();
   const uint32_t largestBefore = ESP.getMaxAllocHeap();
-  if (!collectScanWords(*scan_, pendingScanWords_)) {
+  if (!collectScanWords(*scan_, pendingScanWords_, grammarWords_)) {
     pendingScanWords_ = {};
     SdDebugLog::log("DWS", "scan compact refused largest=%u", largestBefore);
     return;

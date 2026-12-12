@@ -45,6 +45,8 @@ class UITheme {
   Rect getSafeHeaderRect(const GfxRenderer& renderer);
   static void drawCenteredText(const GfxRenderer& renderer, Rect screen, int fontId, int y, const char* text,
                                bool black = true, EpdFontFamily::Style style = EpdFontFamily::REGULAR);
+  // A bold rule-less header title, aligned like the theme's header (headerTitleAlign).
+  void drawPlainHeaderTitle(const GfxRenderer& renderer, Rect screen, int fontId, int y, const char* text);
   // Wraps only overflowing text, then aligns the complete line block within bounds.
   static void drawCenteredWrappedText(const GfxRenderer& renderer, Rect bounds, int fontId, const char* text,
                                       int maxLines, bool black = true,
@@ -63,13 +65,25 @@ class UITheme {
   // Substitutes the same [HEIGHT] placeholder the store keeps, with "<w>x<h>".
   static std::string getCoverThumbFitPath(std::string coverBmpPath, int width, int height);
   static UIIcon getFileIcon(const std::string& filename);
-  static int getStatusBarHeight();
-  static int getProgressBarHeight();
-  static int getReaderStatusBarHeight();
+  // A reader status bar's height: its text lane (when any slot is set and the Home-key toggle has
+  // not hidden it) plus its progress bar.
+  static int getStatusBarHeight(ReaderStatusBarPosition position = ReaderStatusBarPosition::Bottom);
+  static int getProgressBarHeight(ReaderStatusBarPosition position = ReaderStatusBarPosition::Bottom);
+  static int getReaderStatusBarHeight(ReaderStatusBarPosition position = ReaderStatusBarPosition::Bottom);
+  static const ReaderStatusBarConfig& readerStatusBar(ReaderStatusBarPosition position);
+  // top: the config is the top bar's, so its own Toggle Top Bar state applies.
+  static int getStatusBarHeight(const ReaderStatusBarConfig& config, bool top = false);
+  // The font a reader bar's text draws in: its Text Size, or the small font when that size is not loaded.
+  static int getStatusBarFontId(const ReaderStatusBarConfig& config);
+  // How far below the text's top the bar's 12 px icons sit, so they centre on its letters.
+  static int getStatusBarIconDrop(const ReaderStatusBarConfig& config);
+  static int getProgressBarHeight(const ReaderStatusBarConfig& config);
   // The board's statusBarOffsetY for the current orientation. The drop is tuned
   // for the panel's bottom edge; an edge with a smaller inset gets less, so the
   // status line keeps the same distance from the screen edge.
   static int getStatusBarOffsetY(const GfxRenderer& renderer);
+  // EEGO A4: px the bottom status text rises so it clears the bezel progress bar under it.
+  static int getBottomBarTextLift(const GfxRenderer& renderer);
 
  private:
   BaseTheme fallbackTheme;

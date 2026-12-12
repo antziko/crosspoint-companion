@@ -104,7 +104,61 @@ into XHTML parts, and `book.bin` is built with one spine entry per part:
 Item hrefs other than `pNNNN.xhtml` (images, the companion cover) are
 root-relative SD paths.
 
+## Flashcard deck (`dictionary_flashcards.*`)
+
+Plain text, one line per card, in the book's cache folder. `src/util/FlashcardDeck.h` is the
+reference; the summary below covers what syncs.
+
+- `.txt` — the deck: `word|box|sched|chapter|version|count|dictHash|excerpt`. The `sched` token is
+  `r<lastDay>[f][d][x<misses>][v<ver>.<tag>[b<ver>.<tag>]]`. The `v` stamp names the last
+  schedule change (Lamport counter, 16-bit device tag); `b` names the schedule it was made on top
+  of. Older builds skip the stamp letters.
+- `.ctx` — extra places, `.pver` — `word|ver.tag` stamp of each card's place set.
+- `.tomb`, `.ver`, `.sync` — tombstones, Lamport counter, upload watermark.
+- `.full` — hash of the last whole deck sent on the full channel.
+
+Sync lines (the per-book "fc" section of the stats blob, and the whole-deck channel):
+
+| Line | Meaning |
+| --- | --- |
+| `H<word>\|<chapter>\|<ver>\|<excerpt>` | card content |
+| `D<word>\|<dictHash>\|<ver>` | source dictionary |
+| `T<word>\|<ver>` | delete |
+| `S<word>\|<ver>.<tag>\|<base>.<btag>\|<box>\|<sched>\|<count>` | schedule and lookup count |
+| `P<word>\|<ver>.<tag>\|<i>\|<n>\|<chapter>\|<excerpt>` | extra place i of n; `n = 0` clears them |
+
+A schedule built on the local one replaces it. Two changes made without seeing each other are
+settled by the later review day, then the lower box, then more misses, then the higher stamp. The
+lookup count merges as the larger value. A `P` group is applied only when complete and newer.
+
+The ESP32-S3 boards with PSRAM also exchange their whole deck through crosspoint-sync
+`GET/PUT /syncs/fcfull/<document>?device=<id>` (plain text, up to 4 MB). The GET returns every
+other device's deck, each after a `#<device_id>` line.
+
 ## `section.bin`
+
+### Version 120
+
+No format change. A hyphen that layout inserts where it breaks a word at a line end is stored as
+U+00AD (soft hyphen) instead of `-`; renderers draw U+00AD as `-`. A trailing `-` in a word is
+therefore always one the book wrote ("second-" / "generation" looks up as "second-generation",
+"egali\u00AD" / "tarian" as "egalitarian").
+
+### Version 119
+
+No format change; layout only. A `<br>` inside a `<p>`, `<li>` or heading starts the next line
+with no paragraph gap and no first-line indent (a `<br>` directly in a `<div>` or `<body>` still
+separates paragraphs). With Embedded Style on and a reader alignment other than Book's Style,
+blocks whose own CSS centers or right-aligns them, and verse/epigraph/subtitle markup, keep the
+book's alignment; a block inside such a centered block keeps it only when it is one line.
+
+### Version 118
+
+Drop caps. A page may hold `TAG_PageDropCap = 6`: `i16 x, i16 y` (y is the baseline of the
+last line the letter spans), `i32 fontId, u16 scale256` (the glyph drawn at scale256/256),
+`u16 width` (the room the spanned lines leave it), `u16 height` (ink above the baseline),
+`u8 style`, `u8 length` and up to 12 bytes of UTF-8 (leading punctuation plus the letter).
+The spanned lines are ordinary lines whose block style carries the extra left margin.
 
 ### Version 117
 
@@ -118,8 +172,10 @@ commit like the sizes. Each text block appends `u32 embeddedFamily, u8 embeddedP
 
 ## CSS caches
 
-`css_rules.cache` style records end with a `u32` font-family hash (defined bit 27).
-`CSS_CACHE_VERSION` is 16 on builds without PSRAM and 116 with it, so a card moved between
+`css_rules.cache` style records end with a `u32` font-family hash (defined bit 27), then
+`u8 floatLeft, u8 initialLetter` (defined bits 28 and 29). A `::first-letter` rule is stored
+under its selector plus the `::first-letter` suffix.
+`CSS_CACHE_VERSION` is 17 on builds without PSRAM and 117 with it, so a card moved between
 boards re-parses. `css_fonts.cache` holds the book's `@font-face` table: `u8 version` (the
 same number), `u8 count`, then per face `u32 family, u8 flags (bit 0 bold, bit 1 italic),
 u8 hrefLength, href bytes` (container path, unresolved).
@@ -270,7 +326,10 @@ fn format_string(String s) {
 enum PageElementTag : u8 {
     TAG_PageLine = 1,
     TAG_PageImage = 2,
-    TAG_PageHorizontalRule = 3
+    TAG_PageHorizontalRule = 3,
+    TAG_PageBox = 4,
+    TAG_PageBorderBox = 5,
+    TAG_PageDropCap = 6
 };
 
 enum WordStyle : u8 {

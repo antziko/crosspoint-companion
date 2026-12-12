@@ -13,6 +13,8 @@ class SleepActivity final : public Activity {
  private:
   void renderDefaultSleepScreen() const;
   void renderCustomSleepScreen() const;
+  // Whether the cached cropped cover BMP at `path` covers this screen (Fill mode).
+  bool coverFillsScreen(const std::string& path) const;
   void renderCoverSleepScreen() const;
   // `frameOut`, when set, receives the planes as they are drawn (see SleepReviewFrame).
   void renderBitmapSleepScreen(const Bitmap& bitmap, SleepReviewFrame::Writer* frameOut = nullptr) const;

@@ -1,4 +1,6 @@
 #pragma once
+#include <optional>
+
 #include "EpdFont.h"
 
 class EpdFontFamily {
@@ -35,9 +37,13 @@ class EpdFontFamily {
   int getAdvanceWidth(const char* string, Style style = REGULAR) const;
   void getInkExtents(const char* string, int* minX, int* maxX, Style style = REGULAR) const;
   const EpdFontData* getData(Style style = REGULAR) const;
-  const EpdGlyph* getGlyph(uint32_t cp, Style style = REGULAR) const;
-  const EpdGlyph* getGlyphMetrics(uint32_t cp, EpdGlyph& solidFallback, Style style = REGULAR) const {
-    return getFont(style)->getGlyphMetrics(cp, solidFallback);
+  // A copy of the glyph's metrics; safe however the face stores its records.
+  std::optional<EpdGlyph> getGlyph(uint32_t cp, Style style = REGULAR) const;
+  // See EpdFont::getGlyph for `scratch` and `index`.
+  const EpdGlyph* getGlyph(uint32_t cp, EpdGlyph& scratch, Style style = REGULAR, uint32_t* index = nullptr) const;
+  const EpdGlyph* getGlyphMetrics(uint32_t cp, EpdGlyph& scratch, Style style = REGULAR,
+                                  uint32_t* index = nullptr) const {
+    return getFont(style)->getGlyphMetrics(cp, scratch, index);
   }
   /// Returns true if the resolved style's font can render `cp` directly
   /// (interval coverage only — see EpdFont::hasCodepoint).

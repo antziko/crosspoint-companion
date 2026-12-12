@@ -18,6 +18,7 @@
 #include "RecentBooksStore.h"
 #include "activities/reader/BookReadingStats.h"
 #include "activities/reader/ReadingTimeHistory.h"
+#include "util/UnreadBooks.h"
 
 namespace {
 constexpr char CACHE_BASE_DIR[] = "/.crosspoint";
@@ -221,6 +222,8 @@ void clearBookCache(const std::string& path) {
   } else {
     return;
   }
+  // Every upload, download and delete of a book passes through here.
+  unreadbooks::invalidate();
   // clearCache() removes the path-hash cache dir but not the sibling
   // "<dir>--<title>.txt" SD-browsing label — remove it too so it doesn't orphan.
   // (Label is created for EPUBs; the scan is a cheap no-op for types without one.)
@@ -286,6 +289,7 @@ void relocateBookSidecars(const std::string& srcPath, const std::string& dstPath
   // pointing at the book's new location. Both are safe no-ops if they don't reference
   // srcPath.
   RECENT_BOOKS.updatePath(srcPath, dstPath, oldDir, newDir);
+  unreadbooks::invalidate();
   if (APP_STATE.openEpubPath == srcPath) {
     APP_STATE.openEpubPath = dstPath;
     APP_STATE.saveToFile();
@@ -583,6 +587,7 @@ void forgetBookSidecars(const std::string& bookPath) {
   if (RECENT_BOOKS.removeByPath(bookPath)) {
     LOG_DBG("BookCache", "Removed from recents: %s", bookPath.c_str());
   }
+  unreadbooks::invalidate();
   // The resume pointer would otherwise offer a book whose progress and cover are gone.
   if (APP_STATE.openEpubPath == bookPath) {
     APP_STATE.openEpubPath.clear();

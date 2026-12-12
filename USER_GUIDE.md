@@ -110,6 +110,20 @@ The Browse Files screen acts as a file and folder browser. The full path to the 
 
 The Recent Books screen lists the most recently opened books in a chronological view, displaying title and author.
 
+Hold **Back** (or tap the title on touch boards) for the options menu:
+
+- **View**: list, or a bookshelf of covers 2 or 3 across.
+- **Folder**: every book, or only one OPDS server's or Libby's folder.
+- **Sort**: Recent (newest first), Title or Author (A-Z). Choosing the current sort again reverses it. In list view, Author order puts each author with two or more books under a header row; press Confirm or tap it to open or close the group. Moving a book up or down works only in Recent order, newest first.
+
+On boards with PSRAM (X4 Pro, EEGO A4) the screen is called **Library** and also offers:
+
+- **Search** (touch; also the magnifier in the header): shows the books whose title or author words start with what you type. Accents and letter case are ignored. Japanese and Chinese names are sorted as written, family name first.
+- **Unread** (in Folder): the books on the card you have never opened. The card is scanned the first time you open this view after starting the device, after books are added, moved or deleted, and when you choose **Rescan card** (on touch devices, also the circular-arrow icon in the header). The first scan reads each new book's title, author and cover once, which can take a while on a large card. Press **Back** or tap the screen to stop it: books already read are kept, and the next **Rescan card** carries on from there.
+- **Mark as unread** (hold a book): forgets its reading position and moves it back to Unread.
+
+On touch boards, tapping the right half of the title flips the sort direction.
+
 ### 3.5 File Transfer Screen
 
 The File Transfer screen allows you to upload and manage files on the device. When you enter the screen, choose **Join a Network**, **Calibre Wireless**, or **Create Hotspot**. The reader then starts the web server for the selected mode.
@@ -190,11 +204,17 @@ The Settings screen lists six groups: **System**, **Display**, **Reader**, **Con
   - "Fit" (default) - Scale the image down to fit centered on the screen, padding with white borders as necessary
   - "Crop" - Scale the image down and crop as necessary to try to fill the screen (Note: this is experimental and may not work as expected)
 
-- **Sleep Screen Cover Filter**: What filter will be applied to the book cover when "Cover" sleep screen is selected:
-  
-  - "None" (default) - The cover image will be converted to a grayscale image and displayed as it is
-  - "Contrast" - The image will be displayed as a black & white image without grayscale conversion
-  - "Inverted" - The image will be inverted as in white & black and will be displayed without grayscale conversion
+- **Images**: Every setting for how pictures are drawn, in one place. The first two apply to all pictures (book pictures, the sleep wallpaper, Home and Library covers, the image viewer); each picture is also given its own curve, so a dark photo is lifted and a light drawing is left alone wherever it appears.
+
+  - **Image Tone**: Darkest, Darker, Normal (default), Lighter, Lightest. Darker fills the midtones with more ink. Changing it redraws covers and book pictures once.
+  - **Image Dither**: the dot pattern for gray and B&W Dots: Blue Noise (default), Bayer, or Error Diffusion. Book pictures decode in blocks and cannot use Error Diffusion; they use Blue Noise.
+  - **Book Pictures**: How pictures (JPG/PNG/GIF) inside books are shown.
+    - **Gray** (default): images in gray levels. GIFs show their first frame; interlaced GIFs are not supported. Pages with images take an extra grayscale refresh. On the EEGO A4 and X4 Pro, every page with a picture (horizontal or vertical), the full-screen image viewer and the sleep wallpaper use the panel's 4-gray image mode: smoother shading, but the page paints slowly and flashes black twice. In night mode the page stays dark and the picture keeps its normal tones; the next page takes one clean refresh.
+    - **Placeholder**: the image's alt text in place of the image.
+    - **Hidden**: images are left out.
+    - **B&W Dots**: images drawn as a black-and-white dot pattern. Pages with images turn like text pages, without the extra refresh. On the X3, which draws pictures only this way, this replaces Gray as the first option.
+  - **Covers** (X4 Pro and EEGO A4): **Gray**, **B&W Dots** (default) or **Same as Book Pictures**. Gray covers take about 2 seconds more each time Home or Library is drawn.
+  - **Wallpaper**: how the sleep wallpaper or cover is drawn: **Gray**, **B&W Dots**, **Inverted Dots** (black and white swapped), or **Same as Book Pictures** (default). The X3, which has no gray, offers B&W Dots and Inverted Dots.
 
 - **Quick Resume on Timeout**: Whether to enable the "Quick Resume" sleep screen when the device goes to sleep due to inactivity (System > Time to Sleep). This is useful for quickly resuming reading without waiting for the device to fully wake up and load the book. This overwrites the Sleep Screen Cover Mode when enabled.
 
@@ -206,12 +226,15 @@ The Settings screen lists six groups: **System**, **Display**, **Reader**, **Con
   - "Full w/ Book Bar" - Show status bar with book progress (as bar)
   - "Book Bar Only" - Show book progress (as bar)
   - "Full w/ Chapter Bar" - Show status bar with chapter progress (as bar)
+  - **Text Size** (on each bar's own page): the top and bottom bars each have their own size, 8 pt by default, or 10 or 12 pt. A smaller bar gives the page more room; the chapter is laid out again once. On the X4 Pro and EEGO A4, 6 and 7 pt are offered too: they draw in your **UI Font**, so without one they show at 8 pt. Book and chapter titles, the clock and the date are drawn lighter so they stay out of the way; page numbers, progress and icons stay solid.
 
 - **Hide Battery %**: Configure where to suppress the battery percentage display in the status bar; the battery icon will still be shown:
   
   - "Never" (default) - Always show battery percentage
   - "In Reader" - Show battery percentage everywhere except in reading mode
   - "Always" - Always hide battery percentage
+
+- **Screen Calibration**: Fits the screen's chrome to the part of the panel you can actually see. Each edge (Top, Right, Bottom, Left) moves an outline drawn on the panel; set it so the outline sits just inside the bezel. **Corners** sets how far headers and status bars keep clear of rounded panel corners (EEGO A4), previewed with a sample clock and battery reading. Use Up/Down to choose a row and Confirm to adjust it (Up/Down then change the value), or tap the − / + buttons. **Save** applies the values at once; **Reset to Board Defaults** restores the device's built-in values. The calibration is stored on the device, not the SD card.
 
 - **Refresh Frequency**: Set how often the screen does a full refresh while reading to reduce ghosting; options are every 1, 5, 10, 15, or 30 pages.
 
@@ -237,6 +260,8 @@ The Settings screen lists six groups: **System**, **Display**, **Reader**, **Con
 > A battery charging indicator is shown on the battery icon whenever the device is actively charging.
 
 #### 3.6.2 Reader
+
+**Text Settings** has five tabs above a live preview: **Font** (family), **Page** (font size, spacing, indent, alignment, margin), **Style**, **Lang** (Chinese/Japanese layout) and **Dict** (gloss box and definition text). Flashcard face and review options are under **Reader → Dictionary → Flashcards**. Japanese inflection labels and grammar stops in the gloss box are described in [docs/dictionary.md](docs/dictionary.md#japanese-forms-and-grammar).
 
 - **Reader Font Family**: Choose the font used for reading:
   
@@ -274,17 +299,11 @@ The Settings screen lists six groups: **System**, **Display**, **Reader**, **Con
 
 - **Text Anti-Aliasing**: Whether to show smooth grey edges (anti-aliasing) on text in reading mode. Note this slows down page turns slightly.
 
-- **Images**: How embedded images (JPG/PNG/GIF) in EPUB files are shown.
-  - **Display** (default): images in gray levels. GIFs show their first frame; interlaced GIFs are not supported. Pages with images take an extra grayscale refresh.
-  - **Placeholder**: the image's alt text in place of the image.
-  - **Suppress**: images are left out.
-  - **Black & White**: images drawn as a black-and-white dot pattern. Pages with images turn like text pages, without the extra refresh.
-
 - **Focus Reading**: Bolds the first part of each word to create visual fixation points, similar to Bionic Reading. This can help improve reading speed and focus; options are "ON" or "OFF" (default).
 
 #### 3.6.3 Controls
 
-Controls opens on four groups: **Power button**, **Front buttons**, **Side buttons** and **Taps and gestures**. A group only shows on boards that have that control, so the X4 Pro and EEGO A4 have no Front buttons group. Control Center tiles, tilt page turning and Back to file browser stay on the Controls screen itself.
+Controls opens on four groups: **Power button**, **Front buttons**, **Side buttons** and **Taps and gestures**. A group only shows on boards that have that control, so the X4 Pro and EEGO A4 have no Front buttons group. Control Center tiles (four, or five on the EEGO A4), tilt page turning and Back to file browser stay on the Controls screen itself.
 
 - **Remap Front Buttons**: A menu for customising the function of each bottom edge button.
 
@@ -299,18 +318,23 @@ Controls opens on four groups: **Power button**, **Front buttons**, **Side butto
   - "KOSync" - Hold Confirm (~1 second) to launch KOReader sync directly.
   - "Disabled" - Long-press is ignored; only short-press opens the reader menu.
 
-- **Short Power Button Click**: Controls the effect of a short click of the power button:
+Power button settings are under **Controls → Power button**.
+
+- **Short click**: Controls the effect of a short click of the power button:
   
   - "Ignore" (default) - Require a long press to turn off the device
   - "Sleep" - A short press puts the device into sleep mode
   - "Page Turn" - A short press in reading mode turns to the next page; a long press turns the device off
   - "Footnotes" - A short press in reading mode opens the footnotes submenu; if only one footnote is present on the page, the referenced page is opened directly. The short press on the power button can be used to select the footnote in the submenu, and to go back to the original page after finish reading the footnote (like the back button).
   - "Refresh" - A short press triggers a manual full-screen refresh, useful for clearing ghosting
+- **Double click**: The action for a double click of the power button. The same actions as the Home key are offered, including **Toggle Frontlight**, the default on X4 Pro and EEGO A4. While a double-click action is set, a single click waits about half a second before it acts.
 - **Quick-return from footnotes**: Toggles on and off the quick return functionality from the footnotes. When the functionality it's active, a short press of the power button will act as the back button from the footnotes page.
 
 #### 3.6.4 System, Library & Storage, Connectivity
 
 **System** holds Language, Keyboard Layouts, Time to Sleep, Clock, Battery, updates and About. **Library & Storage** holds the library options and the cache tools (Clear Reading Cache and friends). **Connectivity** holds Wi-Fi Networks, KOReader Sync, OPDS Servers, Plugins and Sync Prompts. **Manage Fonts** is under **Reader**.
+
+- **Show File Extensions** (Library & Storage): show names such as `book.epub` instead of `book` in the file browser. Off by default.
 
 - **Time to Sleep**: Set the duration of inactivity before the device automatically goes to sleep; options are 1, 3, 5, 10 (default), 15 or 30 minutes.
 
@@ -519,7 +543,7 @@ The **Sleep Screen** setting controls what is displayed when the device goes to 
 When using **Cover** or **Cover + Custom**, two additional settings apply:
 
 - **Sleep Screen Cover Mode**: **Fit** (scale to fit, white borders) or **Crop** (scale and crop to fill the screen).
-- **Sleep Screen Cover Filter**: **None** (grayscale), **Contrast** (black & white), or **Inverted** (inverted black & white).
+- **Wallpaper** (Display > Images): **Gray**, **B&W Dots**, **Inverted Dots**, or **Same as Book Pictures** (X3: B&W Dots or Inverted Dots).
 
 #### Custom images
 
@@ -574,7 +598,7 @@ Once you have opened a book, the button layout changes to facilitate reading.
 
 The role of the volume (side) buttons can be swapped in the **[Controls Settings](#363-controls)**.
 
-If the **Short Power Button Click** setting is set to "Page Turn", you can also turn to the next page by briefly pressing the Power button.
+If the **Short click** power button setting is set to "Page Turn", you can also turn to the next page by briefly pressing the Power button.
 
 ### Chapter Navigation
 
@@ -596,6 +620,10 @@ On the **Xteink X3**, the gyroscope can be used to turn pages by tilting the dev
 When reading an EPUB that contains footnotes, you can navigate to the footnote text by selecting the footnote reference in the book. From the footnote, you can return to your original reading position.
 
 If the device goes to sleep or you close the book while viewing a footnote, the book reopens to your original reading position, not the footnote.
+
+### Drop Caps
+
+When a book styles a paragraph's first letter as a drop cap (CSS `::first-letter`, `initial-letter`, or a floated or enlarged first letter), the letter is drawn two to four lines tall with the text wrapping beside it. In word select, the word next to the letter is looked up with the letter included.
 
 ### System Navigation
 

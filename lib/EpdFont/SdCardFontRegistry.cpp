@@ -145,7 +145,8 @@ void SdCardFontRegistry::refineVectorStyles(const char* dirPath, std::vector<SdC
   // weight: the upright face nearest 400 is regular, nearest 700 is bold; same for the
   // italics. This is independent of SD directory order -- a Regular/Medium/Semibold/Bold/
   // Black family always resolves to Regular + Bold, not to whichever file enumerated first.
-  // An unreadable face falls back to its filename-derived role (Regular/Bold -> 400/700).
+  // An unreadable face falls back to its filename-derived role (Regular/Bold -> 400/700), and
+  // the file name can only promote a face to bold or italic, never demote it.
   struct Candidate {
     size_t index;  // into files
     uint16_t weight;
@@ -162,8 +163,14 @@ void SdCardFontRegistry::refineVectorStyles(const char* dirPath, std::vector<SdC
       FtFont::FaceInfo face;
       if (FtFont::inspectStream(&halFileRead, &f, static_cast<unsigned long>(f.size()), face) ==
           FtFont::InspectResult::Ok) {
-        c.weight = face.weight;
-        c.italic = face.italic;
+        // Many fonts (older Mac-era and commercial families) give every file the same
+        // weight and no italic flag; the file name's -Bold/-Italic then decides, so Regular
+        // is not out-sorted by an equally "regular" Bold or Italic. Either source can mark a
+        // face bold or italic; a real metadata weight (SemiBold 600, Black 900) is kept.
+        const bool nameBold = (files[i].style & 1) != 0;
+        const bool nameItalic = (files[i].style & 2) != 0;
+        c.weight = nameBold && face.weight < 600 ? 700 : face.weight;
+        c.italic = face.italic || nameItalic;
       }
     }
     cands.push_back(c);

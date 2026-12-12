@@ -5,6 +5,7 @@
 #include <HalClock.h>
 #include <I18n.h>
 #include <Memory.h>
+#include <SdDebugLog.h>
 
 #include <algorithm>
 #include <cctype>
@@ -276,7 +277,12 @@ void FlashcardReviewActivity::buildAndShuffleSession(const bool aside) {
 
 bool FlashcardReviewActivity::loadCurrentCard() {
   if (cursor >= session.size()) return false;
-  return FlashcardDeck::loadWindow(cachePath, session[cursor], 1, &card) == 1;
+  if (FlashcardDeck::loadWindow(cachePath, session[cursor], 1, &card) != 1) return false;
+  // A card saved on several pages shows a different one as its answer day moves on.
+  placeCount_ = std::max(1, FlashcardDeck::placeCount(cachePath, card.word));
+  placeIndex_ = static_cast<int>(card.lastDay % static_cast<uint32_t>(placeCount_));
+  if (placeIndex_ > 0 && !FlashcardDeck::loadPlace(cachePath, card.word, placeIndex_, card)) placeIndex_ = 0;
+  return true;
 }
 
 void FlashcardReviewActivity::gradeAndAdvance(bool correctRecall) {
@@ -680,7 +686,7 @@ void FlashcardReviewActivity::loop() {
 
   // The on-screen buttons first: on a touch-only board they are the only route to flip and
   // grade, and they are drawn over the card face this phase is showing.
-  if (handleTapBar() || handleStyleTap() || handleChartHold()) return;
+  if (handleTapBar() || handleStyleTap() || handleChartHold() || handleWordDoubleTap()) return;
 
   if (phase == Phase::Overview && barSel_ >= 0 && mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     barSel_ = -1;  // leave bar choosing, stay on the overview
@@ -913,13 +919,25 @@ void FlashcardReviewActivity::render(RenderLock&&) {
   }
   const Rect headerRect = UITheme::getInstance().getSafeHeaderRect(renderer);
   if (phase == Phase::Front || phase == Phase::Revealed || phase == Phase::AwaitingGrade) {
-    // The progress sits centred on the screen whatever the theme's title alignment.
-    GUI.drawHeader(renderer, headerRect, "", subtitle);
+    // The progress at the content's left edge and the move label at its right, on one baseline;
+    // the label is cut to the room the progress leaves so the two never meet.
+    GUI.drawHeader(renderer, headerRect, "", nullptr);
+    const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+    const int left = safe.x + metrics.contentSidePadding;
+    const int right = safe.x + safe.width - metrics.contentSidePadding;
     const int fontId = uiScaleSpec().titleFontId;
-    const int w = renderer.getTextWidth(fontId, titleBuf, EpdFontFamily::BOLD);
-    renderer.drawText(fontId, headerRect.x + (headerRect.width - w) / 2,
-                      headerRect.y + (headerRect.height - renderer.getLineHeight(fontId)) / 2, titleBuf, true,
-                      EpdFontFamily::BOLD);
+    const int y = headerRect.y + (headerRect.height - renderer.getLineHeight(fontId)) / 2;
+    renderer.drawText(fontId, left, y, titleBuf, true, EpdFontFamily::BOLD);
+    if (subtitle) {
+      const int smallId = uiScaleSpec().smallFontId;
+      constexpr int kGap = 12;
+      const int room = right - (left + renderer.getTextWidth(fontId, titleBuf, EpdFontFamily::BOLD) + kGap);
+      if (room > 0) {
+        const std::string label = renderer.truncatedText(smallId, subtitle, room);
+        const int labelY = y + renderer.getFontAscenderSize(fontId) - renderer.getFontAscenderSize(smallId);
+        renderer.drawText(smallId, right - renderer.getTextWidth(smallId, label.c_str()), labelY, label.c_str());
+      }
+    }
   } else {
     GUI.drawHeader(renderer, headerRect, titleBuf, subtitle);
   }
@@ -1104,6 +1122,33 @@ bool FlashcardReviewActivity::handleTapBar() {
   runTapAction(actions[r.index]);
   // Prev/Next at the session's ends change nothing and paint nothing: repaint to clear the fill.
   if ((actions[r.index] == Tap::Prev || actions[r.index] == Tap::Next) && cursor == cursorBefore) requestUpdate();
+  return true;
+}
+
+// A double tap on the underlined word does what the Flip button does. A single tap on the card
+// face does nothing, so the first tap needs no replay.
+bool FlashcardReviewActivity::handleWordDoubleTap() {
+  constexpr unsigned long kDoubleTapMs = 400;
+  constexpr int kSlack = 16;  // a finger is wider than a short word
+  if (!tapBar || (phase != Phase::Front && phase != Phase::Revealed && phase != Phase::AwaitingGrade)) {
+    wordTapPending_ = false;
+    return false;
+  }
+  int x = 0;
+  int y = 0;
+  if (!mappedInput.wasScreenTapped(x, y)) return false;
+  if (!FlashcardCardFace::underlinedWordAt(x, y, kSlack)) {
+    wordTapPending_ = false;
+    return false;
+  }
+  if (wordTapPending_ && millis() - wordTapMs_ < kDoubleTapMs) {
+    wordTapPending_ = false;
+    SdDebugLog::log("FCR", "word double tap at (%d,%d) phase=%d", x, y, static_cast<int>(phase));
+    runTapAction(Tap::Flip);
+    return true;
+  }
+  wordTapPending_ = true;
+  wordTapMs_ = millis();
   return true;
 }
 
@@ -1412,7 +1457,7 @@ void FlashcardReviewActivity::renderFront(int contentTop, int contentBottom, int
   // Suspended review always shows the word (recall isn't being tested).
   const bool showWord = suspendedMode || cardStyle != CrossPointSettings::FLASHCARD_STYLE_CLOZE;
   FlashcardCardFace::render(renderer, contentTop, contentBottom, contentArea_.x, pageWidth, card.word, card.excerpt,
-                            card.chapter, showWord, card.count);
+                            card.chapter, showWord, card.count, placeIndex_, placeCount_);
   drawSuspendHint(contentTop, contentBottom);
 
   // Suspended review: flip (read definition) + Prev/Next browsing + resume (Up).
@@ -1432,7 +1477,7 @@ void FlashcardReviewActivity::renderRevealed(int contentTop, int contentBottom, 
   // resolving, no vertical jump.
   FlashcardCardFace::render(renderer, contentTop, contentBottom, contentArea_.x, pageWidth, card.word, card.excerpt,
                             card.chapter,
-                            /*showWord=*/true, card.count);
+                            /*showWord=*/true, card.count, placeIndex_, placeCount_);
   drawSuspendHint(contentTop, contentBottom, /*showNextHint=*/true);
 
   // Live grade pick as a small footer line (above the chapter footer / hints) so it
@@ -1497,7 +1542,7 @@ void FlashcardReviewActivity::renderAwaitingGrade(int contentTop, int contentBot
   // Back face viewed: same revealed card face (word shown, underlined in context).
   FlashcardCardFace::render(renderer, contentTop, contentBottom, contentArea_.x, pageWidth, card.word, card.excerpt,
                             card.chapter,
-                            /*showWord=*/true, card.count);
+                            /*showWord=*/true, card.count, placeIndex_, placeCount_);
   drawSuspendHint(contentTop, contentBottom);
 
   // Left = pass, Right = fail; Confirm re-flips. Suspended review swaps grading

@@ -60,10 +60,10 @@ class CssParser {
   // tests set CSS_PARSE_FONT_FAMILIES.)
 #if defined(BOARD_HAS_PSRAM) || defined(CSS_PARSE_FONT_FAMILIES)
   static constexpr bool PARSES_FONT_FAMILIES = true;
-  static constexpr uint8_t CSS_CACHE_VERSION = 116;
+  static constexpr uint8_t CSS_CACHE_VERSION = 117;
 #else
   static constexpr bool PARSES_FONT_FAMILIES = false;
-  static constexpr uint8_t CSS_CACHE_VERSION = 16;
+  static constexpr uint8_t CSS_CACHE_VERSION = 17;
 #endif
   // Per-rule border record in the cache: width + style for 4 sides, declared masks, shade.
   static constexpr size_t BORDER_RECORD_BYTES = 10;
@@ -181,9 +181,16 @@ class CssParser {
    *
    * @param tagName The HTML element name (e.g., "p", "div")
    * @param classAttr The class attribute value (may contain multiple space-separated classes)
+   * @param firstLetter Resolve the element's ::first-letter rules instead of its own
    * @return Combined style with all applicable rules merged
    */
-  [[nodiscard]] CssStyle resolveStyle(const std::string& tagName, const std::string& classAttr) const;
+  [[nodiscard]] CssStyle resolveStyle(const std::string& tagName, const std::string& classAttr,
+                                      bool firstLetter = false) const;
+
+  // Stored ::first-letter rules carry this suffix on their selector key.
+  static constexpr const char* FIRST_LETTER_SUFFIX = "::first-letter";
+  /** True when any ::first-letter rule is stored, so callers can skip that lookup. */
+  [[nodiscard]] bool hasFirstLetterRules() const { return hasFirstLetterRules_; }
 
   /**
    * Parse an inline style attribute string.
@@ -207,6 +214,7 @@ class CssParser {
    */
   void clear() {
     rulesBySelector_.clear();
+    hasFirstLetterRules_ = false;
     stylePool_.clear();
     fontFaces_.clear();
     // Reset the bail latch with the store it guards. Without this a low-heap bail on one section
@@ -257,6 +265,7 @@ class CssParser {
   // block, no doubling copy. It still supports the sorted-vector algorithm — random-access
   // iterators for findRule()'s std::lower_bound binary search and the cache-load std::sort.
   std::deque<std::pair<std::string, uint16_t>> rulesBySelector_;
+  bool hasFirstLetterRules_ = false;
 
   // Vertical-rule helpers: see collectVerticalStyles / appendChapterVerticalStyles.
   static void addVerticalRule(std::vector<VerticalBlockRule>& out, std::string_view selector, const CssStyle& css);

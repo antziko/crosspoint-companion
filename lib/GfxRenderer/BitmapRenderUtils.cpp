@@ -4,9 +4,9 @@
 
 namespace BitmapRenderUtils {
 
-Placement centeredPlacement(int imgWidth, int imgHeight, int screenWidth, int screenHeight, bool crop) {
+Placement centeredPlacement(int imgWidth, int imgHeight, int screenWidth, int screenHeight, bool crop, bool upscale) {
   Placement p{0, 0, 0.0f, 0.0f};
-  if (imgWidth > screenWidth || imgHeight > screenHeight) {
+  if (imgWidth > screenWidth || imgHeight > screenHeight || (upscale && imgWidth > 0 && imgHeight > 0)) {
     float ratio = static_cast<float>(imgWidth) / static_cast<float>(imgHeight);
     const float screenRatio = static_cast<float>(screenWidth) / static_cast<float>(screenHeight);
     if (ratio > screenRatio) {
@@ -36,15 +36,17 @@ Placement centeredPlacement(int imgWidth, int imgHeight, int screenWidth, int sc
 
 void applyGrayscaleOverlay(GfxRenderer& renderer, const Bitmap& bitmap, int x, int y, int screenWidth, int screenHeight,
                            float cropX, float cropY, const PlaneHook onPlane) {
+  // Overlay masks start clear (0x00); absolute planes start white (0xFF).
+  const uint8_t blank = renderer.grayPlanesAreAbsolute() ? 0xFF : 0x00;
   bitmap.rewindToData();
-  renderer.clearScreen(0x00);
+  renderer.clearScreen(blank);
   renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
   renderer.drawBitmap(bitmap, x, y, screenWidth, screenHeight, cropX, cropY);
   if (onPlane.fn) onPlane.fn(onPlane.ctx, renderer);
   renderer.copyGrayscaleLsbBuffers();
 
   bitmap.rewindToData();
-  renderer.clearScreen(0x00);
+  renderer.clearScreen(blank);
   renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
   renderer.drawBitmap(bitmap, x, y, screenWidth, screenHeight, cropX, cropY);
   if (onPlane.fn) onPlane.fn(onPlane.ctx, renderer);

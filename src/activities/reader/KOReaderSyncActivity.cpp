@@ -36,6 +36,9 @@
 #include "fontIds.h"
 #include "util/ClockSyncPolicy.h"
 #include "util/FlashcardDeck.h"
+#ifdef BOARD_HAS_PSRAM
+#include <HalMemory.h>
+#endif
 #include "util/LookupHistory.h"
 
 namespace {
@@ -1019,6 +1022,97 @@ std::unique_ptr<uint8_t[]> loadUploadBlob(const char* path, const size_t len) {
 
 }  // namespace
 
+void KOReaderSyncActivity::syncFlashcardsFull(const std::string& cachePath, int& merged, int& deleted) {
+#ifdef BOARD_HAS_PSRAM
+  if (!psramFound()) return;
+  const uint32_t t0 = millis();
+  {
+    HalMemory::PsramBuffer in;
+    size_t inLen = 0;
+    const auto r = KOReaderSyncClient::getFcFull(documentHash, in, inLen);
+    if (r == KOReaderSyncClient::NOT_FOUND) {
+      SdDebugLog::log("KOSYNC", "fcfull: server has no route -> skip");
+      return;
+    }
+    if (r != KOReaderSyncClient::OK) {
+      SdDebugLog::log("KOSYNC", "fcfull get FAILED (%s) -> skip", KOReaderSyncClient::errorString(r));
+      return;
+    }
+    // "#<device_id>\n" heads each device's blob; merge each one separately.
+    int devs = 0;
+    int added = 0;
+    int dropped = 0;
+    const char* p = reinterpret_cast<const char*>(in.get());
+    const char* const end = p + inLen;
+    while (p < end) {
+      const char* nl = static_cast<const char*>(memchr(p, '\n', end - p));
+      if (*p != '#' || !nl) break;
+      const char* blob = nl + 1;
+      const char* next = blob;
+      while (next < end) {
+        const char* e = static_cast<const char*>(memchr(next, '\n', end - next));
+        if (!e) {
+          next = end;
+          break;
+        }
+        if (e + 1 < end && e[1] == '#') {
+          next = e + 1;
+          break;
+        }
+        next = e + 1;
+      }
+      int del = 0;
+      if (next > blob) {
+        added += FlashcardDeck::mergeBlob(cachePath, reinterpret_cast<const uint8_t*>(blob), next - blob, &del);
+      }
+      dropped += del;
+      ++devs;
+      p = next;
+    }
+    merged += added;
+    deleted += dropped;
+    SdDebugLog::log("KOSYNC", "fcfull get=%u devs=%d merged=+%d/-%d ms=%lu", (unsigned)inLen, devs, added, dropped,
+                    (unsigned long)(millis() - t0));
+  }
+
+  // Own deck, sent only when it changed since the last successful PUT.
+  const uint32_t t1 = millis();
+  HalMemory::PsramBuffer out;
+  size_t outLen = 0;
+  for (size_t cap = 256 * 1024; cap <= KOReaderSyncClient::kFcFullMaxBytes; cap *= 2) {
+    out = HalMemory::allocatePsram(cap);
+    if (!out) break;
+    bool overflow = false;
+    outLen = FlashcardDeck::serializeFull(cachePath, out.get(), cap, &overflow);
+    if (!overflow) break;
+    outLen = 0;
+  }
+  if (outLen == 0) {
+    SdDebugLog::log("KOSYNC", "fcfull put skipped: empty deck or over %u bytes",
+                    (unsigned)KOReaderSyncClient::kFcFullMaxBytes);
+    return;
+  }
+  uint32_t hash = 2166136261u;
+  for (size_t i = 0; i < outLen; i++) hash = (hash ^ out[i]) * 16777619u;
+  if (hash == 0) hash = 1;
+  const bool same = hash == FlashcardDeck::lastFullHash(cachePath);
+  if (!same) {
+    const auto r = KOReaderSyncClient::putFcFull(documentHash, out.get(), outLen);
+    if (r == KOReaderSyncClient::OK) {
+      FlashcardDeck::storeFullHash(cachePath, hash);
+    } else {
+      SdDebugLog::log("KOSYNC", "fcfull put FAILED (%s)", KOReaderSyncClient::errorString(r));
+    }
+  }
+  SdDebugLog::log("KOSYNC", "fcfull put=%u skipped=%d ms=%lu", (unsigned)outLen, same ? 1 : 0,
+                  (unsigned long)(millis() - t1));
+#else
+  (void)cachePath;
+  (void)merged;
+  (void)deleted;
+#endif
+}
+
 void KOReaderSyncActivity::syncStats(bool includeDict, bool includeGlobal, bool includeFlashcards) {
   // Sessionless, deliberately — and the caller (performSync) closes the progress session
   // BEFORE calling this, and now also runs this leg AHEAD of bookmarks, so heap is at its
@@ -1304,6 +1398,7 @@ void KOReaderSyncActivity::syncStats(bool includeDict, bool includeGlobal, bool 
     if (dictSerialized) LookupHistory::commitUpload(cachePath, dictUpStats, dictWasKeyframe);
     if (fcSerialized) FlashcardDeck::commitUpload(cachePath, fcUpStats, static_cast<uint32_t>(count));
   }
+  if (doFcSync) syncFlashcardsFull(cachePath, fcMerged, fcDeleted);
 
   // Server build clue for the page header: tag echoed by a stats-enabled server,
   // "stats" if the PUT succeeded against a tag-less stats build, "no stats" if the

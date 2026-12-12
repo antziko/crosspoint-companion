@@ -56,6 +56,13 @@ class ChapterHtmlSlimParser {
   // hyphenated: a title split across lines mid-word reads badly.
   int headingDepth = INT_MAX;
   bool blockHyphenationEnabled() const { return hyphenationEnabled && headingDepth == INT_MAX; }
+  // Depth of the outermost open <p>/<li>, INT_MAX outside one. A <br> inside it or a heading
+  // is a line break within the paragraph: no paragraph gap, no first-line indent. A <br>
+  // directly in a <div>/<body> separates paragraphs (CJK web-novel markup) and keeps the gap.
+  int lineBreakParaDepth = INT_MAX;
+  // The last <br> line break skipped its paragraph gap. If that <br> ends up with no text
+  // after it (a trailing <br>), the gap is restored when the next block opens.
+  bool brGapDeferred = false;
   // buffer for building up words from characters, will auto break if longer than this
   // leave one char at end for null pointer
   char partWordBuffer[MAX_WORD_SIZE + 1] = {};
@@ -314,6 +321,31 @@ class ChapterHtmlSlimParser {
   uint32_t recentLineOffsets[MAX_CARRIED_LINES] = {};  // visible offsets of the last lines, newest last
   uint32_t recentLineAnchors[MAX_CARRIED_LINES] = {};  // anchorData size before each of them
   int recentLinesPage = -1;                            // completedPageCount the tracked lines are on
+  bool layoutParagraphHasDropCap = false;              // its first lines sit beside a drop cap: none carry
+
+  // An initial letter: a ::first-letter rule armed at block open, or a floated / oversized span
+  // opening the paragraph. The captured text waits for the block's layout (layoutDropCapLines).
+  static constexpr size_t MAX_DROP_CAP_BYTES = 12;
+  struct DropCapState {
+    char text[MAX_DROP_CAP_BYTES + 1] = {};
+    uint8_t length = 0;
+    uint8_t codepoints = 0;
+    uint8_t lines = 0;
+    bool bold = false;
+    bool firstLetterPending = false;  // ::first-letter armed; capture punctuation plus one letter
+    int spanDepth = -1;               // depth of the drop-cap span capturing all its text
+  };
+  DropCapState dropCap;
+  static uint8_t dropCapLines(const CssStyle& style);
+  void armFirstLetterDropCap(const char* tagName, const std::string& classAttr);
+  bool captureDropCapCodepoint(const char* bytes, int length);
+  void cancelDropCapToWord();
+  // Lays out the current block's lines (a drop cap's spanned lines first); true when its top
+  // spacing is still owed (no line was emitted).
+  bool layoutBlockLines(uint16_t effectiveWidth, bool includeLastLine);
+  void layoutDropCapLines(int layoutFontId, uint16_t effectiveWidth,
+                          const std::function<void(std::shared_ptr<TextBlock>, uint32_t)>& emitLine,
+                          bool includeLastLine);
   // Set by a widow/orphan/heading carry for the page it completes: emitCurrentPage widens that
   // page's gaps into the room the carried lines leave, measured from carriedTopY (their old top).
   bool pageLostCarriedLines = false;

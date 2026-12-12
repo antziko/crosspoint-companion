@@ -13,16 +13,17 @@ class HalFile;  // fwd-decl: rewriteDeck's callbacks take a HalFile& (defined in
 //
 // - word    : headword/phrase (the dictionary lookup word).
 // - box     : 0 Inbox, 1 Learning, 2 Familiar, 3-5 Mastered 1-3, or 254 (SUSPENDED).
-// - sched   : "r<lastDay>[f][d][x<misses>]": the day the card was last answered (days since
-//             2000, readingHistoryDayIndex; 0 = unknown) -- for an Inbox card, the day it was
-//             added --, `f` for a Learning card whose next rest is the short one, `d` once a
-//             lookup has dropped it since its last answer, `x` its lifetime miss count. A plain number is an older
-//             build's due day and is converted on read (parseLine); 255, an older build's
-//             graduated card, reads as Mastered 1.
+// - sched   : "r<lastDay>[f][d][x<misses>][v<ver>.<tag>[b<ver>.<tag>]]": the day the card was
+//             last answered (days since 2000, readingHistoryDayIndex; 0 = unknown) -- for an
+//             Inbox card, the day it was added --, `f` for a Learning card whose next rest is the
+//             short one, `d` once a lookup has dropped it since its last answer, `x` its lifetime
+//             miss count, `v` the schedule's sync stamp and `b` the stamp it replaced (see
+//             takeIncomingSched). A plain number is an older build's due day and is converted on
+//             read (parseLine); 255, an older build's graduated card, reads as Mastered 1.
 // - chapter : TOC chapter title the word was looked up in (pipe-stripped, may be
 //             empty). Delimited field, never the remainder, so it must not '|'.
-// - version : per-word Lamport version for cross-device sync (0 = legacy/unset).
-//             Bumped on enroll; preserved by grade/suspend (schedule is local).
+// - version : per-word Lamport version of the card's content for cross-device sync (0 =
+//             legacy/unset). Bumped on enroll; grade/suspend stamp the schedule instead.
 // - excerpt : page-local sentence the word was looked up from (may be empty).
 //             The remainder of the line, so an embedded '|' here is harmless. A
 //             bilingual book appends kTranslationSep + the book's translation.
@@ -39,13 +40,14 @@ class HalFile;  // fwd-decl: rewriteDeck's callbacks take a HalFile& (defined in
 // Cards are enrolled at the in-book lookup gesture (the sole site with page
 // context for the excerpt) and graded during a review session.
 //
-// Cross-device sync: card CONTENT (word + chapter + excerpt) is synced via the
-// KOSync stats "fc" blob, Lamport-versioned exactly like LookupHistory's "dh".
-// The SRS SCHEDULE (box/sched) is never synced -- a received card lands in the Inbox
-// and studied on each device's own clock. Sidecars hold the sync state:
+// Cross-device sync: card content, schedule, lookup count and extra places are synced via
+// the KOSync stats "fc" blob, Lamport-versioned like LookupHistory's "dh". Sidecars hold the
+// sync state:
 //   dictionary_flashcards.ver   Lamport clock (one int)
 //   dictionary_flashcards.tomb  deleted "word|VER" tombstones
+//   dictionary_flashcards.pver  "word|VER.TAG" stamp of each word's extra places
 //   dictionary_flashcards.sync  "lastVer cursorIndex lastDeviceCount tombCursorIndex" watermark
+//   dictionary_flashcards.full  hash of the last full deck sent (PSRAM boards)
 // The deck file stays the single source of per-word versions (inline, above).
 //
 // Every mutator streams the file line-by-line through a fixed stack buffer and
@@ -113,6 +115,11 @@ class FlashcardDeck {
   // Holds the TOC title plus the " page/pageCount" token the reader appends; a cap that cuts
   // the token leaves the card unanchored (no page underline, no Go to page).
   static constexpr int CHAPTER_MAX = 128;
+  // Room the token needs at most (" 65535/65535").
+  static constexpr int CHAPTER_TOKEN_MAX = 12;
+  // Bytes of `title` a card keeps so the page token still fits: the whole title, or a long one cut
+  // at a UTF-8 boundary. The reader hashes the same cut, so the card's chapter still matches.
+  static size_t chapterTitleKeep(const char* title, size_t len);
 
   // Cross-device sync ("fc" blob): adaptive per-sync slice cap bounds, in bytes.
   // The blob is bounded by a card *count* (it stops when the next card would
@@ -123,14 +130,33 @@ class FlashcardDeck {
   static constexpr size_t FC_SLICE_FLOOR = 2048;
   static constexpr size_t FC_SLICE_CEIL = 6144;
 
-  // A card's local schedule (never synced).
+  // A card's schedule. The stamp (schedVer, schedTag) is the Lamport version and device of
+  // its last change; (baseVer, baseTag) is the stamp that change replaced. 0.0 = never changed.
   struct Sched {
     uint8_t box = INBOX_BOX;
     uint32_t lastDay = 0;  // day last answered; 0 = unknown (counts as long rested)
     uint8_t misses = 0;    // lifetime wrong answers, saturating
     bool fresh = false;    // Learning only: the next rest is SHORT_REST_DAYS
     bool dropped = false;  // a lookup dropped it a box since its last answer (one drop per answer)
+    uint32_t schedVer = 0;
+    uint16_t schedTag = 0;
+    uint32_t baseVer = 0;
+    uint16_t baseTag = 0;
   };
+
+  // Whether a schedule received from another device replaces the local one. Pure: decided on
+  // the two schedules alone, so every device picks the same winner.
+  //   - a change made on top of the other one wins (its base is the other's stamp, or it is the
+  //     same device's later change);
+  //   - changes made without seeing each other: the later review day (when both have one),
+  //     then the lower box (Suspended lowest), then more misses, then the higher stamp.
+  // A stamp of 0 loses to any stamp.
+  static bool takeIncomingSched(const Sched& local, const Sched& incoming);
+
+  // This device's stamp tag (never 0). Set at boot from the chip id; tests set it directly.
+  static void setDeviceTag(uint16_t tag);
+  static uint16_t deviceTag();
+  static uint16_t deviceTagFor(uint64_t chipId);
 
   struct Entry {
     std::string word;
@@ -217,7 +243,7 @@ class FlashcardDeck {
   //
   // A re-enroll keeps the card's schedule, except that an in-book lookup (a non-empty excerpt)
   // with a clock (`today` > 0) of a Familiar or Mastered word means it was forgotten, and
-  // goes through applyForgotLookup. updateRemoteCard likewise keeps the local schedule.
+  // goes through applyForgotLookup.
   //
   // Returns false without touching the deck for a DictStopwords closed-class word, matching the
   // filter LookupHistory::addWordIf applies — the history log and the deck capture the same set.
@@ -403,7 +429,8 @@ class FlashcardDeck {
   // coincidences outnumber real inflections.
   static constexpr int kSurfaceMinPrefix = 4;
 
-  // Stream every card's (word, chapter title, in-chapter page) in file order — oldest first.
+  // Stream every card's (word, chapter title, in-chapter page) in file order — oldest first —
+  // then every extra place the same way (see placeCount).
   // One pass, no materialization, nothing heap-allocated per card: for the reader's page
   // underline index, which needs the anchor of every card and the text of none.
   // `fn` returns false to stop early. Cards with no page token report page/pageCount 0. The
@@ -415,12 +442,52 @@ class FlashcardDeck {
                                            int page, int pageCount, const char* excerpt, int excerptLen),
                                 void* ctx);
 
+  // --- Places: more pages a card's word was saved from -------------------------------
+  //
+  // The card line's own chapter + excerpt is place 0. Further places, added from the definition
+  // screen, live in PLACES_FILE_NAME as "word|chapter|excerpt" lines (the excerpt is the
+  // remainder; same sanitising and caps as enroll), oldest first, at most MAX_PLACES - 1 per word.
+  // Synced as P lines; PLACES_VER_FILE_NAME holds each word's stamp.
+  static constexpr char PLACES_FILE_NAME[] = "dictionary_flashcards.ctx";
+  static constexpr char PLACES_VER_FILE_NAME[] = "dictionary_flashcards.pver";
+  static constexpr int MAX_PLACES = 5;
+
+  enum class AddPlaceResult : uint8_t { Added, AlreadySaved, NoCard, Failed };
+
+  // 0 when the word has no card, else 1 + its extra places.
+  static int placeCount(const std::string& cachePath, const std::string& word);
+  // 1 + the extra places of each of entries[0..n) into places[0..n), in one pass over the places
+  // file (capped at MAX_PLACES). For the list's page of rows, not per row.
+  static void placeCounts(const std::string& cachePath, const Entry* entries, int n, uint8_t* places);
+  // Place `index` of `word` (0 = the card's own) into out.chapter / out.excerpt.
+  static bool loadPlace(const std::string& cachePath, const std::string& word, int index, Entry& out);
+  // Whether this page context is already one of the word's places: the same chapter field with
+  // its page token, or the same sentence. False when the word has no card.
+  static bool hasPlace(const std::string& cachePath, const std::string& word, const std::string& excerpt,
+                       const std::string& chapter);
+  // Save this page context as a place of `word`. A card with no page yet takes it as its own
+  // context; a card with MAX_PLACES places drops its oldest extra place.
+  static AddPlaceResult addPlace(const std::string& cachePath, const std::string& word, const std::string& excerpt,
+                                 const std::string& chapter);
+  // Index of the place whose sentence is exactly `excerpt`, or -1.
+  static int placeIndexOf(const std::string& cachePath, const std::string& word, const char* excerpt, int excerptLen);
+  // Remove place `index`. Removing place 0 moves the first extra place into the card line.
+  // False when the card has no other place (delete the card instead) or on I/O failure.
+  static bool removePlace(const std::string& cachePath, const std::string& word, int index);
+  // setCardPage for place `index`.
+  static bool setPlacePage(const std::string& cachePath, const std::string& word, int index, int page, int pageCount);
+
   // --- Cross-device sync ("fc" blob; mirrors LookupHistory's "dh") -----------
   //
-  // Wire format (one line each, '\n'-terminated):
-  //   H<word>|<chapter>|<version>|<excerpt>   a card (content only, no schedule)
-  //   T<word>|<version>                       a tombstone (delete)
-  // The schedule never goes on the wire: a merged card lands in the Inbox.
+  // Wire format (one line each, '\n'-terminated; older builds skip line types they do not know):
+  //   H<word>|<chapter>|<version>|<excerpt>               card content
+  //   T<word>|<version>                                   a tombstone (delete)
+  //   D<word>|<dictHash>|<version>                        the dictionary the card was saved from
+  //   S<word>|<ver>.<tag>|<base>.<btag>|<box>|<sched>|<count>   schedule + lookup count
+  //   P<word>|<ver>.<tag>|<i>|<n>|<chapter>|<excerpt>     extra place i of n; n = 0: none
+  // A schedule is taken per takeIncomingSched; the count merges as the larger. A word's P lines
+  // travel together and replace its extra places when their stamp is higher; a group cut short
+  // is ignored.
 
   // Outcome of a serialize pass (for upload bookkeeping + tests).
   struct BlobStats {
@@ -428,6 +495,8 @@ class FlashcardDeck {
     int rollCount = 0;            // phase-4 rolling-slice cards (re-broadcast heal)
     int tombCount = 0;            // phase-1 NEW tombstones (version > lastVer)
     int tombRollCount = 0;        // phase-3 rolling-slice tombstones (re-broadcast heal)
+    int schedCount = 0;           // schedule-only lines for cards whose content was not sent
+    int placeGroupCount = 0;      // place groups (delta and rolling)
     uint32_t maxVer = 0;          // highest version emitted (advances the watermark)
     uint32_t nextCursor = 0;      // deck file index to resume the card rolling slice next time
     uint32_t nextTombCursor = 0;  // tomb file index to resume the tomb rolling slice next time
@@ -482,9 +551,32 @@ class FlashcardDeck {
   // Read the upload watermark (exposed for the activity + tests).
   static SyncWatermark loadWatermark(const std::string& cachePath);
 
+  // The whole deck as one blob (every T, H, D, S and P line) for the full-deck channel the
+  // PSRAM boards exchange. Returns the bytes written, or 0 with *outOverflow set when it does
+  // not fit `cap`.
+  static size_t serializeFull(const std::string& cachePath, uint8_t* out, size_t cap, bool* outOverflow = nullptr);
+  // Hash of the last full blob this device sent (0 = none), so an unchanged deck is not re-sent.
+  static uint32_t lastFullHash(const std::string& cachePath);
+  static void storeFullHash(const std::string& cachePath, uint32_t hash);
+
  private:
   static std::string filePath(const std::string& cachePath);
   static std::string tmpFilePath(const std::string& cachePath);
+  static std::string placesFilePath(const std::string& cachePath);
+  static std::string placesVerFilePath(const std::string& cachePath);
+  // Stamp `word`'s extra places as changed here (a new Lamport version, this device's tag).
+  static void bumpPlacesVer(const std::string& cachePath, const std::string& word);
+  // Give a stamp to the schedules and place lists written before they were synced, so they
+  // travel once. Cheap when there are none.
+  static void stampLegacy(const std::string& cachePath);
+  // Emit `word`'s place group (P lines) through the upload accumulator; see serializeForUpload.
+  static bool emitPlaceGroup(const std::string& cachePath, void* uploadCtx, const char* word, int wordLen, uint32_t ver,
+                             uint16_t tag);
+  // Drop every extra place of `word`: its card is gone, and a card made again later starts afresh.
+  static void dropPlaces(const std::string& cachePath, const std::string& word);
+  // Replace the card line's chapter + excerpt, keeping schedule, version, count and dictionary.
+  static bool replaceCardContext(const std::string& cachePath, const std::string& word, const char* chapter,
+                                 int chapterLen, const char* excerpt, int excerptLen);
 
   // --- Sync sidecar paths + Lamport/tombstone helpers (clone LookupHistory) --
   static std::string verFilePath(const std::string& cachePath);
@@ -496,20 +588,10 @@ class FlashcardDeck {
   static uint32_t nextVersion(const std::string& cachePath);
   static void observeVersion(const std::string& cachePath, uint32_t v);
   static void storeWatermark(const std::string& cachePath, const SyncWatermark& wm);
-  // Word's inline deck version, or -1 if the word is not in the deck.
-  static int cardVersionOf(const std::string& cachePath, const std::string& word);
   // Word's tombstone version, or 0 if not tombstoned.
   static uint32_t tombstoneVersionOf(const std::string& cachePath, const std::string& word);
   static void setTombstone(const std::string& cachePath, const std::string& word, uint32_t version);
   static void clearTombstone(const std::string& cachePath, const std::string& word);
-  // Merge primitives (no version bump -- the wire version is authoritative):
-  // append a brand-new card, update an existing card's content in place, or drop
-  // a card row (tombstone is written separately by mergeBlob).
-  static bool appendRemoteCard(const std::string& cachePath, const std::string& word, const char* chapter,
-                               int chapterLen, const char* excerpt, int excerptLen, uint32_t version);
-  static bool updateRemoteCard(const std::string& cachePath, const std::string& word, const char* chapter,
-                               int chapterLen, const char* excerpt, int excerptLen, uint32_t version);
-  static void removeCardRow(const std::string& cachePath, const std::string& word);
   // Shared fixed-value row rewrite backing suspend()/unsuspend(): force `word`'s
   // box (lastDay and fresh cleared, misses kept), copying all other rows verbatim. No-op
   // if the word is absent.
@@ -525,4 +607,8 @@ class FlashcardDeck {
   static bool rewriteDeck(const std::string& cachePath, void* ctx,
                           bool (*lineFn)(void* ctx, HalFile& out, const char* line, int len),
                           bool (*tailFn)(void* ctx, HalFile& out) = nullptr);
+  // rewriteDeck for any file of the deck.
+  static bool rewriteFile(const std::string& path, const std::string& tmpPath, void* ctx,
+                          bool (*lineFn)(void* ctx, HalFile& out, const char* line, int len),
+                          bool (*tailFn)(void* ctx, HalFile& out));
 };

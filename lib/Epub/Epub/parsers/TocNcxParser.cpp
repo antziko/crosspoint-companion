@@ -71,6 +71,27 @@ void XMLCALL TocNcxParser::startElement(void* userData, const XML_Char* name, co
 
   auto* self = static_cast<TocNcxParser*>(userData);
 
+  if (self->state != START && strcmp(name, "pageTarget") == 0) {
+    self->inPageTarget = true;
+    self->inPageText = false;
+    self->currentLabel.clear();
+    self->currentSrc.clear();
+    return;
+  }
+  if (self->inPageTarget) {
+    if (strcmp(name, "text") == 0) {
+      self->inPageText = true;
+    } else if (strcmp(name, "content") == 0) {
+      for (int i = 0; atts[i]; i += 2) {
+        if (strcmp(atts[i], "src") == 0) {
+          self->currentSrc = atts[i + 1];
+          break;
+        }
+      }
+    }
+    return;
+  }
+
   if (self->state == START && strcmp(name, "ncx") == 0) {
     self->state = IN_NCX;
     return;
@@ -114,6 +135,10 @@ void XMLCALL TocNcxParser::startElement(void* userData, const XML_Char* name, co
 
 void XMLCALL TocNcxParser::characterData(void* userData, const XML_Char* s, const int len) {
   auto* self = static_cast<TocNcxParser*>(userData);
+  if (self->inPageText) {
+    self->currentLabel.append(s, len);
+    return;
+  }
   if (self->state == IN_NAV_LABEL_TEXT) {
     self->currentLabel.append(s, len);
   }
@@ -121,6 +146,26 @@ void XMLCALL TocNcxParser::characterData(void* userData, const XML_Char* s, cons
 
 void XMLCALL TocNcxParser::endElement(void* userData, const XML_Char* name) {
   auto* self = static_cast<TocNcxParser*>(userData);
+
+  if (self->inPageTarget) {
+    if (strcmp(name, "text") == 0) {
+      self->inPageText = false;
+    } else if (strcmp(name, "pageTarget") == 0) {
+      self->inPageTarget = false;
+      if (!self->currentLabel.empty() && !self->currentSrc.empty() && self->cache) {
+        const std::string rawTarget = self->baseContentPath + self->currentSrc;
+        const size_t pos = rawTarget.find('#');
+        const std::string rawPath = pos == std::string::npos ? rawTarget : rawTarget.substr(0, pos);
+        const std::string anchor =
+            pos == std::string::npos ? std::string() : FsHelpers::decodeUriEscapes(rawTarget.substr(pos + 1));
+        self->cache->createPageListEntry(self->currentLabel,
+                                         FsHelpers::normalisePath(FsHelpers::decodeUriEscapes(rawPath)), anchor);
+      }
+      self->currentLabel.clear();
+      self->currentSrc.clear();
+    }
+    return;
+  }
 
   if (self->state == IN_NAV_LABEL_TEXT && strcmp(name, "text") == 0) {
     self->state = IN_NAV_LABEL;

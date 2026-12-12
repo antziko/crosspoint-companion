@@ -1,6 +1,7 @@
 #pragma once
 #include <Epub.h>
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,6 +30,9 @@ class EpubReaderBookmarksActivity final : public UiListActivity {
   // True while the button press that closed the popup is still held; its
   // release must not fall through to the list's own Back/Confirm handlers.
   bool popupClosing = false;
+  // The popup is drawn over the frame the list last left; set when the selection moved since,
+  // so the next render first redraws the list with the row the popup is about.
+  std::atomic<bool> listUnderPopupStale{false};
 
  public:
   explicit EpubReaderBookmarksActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,

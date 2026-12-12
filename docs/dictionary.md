@@ -84,6 +84,22 @@ Entries longer than three rows end with `...`; open the full definition for the 
 
 This setting is off by default.
 
+#### Japanese: forms and grammar
+
+When a Japanese word is shown through its dictionary form, the box names the forms it went through, inner first: 食べなかった shows `(negative · past)` before 食べる's meaning, 待っています shows `(progressive · polite)`. Honorific お〜になる and humble お〜する read as the verb itself: お帰りになる shows 帰る `(honorific)`, お待ちしております shows 待つ `(humble progressive · polite)`.
+
+With a Japanese **grammar dictionary** installed, a grammar pattern that follows a verb or i-adjective is a stop of its own: in 食べる前に手を洗う the stops are 食べる / **前に** / 手 / 洗う, and 前に shows **Grammar** and its short meaning. The same 前 after a noun (机の前に) stays a plain word. **Confirm** on a grammar stop opens the full grammar entry.
+
+Grammar never changes how a page is split into words.
+
+To install one, build it from [Bee's Ultimate Grammar Dictionary](https://github.com/bee-san/bees-ultimate-grammar-dictionary) (the English Yomitan zip) with a matcha-reader checkout beside this repository:
+
+```bash
+python3 scripts/build_grammar_dict.py bee-en.zip out/
+```
+
+Copy `out/jp/grammar.*` into the same `jp` folder that holds `vocab.idx`, and `out/bee-ja-grammar/` into your dictionaries folder. Both are needed: the first finds the stops, the second is what the box and the definition screen read.
+
 ### How Lookup Works
 
 When you select a word, the reader searches for it in this order:

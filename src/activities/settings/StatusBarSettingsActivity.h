@@ -9,12 +9,8 @@ class StatusBarSettingsActivity final : public UiListActivity {
  public:
   explicit StatusBarSettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput);
 
-  // Must equal ITEM_COUNT in the .cpp (static_assert'd there) — the max
-  // possible row count (clock-capable devices show all of them).
-  // 11, not upstream's 8: feat adds the XTC status-bar row, the two date rows
-  // (ITEM_DATE, ITEM_DATE_FORMAT) and the clock re-sync interval, which upstream's
-  // menu has no equivalent for. Undersizing this overruns rowItems_/rowValues_.
-  static constexpr int MAX_STATUS_BAR_ITEMS = 11;
+  // The most rows either view shows: a bar view's 7 slots + progress bar, thickness and hide.
+  static constexpr int MAX_STATUS_BAR_ITEMS = 12;
 
   void onEnter() override;
   void render(RenderLock&&) override;
@@ -22,8 +18,17 @@ class StatusBarSettingsActivity final : public UiListActivity {
  private:
   OptionPopup optionPopup;
 
-  // Decided in onEnter() based on halClock.isAvailable() so clock entries are hidden on X4.
+  // Root lists the two bars and the shared options; Top/Bottom edit one bar's slots.
+  enum class View : uint8_t { Root, Top, Bottom };
+  View view = View::Root;
+  // The device can ever show the time (an RTC, or NTP over WiFi): clock rows and items show.
+  bool clockCapable = false;
   int visibleItemCount = 0;
+
+  void setView(View next, int selected);
+  ReaderStatusBarConfig& editedBar() const;
+  void drawPreview();
+  void onBackButton() override;
 
   int listCount() const override { return visibleItemCount; }
   void buildScreen(UiScreen& screen) override;

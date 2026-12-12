@@ -123,6 +123,8 @@ struct CssPropertyFlags {
   uint16_t shaded : 1;
   uint16_t fontSize : 1;
   uint16_t fontFamily : 1;
+  uint16_t floatLeft : 1;
+  uint16_t initialLetter : 1;
 
   CssPropertyFlags()
       : textAlign(0),
@@ -152,13 +154,16 @@ struct CssPropertyFlags {
         borderLeft(0),
         shaded(0),
         fontSize(0),
-        fontFamily(0) {}
+        fontFamily(0),
+        floatLeft(0),
+        initialLetter(0) {}
 
   [[nodiscard]] bool anySet() const {
     return textAlign || fontStyle || fontWeight || textDecoration || textIndent || marginTop || marginBottom ||
            marginLeft || marginRight || paddingTop || paddingBottom || paddingLeft || paddingRight || imageHeight ||
            imageWidth || display || direction || verticalAlign || listStyleType || pageBreakBefore || pageBreakAfter ||
-           borderTop || borderRight || borderBottom || borderLeft || shaded || fontSize || fontFamily;
+           borderTop || borderRight || borderBottom || borderLeft || shaded || fontSize || fontFamily || floatLeft ||
+           initialLetter;
   }
 
   void clearAll() {
@@ -168,6 +173,7 @@ struct CssPropertyFlags {
     imageHeight = imageWidth = display = direction = verticalAlign = listStyleType = 0;
     pageBreakBefore = pageBreakAfter = 0;
     borderTop = borderRight = borderBottom = borderLeft = shaded = fontSize = fontFamily = 0;
+    floatLeft = initialLetter = 0;
   }
 
   // Field-by-field equality (NOT memcmp: the bitfield has unused padding bits that the
@@ -182,14 +188,15 @@ struct CssPropertyFlags {
            listStyleType == o.listStyleType && pageBreakBefore == o.pageBreakBefore &&
            pageBreakAfter == o.pageBreakAfter && borderTop == o.borderTop && borderRight == o.borderRight &&
            borderBottom == o.borderBottom && borderLeft == o.borderLeft && shaded == o.shaded &&
-           fontSize == o.fontSize && fontFamily == o.fontFamily;
+           fontSize == o.fontSize && fontFamily == o.fontFamily && floatLeft == o.floatLeft &&
+           initialLetter == o.initialLetter;
   }
 };
 
-// Cache serializes defined flags as uint32_t with bit indices 0..27.
+// Cache serializes defined flags as uint32_t with bit indices 0..29.
 static_assert(sizeof(CssPropertyFlags) <= sizeof(uint32_t),
               "CssPropertyFlags exceeds 32 bits; update cache read/write in CssParser.cpp");
-static_assert(sizeof(CssPropertyFlags) * 8 >= 28,
+static_assert(sizeof(CssPropertyFlags) * 8 >= 30,
               "CssPropertyFlags has fewer bits than properties; update bitfield widths");
 
 // Represents a collection of CSS style properties
@@ -228,6 +235,8 @@ struct CssStyle {
   // First font-family name, hashed case-insensitively (CssParser::hashFontFamily); 0 for a generic
   // family, which keeps the reader font. Parsed only on builds with vector fonts.
   uint32_t fontFamily = 0;
+  bool floatLeft = false;     // float: left (marks drop-cap spans and ::first-letter rules)
+  uint8_t initialLetter = 0;  // initial-letter: lines a drop cap spans, 0 = normal
 
   CssPropertyFlags defined;  // Tracks which properties were explicitly set
 
@@ -346,6 +355,14 @@ struct CssStyle {
       fontFamily = base.fontFamily;
       defined.fontFamily = 1;
     }
+    if (base.defined.floatLeft) {
+      floatLeft = base.floatLeft;
+      defined.floatLeft = 1;
+    }
+    if (base.defined.initialLetter) {
+      initialLetter = base.initialLetter;
+      defined.initialLetter = 1;
+    }
   }
 
   [[nodiscard]] bool hasVisibleBorder() const {
@@ -394,6 +411,8 @@ struct CssStyle {
     shaded = false;
     fontSize = CssLength{};
     fontFamily = 0;
+    floatLeft = false;
+    initialLetter = 0;
     defined.clearAll();
   }
 
@@ -410,6 +429,7 @@ struct CssStyle {
            listStyleType == o.listStyleType && borderTop == o.borderTop && borderRight == o.borderRight &&
            borderBottom == o.borderBottom && borderLeft == o.borderLeft &&
            borderWidthsDefined == o.borderWidthsDefined && borderStylesDefined == o.borderStylesDefined &&
-           shaded == o.shaded && fontSize == o.fontSize && fontFamily == o.fontFamily && defined == o.defined;
+           shaded == o.shaded && fontSize == o.fontSize && fontFamily == o.fontFamily && floatLeft == o.floatLeft &&
+           initialLetter == o.initialLetter && defined == o.defined;
   }
 };

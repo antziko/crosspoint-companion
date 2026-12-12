@@ -10,6 +10,7 @@
 
 #include "CrossPointSettings.h"
 #include "DictStopwords.h"
+#include "SessionTally.h"
 
 // ---------------------------------------------------------------------------
 // Private helpers
@@ -366,6 +367,7 @@ LookupHistory::WriteResult LookupHistory::addWordIf(const std::string& cachePath
   if (addWord(cachePath, word, status, &prevIndex) > 0) {
     result.wrote = true;
     result.prevIndex = prevIndex;
+    SessionTally::bump(SessionTally::get().lookups);
   }
   return result;
 }

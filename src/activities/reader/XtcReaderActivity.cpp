@@ -218,8 +218,7 @@ void XtcReaderActivity::render(RenderLock&&) {
 XtcReaderActivity::StatusBarInfo XtcReaderActivity::getStatusBarInfo() const {
   const int bookPageCount = static_cast<int>(xtc->getPageCount());
   const int bookPage = static_cast<int>(currentPage) + 1;
-  std::string title =
-      SETTINGS.statusBarTitle == CrossPointSettings::STATUS_BAR_TITLE::BOOK_TITLE ? xtc->getTitle() : "";
+  std::string title;
 
   if (!xtc->hasChapters()) {
     return StatusBarInfo{bookPage, bookPageCount, std::move(title)};
@@ -234,9 +233,7 @@ XtcReaderActivity::StatusBarInfo XtcReaderActivity::getStatusBarInfo() const {
     return StatusBarInfo{bookPage, bookPageCount, std::move(title)};
   }
 
-  if (SETTINGS.statusBarTitle == CrossPointSettings::STATUS_BAR_TITLE::CHAPTER_TITLE) {
-    title = chapterIt->name.empty() ? tr(STR_UNNAMED) : chapterIt->name;
-  }
+  title = chapterIt->name.empty() ? tr(STR_UNNAMED) : chapterIt->name;
 
   return StatusBarInfo{static_cast<int>(currentPage - chapterIt->startPage) + 1,
                        static_cast<int>(chapterIt->endPage - chapterIt->startPage) + 1, std::move(title)};
@@ -282,7 +279,16 @@ void XtcReaderActivity::renderStatusBarOverlay(const StatusBarOverlayPosition po
   const int displayPage = static_cast<int>(currentPage) + 1;
   const float progress = pageCount > 0 ? (static_cast<float>(displayPage) * 100.0f) / pageCount : 0.0f;
   const auto pageInfo = getStatusBarInfo();
-  GUI.drawStatusBar(renderer, progress, pageInfo.currentPage, pageInfo.pageCount, pageInfo.title, paddingBottom);
+  // XTC pages are pre-rendered: one overlay band, laid out per the bottom bar's slots.
+  const std::string bookTitle = xtc->getTitle();
+  ReaderStatusBarContent content;
+  content.bookProgress = progress;
+  content.currentPage = pageInfo.currentPage;
+  content.pageCount = pageInfo.pageCount;
+  content.bookTitle = bookTitle.c_str();
+  content.chapterTitle = pageInfo.title.c_str();
+  content.edgePadding = paddingBottom;
+  GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Bottom, content);
 }
 
 void XtcReaderActivity::renderPage() {

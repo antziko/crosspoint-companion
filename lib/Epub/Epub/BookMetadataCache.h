@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "PageList.h"
+
 class BookMetadataCache {
  public:
   struct BookMetadata {
@@ -58,6 +60,8 @@ class BookMetadataCache {
   // Temp file handles during build
   HalFile spineFile;
   HalFile tocFile;
+  std::unique_ptr<PageList::Writer> pageListWriter;
+  int16_t spineIndexForHref(const std::string& href);
   // Buffers the per-entry tmp-file writes during the OPF/TOC passes: those
   // writes interleave with zip-inflate SD reads, and unbuffered they thrash
   // SdFat's shared sector cache (one 512B transaction per 4-byte pod). One
@@ -120,6 +124,8 @@ class BookMetadataCache {
   bool endContentOpfPass();
   bool beginTocPass();
   void createTocEntry(const std::string& title, const std::string& href, const std::string& anchor, uint8_t level);
+  // One printed page from the page list, written to pages.bin (see PageList.h).
+  void createPageListEntry(const std::string& label, const std::string& href, const std::string& anchor);
   bool endTocPass();
   bool endWrite();
   bool cleanupTmpFiles() const;

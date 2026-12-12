@@ -18,6 +18,9 @@
 #include "util/TextPool.h"
 #include "util/WordSelectNavigator.h"
 
+// Layout stores the hyphen it inserts at a line break as U+00AD (drawn as '-').
+#define LB "\xC2\xAD"
+
 // --------------------------------------------------------------------------
 // Tiny test harness
 // --------------------------------------------------------------------------
@@ -71,8 +74,8 @@ static WordSelectNavigator makeHyphenatedFixture() {
   w1.textOffset = poolAppendString(pool, "wordB");
   w1.lookupOffset = w1.textOffset;
 
-  WordSelectNavigator::WordInfo w2 = mkWord("under-", 200, 0, 50, 0);
-  w2.textOffset = poolAppendString(pool, "under-");
+  WordSelectNavigator::WordInfo w2 = mkWord("under" LB, 200, 0, 50, 0);
+  w2.textOffset = poolAppendString(pool, "under" LB);
   w2.lookupOffset = w2.textOffset;
 
   WordSelectNavigator::WordInfo w3 = mkWord("stand", 200, 20, 45, 1);
@@ -249,7 +252,7 @@ static void testHyphenatedNavBackward() {
   const WordSelectNavigator::WordInfo* sel = nav.getSelected();
   CHECK(sel != nullptr, "has selected word");
   if (sel) {
-    CHECK(std::strcmp(nav.getDisplay(*sel), "under-") == 0, "cursor on first half 'under-'");
+    CHECK(std::strcmp(nav.getDisplay(*sel), "under" LB) == 0, "cursor on first half 'under-'");
   }
 
   // Press Left again -> should move to wordB.
@@ -281,7 +284,7 @@ static void testHyphenatedNavForward() {
   const WordSelectNavigator::WordInfo* sel = nav.getSelected();
   CHECK(sel != nullptr, "has selected word");
   if (sel) {
-    CHECK(std::strcmp(nav.getDisplay(*sel), "under-") == 0, "cursor on first half 'under-'");
+    CHECK(std::strcmp(nav.getDisplay(*sel), "under" LB) == 0, "cursor on first half 'under-'");
   }
 
   // Press Right again -> row-wrap to stand, then skip past to wordD.
@@ -353,7 +356,7 @@ static void testHyphenatedNavRowNavExempt() {
 
   // Navigate to under- (first half, row 0) via row-nav (Up from wordD).
   horizNavToFirstHalf(nav, input, renderer);
-  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under-") == 0, "arrived at 'under-'");
+  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under" LB) == 0, "arrived at 'under-'");
 
   // Press Down -> the closest word in row 1 to under-'s X=200 is stand.
   // Row navigation should NOT snap back to under-; cursor stays on stand.
@@ -377,8 +380,8 @@ static void testHyphenatedGetPairedHalf() {
   GfxRenderer renderer;
 
   // Navigate to under- (first half).
-  navigateTo(nav, input, renderer, "under-");
-  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under-") == 0, "on first half");
+  navigateTo(nav, input, renderer, "under" LB);
+  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under" LB) == 0, "on first half");
 
   const WordSelectNavigator::WordInfo* sel = nav.getSelected();
   CHECK(sel != nullptr, "has selected word");
@@ -401,8 +404,8 @@ static void testForwardSkipAtRowBoundary() {
   GfxRenderer renderer;
 
   // Navigate to under- (first half, last word in row 0).
-  navigateTo(nav, input, renderer, "under-");
-  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under-") == 0, "cursor on 'under-'");
+  navigateTo(nav, input, renderer, "under" LB);
+  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under" LB) == 0, "cursor on 'under-'");
 
   // Press Right: wraps to row 1, would land on stand, but skip past to wordD.
   input.reset();
@@ -425,8 +428,8 @@ static WordSelectNavigator makeSingleRowHyphenatedFixture() {
   w0.textOffset = poolAppendString(pool, "wordA");
   w0.lookupOffset = w0.textOffset;
 
-  WordSelectNavigator::WordInfo w1 = mkWord("under-", 60, 0, 50, 0);
-  w1.textOffset = poolAppendString(pool, "under-");
+  WordSelectNavigator::WordInfo w1 = mkWord("under" LB, 60, 0, 50, 0);
+  w1.textOffset = poolAppendString(pool, "under" LB);
   w1.lookupOffset = w1.textOffset;
   w1.continuationIndex = 2;
 
@@ -458,8 +461,8 @@ static WordSelectNavigator makeHyphenBothFixture() {
   w1.textOffset = poolAppendString(pool, "wordB");
   w1.lookupOffset = w1.textOffset;
 
-  WordSelectNavigator::WordInfo w2 = mkWord("under-", 200, 0, 50, 0);
-  w2.textOffset = poolAppendString(pool, "under-");
+  WordSelectNavigator::WordInfo w2 = mkWord("under" LB, 200, 0, 50, 0);
+  w2.textOffset = poolAppendString(pool, "under" LB);
   w2.lookupOffset = w2.textOffset;
 
   WordSelectNavigator::WordInfo w3 = mkWord("-stand", 200, 20, 45, 1);
@@ -495,7 +498,7 @@ static void testSingleRowForwardSkipWraps() {
   GfxRenderer renderer;
 
   // load() places cursor on under- (wordInRow=1, middle of 3).
-  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under-") == 0, "cursor starts on 'under-'");
+  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under" LB) == 0, "cursor starts on 'under-'");
 
   // Press Right: moves to stand, smoothing code tries to skip past stand,
   // single-row else branch wraps to wordInRow=0 (wordA).
@@ -532,7 +535,7 @@ static void testHyphenatedBackwardThenRowPrev() {
   input.setReleased(MappedInputManager::Button::Left, true);
   bool changed = nav.handleNavigation(input, renderer);
   CHECK(changed, "Left changed selection");
-  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under-") == 0, "snapped to first half 'under-'");
+  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under" LB) == 0, "snapped to first half 'under-'");
 
   // Up: should navigate to row 0 (one above stand's row 1), not wrap to row 1.
   input.reset();
@@ -542,7 +545,7 @@ static void testHyphenatedBackwardThenRowPrev() {
   const WordSelectNavigator::WordInfo* sel = nav.getSelected();
   CHECK(sel != nullptr, "has selected word after Up");
   if (sel) {
-    CHECK(std::strcmp(nav.getDisplay(*sel), "under-") == 0,
+    CHECK(std::strcmp(nav.getDisplay(*sel), "under" LB) == 0,
           "Up after snap stays on row 0 ('under-'), does NOT wrap to 'stand' on row 1");
   }
 }
@@ -563,7 +566,7 @@ static void testHyphenatedNavFromSecondHalfLeft() {
   GfxRenderer renderer;
 
   horizNavToFirstHalf(nav, input, renderer);
-  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under-") == 0, "arrived at 'under-'");
+  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under" LB) == 0, "arrived at 'under-'");
 
   // Down: row nav from row 0 → row 1, closest X to under-(200) is stand(200).
   input.reset();
@@ -606,8 +609,8 @@ static void testRenderHighlightHyphenatedBothHalves() {
   MappedInputManager input;
   GfxRenderer renderer;
 
-  navigateTo(nav, input, renderer, "under-");
-  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under-") == 0, "cursor on 'under-'");
+  navigateTo(nav, input, renderer, "under" LB);
+  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under" LB) == 0, "cursor on 'under-'");
 
   renderer.resetCounters();
   nav.renderHighlight(renderer, 16);
@@ -646,7 +649,7 @@ static void testRenderHighlightDifferentialFallback() {
   CHECK(!result.has_value(), "non-hyphenated: nullopt when readFramebufferRegion returns 0");
 
   // Hyphenated first half (under-, flat index 2): always nullopt (fast path rejected).
-  navigateTo(nav, input, renderer, "under-");
+  navigateTo(nav, input, renderer, "under" LB);
   const int underIdx = nav.getCurrentFlatIndex();
   auto result2 = nav.renderHighlightDifferential(renderer, 16, -1, underIdx);
   CHECK(!result2.has_value(), "hyphenated word: nullopt (fast path not supported)");
@@ -662,8 +665,8 @@ static void testRenderHighlightMultiSelectHyphenatedFirstHalf() {
   GfxRenderer renderer;
 
   // Navigate to under- to position the cursor there.
-  navigateTo(nav, input, renderer, "under-");
-  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under-") == 0, "cursor on 'under-'");
+  navigateTo(nav, input, renderer, "under" LB);
+  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under" LB) == 0, "cursor on 'under-'");
 
   // Enter multi-select with anchor on under- (index 2), then manually simulate
   // an anchor one word earlier (wordB, index 1) by entering multi-select after
@@ -685,8 +688,8 @@ static void testRenderHighlightMultiSelectHyphenatedFirstHalf() {
   nav.handleMultiSelectInput(input, phrase);
 
   // Move cursor to under- (first half, index 2).
-  navigateTo(nav, input, renderer, "under-");
-  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under-") == 0, "cursor on 'under-' in multi-select");
+  navigateTo(nav, input, renderer, "under" LB);
+  CHECK(std::strcmp(nav.getDisplay(*nav.getSelected()), "under" LB) == 0, "cursor on 'under-' in multi-select");
   CHECK(nav.isMultiSelecting(), "still in multi-select");
 
   // Range is wordB(1)..under-(2). 'stand'(3) is outside but is under-'s continuationIndex.
@@ -1081,7 +1084,7 @@ static void testHyphenBothEndsNotPaired() {
 
 // mergeHyphenatedPairs must strip the trailing '-' from the first half AND the
 // leading '-' from the second half so the lookup text is hyphen-free.
-// e.g. "under-" + "-stand" → lookup "understand", not "under-stand".
+// e.g. "under" LB + "-stand" → lookup "understand", not "under-stand".
 static void testMergeLookupBothHyphens() {
   std::printf("testMergeLookupBothHyphens\n");
 
@@ -1090,8 +1093,8 @@ static void testMergeLookupBothHyphens() {
   w0.textOffset = poolAppendString(pool, "wordA");
   w0.lookupOffset = w0.textOffset;
 
-  WordSelectNavigator::WordInfo w1 = mkWord("under-", 60, 0, 50, 0);
-  w1.textOffset = poolAppendString(pool, "under-");
+  WordSelectNavigator::WordInfo w1 = mkWord("under" LB, 60, 0, 50, 0);
+  w1.textOffset = poolAppendString(pool, "under" LB);
   w1.lookupOffset = w1.textOffset;
 
   WordSelectNavigator::WordInfo w2 = mkWord("-stand", 60, 20, 45, 1);
@@ -1113,6 +1116,26 @@ static void testMergeLookupBothHyphens() {
         "first-half lookup is 'understand', not 'under-stand'");
   CHECK(std::strcmp(pool.data() + words[2].lookupOffset, "understand") == 0,
         "second-half lookup is 'understand', not 'under-stand'");
+}
+
+// A hyphen the book wrote ("second-" / "generation") stays in the lookup text.
+void testMergeLookupWrittenHyphen() {
+  std::string pool;
+  WordSelectNavigator::WordInfo w0 = mkWord("second-", 60, 0, 50, 0);
+  w0.textOffset = poolAppendString(pool, "second-");
+  w0.lookupOffset = w0.textOffset;
+  WordSelectNavigator::WordInfo w1 = mkWord("generation", 10, 20, 80, 1);
+  w1.textOffset = poolAppendString(pool, "generation");
+  w1.lookupOffset = w1.textOffset;
+
+  std::vector<WordSelectNavigator::WordInfo> words = {w0, w1};
+  std::vector<WordSelectNavigator::Row> rows;
+  WordSelectNavigator::organizeIntoRows(words, rows);
+  WordSelectNavigator::mergeHyphenatedPairs(words, rows, pool);
+
+  CHECK(words[0].continuationIndex == 1, "second- paired with generation");
+  CHECK(std::strcmp(pool.data() + words[0].lookupOffset, "second-generation") == 0,
+        "written hyphen kept: lookup is 'second-generation'");
 }
 
 // Press one button and run a single navigation step.
@@ -1534,11 +1557,11 @@ static void testSkipDisabledReachesEveryWord() {
 }
 
 static void testHyphenEndOnly() {
-  runHyphenNavSuite("testHyphenEndOnly (\"under-\" + \"stand\")", makeHyphenatedFixture, "under-", "stand");
+  runHyphenNavSuite("testHyphenEndOnly (\"under-\" + \"stand\")", makeHyphenatedFixture, "under" LB, "stand");
 }
 
 static void testHyphenBoth() {
-  runHyphenNavSuite("testHyphenBoth (\"under-\" + \"-stand\")", makeHyphenBothFixture, "under-", "-stand");
+  runHyphenNavSuite("testHyphenBoth (\"under-\" + \"-stand\")", makeHyphenBothFixture, "under" LB, "-stand");
 }
 
 // A pointing device names the anchor directly, without the Confirm long-press
@@ -2192,6 +2215,7 @@ int main() {
   testBuildPhraseWindowHyphenatedPairNotDuplicated();
   testHyphenBothEndsNotPaired();
   testMergeLookupBothHyphens();
+  testMergeLookupWrittenHyphen();
   testGoalColumnSurvivesShortRow();
   testHorizontalStepRedefinesGoalColumn();
   testFirstRowMoveFromLoneWordRowUsesPageColumn();

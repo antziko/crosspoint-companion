@@ -20,6 +20,8 @@ enum class WordCondition : uint8_t {
 struct DeinflectionCandidate {
   std::string text;
   WordCondition condition;
+  int16_t parent = -1;  // index of the candidate this one was derived from; -1 for the surface
+  uint16_t rule = 0;    // rule that derived it from parent
 };
 
 // Given a surface-form string, returns plausible dictionary-form candidates
@@ -29,4 +31,8 @@ struct DeinflectionCandidate {
 class Deinflector {
  public:
   static std::vector<DeinflectionCandidate> deinflect(const std::string& surface);
+
+  // Writes the forms that turn results[idx] back into the surface, innermost first, joined by
+  // " · " ("negative · past" for 食べなかった -> 食べる). Empty for the surface itself.
+  static void describe(const std::vector<DeinflectionCandidate>& results, size_t idx, char* out, size_t cap);
 };

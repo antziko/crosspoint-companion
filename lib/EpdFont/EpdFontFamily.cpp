@@ -32,8 +32,16 @@ void EpdFontFamily::getInkExtents(const char* string, int* minX, int* maxX, cons
 
 const EpdFontData* EpdFontFamily::getData(const Style style) const { return getFont(style)->data; }
 
-const EpdGlyph* EpdFontFamily::getGlyph(const uint32_t cp, const Style style) const {
-  return getFont(style)->getGlyph(cp);
+const EpdGlyph* EpdFontFamily::getGlyph(const uint32_t cp, EpdGlyph& scratch, const Style style,
+                                        uint32_t* index) const {
+  return getFont(style)->getGlyph(cp, scratch, index);
+}
+
+std::optional<EpdGlyph> EpdFontFamily::getGlyph(const uint32_t cp, const Style style) const {
+  EpdGlyph scratch;
+  const EpdGlyph* glyph = getFont(style)->getGlyph(cp, scratch);
+  if (!glyph) return std::nullopt;
+  return *glyph;
 }
 
 bool EpdFontFamily::hasCodepoint(const uint32_t cp, const Style style) const {

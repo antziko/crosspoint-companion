@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <numeric>
 
+#include "DownloadProgress.h"
 #include "HeaderBackTapTarget.h"
+#include "UIScale.h"
 #include "UITheme.h"
 #include "icons/headerIcons.h"
 
@@ -87,49 +89,43 @@ void catalogCenteredBlock(UiAppHost::UiScreen& screen, const std::initializer_li
   }
 }
 
-void catalogDownloadScreen(UiAppHost::UiScreen& screen, const char* status, const size_t progress, const size_t total,
+void catalogDownloadScreen(UiAppHost::UiScreen& screen, const GfxRenderer& renderer, const char* status,
+                           const size_t progress, const size_t total, const uint32_t elapsedMs,
                            const fui::ActionId cancelAction) {
-  // Centered block: status line, item title, progress, optional cancel.
+  // Centered block: heading, item title, progress block, optional cancel.
   const auto& theme = screen.theme();
-  fui::TextStyle centered = theme.bodyText;
+  fui::TextStyle centered = theme.smallText;
   centered.align = fui::TextAlign::Center;
   const int16_t lh = screen.target().lineHeight(centered.font);
   const int16_t gap = theme.spaceMd;
-  const bool showBytes = total == 0;
-  const int16_t progressH = showBytes ? lh : 16;
+  const int16_t barH = static_cast<int16_t>(DownloadProgress::height(renderer));
   const bool withCancel = cancelAction != fui::NO_ACTION;
   const int16_t btnH = withCancel ? theme.rowHeight : 0;
-  // The item title gets two padded lines: long book titles wrap once and then
-  // truncate, instead of running edge-to-edge in a single clipped line.
-  fui::TextStyle title = centered;
-  title.maxLines = 2;
-  const int16_t titleH = static_cast<int16_t>(lh * 2);
-  const int16_t pad = static_cast<int16_t>(UITheme::getInstance().getMetrics().contentSidePadding);
-  const int16_t blockH = static_cast<int16_t>(lh + titleH + progressH + btnH + gap * (withCancel ? 3 : 2));
+  const char* title = status ? status : "";
+  // The title wraps over up to 2 lines rather than being cut on one; the block height depends on
+  // how it breaks.
+  const auto titleLines = renderer.wrappedText(uiScaleSpec().bodyFontId, title, screen.body().width - 40, 2);
+  const int titleLineCount = titleLines.empty() ? 1 : static_cast<int>(titleLines.size());
+  const int16_t blockH = static_cast<int16_t>(lh * (1 + titleLineCount) + barH + btnH + gap * (withCancel ? 3 : 2));
   const fui::Rect body = screen.body();
   if (body.height > blockH) screen.spacer(static_cast<int16_t>((body.height - blockH) / 2));
 
   screen.target().text(screen.takeTop(lh, gap), tr(STR_DOWNLOADING), centered);
-  screen.target().text(screen.takeTop(titleH, gap).inset(fui::Insets{0, pad, 0, pad}), status, title);
-
-  const fui::Rect progressArea = screen.takeTop(progressH, gap).inset(fui::Insets{0, 50, 0, 50});
-  if (!showBytes) {
-    fui::ProgressBarProps progressProps;
-    progressProps.value = static_cast<int32_t>(progress);
-    progressProps.max = static_cast<int32_t>(total);
-    progressProps.border = fui::Paint::solid(fui::Color::Black);
-    progressProps.borderWidth = 1;
-    fui::progressBar(screen.frame(), progressArea, progressProps);
+  if (titleLines.empty()) {
+    screen.target().text(screen.takeTop(lh, gap), title, centered);
   } else {
-    char bytes[24];
-    if (progress >= 1024 * 1024) {
-      snprintf(bytes, sizeof(bytes), "%u.%u MB", static_cast<unsigned>(progress >> 20),
-               static_cast<unsigned>((progress >> 10) % 1024 * 10 / 1024));
-    } else {
-      snprintf(bytes, sizeof(bytes), "%u KB", static_cast<unsigned>(progress >> 10));
+    for (size_t i = 0; i < titleLines.size(); i++) {
+      screen.target().text(screen.takeTop(lh, i + 1 == titleLines.size() ? gap : 0), titleLines[i].c_str(), centered);
     }
-    screen.target().text(progressArea, bytes, centered);
   }
+
+  // The UI target draws straight into the renderer, so the shared block paints into its rect.
+  const fui::Rect bar = screen.takeTop(barH, withCancel ? gap : 0).inset(fui::Insets{0, 30, 0, 30});
+  DownloadProgress::State state;
+  state.done = progress;
+  state.total = total;
+  state.elapsedMs = elapsedMs;
+  DownloadProgress::draw(renderer, bar.x, bar.y, bar.width, state);
 
   if (withCancel) {
     const fui::Rect btnArea = screen.takeTop(btnH);

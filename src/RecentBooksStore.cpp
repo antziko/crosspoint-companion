@@ -7,13 +7,14 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 #include "util/RecentBooksLine.h"
 
 RecentBooksStore RecentBooksStore::instance;
 
 namespace {
-constexpr char HISTORY_PATH[] = "/.crosspoint/recent.tsv";
+constexpr const char* HISTORY_PATH = RecentBooksStore::HISTORY_FILE;
 constexpr char HISTORY_TMP[] = "/.crosspoint/recent.tsv.tmp";
 constexpr char LEGACY_PATH[] = "/.crosspoint/recent.json";
 // Longest line kept; a longer one is skipped as corrupt. A path, title, author
@@ -84,15 +85,15 @@ class LineReader {
   bool skipping = false;
 };
 
-bool openHistory(HalFile& file) {
-  return Storage.exists(HISTORY_PATH) && Storage.openFileForRead("RBS", HISTORY_PATH, file);
+bool openList(const char* path, HalFile& file) {
+  return Storage.exists(path) && Storage.openFileForRead("RBS", path, file);
 }
 
-// Calls fn(fields, offset) for each well-formed line until it returns false.
+// Calls fn(fields, line, offset) for each well-formed line of `path` until it returns false.
 template <typename Fn>
-bool forEachLine(Fn&& fn) {
+bool forEachLineIn(const char* path, Fn&& fn) {
   HalFile file;
-  if (!openHistory(file)) return true;  // no history yet
+  if (!openList(path, file)) return true;  // no list yet
   auto buf = makeUniqueNoThrow<char[]>(LINE_CAP);
   if (!buf) {
     LOG_ERR("RBS", "OOM: %u byte line buffer", static_cast<unsigned>(LINE_CAP));
@@ -107,6 +108,11 @@ bool forEachLine(Fn&& fn) {
     if (!fn(fields, line, offset)) break;
   }
   return true;
+}
+
+template <typename Fn>
+bool forEachLine(Fn&& fn) {
+  return forEachLineIn(HISTORY_PATH, std::forward<Fn>(fn));
 }
 
 enum class Edit { Keep, Drop, Replace };
@@ -328,9 +334,15 @@ bool RecentBooksStore::scan(const ScanFn fn, void* ctx) const {
   });
 }
 
-bool RecentBooksStore::readAt(const uint32_t offset, RecentBook& out) const {
+bool RecentBooksStore::scanFile(const char* path, const BookScanFn fn, void* ctx) {
+  return forEachLineIn(path, [&](const recentline::Fields& fields, std::string_view, const uint32_t offset) {
+    return fn(ctx, fields, offset);
+  });
+}
+
+bool RecentBooksStore::readAtFile(const char* path, const uint32_t offset, RecentBook& out) {
   HalFile file;
-  if (!openHistory(file) || !file.seek(offset)) return false;
+  if (!openList(path, file) || !file.seek(offset)) return false;
   auto buf = makeUniqueNoThrow<char[]>(LINE_CAP);
   if (!buf) {
     LOG_ERR("RBS", "OOM: %u byte line buffer", static_cast<unsigned>(LINE_CAP));

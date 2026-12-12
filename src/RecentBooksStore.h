@@ -4,6 +4,10 @@
 #include <string_view>
 #include <vector>
 
+namespace recentline {
+struct Fields;
+}
+
 struct RecentBook {
   std::string path;
   std::string title;
@@ -16,7 +20,7 @@ struct RecentBook {
 // Reading history, newest first. The list lives on SD (/.crosspoint/recent.tsv,
 // one line per book, see RecentBooksLine.h); only its first HEAD_COUNT entries
 // stay in RAM, for Home. The Recent Books screen reads the rest on demand
-// through scan()/readAt(), so a long history costs no resident heap. Every
+// through scanFile()/readAtFile(), so a long history costs no resident heap. Every
 // change streams the file through a 1 KB line buffer into a replacement.
 class RecentBooksStore {
  public:
@@ -54,12 +58,18 @@ class RecentBooksStore {
   const std::vector<RecentBook>& getBooks() const { return head; }
 
   // Every entry in order: fn(ctx, path, offset) per line, where offset is the
-  // line's position for readAt(). Stop early by returning false. The path
+  // line's position for readAtFile(). Stop early by returning false. The path
   // view is valid only during the call.
   using ScanFn = bool (*)(void* ctx, std::string_view path, uint32_t offset);
   bool scan(ScanFn fn, void* ctx) const;
-  // The entry whose line starts at `offset` (from scan()).
-  bool readAt(uint32_t offset, RecentBook& out) const;
+
+  // The same line format serves other book lists (util/UnreadBooks). fn(ctx, fields, offset)
+  // per well-formed line of the file at `path`; the fields are valid only during the call.
+  // A missing file is an empty list.
+  static constexpr const char* HISTORY_FILE = "/.crosspoint/recent.tsv";
+  using BookScanFn = bool (*)(void* ctx, const recentline::Fields& fields, uint32_t offset);
+  static bool scanFile(const char* path, BookScanFn fn, void* ctx);
+  static bool readAtFile(const char* path, uint32_t offset, RecentBook& out);
 
  private:
   RecentBooksStore() = default;

@@ -2,15 +2,18 @@
 
 #include <EpdFontFamily.h>
 
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "ReaderRenderSpec.h"
 #include "WordStore.h"
 #include "blocks/BlockStyle.h"
+#include "blocks/ImageBlock.h"
 #include "blocks/TextBlock.h"
 
 class GfxRenderer;
@@ -76,6 +79,19 @@ class ParsedText {
   static inline uint32_t droppedLinkLines = 0;
   // A soft flush already emitted this paragraph's first line: the rest continues it, unindented.
   bool firstLineConsumed = false;
+  bool indentSuppressed = false;
+  struct PendingInlineImage {
+    std::shared_ptr<ImageBlock> image;
+    int16_t yOffset;
+  };
+  std::vector<PendingInlineImage> inlineImages_;
+  // The inline image a word stands for, or nullptr for a text word.
+  const PendingInlineImage* inlineImageAt(size_t wordIndex) const;
+  const PendingInlineImage* inlineImageFor(std::string_view word) const;
+  // BlockStyle::alignIfSingleLine, until the first line is emitted: the alignment to use if the
+  // block turns out to be one line. Lines are broken at the prose alignment meanwhile.
+  bool singleLinePending = false;
+  CssTextAlign singleLineAlignment = CssTextAlign::Justify;
   bool extractingLastLine_ = false;
   // A <pre> line: its first-line indent is exactly its leading spaces, never the reader's.
   bool preformatted = false;
@@ -106,7 +122,7 @@ class ParsedText {
                                         std::vector<bool>& noSpaceBeforeVec);
   std::vector<size_t> computeHyphenatedLineBreaks(const GfxRenderer& renderer, int fontId, int pageWidth,
                                                   std::vector<uint16_t>& wordWidths, std::vector<bool>& continuesVec,
-                                                  std::vector<bool>& noSpaceBeforeVec);
+                                                  std::vector<bool>& noSpaceBeforeVec, size_t maxLines = SIZE_MAX);
   bool hyphenateWordAtIndex(size_t wordIndex, int availableWidth, const GfxRenderer& renderer, int fontId,
                             std::vector<uint16_t>& wordWidths, bool allowFallbackBreaks);
   void extractLine(size_t breakIndex, int pageWidth, const std::vector<uint16_t>& wordWidths,
@@ -134,6 +150,10 @@ class ParsedText {
 
   void addWord(std::string word, EpdFontFamily::Style fontStyle, bool underline = false, bool attachToPrevious = false,
                uint32_t visibleTextOffset = 0, uint8_t linkId = 0);
+  // A small image set in the line like a word, image->getWidth() wide. Its word is U+FFFC and its
+  // number; the line it lands on carries the image (TextBlock::InlineImage) with the word blanked.
+  void addInlineImage(std::shared_ptr<ImageBlock> image, int16_t yOffset, bool attachToPrevious,
+                      uint32_t visibleTextOffset);
   uint8_t addLinkTarget(const char* href);
   bool linkTargetMatches(uint8_t linkId, const char* href) const;
   void setRubyForWordAt(size_t index, const std::string& ruby);
@@ -165,6 +185,10 @@ class ParsedText {
     return n;
   }
   bool firstLineEmitted() const { return firstLineConsumed; }
+  // No first-line indent: the paragraph's first lines run beside a drop cap.
+  void suppressFirstLineIndent() { firstLineConsumed = true; }
+  // No first-line indent, but still a paragraph start: the line after a <br> in a paragraph.
+  void suppressIndent() { indentSuppressed = true; }
   void setPreformatted(const uint8_t indentSpaces) {
     preformatted = true;
     preIndentSpaces = indentSpaces;
@@ -178,7 +202,7 @@ class ParsedText {
   void layoutAndExtractLines(const GfxRenderer& renderer, int fontId, uint16_t viewportWidth,
                              const std::function<void(std::shared_ptr<TextBlock>, uint32_t)>& processLine,
                              bool includeLastLine = true, int8_t characterSpacing = 0, uint8_t wordSpacingPercent = 100,
-                             uint8_t paragraphIndent = PARAGRAPH_INDENT_BOOK);
+                             uint8_t paragraphIndent = PARAGRAPH_INDENT_BOOK, size_t maxLines = SIZE_MAX);
   // While processLine runs: whether the line it was handed ends the paragraph.
   [[nodiscard]] bool extractingLastLine() const { return extractingLastLine_; }
 };

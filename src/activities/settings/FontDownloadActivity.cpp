@@ -17,6 +17,7 @@
 #include <cstring>
 
 #include "FontDownloadCA.h"
+#include "FontManifestReader.h"
 #include "MappedInputManager.h"
 #include "SdCardFontSystem.h"
 #include "SilentRestart.h"
@@ -244,11 +245,27 @@ bool FontDownloadActivity::parseManifestFile() {
     if (auto* fcm = renderer.getFontCacheManager()) {
       fcm->releaseCache();
     }
+    // The header (version, baseUrl, script groups) is one small document; families are read one at
+    // a time below, so the whole catalog is never in memory at once.
+    FontManifestReader reader(manifestFile);
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, manifestFile);
-    manifestFile.close();
+    DeserializationError err;
+    {
+      JsonDocument filter;
+      filter["version"] = true;
+      filter["baseUrl"] = true;
+      filter["scriptGroups"][0]["tag"] = true;
+      filter["scriptGroups"][0]["label"] = true;
+      if (filter.overflowed()) {
+        LOG_ERR("FONT", "OOM building manifest header filter");
+        errorMessage_ = tr(STR_MEMORY_ERROR);
+        return false;
+      }
+      err = deserializeJson(doc, reader, DeserializationOption::Filter(filter));
+    }
 
     if (err) {
+      manifestFile.close();  // close before delete
       Storage.remove(MANIFEST_TMP);
       LOG_ERR("FONT", "Manifest parse error: %s", err.c_str());
       SdDebugLog::log("FONT", "MANIFEST parse FAILED: %s (downloaded %u bytes)", err.c_str(),
@@ -296,14 +313,58 @@ bool FontDownloadActivity::parseManifestFile() {
       scriptGroupLabels_.push_back(label);
     }
 
-    JsonArray familiesArr = doc["families"].as<JsonArray>();
-    if (!reserveNoThrow(families_, familiesArr.size()) || !reserveNoThrow(filteredIndices_, familiesArr.size())) {
-      LOG_ERR("FONT", "OOM: %zu families", familiesArr.size());
+    err = reader.locateFamilies();
+    if (err) {
+      LOG_ERR("FONT", "Cannot locate manifest families: %s", err.c_str());
+      errorMessage_ = err == DeserializationError::NoMemory ? tr(STR_MEMORY_ERROR) : "Invalid font manifest";
+      return false;
+    }
+    JsonDocument filter;
+    filter["name"] = true;
+    filter["description"] = true;
+    filter["scripts"] = true;
+    filter["files"][0]["name"] = true;
+    filter["files"][0]["size"] = true;
+    filter["files"][0]["crc32"] = true;
+    if (filter.overflowed()) {
+      LOG_ERR("FONT", "OOM building manifest family filter");
       errorMessage_ = tr(STR_MEMORY_ERROR);
       return false;
     }
+    JsonDocument entry;
+    const auto readFamily = [&] {
+      err = reader.nextFamily(entry, filter);
+      if (err) {
+        LOG_ERR("FONT", "Manifest family parse error: %s", err.c_str());
+        SdDebugLog::log("FONT", "MANIFEST family parse FAILED: %s (downloaded %u bytes)", err.c_str(),
+                        static_cast<unsigned>(manifestBytes));
+        errorMessage_ = err == DeserializationError::NoMemory ? tr(STR_MEMORY_ERROR) : "Invalid font manifest";
+      }
+      return !err && !entry.isNull();
+    };
 
-    for (JsonObject fObj : familiesArr) {
+    // First pass counts, so the tables below are sized once and never grow.
+    size_t familyCount = 0;
+    while (readFamily()) familyCount++;
+    if (err) return false;
+    if (!reserveNoThrow(families_, familyCount) || !reserveNoThrow(filteredIndices_, familyCount)) {
+      LOG_ERR("FONT", "OOM: %zu families", familyCount);
+      errorMessage_ = tr(STR_MEMORY_ERROR);
+      return false;
+    }
+    if (!reader.rewindFamilies()) {
+      LOG_ERR("FONT", "Cannot rewind manifest families");
+      errorMessage_ = "Invalid font manifest";
+      return false;
+    }
+
+    while (readFamily()) {
+      if (families_.size() == familyCount) {
+        LOG_ERR("FONT", "Manifest family count changed while reading");
+        errorMessage_ = "Invalid font manifest";
+        return false;
+      }
+      JsonObject fObj = entry.as<JsonObject>();
       ManifestFamily family;
       family.name = fObj["name"] | "";
       family.description = fObj["description"] | "";
@@ -376,7 +437,8 @@ bool FontDownloadActivity::parseManifestFile() {
 
       families_.push_back(std::move(family));
     }
-  }  // JsonDocument + HalFile released here
+    if (err) return false;
+  }  // JsonDocuments, reader and HalFile released here
 
   // Sized once here so the two rebuild*RowItems() paths, which run on every navigation, never
   // have to grow. This pair is what abort()ed the X3 on 09-07: rowItems_ asked for
@@ -750,6 +812,11 @@ void FontDownloadActivity::downloadFamily(const DownloadJob& family) {
           mappedInput.update(/*deferHomeButtonAction=*/true);
           if (mappedInput.isPressed(MappedInputManager::Button::Back) ||
               mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+            cancelRequested_ = true;
+          }
+          int tx = 0, ty = 0;
+          if (cancelW_ > 0 && mappedInput.wasScreenTapped(tx, ty) && tx >= cancelX_ && tx < cancelX_ + cancelW_ &&
+              ty >= cancelY_ && ty < cancelY_ + cancelH_) {
             cancelRequested_ = true;
           }
           // Home cancels immediately; other configured actions are deferred to
@@ -1209,8 +1276,10 @@ void FontDownloadActivity::render(RenderLock&&) {
     // download holds this one layout across every file in it, and that dwell — not the frame
     // count — is what sets e-ink image sticking, which surfaces later as a faint line across the
     // sleep wallpaper. Same treatment as SdFirmwareUpdateActivity, confirmed on device.
-    renderer.drawCenteredText(UI_10_FONT_ID, metrics.topPadding + (metrics.headerHeight - lineHeight) / 2,
-                              tr(STR_FONT_BROWSER), true, EpdFontFamily::BOLD);
+    const Rect safe = UITheme::getInstance().getSafeHeaderRect(renderer);
+    UITheme::getInstance().drawPlainHeaderTitle(renderer, safe, UI_10_FONT_ID,
+                                                safe.y + metrics.topPadding + (metrics.headerHeight - lineHeight) / 2,
+                                                tr(STR_FONT_BROWSER));
   } else {
     GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer), tr(STR_FONT_BROWSER), headerSubtitle);
   }
@@ -1240,16 +1309,22 @@ void FontDownloadActivity::render(RenderLock&&) {
     static const std::string kNoFamily;
     const std::string& familyName = jobIndex_ < jobs_.size() ? jobs_[jobIndex_].name : kNoFamily;
 
-    std::string statusText = std::string(tr(STR_DOWNLOADING)) + " " + familyName + " (" +
-                             std::to_string(currentFileIndex_ + 1) + "/" + std::to_string(currentFileTotal_) + ")";
-    renderer.drawCenteredText(UI_10_FONT_ID, centerY - lineHeight, statusText.c_str());
-
+    const std::string title =
+        familyName + " (" + std::to_string(currentFileIndex_ + 1) + "/" + std::to_string(currentFileTotal_) + ")";
     DownloadProgress::State progress;
     progress.done = fileProgress_;
     progress.total = fileTotal_;
     progress.elapsedMs = millis() - fileStartMs_;
-    DownloadProgress::draw(renderer, metrics.contentSidePadding, centerY + metrics.verticalSpacing,
-                           pageWidth - metrics.contentSidePadding * 2, progress);
+    DownloadProgress::Screen screen;
+    screen.heading = tr(STR_DOWNLOADING);
+    screen.title = title.c_str();
+    screen.cancelLabel = mappedInput.hasTouch() ? tr(STR_CANCEL) : nullptr;
+    const Rect cancel =
+        DownloadProgress::drawScreen(renderer, UITheme::getInstance().getScreenSafeArea(renderer), screen, progress);
+    cancelX_ = cancel.x;
+    cancelY_ = cancel.y;
+    cancelW_ = cancel.width;
+    cancelH_ = cancel.height;
 
     const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), "", "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);

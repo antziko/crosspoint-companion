@@ -203,6 +203,12 @@ class WordSelectNavigator {
   // stop per character would otherwise skip 了 in 了解. Set for a Chinese book once its page's
   // characters are merged into words.
   void setHanStopwordsActive(bool active) { hanStopwordsActive_ = active; }
+  // Words never skipped as stopwords (grammar stops such as まで after a verb). Not owned: the
+  // caller keeps the list alive and clears it before replacing it.
+  void setKeptWords(const int16_t* flats, size_t count) {
+    keptWords_ = flats;
+    keptCount_ = count;
+  }
   // Holding a direction jumps instead of repeating: Left/Right to the first/last token of the
   // row, Up/Down to the first/last row (nearest the current column). The hold's release is then
   // swallowed rather than taken as one more step.
@@ -351,6 +357,14 @@ class WordSelectNavigator {
   // buildPhrase skips), so the result never exceeds maxBytes.
   std::string buildPhraseWindow(int lo, int hi, int keepLo, int keepHi, int maxBytes, int maxWords) const;
 
+  // The drawn sentence around [keepLo, keepHi] (bounded by endsSentence tokens), within
+  // maxBytes and maxWords and always keeping the selection. A flashcard excerpt for a word
+  // chosen inside a definition.
+  std::string buildSentenceExcerpt(int keepLo, int keepHi, int maxBytes, int maxWords) const;
+
+  // The token closes a sentence: . ! ? or CJK 。！？ (or …), optionally inside closing quotes.
+  static bool endsSentence(const char* s);
+
   // --- Multi-select support (shared by WordSelect and Definition activities) ---
 
   enum class MultiSelectAction { None, Consumed, PhraseReady, ExitedMultiSelect, EnteredMultiSelect };
@@ -491,6 +505,8 @@ class WordSelectNavigator {
   int embeddedFontIds_[MAX_EMBEDDED] = {};
   bool skipStopwords_ = true;
   bool hanStopwordsActive_ = false;
+  const int16_t* keptWords_ = nullptr;
+  size_t keptCount_ = 0;
   bool skipNumbers_ = false;
   bool skipRangesTappable_ = false;
   bool isTapSkippedAt(int flatIdx) const;

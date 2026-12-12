@@ -1,5 +1,10 @@
 #include "Bitmap.h"
 
+#include <Logging.h>
+#include <Memory.h>
+#include <SdDebugLog.h>
+
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <new>  // std::nothrow
@@ -86,6 +91,17 @@ const char* Bitmap::errorToString(BmpReaderError err) {
 }
 
 BmpReaderError Bitmap::parseHeaders() {
+  // Any ditherer left from a previous file must go before this parse decides
+  // anything: the read path keys off the raw pointers, and a row buffer sized
+  // for the old width would overflow on this one.
+  delete atkinsonDitherer;
+  atkinsonDitherer = nullptr;
+  delete fsDitherer;
+  fsDitherer = nullptr;
+#ifdef BOARD_HAS_PSRAM
+  rowWindow_.invalidate();  // this parse seeks the file; the window no longer matches it
+  rowWindowFailed = false;
+#endif
   if (!file) return BmpReaderError::FileInvalid;
   if (!file.seek(0)) return BmpReaderError::SeekStartFailed;
 
@@ -153,7 +169,8 @@ BmpReaderError Bitmap::parseHeaders() {
   // Native levels are 0, 85, 170, 255 — i.e. values where (lum >> 6) is lossless.
   // If all palette entries are near a native level, we can skip dithering entirely.
   nativePalette = bpp <= 2;  // 1-bit and 2-bit are always native
-  if (!nativePalette && colorsUsed > 0) {
+  // A 24/32-bit file may still list colors; its pixels are not palette indices.
+  if (!nativePalette && bpp <= 8 && colorsUsed > 0) {
     nativePalette = true;
     for (uint32_t i = 0; i < colorsUsed; i++) {
       const uint8_t lum = paletteLum[i];
@@ -207,13 +224,76 @@ BmpReaderError Bitmap::parseHeaders() {
     }
   }
 
+  grayToneLut.reset();
+  // Not on a native palette: its pixels already sit on the panel's four levels, and a curve
+  // would push them onto neighbouring ones (dark gray to black, light gray to white).
+  if (grayGammaX100 != 100 && !oneBitDither && !nativePalette) {
+    // A table rather than powf per pixel: a wallpaper is ~400k pixels.
+    grayToneLut = makeUniqueNoThrow<uint8_t[]>(256);
+    if (grayToneLut) {
+      const float g = static_cast<float>(grayGammaX100) / 100.0f;
+      for (int i = 0; i < 256; ++i) {
+        grayToneLut[i] = static_cast<uint8_t>(std::lround(255.0f * std::pow(static_cast<float>(i) / 255.0f, g)));
+      }
+    } else {
+      LOG_ERR("BMP", "OOM: gray tone table, drawing without it");
+    }
+  }
+
+  if (autoToneCurve && highColor && dithering && !oneBitDither) toneCurve_ = probeToneCurve();
+
   return BmpReaderError::Ok;
+}
+
+X4Tone Bitmap::probeToneCurve() {
+  const auto out = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>((width + 3) / 4));
+  const auto row = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(rowBytes));
+  if (!out || !row) {
+    LOG_ERR("BMP", "OOM: tone probe rows, keeping the default curve");
+    return X4Tone::Brighten;
+  }
+  LumTally tally;
+  lumTally = &tally;
+  if (rewindToData() == BmpReaderError::Ok) {
+    for (int y = 0; y < height; y++) {
+      if (readNextRow(out.get(), row.get()) != BmpReaderError::Ok) break;
+    }
+  }
+  lumTally = nullptr;
+  rewindToData();
+  if (tally.count == 0) return X4Tone::Brighten;
+  const uint32_t darkPct = tally.dark * 100u / tally.count;
+  const uint32_t brightPct = tally.bright * 100u / tally.count;
+  const uint32_t midPct = tally.mid * 100u / tally.count;
+  const X4Tone curve = classifyImageTone(darkPct, brightPct, midPct);
+  SdDebugLog::log("BMP", "tone probe dark=%u bright=%u mid=%u curve=%d", static_cast<unsigned>(darkPct),
+                  static_cast<unsigned>(brightPct), static_cast<unsigned>(midPct), static_cast<int>(curve));
+  return curve;
 }
 
 // packed 2bpp output, 0 = black, 1 = dark gray, 2 = light gray, 3 = white
 BmpReaderError Bitmap::readNextRow(uint8_t* data, uint8_t* rowBuffer) const {
   // Note: rowBuffer should be pre-allocated by the caller to size 'rowBytes'
+#ifdef BOARD_HAS_PSRAM
+  const size_t rowBytesSz = static_cast<size_t>(rowBytes);
+  // ~128 rows per refill, clamped so tiny rows stay cheap and huge rows
+  // (wider than the clamp) get one row per read, no worse than unbuffered.
+  const size_t window = rowBytesSz * 128 < 8192 ? rowBytesSz * 128 : 8192;
+  const size_t cap = rowBytesSz > window ? rowBytesSz : window;
+  if (!rowWindowFailed && rowWindow_.capacity() < cap && !rowWindow_.allocate(cap)) {
+    LOG_ERR("BMP", "OOM: row window (%u bytes), falling back to per-row reads", static_cast<unsigned>(cap));
+    rowWindowFailed = true;
+  }
+  if (rowWindowFailed) {
+    if (file.read(rowBuffer, rowBytes) != rowBytes) return BmpReaderError::ShortReadRow;
+  } else if (!rowWindow_.serveRow(rowBuffer, rowBytesSz, [this](uint8_t* dst, size_t want) {
+               return static_cast<int>(file.read(dst, want));
+             })) {
+    return BmpReaderError::ShortReadRow;
+  }
+#else
   if (file.read(rowBuffer, rowBytes) != rowBytes) return BmpReaderError::ShortReadRow;
+#endif
 
   prevRowY += 1;
 
@@ -223,7 +303,15 @@ BmpReaderError Bitmap::readNextRow(uint8_t* data, uint8_t* rowBuffer) const {
   int currentX = 0;
 
   // Helper lambda to pack 2bpp color into the output stream
-  auto packPixel = [&](const uint8_t lum) {
+  auto packPixel = [&](uint8_t lum) {
+    if (lumTally) {
+      // Sampled before any tone, as the book-picture probes sample the decoded image.
+      lumTally->count++;
+      if (lum <= X4_DARK_PIXEL_CUTOFF) lumTally->dark++;
+      if (lum >= X4_BRIGHT_PIXEL_CUTOFF) lumTally->bright++;
+      if (lum >= X4_TEXT_PIXEL_CUTOFF && lum < X4_BRIGHT_PIXEL_CUTOFF) lumTally->mid++;
+    }
+    if (grayToneLut) lum = grayToneLut[lum];
     uint8_t color;
     if (oneBitDither) {
       // Stateless 1-bit ordered dither. Map true(white)/false(black) to the
@@ -237,15 +325,16 @@ BmpReaderError Bitmap::readNextRow(uint8_t* data, uint8_t* rowBuffer) const {
       // X4 ordered: X4 tone curve + blue-noise or 8x8 Bayer field. Three tones where the
       // panel only has three -- dithering to four would place tone between two levels that
       // render identically, and lose it.
-      color = threeLevelGray > 0 ? orderedDither3Level(lum, currentX, prevRowY, ditherMode == IMG_DITHER_BLUE_NOISE)
-                                 : orderedDither4Level(lum, currentX, prevRowY, ditherMode == IMG_DITHER_BLUE_NOISE);
+      color = threeLevelGray > 0
+                  ? orderedDither3Level(lum, currentX, prevRowY, ditherMode == IMG_DITHER_BLUE_NOISE, toneCurve_)
+                  : orderedDither4Level(lum, currentX, prevRowY, ditherMode == IMG_DITHER_BLUE_NOISE, toneCurve_);
     } else if (atkinsonDitherer) {
       // X4 (4-level error diffusion): lift midtones with the X4 tone curve first
       // so e-ink dot gain doesn't leave grays muddy. Error diffusion then
       // preserves that corrected tone.
-      color = atkinsonDitherer->processPixel(toneMapX4(adjustPixel(lum)), currentX);
+      color = atkinsonDitherer->processPixel(applyX4Tone(adjustPixel(lum), toneCurve_), currentX);
     } else if (fsDitherer) {
-      color = fsDitherer->processPixel(toneMapX4(adjustPixel(lum)), currentX);
+      color = fsDitherer->processPixel(applyX4Tone(adjustPixel(lum), toneCurve_), currentX);
     } else {
       if (nativePalette) {
         // Palette matches native gray levels: direct mapping (still apply brightness/contrast/gamma)
@@ -333,6 +422,9 @@ BmpReaderError Bitmap::readNextRow(uint8_t* data, uint8_t* rowBuffer) const {
 }
 
 BmpReaderError Bitmap::rewindToData() const {
+#ifdef BOARD_HAS_PSRAM
+  rowWindow_.invalidate();  // the seek below moves the file; drop the window first
+#endif
   if (!file.seek(bfOffBits)) {
     return BmpReaderError::SeekPixelDataFailed;
   }

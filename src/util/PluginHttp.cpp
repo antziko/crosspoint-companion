@@ -1,5 +1,6 @@
 #include "PluginHttp.h"
 
+#include <Arduino.h>
 #include <HalMemory.h>
 #include <HalStorage.h>
 #include <Logging.h>
@@ -208,6 +209,7 @@ void loadConfigFile(const std::string& file, Headers& out) {
 int request(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
             const std::string& body, const Headers& headers, String& out, const size_t maxResponse,
             Headers* responseHeaders, const std::function<bool()>& shouldAbort, const size_t heapReserve) {
+  if (shouldAbort && shouldAbort()) return -1;
   WifiPowerSaveGuard psGuard;
   freeink::SecureHttpClient tmp;
   freeink::SecureHttpClient* httpPtr = openClient(session, tmp, url, headers, shouldAbort);
@@ -215,6 +217,7 @@ int request(freeink::SecureHttpClient* session, const std::string& url, const st
     SdDebugLog::log("PHTP", "begin/connect failed: %s", url.c_str());
     return -1;
   }
+  if (shouldAbort && shouldAbort()) return -1;
   freeink::SecureHttpClient& http = *httpPtr;
 
   out.remove(0);
@@ -284,13 +287,15 @@ int request(freeink::SecureHttpClient* session, const std::string& url, const st
 int requestToFile(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
                   const std::string& body, const Headers& headers, const char* destPath, const size_t maxResponse,
                   Headers* responseHeaders, const std::function<bool()>& shouldAbort) {
+  if (shouldAbort && shouldAbort()) return -1;
   WifiPowerSaveGuard psGuard;
   freeink::SecureHttpClient tmp;
-  freeink::SecureHttpClient* httpPtr = openClient(session, tmp, url, headers);
+  freeink::SecureHttpClient* httpPtr = openClient(session, tmp, url, headers, shouldAbort);
   if (!httpPtr) {
     SdDebugLog::log("PHTP", "begin failed: %s", url.c_str());
     return -1;
   }
+  if (shouldAbort && shouldAbort()) return -1;
   freeink::SecureHttpClient& http = *httpPtr;
 
   int status = -1;
@@ -334,10 +339,10 @@ int requestToFile(freeink::SecureHttpClient* session, const std::string& url, co
 
 bool mintPasswordToken(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
                        const std::string& body, const Headers& headers, const std::string& tokenPath,
-                       std::string& outToken) {
+                       std::string& outToken, const std::function<bool()>& shouldAbort) {
   String response;
   constexpr size_t MAX_AUTH_RESPONSE = 8 * 1024;
-  const int status = request(session, url, method, body, headers, response, MAX_AUTH_RESPONSE);
+  const int status = request(session, url, method, body, headers, response, MAX_AUTH_RESPONSE, nullptr, shouldAbort);
   if (status < 200 || status >= 300) return false;
   JsonDocument doc;
   if (deserializeJson(doc, response) != DeserializationError::Ok) return false;

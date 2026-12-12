@@ -30,11 +30,15 @@
 #include "activities/reader/GlobalReadingStats.h"
 #include "activities/util/ChoicePromptActivity.h"
 #include "activities/util/ConfirmationActivity.h"
+#include "components/GrayCovers.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/BookDelete.h"
 #include "util/BookOpenPopup.h"
+#include "util/BookProgress.h"
+#include "util/LoanExpiry.h"
 #include "util/PageTranslationStore.h"
+#include "util/UnreadBooks.h"
 
 namespace {
 // Hold threshold for the long-press "remove from recents" action (matches RecentBooksActivity).
@@ -133,6 +137,12 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
     }
     book.coverBmpPath = epub->getThumbBmpPath();
     if (Storage.exists(epub->getThumbBmpPath(height).c_str())) return;
+    if (Epub::thumbGenFailed(epub->getThumbBmpPath(height))) return;                         // e.g. an expired loan
+    if (loanexpiry::inExpiredFolder(book.path) || loanexpiry::isExpired(book.path)) return;  // cannot unlock
+    if (epub->isTextBookWithoutCover()) {
+      book.coverBmpPath.clear();  // nothing to load: no "Loading" popup
+      return;
+    }
     if (!showingLoading) {
       showingLoading = true;
       popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
@@ -149,13 +159,13 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
     }
     book.coverBmpPath = xtc->getThumbBmpPath();
     if (Storage.exists(xtc->getThumbBmpPath(height).c_str())) return;
-    if (!showingLoading) {
-      showingLoading = true;
-      popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
-      GUI.fillPopupProgress(renderer, popupRect, 0);
-    }
-    if (xtc->load() && xtc->generateThumbBmp(height)) {
-      return;
+    if (xtc->load()) {
+      if (!showingLoading) {
+        showingLoading = true;
+        popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+        GUI.fillPopupProgress(renderer, popupRect, 0);
+      }
+      if (xtc->generateThumbBmp(height)) return;
     }
   }
   book.coverBmpPath.clear();
@@ -208,6 +218,9 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
                        : UITheme::getCoverThumbPath(book.coverBmpPath, coverHeight);
       if (Storage.exists(coverPath.c_str())) {
         // Thumb already present — drawCoverTile renders it.
+      } else if (isEpub && (Epub::thumbGenFailed(coverPath) || loanexpiry::inExpiredFolder(book.path) ||
+                            loanexpiry::isExpired(book.path))) {
+        // Already failed this session (e.g. an expired loan): no popup, no repaint.
       } else if (isEpub) {
         Epub epub(book.path, "/.crosspoint");
         // Skip loading css since we only need metadata here
@@ -281,6 +294,7 @@ void HomeActivity::onEnter() {
   Activity::onEnter();
   // Timestamp only: the snapshot and paint lines that follow time the entry against it.
   SdDebugLog::log("HOME", "enter");
+  GrayCovers::syncThumbMode(renderer);
 
   hasOpdsServers = OPDS_STORE.hasServers();
   // Plugin System is the global opt-in. Once enabled, expose the Plugins entry
@@ -309,6 +323,8 @@ void HomeActivity::onEnter() {
     // until enough books have been opened.
     resolveGridCoverPaths();
     coverGridUi->begin(recentBooks, hasLibrarySlot(), !recentBooks.empty());
+  } else if (!recentBooks.empty() && SETTINGS.uiTheme == CrossPointSettings::LYRA) {
+    continueReadingProgress = loadBookProgress(recentBooks.front().path);
   }
 
   const auto base = static_cast<int>(recentBooks.size());
@@ -726,7 +742,9 @@ void HomeActivity::loop() {
                                                recentCount, covers.y, covers.y + covers.height, coverColumnWidth);
   if (coverTouch != MappedInputManager::RowTouch::None) {
     if (coverTouch == MappedInputManager::RowTouch::Down) {
-      if (selectorIndex != touchedBook) {
+      // With gray covers a highlight-only paint is a 2 s gray pass; the lift paints the
+      // highlight together with the "Loading" popup instead (onSelectBook).
+      if (selectorIndex != touchedBook && !Epub::grayThumbs()) {
         selectorIndex = touchedBook;
         requestUpdate();
       }
@@ -750,7 +768,8 @@ void HomeActivity::loop() {
     const int touchedIndex =
         metrics.homeContinueReadingInMenu ? menuRow : menuRow + static_cast<int>(recentBooks.size());
     if (menuTouch == MappedInputManager::RowTouch::Down) {
-      if (selectorIndex != touchedIndex) {
+      // Gray covers: no highlight-only gray pass; the lift opens the row.
+      if (selectorIndex != touchedIndex && !Epub::grayThumbs()) {
         selectorIndex = touchedIndex;
         requestUpdate();
       }
@@ -830,6 +849,7 @@ void HomeActivity::render(RenderLock&&) {
   if (fcm) fcm->resetStats();
   const unsigned long tStart = millis();
 
+  GrayCovers::beginFrame();
   renderer.clearScreen();
   if (coverGridUi) {
     const auto drawGrid = [&] {
@@ -873,6 +893,7 @@ void HomeActivity::render(RenderLock&&) {
     coverRendered = false;
   }
   bool bufferRestored = coverRendered && coverBufferStored && restoreCoverBuffer();
+  if (bufferRestored) GrayCovers::keepCovers();
 
   // Band spans topPadding..homeTopPadding: the cover tile starts at the fixed
   // homeTopPadding, so the height must shrink by topPadding or the band (and a
@@ -894,11 +915,12 @@ void HomeActivity::render(RenderLock&&) {
   coverRectH = coverBand.height;
 
   GUI.drawRecentBookCover(renderer, coverBand, recentBooks, selectorIndex, coverRendered, coverBufferStored,
-                          bufferRestored, std::bind(&HomeActivity::storeCoverBuffer, this));
+                          bufferRestored, std::bind(&HomeActivity::storeCoverBuffer, this), continueReadingProgress);
 
   // Build menu items dynamically
-  std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_MENU_RECENT_BOOKS), tr(STR_FILE_TRANSFER),
-                                        tr(STR_SETTINGS_TITLE)};
+  std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES),
+                                        unreadbooks::supported() ? tr(STR_LIBRARY) : tr(STR_MENU_RECENT_BOOKS),
+                                        tr(STR_FILE_TRANSFER), tr(STR_SETTINGS_TITLE)};
   std::vector<UIIcon> menuIcons = {Folder, Recent, Transfer, Settings};
 
   if (hasLibrarySlot()) {
@@ -992,7 +1014,9 @@ void HomeActivity::presentFrame() {
   // nothing over it until this render. FAST is a differential update against a framebuffer
   // that no longer matches the glass, so the sleep image survives underneath Home; scrub it
   // once with HALF on the first paint only.
-  renderer.displayBuffer(cleanInitialRefresh && !firstRenderDone ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+  const auto mode = cleanInitialRefresh && !firstRenderDone ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
+  // Leaving for the reader: one B/W paint of the highlight, not a 2 s gray pass.
+  if (openingBook || !GrayCovers::present(renderer, mode)) renderer.displayBuffer(mode);
 }
 
 void HomeActivity::onSelectBook(const std::string& path) {
@@ -1010,6 +1034,7 @@ void HomeActivity::onSelectBook(const std::string& path) {
   // that scrub, and the switch arms a fresh one for the reader's first page. The flag stays set
   // until Home exits, so a paint already queued (the tap's own highlight) keeps the popup too.
   openingPopup = bookIsCached(path);
+  openingBook = true;
   // Waits out a paint in flight (Home's first paint, or the tap's highlight), then paints here:
   // the whole screen when the panel shows another selection, else only the popup over it.
   {

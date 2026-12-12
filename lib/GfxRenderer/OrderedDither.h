@@ -284,6 +284,38 @@ inline uint8_t toneMapX4DarkText(uint8_t gray) {
   return lut[gray];
 }
 
+// Classify an image's tonal class from its sampled pixel fractions and return the
+// X4 tone curve to apply. Shared by every picture path (book images, wallpapers, gray
+// cover thumbnails) so one image gets one curve wherever it is drawn.
+//
+// Priority order:
+//   white-on-dark  : dark≥50% && bright≥2%          → None     (bg must stay black)
+//   grey-on-dark   : dark≥50% && bright<2%
+//                    && mid∈[MIN,MAX]%               → DarkText (strong lift)
+//   dark photo     : dark≥50% (else)                 → Brighten (mild lift)
+//   light image    : else                            → None
+inline X4Tone classifyImageTone(uint32_t darkPct, uint32_t brightPct, uint32_t midPct) {
+  if (darkPct >= X4_DARK_FRACTION_PCT && brightPct >= X4_BRIGHT_FRACTION_PCT) return X4Tone::None;
+  if (darkPct >= X4_DARK_FRACTION_PCT && brightPct < X4_BRIGHT_FRACTION_PCT && midPct >= X4_TEXT_FRACTION_MIN_PCT &&
+      midPct <= X4_TEXT_FRACTION_MAX_PCT)
+    return X4Tone::DarkText;
+  if (darkPct >= X4_DARK_FRACTION_PCT) return X4Tone::Brighten;
+  return X4Tone::None;
+}
+
+// The X4 tone curve `tone` applied to one pixel.
+inline uint8_t applyX4Tone(uint8_t gray, X4Tone tone) {
+  switch (tone) {
+    case X4Tone::Brighten:
+      return toneMapX4(gray);
+    case X4Tone::DarkText:
+      return toneMapX4DarkText(gray);
+    case X4Tone::None:
+      break;
+  }
+  return gray;
+}
+
 // 4-level ordered dither (returns 0..3) with selectable X4 tone curve. Uses the
 // shared 8x8 Bayer or 64x64 blue-noise field (caller picks via `blueNoise`) —
 // same fields as the 1-bit path, so the "Image Dither" setting applies to X4 too,

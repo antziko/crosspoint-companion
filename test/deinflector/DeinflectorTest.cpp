@@ -84,3 +84,69 @@ TEST(Deinflector, NegativePastReachesTheVerbWithinTheProbeBudget) {
   EXPECT_TRUE(hasCandidate("少なかった", "少ない"));
   EXPECT_TRUE(hasCandidate("分かった", "分かる"));
 }
+
+namespace {
+
+// Labels of the first candidate reaching `base` (the one a first-match lookup would take).
+std::string labelsFor(const char* surface, const char* base) {
+  const auto results = Deinflector::deinflect(surface);
+  for (size_t i = 0; i < results.size(); i++) {
+    if (results[i].text != base) continue;
+    char buf[96];
+    Deinflector::describe(results, i, buf, sizeof(buf));
+    return buf;
+  }
+  return "<no candidate>";
+}
+
+}  // namespace
+
+TEST(DeinflectorLabels, SurfaceHasNone) { EXPECT_EQ(labelsFor("食べる", "食べる"), ""); }
+
+TEST(DeinflectorLabels, InnermostFormFirst) {
+  EXPECT_EQ(labelsFor("食べなかった", "食べる"), "negative · past");
+  EXPECT_EQ(labelsFor("書かなかった", "書く"), "negative · past");
+  EXPECT_EQ(labelsFor("食べさせられなかった", "食べる"), "causative · passive/potential · negative · past");
+}
+
+TEST(DeinflectorLabels, CommonForms) {
+  EXPECT_EQ(labelsFor("置いた", "置く"), "past");
+  EXPECT_EQ(labelsFor("書いて", "書く"), "te-form");
+  EXPECT_EQ(labelsFor("割れました", "割れる"), "polite · past");
+  EXPECT_EQ(labelsFor("会います", "会う"), "polite");
+  EXPECT_EQ(labelsFor("来た", "来る"), "past");
+  EXPECT_EQ(labelsFor("きた", "くる"), "past");
+  EXPECT_EQ(labelsFor("食べませんでした", "食べる"), "polite · negative · past");
+  EXPECT_EQ(labelsFor("美しかった", "美しい"), "past");
+  EXPECT_EQ(labelsFor("書こう", "書く"), "volitional");
+  EXPECT_EQ(labelsFor("書ける", "書く"), "potential");
+  EXPECT_EQ(labelsFor("書かれる", "書く"), "passive");
+  EXPECT_EQ(labelsFor("食べたい", "食べる"), "want to");
+}
+
+TEST(DeinflectorLabels, AuxiliariesThroughTheBareTeForm) {
+  EXPECT_EQ(labelsFor("開いている", "開く"), "progressive");
+  EXPECT_EQ(labelsFor("読んでいる", "読む"), "progressive");
+  EXPECT_EQ(labelsFor("開けてある", "開ける"), "-ある");
+  EXPECT_EQ(labelsFor("帰っていった", "帰る"), "-いく · past");
+  EXPECT_EQ(labelsFor("死んじゃった", "死ぬ"), "-しまう · past");
+  EXPECT_EQ(labelsFor("小さくなった", "小さい"), "-なる · past");
+}
+
+TEST(DeinflectorLabels, TruncatesWholeLabels) {
+  const auto results = Deinflector::deinflect("食べさせられなかった");
+  for (size_t i = 0; i < results.size(); i++) {
+    if (results[i].text != "食べる") continue;
+    char buf[24];
+    Deinflector::describe(results, i, buf, sizeof(buf));
+    EXPECT_STREQ(buf, "causative");
+    return;
+  }
+  FAIL();
+}
+
+TEST(DeinflectorLabels, HumbleProgressive) {
+  EXPECT_EQ(labelsFor("お待ちしております", "お待ちする"), "humble progressive · polite");
+}
+
+TEST(DeinflectorLabels, ProgressivePolite) { EXPECT_EQ(labelsFor("待っています", "待つ"), "progressive · polite"); }

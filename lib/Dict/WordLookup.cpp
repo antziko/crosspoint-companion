@@ -130,7 +130,8 @@ uint8_t WordLookup::lookupAll(const std::string& paragraphText, const size_t byt
     window[windowLen] = '\0';
     if (std::memchr(window, '\0', windowLen) != nullptr) break;
     DictEntry entry;
-    if (DictIndex::lookupExact(window, entry, DictIndex::DICT_ALL, /*needDefinition=*/false)) {
+    if (DictIndex::lookupExact(window, entry, DictIndex::DICT_JMDICT | DictIndex::DICT_NAMES,
+                               /*needDefinition=*/false)) {
       found |= static_cast<uint8_t>(1u << (windowChars - 1));
       priority[windowChars - 1] = entry.priority;
     } else if (!DictIndex::longerHeadwordMayExist()) {
@@ -138,6 +139,60 @@ uint8_t WordLookup::lookupAll(const std::string& paragraphText, const size_t byt
     }
   }
   return found;
+}
+
+size_t WordLookup::grammarPatternAt(const std::string& text, const size_t byteOffset) {
+  if (byteOffset >= text.size()) return 0;
+  // Exact windows upward from two characters, stopping once no grammar headword continues.
+  size_t best = 0;
+  DictEntry entry;
+  char window[DictIndexRecord::HEADWORD_SIZE];
+  size_t liveEnd = 0;  // end of the longest window some headword still starts with
+  for (int chars = 2; chars <= MAX_WINDOW_CHARS; chars++) {
+    const size_t end = advanceChars(text, byteOffset, chars);
+    if (end <= byteOffset || end == advanceChars(text, byteOffset, chars - 1)) break;
+    const size_t len = end - byteOffset;
+    if (len >= sizeof(window) || std::memchr(text.data() + byteOffset, '\0', len)) break;
+    std::memcpy(window, text.data() + byteOffset, len);
+    window[len] = '\0';
+    if (DictIndex::lookupExact(window, entry, DictIndex::DICT_GRAMMAR, /*needDefinition=*/false)) {
+      best = len;
+      liveEnd = end;
+    } else if (DictIndex::longerHeadwordMayExist()) {
+      liveEnd = end;
+    } else {
+      break;
+    }
+  }
+  // A conjugated pattern (と思った, ことができた) leaves the headwords where its ending starts:
+  // deinflect windows that run on in hiragana past the last prefix a headword continues,
+  // longest first.
+  if (liveEnd > byteOffset) {
+    constexpr int kMaxEnding = 5;  // conjugated ending characters past the live prefix
+    constexpr size_t kMaxCandidates = 6;
+    size_t ends[kMaxEnding];
+    int count = 0;
+    for (size_t pos = liveEnd; count < kMaxEnding && pos < text.size();) {
+      const uint32_t cp = decodeCp(text, pos);
+      if (cp < 0x3041 || cp > 0x309F) break;
+      pos = advanceChars(text, pos, 1);
+      if (pos - byteOffset >= DictIndexRecord::HEADWORD_SIZE) break;
+      ends[count++] = pos;
+    }
+    for (int k = count - 1; k >= 0; k--) {
+      const auto candidates = Deinflector::deinflect(text.substr(byteOffset, ends[k] - byteOffset));
+      bool hit = false;
+      for (size_t i = 1; i < candidates.size() && i <= kMaxCandidates && !hit; i++) {
+        if (candidates[i].condition == WordCondition::STEM) continue;
+        hit = DictIndex::lookupExact(candidates[i].text.c_str(), entry, DictIndex::DICT_GRAMMAR, false);
+      }
+      if (hit) {
+        best = ends[k] - byteOffset;
+        break;
+      }
+    }
+  }
+  return best;
 }
 
 bool WordLookup::isLongConjugationTail(const std::string& text, const size_t byteOffset, const int chars) {
@@ -219,6 +274,31 @@ SuruNoun lookupSuruNoun(const std::vector<DeinflectionCandidate>& candidates, co
     }
   }
   return SuruNoun::Missing;
+}
+
+// Honorific お/ご + stem + になる is the verb (お帰りになる -> 帰る). The candidates already carry
+// になる's own conjugation back to its dictionary form (お帰りになった -> お帰りになる).
+bool lookupHonorificNaru(const std::vector<DeinflectionCandidate>& candidates, const size_t matchLength,
+                         const bool needDefinition, WordLookupResult& out) {
+  static constexpr char kNiNaru[] = "\xe3\x81\xab\xe3\x81\xaa\xe3\x82\x8b";  // になる
+  constexpr size_t kNiNaruBytes = sizeof(kNiNaru) - 1;
+  for (const auto& candidate : candidates) {
+    const auto& text = candidate.text;
+    if (candidate.condition != WordCondition::DICT && candidate.condition != WordCondition::V5) continue;
+    if (text.size() <= kNiNaruBytes || text.compare(text.size() - kNiNaruBytes, kNiNaruBytes, kNiNaru) != 0) continue;
+    const size_t prefix = honorificPrefixBytes(text);
+    if (prefix == 0 || text.size() <= prefix + kNiNaruBytes) continue;
+    const std::string stem = text.substr(prefix, text.size() - prefix - kNiNaruBytes);
+    if (!hasNameChar(stem)) continue;  // a kanji stem: お+kana runs are mostly nouns (おかしになる)
+    DictEntry entry;
+    if (lookupVerbFromStem(stem, entry, needDefinition)) {
+      out.entry = std::move(entry);
+      out.matchLength = matchLength;
+      out.deinflected = true;
+      return true;
+    }
+  }
+  return false;
 }
 
 uint8_t posMaskFor(const WordCondition condition) {
@@ -325,7 +405,7 @@ bool lookupLongConjugation(const std::string& text, const size_t byteOffset, Wor
   for (int chars = WordLookup::MAX_WINDOW_CHARS + 1; chars <= longest; chars++) {
     const std::string window = windowOf(chars);
     if (window.size() >= DictIndexRecord::HEADWORD_SIZE) break;
-    if (DictIndex::lookupExact(window.c_str(), entry, DictIndex::DICT_JMDICT | DictIndex::DICT_GRAMMAR, false)) {
+    if (DictIndex::lookupExact(window.c_str(), entry, DictIndex::DICT_JMDICT, false)) {
       exactChars = chars;
     } else if (!DictIndex::longerHeadwordMayExist()) {
       break;
@@ -333,8 +413,7 @@ bool lookupLongConjugation(const std::string& text, const size_t byteOffset, Wor
   }
   if (exactChars > 0) {
     const std::string window = windowOf(exactChars);
-    if (DictIndex::lookupExact(window.c_str(), entry, DictIndex::DICT_JMDICT | DictIndex::DICT_GRAMMAR,
-                               needDefinition)) {
+    if (DictIndex::lookupExact(window.c_str(), entry, DictIndex::DICT_JMDICT, needDefinition)) {
       out.entry = std::move(entry);
       out.matchLength = window.size();
       out.deinflected = false;
@@ -342,9 +421,15 @@ bool lookupLongConjugation(const std::string& text, const size_t byteOffset, Wor
     }
   }
 
-  const uint32_t first = decodeCp(text, byteOffset);
-  const bool stem = (first >= 0x4E00 && first <= 0x9FFF) || (first >= 0x3400 && first <= 0x4DBF) ||
-                    (first >= 0x30A1 && first <= 0x30FA);
+  const auto stemChar = [](const uint32_t cp) {
+    return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x30A1 && cp <= 0x30FA);
+  };
+  uint32_t first = decodeCp(text, byteOffset);
+  // お帰りになりました: an honorific prefix before the stem.
+  if ((first == 0x304A || first == 0x3054) && advanceChars(text, byteOffset, 1) < text.size()) {
+    first = decodeCp(text, advanceChars(text, byteOffset, 1));
+  }
+  const bool stem = stemChar(first);
   if (!stem) return false;
   for (int chars = longest; chars > WordLookup::MAX_WINDOW_CHARS; chars--) {
     const std::string window = windowOf(chars);
@@ -363,6 +448,7 @@ bool lookupLongConjugation(const std::string& text, const size_t byteOffset, Wor
       case SuruNoun::Missing:
         break;
     }
+    if (lookupHonorificNaru(candidates, window.size(), needDefinition, out)) return true;
   }
   return false;
 }
@@ -391,9 +477,9 @@ bool WordLookup::lookup(const std::string& paragraphText, size_t byteOffset, Wor
       if (window.empty()) continue;
     }
 
-    // Try exact match first. jmdict and grammar always (grammar has single-char entries, so no
-    // length gating); jmnedict only when the window could actually be a name.
-    uint8_t dictMask = DictIndex::DICT_JMDICT | DictIndex::DICT_GRAMMAR;
+    // Try exact match first. jmdict always; jmnedict only when the window could actually be a
+    // name. Grammar patterns never split words: they become stops of their own (grammarPatternAt).
+    uint8_t dictMask = DictIndex::DICT_JMDICT;
     if (hasNameChar(window)) dictMask |= DictIndex::DICT_NAMES;
 
     DictEntry entry;
@@ -478,6 +564,7 @@ bool WordLookup::lookup(const std::string& paragraphText, size_t byteOffset, Wor
       case SuruNoun::Missing:
         break;
     }
+    if (lookupHonorificNaru(candidates, window.size(), needDefinition, out)) return true;
   }
 
   return false;

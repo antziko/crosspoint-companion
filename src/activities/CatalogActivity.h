@@ -35,7 +35,11 @@ class CatalogActivity : public UiListActivity {
   State state = State::LOADING;
   std::string errorMessage, statusMessage;
   size_t downloadProgress = 0, downloadTotal = 0;
+  uint32_t downloadStartMs = 0;  // drives the progress block's rate line
   bool cancelDownload = false;
+  // Error status the server sent to the last downloadFile() GET; 0 when it
+  // sent none (success, no answer, or a local failure). Read it right after the call.
+  int lastDownloadStatus = 0;
   static constexpr size_t MIN_TLS_MAX_ALLOC = 10 * 1024;
   static constexpr size_t MIN_HTTP_MAX_ALLOC = 8 * 1024;
 
@@ -56,13 +60,15 @@ class CatalogActivity : public UiListActivity {
            state == State::LOADING || state == State::DOWNLOADING || state == State::AUTH;
   }
   static bool wifiConnected();
-  void fail(StrId message);
+  // `detail` (e.g. "HTTP 404") follows the message when not empty.
+  void fail(StrId message, const std::string& detail = {});
   void beginLoading();
   void checkAndConnectWifi();
   void launchWifiSelection();
   void launchSearch();
   void beginDownload(const std::string& title);
-  void finishDownload(HttpDownloader::DownloadError result);
+  // `detail` (e.g. "HTTP 404") follows the failure message when not empty.
+  void finishDownload(HttpDownloader::DownloadError result, const std::string& detail = {});
   HttpDownloader::DownloadError downloadFile(const std::string& url, const std::string& dest,
                                              const std::string& user = {}, const std::string& password = {},
                                              const std::vector<HttpDownloader::Header>& headers = {});

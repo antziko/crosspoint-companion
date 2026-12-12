@@ -18,6 +18,13 @@
 #include "util/FlashcardDeck.h"
 
 namespace {
+// Boxes of the underlined words from the last render(), for a double tap on the word.
+constexpr int kMaxWordBoxes = 4;
+struct WordBox {
+  int16_t x, y, w, h;
+};
+WordBox wordBoxes[kMaxWordBoxes];
+int wordBoxCount = 0;
 
 // True when `text` carries a codepoint in a CJK script block -- one no built-in font subset
 // can draw. Same predicate the renderer's own UI fallback map uses (resolveTextFontId).
@@ -398,6 +405,10 @@ void underlineMatches(const GfxRenderer& renderer, const TextStyle& st, char* li
     const int ulW = inkMaxX - inkMinX + st.tracking * std::max(0, codepointCount(hl, hlLen) - 1);
     if (mask) renderer.fillRect(ulX - 2, top, ulW + 4, st.lineHeight, false);
     renderer.fillRect(ulX, top + st.underlineY, ulW, 2, true);
+    if (wordBoxCount < kMaxWordBoxes) {
+      wordBoxes[wordBoxCount++] = WordBox{static_cast<int16_t>(ulX), static_cast<int16_t>(top),
+                                          static_cast<int16_t>(ulW), static_cast<int16_t>(st.underlineY + 2)};
+    }
     i += hlLen;
   }
 }
@@ -585,7 +596,9 @@ int otherLanguageFontId(const int cardFont, const uint8_t cardPt) {
 namespace FlashcardCardFace {
 
 void render(GfxRenderer& renderer, int contentTop, int contentBottom, int left, int width, const std::string& word,
-            const std::string& excerpt, const std::string& chapter, bool showWord, uint32_t lookupCount) {
+            const std::string& excerpt, const std::string& chapter, bool showWord, uint32_t lookupCount,
+            const int placeIndex, const int placeCount) {
+  wordBoxCount = 0;
   const Rect area{left, contentTop, width, contentBottom - contentTop};
   const auto& settings = CrossPointSettings::getInstance();
   const uint8_t cardPt = settings.getCardPointSize();
@@ -628,8 +641,22 @@ void render(GfxRenderer& renderer, int contentTop, int contentBottom, int left, 
     renderer.drawText(SMALL_FONT_ID, x, head.top + dy, cbuf, true);
   }
 
-  // Stop above the chapter footer.
-  const int textBottom = contentBottom - metrics.listRowHeight;
+  // Stop above the chapter footer, and above the place dots when there are several places.
+  constexpr int kDot = 8;
+  constexpr int kDotGap = 8;
+  const int dotsY = contentBottom - metrics.listRowHeight - kDot - kDotGap / 2;
+  const int textBottom = placeCount > 1 ? dotsY - kDotGap : contentBottom - metrics.listRowHeight;
+  if (placeCount > 1) {
+    const int dotsW = placeCount * kDot + (placeCount - 1) * kDotGap;
+    int x = left + (width - dotsW) / 2;
+    for (int i = 0; i < placeCount; i++, x += kDot + kDotGap) {
+      if (i == placeIndex) {
+        renderer.fillRect(x, dotsY, kDot, kDot, true);
+      } else {
+        renderer.drawRect(x, dotsY, kDot, kDot, true);
+      }
+    }
+  }
   // The same gap below the headword for every language and headword path: measured from its
   // ink, three quarters of a body line.
   const int excerptTop = head.bottom + body.lineHeight * 3 / 4;
@@ -668,6 +695,14 @@ void render(GfxRenderer& renderer, int contentTop, int contentBottom, int left, 
   }
 
   drawChapterFooter(renderer, contentBottom, area, chapter);
+}
+
+bool underlinedWordAt(const int x, const int y, const int slack) {
+  for (int i = 0; i < wordBoxCount; ++i) {
+    const WordBox& b = wordBoxes[i];
+    if (x >= b.x - slack && x < b.x + b.w + slack && y >= b.y - slack && y < b.y + b.h + slack) return true;
+  }
+  return false;
 }
 
 }  // namespace FlashcardCardFace

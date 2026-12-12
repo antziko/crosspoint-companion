@@ -222,11 +222,13 @@ void probeDns(const char* tag, const std::string& url) {
                   WiFi.dnsIP(1).toString().c_str(), WiFi.RSSI());
 }
 
-KoResponse koPerform(const char* method, const std::string& url, const std::string* body, const char* tag,
-                     const KoStreamSink* stream = nullptr) {
+// `body` null means GET. `contentType` names the body's type (JSON for every leg but fcfull).
+KoResponse koPerformRaw(const char* method, const std::string& url, const uint8_t* body, size_t bodyLen,
+                        const char* tag, const KoStreamSink* stream = nullptr,
+                        const char* contentType = "application/json") {
   KoResponse r;
   const NoWifiSleep noWifiSleep;
-  const uint32_t startMs = koTraceReq(tag, body ? body->size() : 0);
+  const uint32_t startMs = koTraceReq(tag, body ? bodyLen : 0);
 
   freeink::SecureHttpClient local;
   freeink::SecureHttpClient* http = &local;
@@ -264,7 +266,7 @@ KoResponse koPerform(const char* method, const std::string& url, const std::stri
   http->addHeader("Accept", "application/vnd.koreader.v1+json");
   http->addHeader("x-auth-user", KOREADER_STORE.getUsername());
   http->addHeader("x-auth-key", KOREADER_STORE.getMd5Password());
-  if (body) http->addHeader("Content-Type", "application/json");
+  if (body) http->addHeader("Content-Type", contentType);
   // Lets crosspoint-sync ask for metadata it lacks (metadata_wanted); other servers ignore it.
   if (KOREADER_STORE.getSendMetadata() && strcmp(tag, "PROGRESS_GET") == 0) {
     http->addHeader("x-crosspoint-metadata", "1");
@@ -393,7 +395,7 @@ KoResponse koPerform(const char* method, const std::string& url, const std::stri
   }
 
   if (body) {
-    r.status = http->sendRequest(method, reinterpret_cast<const uint8_t*>(body->data()), body->size(), sink, beat);
+    r.status = http->sendRequest(method, body, bodyLen, sink, beat);
   } else {
     r.status = http->GET(sink, beat);
   }
@@ -411,7 +413,7 @@ KoResponse koPerform(const char* method, const std::string& url, const std::stri
   r.transportOk = r.status > 0;
   KOReaderSyncClient::lastHttpCode = r.transportOk ? r.status : 0;
 
-  if (body) s_bytesUp += static_cast<uint32_t>(body->size());
+  if (body) s_bytesUp += static_cast<uint32_t>(bodyLen);
   // Streamed responses never populate r.body, so the byte counters and the trace read the
   // streamed total instead — otherwise a streaming leg would report 0 bytes down.
   const size_t downBytes = (stream && stream->fn) ? streamedBytes : r.body.size();
@@ -431,6 +433,12 @@ KoResponse koPerform(const char* method, const std::string& url, const std::stri
     if (!r.transportOk && http->tcpConnectMs() == 0 && !http->aborted()) probeDns(tag, url);
   }
   return r;
+}
+
+KoResponse koPerform(const char* method, const std::string& url, const std::string* body, const char* tag,
+                     const KoStreamSink* stream = nullptr) {
+  return koPerformRaw(method, url, body ? reinterpret_cast<const uint8_t*>(body->data()) : nullptr,
+                      body ? body->size() : 0, tag, stream);
 }
 }  // namespace
 
@@ -1104,3 +1112,75 @@ const char* KOReaderSyncClient::errorString(Error error) {
       return "Unknown error";
   }
 }
+
+#ifdef BOARD_HAS_PSRAM
+namespace {
+// Streams the fcfull GET body into a PSRAM buffer that doubles as it fills, up to kFcFullMaxBytes.
+struct FcFullSink {
+  HalMemory::PsramBuffer buf;
+  size_t len = 0;
+  size_t cap = 0;
+  bool overCap = false;
+};
+
+bool fcFullAppend(void* ctx, const uint8_t* data, size_t n) {
+  auto* s = static_cast<FcFullSink*>(ctx);
+  if (s->len + n > KOReaderSyncClient::kFcFullMaxBytes) {
+    s->overCap = true;
+    return false;
+  }
+  if (s->len + n > s->cap) {
+    size_t want = s->cap ? s->cap * 2 : 64 * 1024;
+    while (want < s->len + n) want *= 2;
+    if (want > KOReaderSyncClient::kFcFullMaxBytes) want = KOReaderSyncClient::kFcFullMaxBytes;
+    HalMemory::PsramBuffer grown = HalMemory::allocatePsram(want);
+    if (!grown) return false;
+    if (s->len) memcpy(grown.get(), s->buf.get(), s->len);
+    s->buf = std::move(grown);
+    s->cap = want;
+  }
+  memcpy(s->buf.get() + s->len, data, n);
+  s->len += n;
+  return true;
+}
+
+std::string fcFullUrl(const std::string& documentHash) {
+  return KOREADER_STORE.getBaseUrl() + "/syncs/fcfull/" + documentHash + "?device=" + KOReaderSyncClient::deviceId();
+}
+}  // namespace
+
+KOReaderSyncClient::Error KOReaderSyncClient::getFcFull(const std::string& documentHash, HalMemory::PsramBuffer& out,
+                                                        size_t& outLen) {
+  lastHttpCode = 0;
+  out.reset();
+  outLen = 0;
+  if (!KOREADER_STORE.hasCredentials()) return NO_CREDENTIALS;
+  FcFullSink sink;
+  const KoStreamSink stream{&sink, &fcFullAppend};
+  const KoResponse resp = koPerformRaw("GET", fcFullUrl(documentHash), nullptr, 0, "FCFULL_GET", &stream);
+  if (sink.overCap) {
+    SdDebugLog::log("KOSYNC", "FCFULL_GET over cap (%u bytes) -> skip", (unsigned)kFcFullMaxBytes);
+    return LOW_MEMORY;
+  }
+  if (!resp.transportOk) return resp.heapAbort ? LOW_MEMORY : NETWORK_ERROR;
+  if (resp.status == 401) return AUTH_FAILED;
+  if (resp.status == 404) return NOT_FOUND;
+  if (!isSuccessStatus(resp.status)) return SERVER_ERROR;
+  out = std::move(sink.buf);
+  outLen = sink.len;
+  return OK;
+}
+
+KOReaderSyncClient::Error KOReaderSyncClient::putFcFull(const std::string& documentHash, const uint8_t* data,
+                                                        size_t len) {
+  lastHttpCode = 0;
+  if (!KOREADER_STORE.hasCredentials()) return NO_CREDENTIALS;
+  if (!data || len == 0) return OK;
+  const KoResponse resp =
+      koPerformRaw("PUT", fcFullUrl(documentHash), data, len, "FCFULL_PUT", nullptr, "text/plain; charset=utf-8");
+  if (!resp.transportOk) return NETWORK_ERROR;
+  if (resp.status == 401) return AUTH_FAILED;
+  if (resp.status == 404) return NOT_FOUND;
+  return isSuccessStatus(resp.status) ? OK : SERVER_ERROR;
+}
+#endif

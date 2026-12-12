@@ -25,6 +25,7 @@
 #include "fontIds.h"
 #include "util/PluginEvents.h"
 #include "util/QrUtils.h"
+#include "util/UnreadBooks.h"
 
 namespace {
 // AP Mode configuration
@@ -117,6 +118,7 @@ void CrossPointWebServerActivity::onEnter() {
 
 void CrossPointWebServerActivity::onExit() {
   Activity::onExit();
+  unreadbooks::invalidate();  // Calibre and WebDAV writes need not pass through clearBookCache
 
   LOG_DBG("WEBACT", "Free heap at onExit start: %d bytes", ESP.getFreeHeap());
 
@@ -509,12 +511,6 @@ void CrossPointWebServerActivity::renderServerRunning() const {
   const auto& metrics = UITheme::getInstance().getMetrics();
   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
   const auto pageWidth = safe.width;
-
-  GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer),
-                 isApMode ? tr(STR_HOTSPOT_MODE) : tr(STR_FILE_TRANSFER), nullptr);
-  GUI.drawSubHeader(renderer,
-                    Rect{safe.x, safe.y + metrics.topPadding + metrics.headerHeight, pageWidth, metrics.tabBarHeight},
-                    connectedSSID.c_str());
 
   if (!isApMode) {
     renderWifiIndicator(safe.y + metrics.topPadding + metrics.headerHeight);

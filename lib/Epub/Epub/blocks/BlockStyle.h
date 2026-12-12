@@ -41,6 +41,14 @@ struct BlockStyle {
   // NOT propagated through getCombinedBlockStyle so it can't leak into sibling blocks.
   bool fromBrElement = false;
 
+  // Prose-only reader alignment, layout only. bookAlign: this element keeps the book's
+  // alignment over the reader's (1 = its own centered/right CSS, 2 = verse/epigraph/subtitle
+  // markup). A block that inherits a bookAlign 1 alignment keeps it only if it lays out as one
+  // line (an ornament inside a centered wrapper), else it takes proseAlignment.
+  uint8_t bookAlign = 0;
+  bool alignIfSingleLine = false;
+  CssTextAlign proseAlignment = CssTextAlign::Justify;
+
   // Pagination hints, read while the chapter is laid out and never serialized: a heading keeps
   // its lines with what follows it, and CSS page-break-before/after start a fresh page.
   bool keepWithNext = false;
@@ -132,6 +140,10 @@ struct BlockStyle {
       if (!child.textAlignDefined && textAlignDefined) {
         result.alignment = alignment;
         result.textAlignDefined = true;
+        if (bookAlign == 1 || alignIfSingleLine) {
+          result.alignIfSingleLine = true;
+          result.proseAlignment = alignIfSingleLine ? proseAlignment : child.alignment;
+        }
       }
       if (!child.fontScaleDefined) {
         result.fontScale = fontScale;

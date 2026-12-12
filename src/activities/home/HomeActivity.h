@@ -21,6 +21,7 @@ class HomeActivity final : public Activity {
   // it (a book opened by tap or Back before its tile was highlighted).
   int renderedSelection = -1;
   bool openingPopup = false;
+  bool openingBook = false;  // set on the way to the reader: its last Home paint skips the gray pass
   bool popupShown = false;
   bool hasOpdsServers = false;
   bool hasPlugins = false;
@@ -28,6 +29,7 @@ class HomeActivity final : public Activity {
   // otherwise OPDS. The index converters gate on its presence.
   bool hasLibrarySlot() const { return hasPlugins || hasOpdsServers; }
   bool hasReadingStats = false;
+  int continueReadingProgress = -1;  // Lyra's Continue Reading bar; -1 hides it
   bool coverRendered = false;        // Track if cover has been rendered once
   bool coverBufferStored = false;    // Track if cover buffer is stored
   bool coverBufferInverted = false;  // output polarity the cover snapshot was taken in

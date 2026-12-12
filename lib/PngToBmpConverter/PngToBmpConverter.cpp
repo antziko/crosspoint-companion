@@ -704,7 +704,9 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
         for (int x = 0; x < outWidth; x++) {
           const uint8_t gray = adjustPixel(grayRow[x]);
           uint8_t twoBit;
-          if (atkinsonDitherer) {
+          if (const int wallpaper = wallpaperGrayLevel(grayRow[x], x, y, atkinsonDitherer.get()); wallpaper >= 0) {
+            twoBit = static_cast<uint8_t>(wallpaper);
+          } else if (atkinsonDitherer) {
             twoBit = atkinsonDitherer->processPixel(gray, x);
           } else if (fsDitherer) {
             twoBit = fsDitherer->processPixel(gray, x);
@@ -769,9 +771,12 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
           if (atkinson1BitDitherer) atkinson1BitDitherer->nextRow();
         } else {
           for (int x = 0; x < outWidth; x++) {
-            const uint8_t gray = adjustPixel((rowCount[x] > 0) ? (rowAccum[x] / rowCount[x]) : 0);
+            const int raw = (rowCount[x] > 0) ? (rowAccum[x] / rowCount[x]) : 0;
+            const uint8_t gray = adjustPixel(raw);
             uint8_t twoBit;
-            if (atkinsonDitherer) {
+            if (const int wallpaper = wallpaperGrayLevel(raw, x, currentOutY, atkinsonDitherer.get()); wallpaper >= 0) {
+              twoBit = static_cast<uint8_t>(wallpaper);
+            } else if (atkinsonDitherer) {
               twoBit = atkinsonDitherer->processPixel(gray, x);
             } else if (fsDitherer) {
               twoBit = fsDitherer->processPixel(gray, x);
@@ -826,8 +831,8 @@ bool PngToBmpConverter::pngFileToBmpStream(HalFile& pngFile, Print& bmpOut, bool
 }
 
 bool PngToBmpConverter::pngFileToBmpStreamWithSize(HalFile& pngFile, Print& bmpOut, int targetMaxWidth,
-                                                   int targetMaxHeight) {
-  return pngFileToBmpStreamInternal(pngFile, bmpOut, targetMaxWidth, targetMaxHeight, false);
+                                                   int targetMaxHeight, bool crop) {
+  return pngFileToBmpStreamInternal(pngFile, bmpOut, targetMaxWidth, targetMaxHeight, false, crop);
 }
 
 bool PngToBmpConverter::pngFileTo1BitBmpStreamWithSize(HalFile& pngFile, Print& bmpOut, int targetMaxWidth,

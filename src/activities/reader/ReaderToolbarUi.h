@@ -25,7 +25,18 @@ class MappedInputManager;
 // clears the screen: the page stays visible around the chrome.
 class ReaderToolbarUi : public UiAppHost {
  public:
-  enum class Event { None = 0, Dismiss = 1, Tool = 2, PrevChapter = 3, NextChapter = 4, Scrub = 5, Row = 6 };
+  enum class Event {
+    None = 0,
+    Dismiss = 1,
+    Tool = 2,
+    PrevChapter = 3,
+    NextChapter = 4,
+    Scrub = 5,
+    Row = 6,
+    JumpMark = 7,  // value = mark, 0 = newest
+    ClearMarks = 8,
+  };
+  static constexpr int kMaxMarks = 5;
 
   struct Model {
     bool panel = false;  // false = toolbar, true = a Contents/Text/More panel
@@ -33,6 +44,9 @@ class ReaderToolbarUi : public UiAppHost {
     const char* chapterTitle = nullptr;
     const char* pageInfo = nullptr;  // "12/40   51%"
     int progressPermille = 0;        // 0..1000 book progress (scrub handle)
+    // Jump marks, newest first; their flags are numbered in jump order (1 = oldest).
+    int markPermille[kMaxMarks] = {};
+    int markCount = 0;
     // Panel
     const char* panelTitle = nullptr;
     int itemCount = 0;
@@ -50,7 +64,7 @@ class ReaderToolbarUi : public UiAppHost {
 
   struct Routed {
     Event event = Event::None;
-    int value = 0;        // Tool: tool index; Row: row index
+    int value = 0;        // Tool: tool index; Row: row index; JumpMark: mark (0 = newest)
     int permille = -1;    // Scrub: 0..1000 along the track
     bool routed = false;  // the gate was open and a touch frame was routed
     int x = 0;            // touch position of the routed frame (logical px)

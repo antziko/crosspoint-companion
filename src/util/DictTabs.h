@@ -68,5 +68,8 @@ uint8_t slotOf(int registryIdx);
 uint8_t installedSlots(int registryIdx);
 // The tabs for the active dictionary's group, `hits` from the lookup that found the word.
 int collect(int activeIdx, uint8_t hits, Tab out[kMaxTabs]);
+// Registry index of the Japanese grammar dictionary (`matchaslot=grammar`), or -1. Worked out once
+// per registry size; call from the main loop only (slotOf's cache is not shared-safe).
+int grammarDictIndex();
 
 }  // namespace DictTabs

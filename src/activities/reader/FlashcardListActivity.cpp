@@ -14,6 +14,7 @@
 #include "MappedInputManager.h"
 #include "ReadingTimeHistory.h"  // readingHistoryDayIndex
 #include "activities/TouchActionBar.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/Dictionary.h"
@@ -74,6 +75,7 @@ const FlashcardDeck::Entry* FlashcardListActivity::entryAt(int uiIndex) {
     } else {
       windowLen = FlashcardDeck::loadWindow(cachePath, windowStart, WINDOW_CAP, window, /*wordsOnly=*/true);
     }
+    FlashcardDeck::placeCounts(cachePath, window, windowLen, windowPlaces);
   }
   const int off = uiIndex - windowStart;
   if (off < 0 || off >= windowLen) return nullptr;
@@ -85,9 +87,41 @@ void FlashcardListActivity::openDetail() {
   // Load the selected card in full (excerpt + chapter) for the detail card face.
   const auto idx = static_cast<uint16_t>(deckIndex(selectedIndex));
   if (FlashcardDeck::loadAt(cachePath, &idx, 1, &detail, /*wordsOnly=*/false) < 1) return;
+  placeCount_ = std::max(1, FlashcardDeck::placeCount(cachePath, detail.word));
+  placeIndex_ = 0;
+  // The reader's Back after Go to page reopens the place it went to.
+  if (openPlace_ > 0 && openPlace_ < placeCount_ &&
+      FlashcardDeck::loadPlace(cachePath, detail.word, openPlace_, detail)) {
+    placeIndex_ = openPlace_;
+  }
+  openPlace_ = 0;
   resolveDetailPosition();
   phase = Phase::Detail;
   requestUpdate();
+}
+
+void FlashcardListActivity::showPlace(const int index) {
+  if (index < 0 || index >= placeCount_) return;
+  if (!FlashcardDeck::loadPlace(cachePath, detail.word, index, detail)) return;
+  placeIndex_ = index;
+  resolveDetailPosition();
+  requestUpdate();
+}
+
+void FlashcardListActivity::promptRemovePlace() {
+  if (placeCount_ < 2) return;
+  const std::string word = detail.word;
+  const int index = placeIndex_;
+  startActivityForResultNoThrow<ConfirmationActivity>(
+      [this, word, index](const ActivityResult& res) {
+        if (!res.isCancelled && FlashcardDeck::removePlace(cachePath, word, index)) {
+          windowStart = -1;  // the list row's place count changed
+          placeCount_ = std::max(1, FlashcardDeck::placeCount(cachePath, word));
+          showPlace(std::min(index, placeCount_ - 1));
+        }
+        requestUpdate();
+      },
+      renderer, mappedInput, tr(STR_REMOVE_PLACE_TITLE), word);
 }
 
 void FlashcardListActivity::flipDetail() {
@@ -127,6 +161,7 @@ void FlashcardListActivity::jumpToDetailPage() {
     jump.word = detail.word;
   }
   jump.cardIndex = selectedIndex;
+  jump.place = placeIndex_;
   setResult(ActivityResult{jump});
   finish();
 }
@@ -238,12 +273,42 @@ void FlashcardListActivity::loop() {
 
   // ----- Detail phase: Confirm looks up the live definition, Back returns. -----
   if (phase == Phase::Detail) {
+    // A swipe steps through the places: left = next, right = previous. A right swipe from the
+    // left edge stays Back.
+    if (placeCount_ > 1 && !mappedInput.wasBackGesture()) {
+      const auto swipe = mappedInput.wasSwipe();
+      if (swipe == MappedInputManager::SwipeDir::Left || swipe == MappedInputManager::SwipeDir::Right) {
+        const int step = swipe == MappedInputManager::SwipeDir::Left ? 1 : placeCount_ - 1;
+        showPlace((placeIndex_ + step) % placeCount_);
+        return;
+      }
+    }
     int tapX = 0;
     int tapY = 0;
     // A tap anywhere on the card flips it, like Confirm.
     if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) || mappedInput.wasScreenTapped(tapX, tapY)) {
       flipDetail();
       return;
+    }
+    // Left / Up: the next place; holding either removes the one on show.
+    if (placeCount_ > 1) {
+      const bool held = mappedInput.isPressed(MappedInputManager::Button::Left) ||
+                        mappedInput.isPressed(MappedInputManager::Button::Up);
+      const bool released = mappedInput.wasReleased(MappedInputManager::Button::Left) ||
+                            mappedInput.wasReleased(MappedInputManager::Button::Up);
+      if (placeHoldFired_) {
+        if (released) placeHoldFired_ = false;
+        return;
+      }
+      if (held && mappedInput.getHeldTime() >= Dictionary::LONG_PRESS_MS) {
+        placeHoldFired_ = true;
+        promptRemovePlace();
+        return;
+      }
+      if (released) {
+        showPlace((placeIndex_ + 1) % placeCount_);
+        return;
+      }
     }
     // Right on the front row; Down too, because the X4 Pro has only the side pair.
     if (detailSpine >= 0 && (mappedInput.wasReleased(MappedInputManager::Button::Right) ||
@@ -421,11 +486,16 @@ void FlashcardListActivity::renderList() {
         const auto* e = entryAt(i);
         if (!e) return std::string();
         std::string row = std::string(glyphFor(*e, todayLocal)) + " " + e->word;
-        if (e->count > 1) {
-          char tag[12];
-          snprintf(tag, sizeof(tag), "  x%lu", static_cast<unsigned long>(e->count));
-          row += tag;
+        // "  x3" lookups, "  2 places" places, "  x3 · 2 places" both.
+        const int places = i >= windowStart && i < windowStart + windowLen ? windowPlaces[i - windowStart] : 1;
+        char tag[48] = "";
+        int n = 0;
+        if (e->count > 1) n = snprintf(tag, sizeof(tag), "  x%lu", static_cast<unsigned long>(e->count));
+        if (places > 1 && n >= 0 && n < static_cast<int>(sizeof(tag))) {
+          n += snprintf(tag + n, sizeof(tag) - n, n > 0 ? " \xC2\xB7 " : "  ");
+          if (n < static_cast<int>(sizeof(tag))) snprintf(tag + n, sizeof(tag) - n, tr(STR_FLASHCARD_PLACES), places);
         }
+        row += tag;
         return row;
       },
       nullptr, nullptr, nullptr, false);
@@ -463,7 +533,7 @@ void FlashcardListActivity::renderDetail() {
   // Shared card face: bold word + excerpt (word underlined in context) + chapter.
   FlashcardCardFace::render(renderer, contentTop, contentBottom, safe.x, safe.width, detail.word, detail.excerpt,
                             detail.chapter,
-                            /*showWord=*/true, detail.count);
+                            /*showWord=*/true, detail.count, placeIndex_, placeCount_);
 
   // Status line, in the gap between the word header and the excerpt: the box, when it was last
   // reviewed, and how often it was missed.
@@ -500,7 +570,8 @@ void FlashcardListActivity::renderDetail() {
   renderer.drawCenteredText(UI_10_FONT_ID, contentTop, statusBuf, true, EpdFontFamily::ITALIC);
 
   const auto labels =
-      mappedInput.mapLabels(tr(STR_BACK), tr(STR_FLASHCARD_FLIP), "", detailSpine >= 0 ? tr(STR_GO_TO_PAGE) : "");
+      mappedInput.mapLabels(tr(STR_BACK), tr(STR_FLASHCARD_FLIP), placeCount_ > 1 ? tr(STR_NEXT_PLACE) : "",
+                            detailSpine >= 0 ? tr(STR_GO_TO_PAGE) : "");
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   drawTapBar(tapPress_.pressed());
 
@@ -521,8 +592,14 @@ int FlashcardListActivity::buildTapActions(Tap* actions, const char** labels) co
   if (phase == Phase::Detail) {
     add(Tap::Flip, tr(STR_FLASHCARD_FLIP));
     if (detailSpine >= 0) add(Tap::GoToPage, tr(STR_GO_TO_PAGE));
-    // Long-press Confirm on the list deletes; a finger has no Confirm to hold.
-    add(Tap::Delete, tr(STR_DELETE));
+    if (placeCount_ > 1) {
+      // The card itself is still deleted from the list (a swipe on its row).
+      add(Tap::NextPlace, tr(STR_NEXT_PLACE));
+      add(Tap::RemovePlace, tr(STR_REMOVE_PLACE));
+    } else {
+      // Long-press Confirm on the list deletes; a finger has no Confirm to hold.
+      add(Tap::Delete, tr(STR_DELETE));
+    }
   } else if (deleteConfirmMode) {
     add(Tap::Cancel, tr(STR_CANCEL));
     add(Tap::ConfirmDelete, tr(STR_DELETE));
@@ -624,6 +701,12 @@ void FlashcardListActivity::runTapAction(const Tap action) {
       break;
     case Tap::ConfirmDelete:
       deleteSelected();
+      break;
+    case Tap::NextPlace:
+      showPlace((placeIndex_ + 1) % placeCount_);
+      break;
+    case Tap::RemovePlace:
+      promptRemovePlace();
       break;
   }
 }

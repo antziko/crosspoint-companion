@@ -20,6 +20,11 @@ void utf8TruncateChars(std::string& str, size_t numChars);
 // filename written by macOS) otherwise renders broken or blank.
 std::string utf8ComposeNfc(const std::string& in);
 
+// The base letter of a precomposed Latin letter ("é" -> 'e'), or 0 when the codepoint has no
+// canonical decomposition in the compose table. A linear scan: the table is sorted by
+// (base, mark), against the grain of this lookup.
+uint32_t utf8DecomposedBase(uint32_t cp);
+
 // Truncate a raw char buffer to the last complete UTF-8 codepoint boundary.
 // Returns the new length (<= len). If the buffer ends mid-sequence, the
 // incomplete trailing bytes are excluded.
@@ -171,6 +176,17 @@ inline bool utf8NeedsSpaceBetween(const std::string& left, const char* right) {
   return !utf8IsCjkBreakable(utf8LastCodepoint(left)) && !utf8IsCjkBreakable(utf8FirstCodepoint(right));
 }
 
+// Hebrew combining marks (Unicode 18.0), including niqqud, cantillation and Judeo-Spanish varika.
+inline bool isHebrewMark(const uint32_t cp) {
+  return (cp >= 0x0591 && cp <= 0x05BD) || cp == 0x05BF || (cp >= 0x05C1 && cp <= 0x05C2) ||
+         (cp >= 0x05C4 && cp <= 0x05C5) || (cp >= 0x05C7 && cp <= 0x05C9) || cp == 0xFB1E;
+}
+
+// Basic harakat and superscript alef, excluding shaddah, hamza and maddah.
+inline bool isArabicVowelMark(const uint32_t cp) {
+  return (cp >= 0x064B && cp <= 0x0650) || cp == 0x0652 || cp == 0x0670;
+}
+
 // Returns true for Unicode combining diacritical marks that should not advance the cursor.
 inline bool utf8IsCombiningMark(const uint32_t cp) {
   return (cp >= 0x0300 && cp <= 0x036F)      // Combining Diacritical Marks
@@ -190,6 +206,12 @@ void utf8AppendCodepoint(std::string& str, uint32_t cp);
 // runs on a few KB of free heap where an unguarded append() reboots the device. On false the
 // string is unchanged. See appendNoThrow() in Memory.h for the mechanism and its caveat.
 [[nodiscard]] bool utf8AppendCodepointNoThrow(std::string& str, uint32_t cp);
+
+// True if the string ends with a soft hyphen (U+00AD). In laid-out text a trailing one is the
+// hyphen layout inserted where it broke a word; a trailing '-' is one the author wrote.
+inline bool utf8EndsWithSoftHyphen(const char* str, size_t len) {
+  return len >= 2 && static_cast<uint8_t>(str[len - 2]) == 0xC2 && static_cast<uint8_t>(str[len - 1]) == 0xAD;
+}
 
 // Returns true if the string ends with '-' or soft-hyphen (U+00AD = 0xC2 0xAD in UTF-8).
 inline bool utf8EndsWithHyphen(const char* str, size_t len) {

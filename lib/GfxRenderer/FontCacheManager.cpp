@@ -27,6 +27,14 @@ void FontCacheManager::clearCache() {
 #endif
 }
 
+uint32_t FontCacheManager::sdFontReleasableBytes() const {
+  uint32_t bytes = 0;
+  for (const auto& [id, font] : sdCardFonts_) {
+    if (font) bytes += font->releasableBytes();
+  }
+  return bytes;
+}
+
 void FontCacheManager::releaseCache() {
   if (fontDecompressor_) fontDecompressor_->clearCache();
   for (auto& [id, font] : sdCardFonts_) {

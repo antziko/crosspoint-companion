@@ -36,6 +36,9 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
       linkSpans(std::move(linkSpans)) {}
 
 bool TextBlock::hasRuby() const { return false; }
+void TextBlock::setInlineImages(std::vector<InlineImage> images) {
+  inlineImages = std::make_unique<std::vector<InlineImage>>(std::move(images));
+}
 
 ImageBlock::ImageBlock(const std::string& imagePath, const std::string& srcPath, int16_t width, int16_t height)
     : imagePath(imagePath), srcPath(srcPath), width(width), height(height) {}
@@ -59,3 +62,11 @@ void PageBox::render(GfxRenderer&, int, int, int) {}
 bool PageBox::serialize(HalFile&) { return false; }
 void PageBorderBox::render(GfxRenderer&, int, int, int) {}
 bool PageBorderBox::serialize(HalFile&) { return false; }
+PageDropCap::PageDropCap(const int32_t fontId, const uint16_t scale256, const EpdFontFamily::Style style,
+                         const char* utf8, const uint16_t width, const uint16_t height, const int16_t xPos,
+                         const int16_t yPos)
+    : PageElement(xPos, yPos), fontId(fontId), scale256(scale256), width(width), height(height), style(style) {
+  strncpy(text, utf8, MAX_TEXT_BYTES);
+}
+void PageDropCap::render(GfxRenderer&, int, int, int) {}
+bool PageDropCap::serialize(HalFile&) { return false; }

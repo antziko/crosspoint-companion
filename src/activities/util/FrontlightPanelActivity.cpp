@@ -1,5 +1,6 @@
 #include "FrontlightPanelActivity.h"
 
+#include <BoardConfig.h>
 #include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
 #include <HalFrontlight.h>
@@ -19,6 +20,7 @@
 #include "components/icons/customListIcons.h"
 #include "components/icons/listIcons.h"
 #include "components/icons/readerToolbarIcons.h"
+#include "fontIds.h"
 
 namespace fui = freeink::ui;
 
@@ -35,9 +37,11 @@ constexpr fui::ActionId ACTION_TILE = 6;  // value = tile index
 // chrome itself is fui::sheet / fui::sliderRow; these constants only size the
 // bands, and computePanelBottom() mirrors them.
 constexpr int16_t kPanelSideMargin = 16;
-constexpr int16_t kGrabberHeight = 5;      // fui::SheetProps default, mirrored here
-constexpr int16_t kSliderRowHeight = 56;   // the pill itself (finger-sized)
-constexpr int16_t kQuickControlSize = 48;  // the circle behind each icon
+constexpr int16_t kGrabberHeight = 5;     // fui::SheetProps default, mirrored here
+constexpr int16_t kSliderRowHeight = 56;  // the pill itself (finger-sized)
+// The rounded square behind each tile icon: the slider rows' button size, so the tile row
+// lines up with the -/+ and light buttons above it.
+constexpr int16_t kQuickControlSize = kSliderRowHeight;
 constexpr int16_t kQuickIconSize = 32;
 // One percent per press, on the -/+ buttons and on the physical Left/Right keys
 // alike (both repeat while held), so a level can be set exactly.
@@ -47,9 +51,13 @@ constexpr int BRIGHTNESS_STEP = 1;
 // worse way to reach the same place.
 constexpr uint8_t MIN_BRIGHTNESS = 1;
 
-// The tile kind the user placed in grid slot `idx` (Settings -> Controls).
+// The tile kind the user placed in grid slot `idx` (Settings -> Controls). WARMTH_TILE_SLOT is the
+// square after the Warmth slider, which keeps both sliders the same length.
+constexpr int WARMTH_TILE_SLOT = 5;
+
 uint8_t tileKind(const int idx) {
-  const uint8_t kinds[] = {SETTINGS.panelTile1, SETTINGS.panelTile2, SETTINGS.panelTile3, SETTINGS.panelTile4};
+  const uint8_t kinds[] = {SETTINGS.panelTile1, SETTINGS.panelTile2, SETTINGS.panelTile3,
+                           SETTINGS.panelTile4, SETTINGS.panelTile5, SETTINGS.panelTileWarmth};
   if (idx < 0 || idx >= static_cast<int>(std::size(kinds))) return CrossPointSettings::PANEL_TILE_COUNT;
   return kinds[idx];
 }
@@ -71,6 +79,8 @@ HomeButtonAction tileAction(const uint8_t kind) {
       return HomeButtonAction::ToggleStatusBar;
     case CrossPointSettings::PANEL_TILE_HOME:
       return HomeButtonAction::Home;
+    case CrossPointSettings::PANEL_TILE_TOP_BAR:
+      return HomeButtonAction::ToggleTopBar;
     default:
       return HomeButtonAction::Ignore;
   }
@@ -85,7 +95,10 @@ uint8_t percentFromPermille(const int16_t permille) {
 }  // namespace
 
 FrontlightPanelActivity::FrontlightPanelActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
-    : Activity("FrontlightPanel", renderer, mappedInput), UiAppHost(renderer) {}
+    : Activity("FrontlightPanel", renderer, mappedInput), UiAppHost(renderer) {
+  // Tile names use the smallest font; nothing else on the sheet draws in the label slot.
+  uiTarget.setFont(fui::GfxRendererTarget::FONT_LABEL, SMALL_FONT_ID);
+}
 
 void FrontlightPanelActivity::onEnter() {
   Activity::onEnter();
@@ -111,6 +124,10 @@ void FrontlightPanelActivity::onEnter() {
   orientationShown = static_cast<uint8_t>(APP_STATE.activeOrientation % CrossPointSettings::ORIENTATION_COUNT);
 
   overBook = activityManager.isInReaderContext();
+  overList = !overBook && activityManager.belowFollowsDisplayOrientation();
+  if (overList) {
+    orientationShown = static_cast<uint8_t>(SETTINGS.displayOrientation % CrossPointSettings::ORIENTATION_COUNT);
+  }
 
   resetUi();
   app.on(ACTION_BRIGHTNESS, &FrontlightPanelActivity::onBrightnessEvent, this);
@@ -205,7 +222,7 @@ void FrontlightPanelActivity::runTile(const int idx) {
   app.clearTapFlash();
 
   const uint8_t kind = tileKind(idx);
-  if (!tileAvailable(kind)) return;
+  if (kind == CrossPointSettings::PANEL_TILE_NONE || !tileAvailable(kind)) return;
   const HomeButtonAction action = tileAction(kind);
   if (action != HomeButtonAction::Ignore) {
     // Close first: the action belongs to the screen underneath, which runs it on the next
@@ -247,7 +264,11 @@ void FrontlightPanelActivity::runTile(const int idx) {
       // reader persists it per book when it adopts the request below. Off the reader
       // there is no book to own it, so the tile is the global default (and the mirror
       // activeOrientation keeps of it outside a book).
-      if (!SETTINGS.getReaderOverride().active) {
+      if (overList) {
+        // A browse/list screen: its own orientation, which it applies on resume.
+        SETTINGS.displayOrientation = next;
+        SETTINGS.saveToFile();
+      } else if (!SETTINGS.getReaderOverride().active) {
         SETTINGS.orientation = next;
         APP_STATE.activeOrientation = next;
         SETTINGS.saveToFile();
@@ -407,7 +428,9 @@ int FrontlightPanelActivity::computePanelBottom() const {
   }
   // Icons are touch targets, so a buttons-only board gets no row and the
   // sheet is exactly the frontlight controls. addQuickRow() takes the same band.
-  if (mappedInput.hasTouch()) y += kQuickControlSize + tokens.spaceSm + lineHeight;
+  if (mappedInput.hasTouch()) {
+    y += kQuickControlSize + tokens.spaceSm + uiTarget.lineHeight(fui::GfxRendererTarget::FONT_LABEL);
+  }
   // The sheet's grabber band: content margin + grabber + air to the edge.
   // buildPanelScreen() feeds the same theme spacings into SheetProps.
   y += tokens.spaceLg + kGrabberHeight + tokens.spaceLg + tokens.spaceMd;
@@ -443,11 +466,28 @@ void FrontlightPanelActivity::addSliderRow(UiScreen& screen, const char* label, 
     // outright. Filled glyph = on, outline = off.
     rowProps.toggleAction = ACTION_TOGGLE;
     rowProps.toggleIcon = fui::bitmapFromIcon(lightOn ? icon_sun_filled_32 : icon_sun_32);
+  } else if (mappedInput.hasTouch()) {
+    // The warmth row's square holds a chosen tile, drawn over the blank button below.
+    rowProps.toggleAction = ACTION_TILE;
+    rowProps.toggleValue = WARMTH_TILE_SLOT;
+    rowProps.toggleIcon = fui::BitmapRef{};
   } else {
     rowProps.toggleAction = fui::NO_ACTION;
     rowProps.toggleIcon = fui::BitmapRef{};
   }
+  const fui::Rect before = screen.contentRect();
   screen.sliderRow(rowProps, kSliderRowHeight);
+  if (!showToggle && rowProps.toggleAction == ACTION_TILE) {
+    // Same square fui::sliderRow lays out: band right edge, below the caption line.
+    const auto& theme = screen.theme();
+    const int16_t bandY =
+        static_cast<int16_t>(before.y + screen.target().lineHeight(theme.smallText.font) + theme.spaceMd);
+    const fui::Rect box{static_cast<int16_t>(before.right() - kSliderRowHeight), bandY, kSliderRowHeight,
+                        kSliderRowHeight};
+    const uint8_t kind = tileKind(WARMTH_TILE_SLOT);
+    const bool pressed = fui::hasState(screen.frame().stateFor(ACTION_TILE, WARMTH_TILE_SLOT), fui::StateActive);
+    drawTileBox(screen, box, kind, pressed);
+  }
   // The wrapper's own trailing gap is one spaceMd; double it so the rows
   // breathe — a control band this tall reads cramped at the list cadence.
   screen.spacer(screen.theme().spaceMd);
@@ -486,118 +526,147 @@ void FrontlightPanelActivity::buildPanelScreen(UiScreen& screen) {
   if (mappedInput.hasTouch()) addQuickRow(screen);
 }
 
-// One row of equal slots, as the reader toolbar lays its icons out: a circle with the tile's
-// icon, its name underneath, and the whole slot as the touch target. Touch boards only.
+int FrontlightPanelActivity::tileCount() { return 5; }
+
+namespace {
+// One short word per tile; a toggle's state is the filled square, not its label.
+constexpr StrId kTileNames[CrossPointSettings::PANEL_TILE_COUNT] = {
+    StrId::STR_TILE_NIGHT, StrId::STR_TILE_REFRESH,  StrId::STR_TILE_ROTATE, StrId::STR_TILE_TOUCH,
+    StrId::STR_TILE_NOTES, StrId::STR_TILE_BOOKMARK, StrId::STR_TILE_LOOKUP, StrId::STR_TILE_SYNC,
+    StrId::STR_TILE_MENU,  StrId::STR_TILE_STATUS,   StrId::STR_TILE_HOME,   StrId::STR_TILE_HEADER,
+    StrId::STR_NONE_OPT};
+// The orientation icon is the toolbar's T, turned to the mode it names; the underline
+// rotates with it around the same 32px square.
+constexpr fui::Rotation kRotations[CrossPointSettings::ORIENTATION_COUNT] = {fui::Rotation::None, fui::Rotation::CW90,
+                                                                             fui::Rotation::R180, fui::Rotation::CCW90};
+constexpr fui::Rect kUnderlines[CrossPointSettings::ORIENTATION_COUNT] = {
+    {4, 29, 24, 3}, {0, 4, 3, 24}, {4, 0, 24, 3}, {29, 4, 3, 24}};
+
+fui::BitmapRef tileIcon(const uint8_t kind) {
+  switch (kind) {
+    case CrossPointSettings::PANEL_TILE_NIGHT_MODE:
+      return fui::bitmapFromIcon(icon_moon_32);
+    case CrossPointSettings::PANEL_TILE_REFRESH:
+      return fui::bitmapFromIcon(icon_refresh_cw_32);
+    case CrossPointSettings::PANEL_TILE_ORIENTATION:
+      return fui::bitmapFromIcon(icon_reader_text_24);
+    case CrossPointSettings::PANEL_TILE_TOUCH:
+      return fui::bitmapFromIcon(icon_pointer_32);
+    case CrossPointSettings::PANEL_TILE_FOOTNOTES:
+      return fui::bitmapFromIcon(icon_superscript_32);
+    case CrossPointSettings::PANEL_TILE_BOOKMARK:
+      return fui::bitmapFromIcon(icon_bookmark_32);
+    case CrossPointSettings::PANEL_TILE_DICTIONARY:
+      return fui::bitmapFromIcon(icon_book_a_32);
+    case CrossPointSettings::PANEL_TILE_SYNC:
+      return fui::bitmapFromIcon(icon_cloud_32);
+    case CrossPointSettings::PANEL_TILE_READER_MENU:
+      return fui::bitmapFromIcon(icon_menu_32);
+    case CrossPointSettings::PANEL_TILE_STATUS_BAR:
+    case CrossPointSettings::PANEL_TILE_TOP_BAR:  // drawn turned over: the top panel
+      return fui::bitmapFromIcon(icon_panel_bottom_32);
+    case CrossPointSettings::PANEL_TILE_HOME:
+      return fui::bitmapFromIcon(icon_house_32);
+    default:
+      return fui::BitmapRef{};
+  }
+}
+}  // namespace
+
+// The status bar's state is per book, so it reads as a toggle only over one.
+bool FrontlightPanelActivity::tileIsToggle(const uint8_t kind) const {
+  return kind == CrossPointSettings::PANEL_TILE_NIGHT_MODE || kind == CrossPointSettings::PANEL_TILE_TOUCH ||
+         ((kind == CrossPointSettings::PANEL_TILE_STATUS_BAR || kind == CrossPointSettings::PANEL_TILE_TOP_BAR) &&
+          overBook);
+}
+
+bool FrontlightPanelActivity::tileIsOn(const uint8_t kind) const {
+  switch (kind) {
+    case CrossPointSettings::PANEL_TILE_NIGHT_MODE:
+      return SETTINGS.screenInverted != 0;
+    case CrossPointSettings::PANEL_TILE_TOUCH:
+      return SETTINGS.touchReaderControls != CrossPointSettings::TOUCH_READER_OFF;
+    case CrossPointSettings::PANEL_TILE_STATUS_BAR:
+      return !APP_STATE.statusBarHidden;
+    case CrossPointSettings::PANEL_TILE_TOP_BAR:
+      return !APP_STATE.topBarHidden;
+    default:
+      return false;
+  }
+}
+
+const char* FrontlightPanelActivity::tileLabel(const uint8_t kind) const {
+  return kind < CrossPointSettings::PANEL_TILE_COUNT ? I18N.get(kTileNames[kind]) : "";
+}
+
+// A tile's rounded square and icon: outlined, filled when its toggle is on or while pressed,
+// dimmed when it cannot act here.
+void FrontlightPanelActivity::drawTileBox(UiScreen& screen, const fui::Rect& box, const uint8_t kind,
+                                          const bool pressed) {
+  const auto& theme = screen.theme();
+  if (kind == CrossPointSettings::PANEL_TILE_NONE) {
+    // An empty slot: blank out the button the warmth slider row drew under it.
+    screen.target().fill(box.inset(fui::Insets{-2, -2, -2, -2}), fui::Paint::solid(fui::Color::White));
+    return;
+  }
+  const fui::Paint ink = fui::Paint::solid(fui::Color::Black);
+  const bool filled = (tileIsToggle(kind) && tileIsOn(kind)) || pressed;
+  if (filled) {
+    screen.target().fill(box, ink, theme.controlRadius);
+  } else {
+    screen.target().fill(box, fui::Paint::solid(fui::Color::White), theme.controlRadius);
+    screen.target().stroke(box, ink, 2, theme.controlRadius);
+  }
+  const int orientation = orientationShown % CrossPointSettings::ORIENTATION_COUNT;
+  const fui::Rect iconRect{static_cast<int16_t>(box.x + (box.width - kQuickIconSize) / 2),
+                           static_cast<int16_t>(box.y + (box.height - kQuickIconSize) / 2), kQuickIconSize,
+                           kQuickIconSize};
+  const bool isOrientation = kind == CrossPointSettings::PANEL_TILE_ORIENTATION;
+  const fui::Paint iconInk = fui::Paint::solid(filled ? fui::Color::White : fui::Color::Black);
+  screen.target().bitmap(iconRect, tileIcon(kind), fui::BitmapMode::Center, iconInk,
+                         isOrientation                                    ? kRotations[orientation]
+                         : kind == CrossPointSettings::PANEL_TILE_TOP_BAR ? fui::Rotation::R180
+                                                                          : fui::Rotation::None);
+  if (isOrientation) {
+    const auto& line = kUnderlines[orientation];
+    screen.target().fill(fui::Rect{static_cast<int16_t>(iconRect.x + line.x), static_cast<int16_t>(iconRect.y + line.y),
+                                   line.width, line.height},
+                         iconInk);
+  }
+  if (!tileAvailable(kind)) dimToHalf(iconRect.x, iconRect.y, iconRect.width, iconRect.height);
+}
+
+// One row of tiles on the slider rows' column grid: the first square under the - button, the
+// last under the light button, the rest evenly between. Each name sits centred under its square,
+// as wide as the pitch allows (edge names may use the sheet's side margin). Touch boards only.
 void FrontlightPanelActivity::addQuickRow(UiScreen& screen) {
   const auto& theme = screen.theme();
-  static constexpr StrId kOrientNames[CrossPointSettings::ORIENTATION_COUNT] = {
-      StrId::STR_PORTRAIT, StrId::STR_LANDSCAPE_CW, StrId::STR_ORIENTATION_INVERTED, StrId::STR_LANDSCAPE_CCW};
-  static constexpr StrId kTileNames[CrossPointSettings::PANEL_TILE_COUNT] = {
-      StrId::STR_NIGHT_MODE,        StrId::STR_FORCE_REFRESH, StrId::STR_ORIENTATION,
-      StrId::STR_TOUCH_TOGGLE,      StrId::STR_FOOTNOTES,     StrId::STR_BOOKMARK_OPTION,
-      StrId::STR_DICTIONARY,        StrId::STR_KOSYNC,        StrId::STR_HOLD_CONFIRM_READER_MENU,
-      StrId::STR_TOGGLE_STATUS_BAR, StrId::STR_HOME_SHORTCUT};
-  // The orientation icon is the toolbar's T, turned to the mode it names; the underline
-  // rotates with it around the same 32px square.
-  static constexpr fui::Rotation kRotations[CrossPointSettings::ORIENTATION_COUNT] = {
-      fui::Rotation::None, fui::Rotation::CW90, fui::Rotation::R180, fui::Rotation::CCW90};
-  static constexpr fui::Rect kUnderlines[CrossPointSettings::ORIENTATION_COUNT] = {
-      {4, 29, 24, 3}, {0, 4, 3, 24}, {4, 0, 24, 3}, {29, 4, 3, 24}};
-
-  const int orientation = orientationShown % CrossPointSettings::ORIENTATION_COUNT;
-  const bool touchOn = SETTINGS.touchReaderControls != CrossPointSettings::TOUCH_READER_OFF;
-  const int16_t labelHeight = screen.target().lineHeight(theme.smallText.font);
+  const int16_t labelHeight = screen.target().lineHeight(fui::GfxRendererTarget::FONT_LABEL);
   const fui::Rect row = screen.takeTop(static_cast<int16_t>(kQuickControlSize + theme.spaceSm + labelHeight));
-  const fui::Paint ink = fui::Paint::solid(fui::Color::Black);
 
-  for (int id = 0; id < kTileCount; ++id) {
+  const int tiles = tileCount();
+  const int pitch = tiles > 1 ? (row.width - kQuickControlSize) / (tiles - 1) : 0;
+  for (int id = 0; id < tiles; ++id) {
     const uint8_t kind = tileKind(id);
+    if (kind == CrossPointSettings::PANEL_TILE_NONE) continue;  // the slot stays empty
     const bool available = tileAvailable(kind);
-    fui::BitmapRef icon{};
-    switch (kind) {
-      case CrossPointSettings::PANEL_TILE_NIGHT_MODE:
-        icon = fui::bitmapFromIcon(icon_moon_32);
-        break;
-      case CrossPointSettings::PANEL_TILE_REFRESH:
-        icon = fui::bitmapFromIcon(icon_refresh_cw_32);
-        break;
-      case CrossPointSettings::PANEL_TILE_ORIENTATION:
-        icon = fui::bitmapFromIcon(icon_reader_text_24);
-        break;
-      case CrossPointSettings::PANEL_TILE_TOUCH:
-        icon = fui::bitmapFromIcon(icon_pointer_32);
-        break;
-      case CrossPointSettings::PANEL_TILE_FOOTNOTES:
-        icon = fui::bitmapFromIcon(icon_superscript_32);
-        break;
-      case CrossPointSettings::PANEL_TILE_BOOKMARK:
-        icon = fui::bitmapFromIcon(icon_bookmark_32);
-        break;
-      case CrossPointSettings::PANEL_TILE_DICTIONARY:
-        icon = fui::bitmapFromIcon(icon_book_a_32);
-        break;
-      case CrossPointSettings::PANEL_TILE_SYNC:
-        icon = fui::bitmapFromIcon(icon_cloud_32);
-        break;
-      case CrossPointSettings::PANEL_TILE_READER_MENU:
-        icon = fui::bitmapFromIcon(icon_menu_32);
-        break;
-      case CrossPointSettings::PANEL_TILE_STATUS_BAR:
-        icon = fui::bitmapFromIcon(icon_panel_bottom_32);
-        break;
-      case CrossPointSettings::PANEL_TILE_HOME:
-        icon = fui::bitmapFromIcon(icon_house_32);
-        break;
-      default:
-        break;
-    }
-    // The status bar's state is per book, so it reads as a toggle only over one.
-    const bool toggle = kind == CrossPointSettings::PANEL_TILE_NIGHT_MODE ||
-                        kind == CrossPointSettings::PANEL_TILE_TOUCH ||
-                        (kind == CrossPointSettings::PANEL_TILE_STATUS_BAR && overBook);
-    const bool enabled = kind == CrossPointSettings::PANEL_TILE_NIGHT_MODE   ? SETTINGS.screenInverted != 0
-                         : kind == CrossPointSettings::PANEL_TILE_TOUCH      ? touchOn
-                         : kind == CrossPointSettings::PANEL_TILE_STATUS_BAR ? !APP_STATE.statusBarHidden
-                                                                             : false;
-    const char* label = toggle ? I18N.get(enabled ? StrId::STR_STATE_ON : StrId::STR_STATE_OFF)
-                        : kind == CrossPointSettings::PANEL_TILE_ORIENTATION ? I18N.get(kOrientNames[orientation])
-                        : kind < CrossPointSettings::PANEL_TILE_COUNT        ? I18N.get(kTileNames[kind])
-                                                                             : "";
-
-    const int16_t left = static_cast<int16_t>(row.x + row.width * id / kTileCount);
-    const int16_t right = static_cast<int16_t>(row.x + row.width * (id + 1) / kTileCount);
-    const fui::Rect slot{left, row.y, static_cast<int16_t>(right - left), row.height};
-    const fui::Rect circle{static_cast<int16_t>(slot.x + (slot.width - kQuickControlSize) / 2), row.y,
-                           kQuickControlSize, kQuickControlSize};
-    // A toggle shows its state at rest: filled when on, outlined when off. The other tiles
-    // are one-shot actions and only outline while pressed.
+    const int boxX = id == tiles - 1 ? row.right() - kQuickControlSize : row.x + pitch * id;
+    const fui::Rect box{static_cast<int16_t>(boxX), row.y, kQuickControlSize, kQuickControlSize};
+    const int center = boxX + kQuickControlSize / 2;
+    const int reach = std::min(center - (row.x - kPanelSideMargin), row.right() + kPanelSideMargin - center);
+    const int slotW = std::max<int>(kQuickControlSize, std::min(pitch, 2 * reach));
+    const fui::Rect slot{static_cast<int16_t>(center - slotW / 2), row.y, static_cast<int16_t>(slotW), row.height};
     const int16_t value = static_cast<int16_t>(id);
-    if (toggle && enabled) {
-      screen.target().fill(circle, ink, kQuickControlSize / 2);
-    } else if (toggle || fui::hasState(screen.frame().stateFor(ACTION_TILE, value), fui::StateActive)) {
-      screen.target().stroke(circle, ink, 2, kQuickControlSize / 2);
-    }
-    const fui::Rect iconRect{static_cast<int16_t>(circle.x + (circle.width - kQuickIconSize) / 2),
-                             static_cast<int16_t>(circle.y + (circle.height - kQuickIconSize) / 2), kQuickIconSize,
-                             kQuickIconSize};
-    const bool isOrientation = kind == CrossPointSettings::PANEL_TILE_ORIENTATION;
-    screen.target().bitmap(iconRect, icon, fui::BitmapMode::Center,
-                           fui::Paint::solid(enabled ? fui::Color::White : fui::Color::Black),
-                           isOrientation ? kRotations[orientation] : fui::Rotation::None);
-    if (!available) dimToHalf(iconRect.x, iconRect.y, iconRect.width, iconRect.height);
-    if (isOrientation) {
-      const auto& line = kUnderlines[orientation];
-      screen.target().fill(fui::Rect{static_cast<int16_t>(iconRect.x + line.x),
-                                     static_cast<int16_t>(iconRect.y + line.y), line.width, line.height},
-                           ink);
-    }
-    // One line, ellipsised to the slot: four names share the sheet's width.
+    const bool pressed = fui::hasState(screen.frame().stateFor(ACTION_TILE, value), fui::StateActive);
+    drawTileBox(screen, box, kind, pressed);
+    // One line, ellipsised to the slot: the names share the sheet's width.
     fui::TextStyle text = theme.smallText;
+    text.font = fui::GfxRendererTarget::FONT_LABEL;
     text.align = fui::TextAlign::Center;
     text.maxLines = 1;
     const fui::Rect labelRect{slot.x, static_cast<int16_t>(row.y + kQuickControlSize + theme.spaceSm), slot.width,
                               labelHeight};
-    screen.target().text(labelRect, label, text);
+    screen.target().text(labelRect, tileLabel(kind), text);
     if (!available) dimToHalf(labelRect.x, labelRect.y, labelRect.width, labelRect.height);
     if (available) screen.frame().hit(slot, ACTION_TILE, value, fui::InputTouch);
   }

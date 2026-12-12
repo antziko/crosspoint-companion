@@ -49,6 +49,7 @@ Response:
   "rssi": -45,
   "freeHeap": 123456,
   "uptime": 3600,
+  "embeddedFonts": false,
   "device": "X4"
 }
 ```
@@ -64,6 +65,7 @@ Response:
 | `rssi` | number | Wi-Fi RSSI in dBm; `0` in AP mode |
 | `freeHeap` | number | Free heap in bytes |
 | `uptime` | number | Seconds since boot |
+| `embeddedFonts` | boolean | `true` when the firmware can render TrueType/OpenType fonts embedded in EPUBs (PSRAM boards); the EPUB optimizer then keeps the embedded fonts the device can load |
 | `deviceId` | string | With `?plugin=<name>`: 64 hex chars, stable per device and plugin (SHA-256 of an on-device NVS secret and the name); omitted if NVS is unavailable |
 | `device` | string | `"X3"` or `"X4"` hardware detection |
 
@@ -253,6 +255,11 @@ Example item:
   "options": ["12 pt", "14 pt", "16 pt", "18 pt"]
 }
 ```
+
+`category` is the settings-page group. It is missing for settings that have no
+group, such as the OPDS download options, which the page shows in its OPDS
+section instead. Settings for hardware the board lacks, such as the frontlight
+on an X4, are left out of both the list and `POST /api/settings`.
 
 `value` is always an index into `options`, never the option's text. `fontSize`
 is one of the settings whose `options` are built at request time — they are the
@@ -558,12 +565,15 @@ contracts are below. Outbound TLS is encrypted but the peer is not verified
 
 ### `GET /api/plugins`
 
-Installed plugins that ship a `plugin.js`:
-`[{"name":"<folder>","dir":"<root>/<folder>","title":"<title>","mount":"settings"}, ...]`.
-`dir` is where the plugin is installed (plugins keep their own files there);
-`title` and `mount` come from the plugin's `manifest.json` when present.
-Mount `settings` (the default) shows the card on the Plugins page (`/plugins`);
-mount `files` shows it in the File Manager.
+All installed plugins, including those without browser settings:
+`[{"name":"<folder>","dir":"<root>/<folder>","title":"<title>","mount":"settings","hasPluginJs":true}, ...]`.
+`dir` is the installed folder. `title`, `mount`, optional `version` and
+`author` are read from `manifest.json` and overridden by `device.json` when
+present. `hasPluginJs` tells browser hosts whether the plugin provides a script.
+The Plugins page (`/plugins`) lists every installed plugin and can jump to
+its section. Browser settings render there when `mount` is `settings`
+(the default); `files` plugins render in the File Manager. Native-only
+plugins have an informational card without loading a browser script.
 
 ### `GET /plugin?name=<plugin>&file=<file>`
 

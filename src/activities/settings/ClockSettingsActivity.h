@@ -1,7 +1,9 @@
 #pragma once
+#include <HalClock.h>
+
 #include "activities/UiListActivity.h"
 
-// Clock configuration under System settings: timezone, 12/24-hour format,
+// Clock configuration under System settings: timezone, 12/24-hour format, time separator,
 // home-header display, and manual NTP sync. Only reachable when
 // halClock.isAvailable() — SettingsActivity gates the entry.
 class ClockSettingsActivity final : public UiListActivity {
@@ -20,7 +22,7 @@ class ClockSettingsActivity final : public UiListActivity {
 
   // Row values are flash/translation strings assigned directly into rowItems_;
   // the one formatted value (the sync row's live time) lives here so its
-  // pointer stays valid across the frame. Fits "HH:MM PM" + NUL.
-  char syncTime_[9] = {0};
+  // pointer stays valid across the frame.
+  char syncTime_[HalClock::TIME_BUFFER_SIZE] = {0};
   freeink::ui::ListItem rowItems_[ITEM_COUNT]{};
 };

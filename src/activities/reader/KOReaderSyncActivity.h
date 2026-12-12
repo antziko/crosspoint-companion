@@ -199,6 +199,9 @@ class KOReaderSyncActivity final : public Activity {
   // scope, pass includeGlobal=false to skip the extra global legs. Opens its own
   // keep-alive connection.
   void syncStats(bool includeDict, bool includeGlobal, bool includeFlashcards);
+  // Whole-deck flashcard exchange with the other PSRAM boards (crosspoint-sync /syncs/fcfull).
+  // Adds the cards it merged and deletes it applied to the counters.
+  void syncFlashcardsFull(const std::string& cachePath, int& merged, int& deleted);
   // Render the shared "Also synced" footer (bookmarks/dict/stats summary) starting at
   // `y`, advancing and returning the new cursor. Used by SHOWING_RESULT, NO_REMOTE_PROGRESS
   // and FEATURE_DONE so the summary layout lives in one place. Rows wrap within maxWidth.

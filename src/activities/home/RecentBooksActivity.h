@@ -7,12 +7,15 @@
 #include "RecentBooksStore.h"
 #include "activities/UiListActivity.h"
 #include "components/OptionPopup.h"
+#include "util/LibraryOrder.h"
 
 class RecentBooksActivity final : public UiListActivity {
  public:
   explicit RecentBooksActivity(GfxRenderer& renderer, MappedInputManager& mappedInput);
   void onEnter() override;
   void onExit() override;
+  void onResume() override;
+  bool followsDisplayOrientation() const override { return true; }
   // Guards the view picker ahead of the base frame, and drives the cover pass
   // from the render tail (see loadShelfCovers).
   void render(RenderLock&&) override;
@@ -44,8 +47,12 @@ class RecentBooksActivity final : public UiListActivity {
   // side buttons are moving a book, and on a touch board the hint strip that would
   // otherwise say so has no height (UITheme::getMetrics zeroes it).
   const char* headerTitle() const override { return reorderMode ? tr(STR_MOVE_BOOK) : headerTitleBuf; }
-  char headerTitleBuf[64] = "";
+  char headerTitleBuf[96] = "";
   void drawFooter() override;
+  // The header with the current order in its right corner ("Title A-Z"); on touch a tap on
+  // that half of the band flips the direction.
+  void drawChrome() override;
+  char sortLabelBuf[32] = "";
 
   // Set when a long-press has fired; input is swallowed until Confirm is released
   // again so the release doesn't also open the book.
@@ -72,17 +79,31 @@ class RecentBooksActivity final : public UiListActivity {
   int shelfCoverH = 210;
   static int pickShelfCoverHeight(int bodyHeight, int cellWidth, int columns);
 
-  // Back hold (or a header tap) opens View / Folder; each opens its picker. The
-  // view picker writes the setting, drops the stale interaction table, and repaints.
+  // Back hold (or a header tap) opens View / Folder / Sort (and Search, Rescan card where
+  // offered); each opens its picker. The view picker writes the setting, drops the stale
+  // interaction table, and repaints.
   void showOptionsMenu();
   void showViewPicker();
   void showFolderPicker();
+  void showSortPicker();
+  // Choosing the current order again flips its direction.
+  void applySort(libraryorder::Sort sort);
+  void flipSortDirection();
+  // Keyboard entry for the title/author filter; an empty answer clears it.
+  void startSearch();
+  void applySearch(const std::string& query);
+  // Rebuild of the Unread list (card walk) behind a progress popup. Loop task, takes the
+  // render lock itself.
+  void runUnreadScan();
+  bool pendingUnreadScan = false;
   // Persist `folder` (see CrossPointState::recentBooksFolder) and reload the list.
   void applyFolder(const std::string& folder);
   OptionPopup optionPopup;
   // The picker the View / Folder menu chose, opened on the next loop pass: the
   // popup is still inside its own callback when the choice arrives.
-  enum class PendingPicker : uint8_t { None, View, Folder };
+  enum class PendingPicker : uint8_t { None, View, Folder, Sort, Search };
+  enum class MenuAction : uint8_t { View, Folder, Sort, Search, ClearSearch, Rescan };
+  std::vector<MenuAction> menuActions;
   PendingPicker pendingPicker = PendingPicker::None;
 
   // Switch to `view` and do the bookkeeping a view change needs. No-op when
@@ -90,11 +111,23 @@ class RecentBooksActivity final : public UiListActivity {
   // inside is load-bearing, so there must be exactly one copy of it.
   void applyView(int view);
 
-  // A tap anywhere on the header band opens the View / Folder menu. The X4 Pro
+  // A tap on the header band opens the options menu (its right half, where the order is
+  // shown, flips the direction instead). The X4 Pro
   // wires no Back button, so the Back hold that opens it is unreachable there
   // and the title is the only in-screen way in.
   static constexpr freeink::ui::ActionId ACTION_HEADER = ACTION_USER;
+  static constexpr freeink::ui::ActionId ACTION_SORT_FLIP = ACTION_USER + 1;
   static void headerActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
+  static void sortFlipTrampoline(const freeink::ui::ActionEvent& event, void* user);
+  // Touch boards: search, and rescan in the Unread view, as icons at the header's right end.
+  static constexpr freeink::ui::ActionId ACTION_SEARCH_ICON = ACTION_USER + 2;
+  static constexpr freeink::ui::ActionId ACTION_RESCAN_ICON = ACTION_USER + 3;
+  static constexpr int HEADER_ICON_CELLS = 2;
+  static void searchIconTrampoline(const freeink::ui::ActionEvent& event, void* user);
+  static void rescanIconTrampoline(const freeink::ui::ActionEvent& event, void* user);
+  // The icon cells within `header`, right to left (search first); returns how many there are.
+  int headerIconCells(const Rect& header, Rect cells[HEADER_ICON_CELLS],
+                      freeink::ui::ActionId actions[HEADER_ICON_CELLS]) const;
 
   // Generates any missing cover thumbnails for the shelf page on screen. Runs from
   // the render tail on the render task — it takes a GfxRenderer::FrameBufferLoan,
@@ -120,6 +153,7 @@ class RecentBooksActivity final : public UiListActivity {
   int shelfCellFirst = -1;  // absolute book index of shelfCellRects[0]; -1 = nothing recorded
   int shelfCellCount = 0;
 
+  void presentListFrame() override;
   // Repaint ONLY the two covers a selection step touches and push them to the panel,
   // returning false when that is not possible (nothing recorded yet, or the step pages the
   // shelf) so the caller can fall back to a full render.
@@ -145,10 +179,41 @@ class RecentBooksActivity final : public UiListActivity {
   // also fits more of a long title before the line ellipsizes).
   bool usesBodyLabel() const;
 
+  // --- order, groups, search, unread -----------------------------------------
+  // The Unread filter (PSRAM boards): the list comes from util/UnreadBooks, not the history.
+  bool unreadMode() const;
+  const char* listFile() const;
+  libraryorder::Sort sortOrder() const;
+  // Moving a book rewrites the history order, so it is offered only where the screen shows
+  // that order unchanged: Recent, newest first, no search, not the Unread list.
+  bool canReorder() const;
+  // Author order in list view: an author with two or more books gets a header row that
+  // collapses and expands their books.
+  bool groupsShown() const { return !isShelf() && sortOrder() == libraryorder::Sort::Author; }
+  // Row offsets with this bit set are group headers (the rest of the value indexes groups).
+  static constexpr uint32_t HEADER_ROW = 0x80000000u;
+  bool isHeaderRow(int index) const;
+  void toggleGroup(int index);
+  // The window entry of a group header: its author (read from the group's first book) and
+  // book count. Reads the SD card.
+  RecentBook headerBook(uint32_t group) const;
+  // Reload after a removal (selection clamped) or after the order changed (back to the top).
+  // Loop task; take the render lock themselves.
+  void reloadKeepingSelection();
+  void reloadFromTop();
+  // Derives `offsets` (the rows) from bookOrder and the groups' collapsed state.
+  void rebuildRows();
+  // The books the filter and search show, in display order, before groups collapse.
+  std::vector<uint32_t> bookOrder;
+  std::vector<libraryorder::Group> groups;
+  // Expanded groups by author identity, so a rescan (a removal, a reorder) keeps them open.
+  std::vector<uint32_t> expandedGroups;
+  std::string searchQuery;
+
   // --- history window --------------------------------------------------------
-  // Line offsets (RecentBooksStore::scan) of the books the folder filter shows,
-  // newest first: the whole list at 4 bytes a book. Titles live only in the
-  // window below, so a long history costs no more heap than a short one.
+  // Line offsets of the rows on screen (RecentBooksStore::scan over listFile(), in display
+  // order, HEADER_ROW for group headers): 4 bytes a row. Titles live only in the window
+  // below, so a long history costs no more heap than a short one.
   std::vector<uint32_t> offsets;
   // The folders the filter offers (one per OPDS server, then Libby), refreshed by rescan().
   std::vector<std::string> folders;

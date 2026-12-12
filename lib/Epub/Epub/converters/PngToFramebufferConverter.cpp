@@ -407,6 +407,8 @@ X4Tone pngImageIsDark(const std::string& imagePath) {
 
 }  // namespace
 
+X4Tone PngToFramebufferConverter::probeTone(const std::string& imagePath) { return pngImageIsDark(imagePath); }
+
 bool PngToFramebufferConverter::getDimensionsStatic(const std::string& imagePath, ImageDimensions& out) {
   size_t freeHeap = ESP.getFreeHeap();
   if (freeHeap < MIN_FREE_HEAP_FOR_PNG) {

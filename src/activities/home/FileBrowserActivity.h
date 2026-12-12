@@ -123,6 +123,8 @@ class FileBrowserActivity final : public Activity {
         basepath(initialPath.empty() ? "/" : std::move(initialPath)) {}
   void onEnter() override;
   void onExit() override;
+  void onResume() override;
+  bool followsDisplayOrientation() const override { return true; }
   void loop() override;
   void render(RenderLock&&) override;
 };

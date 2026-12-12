@@ -413,6 +413,38 @@ size_t readEntryAt(HalFile& dictFile, const uint32_t offset, const uint32_t size
   return compactEntry(buf, stripMarkup(buf, len));
 }
 
+size_t insertNote(char* buf, size_t len, const size_t cap, const char* note) {
+  if (cap == 0) return 0;
+  if (len >= cap) len = cap - 1;
+  const size_t noteLen = note ? std::strlen(note) : 0;
+  if (noteLen == 0) {
+    buf[len] = '\0';
+    return len;
+  }
+  size_t at = 0;
+  while (at < len && buf[at] != '\n') at++;
+  const bool oneLine = at >= len;
+  while (at < len && buf[at] == '\n') at++;
+  // "\n" + note for a one-line entry, note + " " before the body otherwise.
+  const size_t add = noteLen + 1;
+  if (add >= cap) return len;
+  size_t keep = len - at;                                    // body bytes after the insertion point
+  if (at + add + keep > cap - 1) keep = cap - 1 - at - add;  // the end that no longer fits is cut
+  if (at + add > cap - 1) return len;
+  while (keep > 0 && (static_cast<unsigned char>(buf[at + keep]) & 0xC0) == 0x80 && at + keep < len) keep--;
+  std::memmove(buf + at + add, buf + at, keep);
+  if (oneLine) {
+    buf[at] = '\n';
+    std::memcpy(buf + at + 1, note, noteLen);
+  } else {
+    std::memcpy(buf + at, note, noteLen);
+    buf[at + noteLen] = ' ';
+  }
+  len = at + add + keep;
+  buf[len] = '\0';
+  return len;
+}
+
 size_t compactEntry(char* buf, const size_t len) {
   if (buf == nullptr) return 0;
   // A header first line is kept: a CC-CEDICT reading lives there and findReading looks for it.

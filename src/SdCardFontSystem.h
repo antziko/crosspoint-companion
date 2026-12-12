@@ -16,6 +16,7 @@ class GfxRenderer;
 /// Facade that owns the SD card font registry, manager, and resolver logic.
 /// Hides implementation details behind a single begin() + ensureLoaded() API.
 class TtfEpdFont;
+class EpdFontFamily;
 
 class SdCardFontSystem {
  public:
@@ -27,7 +28,32 @@ class SdCardFontSystem {
   SdCardFontSystem(const SdCardFontSystem&) = delete;
   SdCardFontSystem& operator=(const SdCardFontSystem&) = delete;
   /// Discover SD card fonts and load user's saved selection. Call once during setup.
-  void begin(GfxRenderer& renderer);
+  /// small/ui10/ui12 are the built-in UI families a UI Font replaces and falls back to.
+  void begin(GfxRenderer& renderer, const EpdFontFamily& small, const EpdFontFamily& ui10, const EpdFontFamily& ui12);
+
+  // UI Font (Settings > Display): a vector SD family drawn at the three UI font ids. PSRAM
+  // boards only — the font file is read whole into PSRAM, so no SD handle stays open.
+  static constexpr bool uiFontSupported() {
+#if CROSSPOINT_VECTOR_FONTS && defined(BOARD_HAS_PSRAM)
+    return true;
+#else
+    return false;
+#endif
+  }
+  /// Bind the UI font ids to `name` ("" = built-in). On any failure the built-ins stay bound
+  /// and false is returned. The caller holds RenderLock after startup.
+  bool applyUiFont(GfxRenderer& renderer, const char* name);
+  // The last UIFONT log line: why the last applyUiFont refused, when it did.
+  static const char* lastUiFontMessage();
+  const std::string& activeUiFontName() const { return activeUiFontName_; }
+  /// Load the UI Font faces the reader bars' text sizes below 8 pt need, and drop the rest.
+  /// Call after applyUiFont and after a bar's text size changes; the caller holds RenderLock.
+  void syncStatusBarFonts(GfxRenderer& renderer);
+  /// The font id for a bar text size below 8 pt, or 0 when none is loaded (no UI Font).
+  int statusBarFontId(uint8_t pointSize) const;
+  /// The book's vector family at a bar text size, for a bar set to the book font; 0 when none is
+  /// loaded (no PSRAM, or the book's font is built-in or .cpfont).
+  int bookBarFontId(uint8_t pointSize) const;
 
   /// Ensure the correct SD font family is loaded for the current settings.
   /// Call before entering the reader or after settings change.
@@ -184,6 +210,7 @@ class SdCardFontSystem {
     uint8_t style = 0;  // 0=regular, 1=bold, 2=italic, 3=bold-italic
     unsigned long size = 0;
     bool present = false;
+    int8_t blob = -1;  // resident form held in blobs_ (shared with the UI font), else in `bytes`
   };
   // Read the streamed source's prefix into PSRAM (and, when `withBlockCache`, set up its block cache).
   static void warmStreamedSource(TtfSource& s, bool withBlockCache);
@@ -214,7 +241,55 @@ class SdCardFontSystem {
   std::vector<int> ttfBookIds_;
   // The renderer the size table loads into (set by resetBookSizes).
   GfxRenderer* bookSizeRenderer_ = nullptr;
+
+  struct PsramFree {
+    void operator()(uint8_t* p) const;
+  };
+  // A whole font file resident in PSRAM, shared by path: the UI font and the book font
+  // naming the same file hold one copy. Freed when the last holder releases it.
+  struct FontBlob {
+    std::unique_ptr<uint8_t, PsramFree> data;
+    uint32_t len = 0;
+    uint8_t refs = 0;
+    std::string path;
+  };
+  static constexpr int kMaxBlobs = 6;  // UI regular + bold, book's 4 styles
+  FontBlob blobs_[kMaxBlobs];
+  int findBlob(const char* path, size_t len) const;
+  // Returns the blob holding `path` (reading it from `f` when none does yet), -1 on failure.
+  int acquireBlob(const char* path, HalFile& f, size_t len);
+  void releaseBlob(int8_t& index);
+
+  bool loadUiFont(GfxRenderer& renderer, const char* name);
+  void unloadUiFont(GfxRenderer& renderer);
+  // Resident regular (0) and bold (1) files of the UI font, as blobs_ indices; the faces borrow them.
+  int8_t uiBlob_[2] = {-1, -1};
+  // One face per UI font id (small, UI 10, UI 12), and the id each one's built-in moved to.
+  std::unique_ptr<TtfEpdFont> uiTtf_[3];
+  int uiBuiltinIds_[3] = {};
+  // Reader bar faces below the built-in 8 pt, index = point size - kBarMinPt. They borrow uiBlob_.
+  static constexpr uint8_t kBarMinPt = 6;
+  static constexpr int kBarFaceCount = 2;
+  std::unique_ptr<TtfEpdFont> barTtf_[kBarFaceCount];
+  int barIds_[kBarFaceCount] = {};
+  void unloadStatusBarFonts(GfxRenderer& renderer);
+  void dropStatusBarFace(GfxRenderer& renderer, int index);
+  // Gives each bar face the book family's CJK at its own size, as setupUiFallbacks does for the UI ids.
+  void registerStatusBarFallbacks(GfxRenderer& renderer);
+  // The same for a vector (.ttf) book family: one book-font face per bar face, sharing ttfSources_.
+  std::unique_ptr<TtfEpdFont> ttfBar_[kBarFaceCount];
+  int ttfBarIds_[kBarFaceCount] = {};
+  void bindTtfBarFallbacks(GfxRenderer& renderer);
+  void dropTtfBarFallback(GfxRenderer& renderer, int index);
+  // Book-font faces for bars set to the book font, one per distinct bar text size (share ttfSources_).
+  std::unique_ptr<TtfEpdFont> ttfBarBook_[2];
+  int ttfBarBookIds_[2] = {};
+  uint8_t ttfBarBookPt_[2] = {};
+  void syncBookBarFaces(GfxRenderer& renderer);
+  void dropBookBarFace(GfxRenderer& renderer, int index);
 #endif  // CROSSPOINT_VECTOR_FONTS
+  const EpdFontFamily* builtinUi_[3] = {};
+  std::string activeUiFontName_;
 };
 
 // Global SD card font system instance (defined in main.cpp).

@@ -5,19 +5,34 @@
 
 #include "CrossPointSettings.h"
 #include "MappedInputManager.h"
+#include "StatusBarItemNames.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
 namespace {
 
-enum MenuItem { ITEM_CLOCK = 0, ITEM_DATE, ITEM_DATE_FORMAT, ITEM_OTHER_SCREENS, ITEM_COUNT };
+// The seven slot rows come first, in HeaderStatusBarConfig slot order.
+constexpr int ITEM_SLOT_LAST = HeaderStatusBarConfig::SLOT_COUNT - 1;
+enum MenuItem { ITEM_DATE_FORMAT = HeaderStatusBarConfig::SLOT_COUNT, ITEM_OTHER_SCREENS, ITEM_COUNT };
 
 const StrId menuNames[ITEM_COUNT] = {
-    StrId::STR_CLOCK,
-    StrId::STR_DATE,
-    StrId::STR_DATE_FORMAT,
-    StrId::STR_TOP_BAR_OTHER_SCREENS,
+    StrId::STR_SLOT_LEFT_1,  StrId::STR_SLOT_LEFT_2,  StrId::STR_SLOT_LEFT_3,
+    StrId::STR_CENTER,       StrId::STR_SLOT_RIGHT_1, StrId::STR_SLOT_RIGHT_2,
+    StrId::STR_SLOT_RIGHT_3, StrId::STR_DATE_FORMAT,  StrId::STR_TOP_BAR_OTHER_SCREENS,
 };
+
+// What a header slot cycles through: device state only.
+constexpr ReaderStatusBarItem headerItems[] = {
+    ReaderStatusBarItem::Empty,   ReaderStatusBarItem::Clock, ReaderStatusBarItem::Date, ReaderStatusBarItem::DateTime,
+    ReaderStatusBarItem::Battery, ReaderStatusBarItem::Light, ReaderStatusBarItem::Wifi};
+constexpr int HEADER_ITEM_COUNT = sizeof(headerItems) / sizeof(headerItems[0]);
+
+ReaderStatusBarItem nextHeaderItem(const ReaderStatusBarItem item) {
+  for (int i = 0; i < HEADER_ITEM_COUNT; ++i) {
+    if (headerItems[i] == item) return headerItems[(i + 1) % HEADER_ITEM_COUNT];
+  }
+  return headerItems[0];
+}
 
 constexpr int DATE_FORMAT_ITEMS = 4;
 const StrId dateFormatNames[DATE_FORMAT_ITEMS] = {
@@ -81,12 +96,11 @@ void HomeTopBarSettingsActivity::loop() {
 
 void HomeTopBarSettingsActivity::handleSelection() {
   switch (selectedIndex) {
-    case ITEM_CLOCK:
-      SETTINGS.homeTopBarClock = (SETTINGS.homeTopBarClock + 1) % 2;
+    case 0 ... ITEM_SLOT_LAST: {
+      auto& slot = SETTINGS.headerStatusBar.slots[selectedIndex];
+      slot = nextHeaderItem(slot);
       break;
-    case ITEM_DATE:
-      SETTINGS.homeTopBarDate = (SETTINGS.homeTopBarDate + 1) % 2;
-      break;
+    }
     case ITEM_DATE_FORMAT:
       SETTINGS.homeTopBarDateFormat = (SETTINGS.homeTopBarDateFormat + 1) % DATE_FORMAT_ITEMS;
       break;
@@ -117,10 +131,8 @@ void HomeTopBarSettingsActivity::render(RenderLock&&) {
       [](int index) { return std::string(I18N.get(menuNames[index])); }, nullptr, nullptr,
       [](int index) -> std::string {
         switch (index) {
-          case ITEM_CLOCK:
-            return SETTINGS.homeTopBarClock ? tr(STR_SHOW) : tr(STR_HIDE);
-          case ITEM_DATE:
-            return SETTINGS.homeTopBarDate ? tr(STR_SHOW) : tr(STR_HIDE);
+          case 0 ... ITEM_SLOT_LAST:
+            return statusBarItemName(SETTINGS.headerStatusBar.slots[index]);
           case ITEM_DATE_FORMAT: {
             const uint8_t fmt = SETTINGS.homeTopBarDateFormat < DATE_FORMAT_ITEMS ? SETTINGS.homeTopBarDateFormat : 0;
             return std::string(I18N.get(dateFormatNames[fmt]));

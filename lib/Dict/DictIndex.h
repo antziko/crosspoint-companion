@@ -108,7 +108,8 @@ class DictIndex {
   //  - deinflected (conjugated) candidates only live in the vocab dict (names/grammar aren't
   //    inflected);
   //  - the names dict holds proper names, which are kanji/katakana -- never pure hiragana;
-  //  - grammar holds multi-char patterns -- never a single character.
+  //  - grammar holds multi-char patterns -- never a single character. It never takes part in
+  //    word splitting (WordLookup::grammarPatternAt finds patterns after a verb instead).
   static constexpr uint8_t DICT_JMDICT = 1;
   static constexpr uint8_t DICT_GRAMMAR = 2;
   static constexpr uint8_t DICT_NAMES = 4;

@@ -27,6 +27,7 @@
 #include "MappedInputManager.h"
 #include "OpdsServerListActivity.h"
 #include "OtaUpdateActivity.h"
+#include "ScreenCalibrationActivity.h"
 #include "SdCardFontSystem.h"
 #include "SdFirmwareUpdateActivity.h"
 #include "SettingsList.h"
@@ -68,10 +69,6 @@ bool showOnDevice(const SettingInfo& setting) {
   // Merged into the Text Settings screen.
   if (setting.inTextSettings) return false;
   if (BoardConfig::hasHomeKey() && setting.valuePtr == &CrossPointSettings::holdConfirmAction) return false;
-  if (setting.valuePtr == &CrossPointSettings::pwrBtnFootnoteBack &&
-      SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::FOOTNOTES) {
-    return false;
-  }
   return true;
 }
 
@@ -81,8 +78,7 @@ constexpr StrId CONTROLS_GROUP_TITLES[] = {StrId::STR_CAT_CONTROLS, StrId::STR_P
 
 ControlsGroup controlsGroupOf(const SettingInfo& setting) {
   const auto field = setting.valuePtr;
-  if (field == &CrossPointSettings::shortPwrBtn || field == &CrossPointSettings::powerDoubleClickAction ||
-      field == &CrossPointSettings::pwrBtnFootnoteBack) {
+  if (field == &CrossPointSettings::shortPwrBtn || field == &CrossPointSettings::powerDoubleClickAction) {
     return ControlsGroup::Power;
   }
   // backShortToFileBrowser stays in Root: touch boards without front buttons send Back from
@@ -151,6 +147,7 @@ void SettingsActivity::rebuildSettings() {
     if (subCategory_ == StrId::STR_READER_DICTIONARY) {
       // Gloss box, select buttons and the definition font/spacing live in Text Settings > Dictionary.
       addAction(StrId::STR_DICT_TEXT_SETTINGS, SettingAction::DictTextSettings);
+      addAction(StrId::STR_SYNC_SCOPE_FLASHCARDS, SettingAction::FlashcardSettings);
       // Marker-by-dwell options inline here (rather than a further nested sub-screen). These are
       // device-only — CrossPointSettings::toJson/fromJson persists them via explicit fields, not a SettingInfo key — so
       // they carry no key and are edited in place via their member pointers.
@@ -191,8 +188,11 @@ void SettingsActivity::rebuildSettings() {
     case SettingsSection::Display:
       addShared();
       addAction(StrId::STR_CUSTOMISE_TOP_BAR, SettingAction::CustomiseTopBar);
-      // Sleep-screen/wallpaper and e-ink refresh tuning live one level down; the appearance
+      addAction(StrId::STR_SCREEN_CALIBRATION, SettingAction::ScreenCalibration);
+      if (SdCardFontSystem::uiFontSupported()) addAction(StrId::STR_UI_FONT, SettingAction::UiFont);
+      // Pictures, sleep-screen/wallpaper and e-ink refresh tuning live one level down; the appearance
       // basics (theme, orientation, battery, top bar) stay flat here.
+      settings.push_back(SettingInfo::SubScreen(StrId::STR_DISP_IMAGES, StrId::STR_DISP_IMAGES));
       settings.push_back(SettingInfo::SubScreen(StrId::STR_DISP_SLEEP, StrId::STR_DISP_SLEEP));
       settings.push_back(SettingInfo::SubScreen(StrId::STR_DISP_EINK, StrId::STR_DISP_EINK));
       break;
@@ -200,6 +200,7 @@ void SettingsActivity::rebuildSettings() {
       // LOCAL(feat-dictionary): #2605 — "Text Settings" opens the unified font/size/layout/style
       // screen; the font-family flat row is hidden (inTextSettings), so this is the top entry.
       addAction(StrId::STR_TEXT_SETTINGS, SettingAction::TextSettings);
+      addAction(StrId::STR_DEFAULT_BOOK_FONT, SettingAction::DefaultBookFont);
       addAction(StrId::STR_MANAGE_FONTS, SettingAction::DownloadFonts);
       addShared();
       // Advanced text/rendering, dictionary, and reading-tracking settings live one level down
@@ -487,6 +488,9 @@ void SettingsActivity::toggleSelectedSetting() {
       case SettingAction::CustomiseTopBar:
         startActivityForResultNoThrow<HomeTopBarSettingsActivity>(resultHandler, renderer, mappedInput);
         break;
+      case SettingAction::ScreenCalibration:
+        startActivityForResultNoThrow<ScreenCalibrationActivity>(resultHandler, renderer, mappedInput);
+        break;
       case SettingAction::ClockSettings:
         if (auto activity = makeUniqueNoThrow<ClockSettingsActivity>(renderer, mappedInput)) {
           startActivityForResult(std::move(activity), resultHandler);
@@ -561,6 +565,57 @@ void SettingsActivity::toggleSelectedSetting() {
             },
             renderer, mappedInput, &sdFontSystem.registry(), TextSettingsActivity::Tab::Family);
         break;
+      case SettingAction::UiFont: {
+        // Built-in, then every installed vector family; the loader refuses the ones that do not fit.
+        std::vector<std::string> names;
+        const auto& families = sdFontSystem.registry().getFamilies();
+        names.reserve(families.size() + 1);
+        names.emplace_back(tr(STR_UI_FONT_BUILTIN));
+        int current = 0;
+        for (const auto& family : families) {
+          if (!family.vector) continue;
+          if (family.name == SETTINGS.uiFontFamilyName) current = static_cast<int>(names.size());
+          names.push_back(family.name);
+        }
+        optionPopup.show(StrId::STR_UI_FONT, names, current, [this, names](const int idx) {
+          const char* want = idx > 0 && idx < static_cast<int>(names.size()) ? names[idx].c_str() : "";
+          bool ok;
+          {
+            RenderLock lock;
+            ok = sdFontSystem.applyUiFont(renderer, want);
+          }
+          // A refused font leaves the built-ins bound; say why (also in the SD log, UIFONT).
+          if (!ok && *want != '\0') {
+            RenderLock lock;
+            const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer);
+            const int pad = UITheme::getInstance().getMetrics().contentSidePadding;
+            const int lineH = renderer.getLineHeight(UI_10_FONT_ID);
+            const Rect box{safe.x + pad, safe.y + safe.height / 3, safe.width - pad * 2, lineH * 6 + 24};
+            renderer.fillRect(box.x, box.y, box.width, box.height, false);
+            renderer.drawRect(box.x, box.y, box.width, box.height, true);
+            renderer.drawCenteredText(UI_10_FONT_ID, box.y + 12, tr(STR_UI_FONT_REFUSED), true, EpdFontFamily::BOLD);
+            UITheme::drawCenteredWrappedText(renderer, Rect{box.x + 12, box.y + 12 + lineH, box.width - 24, lineH * 5},
+                                             UI_10_FONT_ID, SdCardFontSystem::lastUiFontMessage(), 5);
+            renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+            vTaskDelay(pdMS_TO_TICKS(4000));
+          }
+          snprintf(SETTINGS.uiFontFamilyName, sizeof(SETTINGS.uiFontFamilyName), "%s", ok ? want : "");
+          SETTINGS.saveToFile();
+          rebuildSettings();
+          requestUpdate();
+        });
+        requestUpdate();
+        break;
+      }
+      case SettingAction::DefaultBookFont:
+        startActivityForResultNoThrow<TextSettingsActivity>(
+            [this](const ActivityResult&) {
+              SETTINGS.saveToFile();
+              rebuildSettings();
+            },
+            renderer, mappedInput, &sdFontSystem.registry(), TextSettingsActivity::Tab::FontEn,
+            TextSettingsActivity::Mode::BookFonts);
+        break;
       case SettingAction::DictTextSettings:
         startActivityForResultNoThrow<TextSettingsActivity>(
             [this](const ActivityResult&) {
@@ -568,6 +623,15 @@ void SettingsActivity::toggleSelectedSetting() {
               rebuildSettings();
             },
             renderer, mappedInput, &sdFontSystem.registry(), TextSettingsActivity::Tab::Dictionary);
+        break;
+      case SettingAction::FlashcardSettings:
+        startActivityForResultNoThrow<TextSettingsActivity>(
+            [this](const ActivityResult&) {
+              SETTINGS.saveToFile();
+              rebuildSettings();
+            },
+            renderer, mappedInput, &sdFontSystem.registry(), TextSettingsActivity::Tab::Cards,
+            TextSettingsActivity::Mode::Cards);
         break;
       case SettingAction::Language:
         // Row labels are translated once in rebuildSettings() and nothing

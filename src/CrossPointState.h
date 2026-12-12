@@ -29,6 +29,10 @@ class CrossPointState : public PersistableStore<CrossPointState> {
   // Recent Books folder filter: "" shows every book, anything else the books
   // under that top-level folder (an OPDS server's, or Libby's).
   std::string recentBooksFolder;
+  // Recent Books / Library order (libraryorder::Sort) and whether it runs against its default
+  // direction (Recent defaults to newest first, Title and Author to A-Z).
+  uint8_t recentBooksSort = 0;
+  bool recentBooksSortReverse = false;
   uint8_t sleepDeckShown[SLEEP_DECK_MAX / 8] = {};  // bit i set => image i shown this cycle (64 bytes)
   uint16_t sleepDeckSize = 0;                       // folder size the current cycle was built for
   uint16_t sleepDeckShownCount = 0;                 // images shown so far this cycle
@@ -65,6 +69,8 @@ class CrossPointState : public PersistableStore<CrossPointState> {
   // drops the band's strip, so the EPUB and TXT readers reflow the current chapter into it.
   // Per book, not serialized here: util/ReaderStatusBar loads it when a reader opens a book.
   bool statusBarHidden = false;
+  // "Toggle Top Bar": the same for the top bar; statusBarHidden above is the bottom one.
+  bool topBarHidden = false;
 
   // Sleep deck helpers (see SLEEP_DECK_MAX above).
   bool isSleepShown(uint16_t idx) const;  // already shown this cycle?

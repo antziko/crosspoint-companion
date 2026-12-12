@@ -187,11 +187,13 @@ uint16_t measureWordWidth(const GfxRenderer& renderer, const int fontId, const s
     return renderer.getTextAdvanceX(fontId, word.data(), style, characterSpacing);
   }
 
+  // A trailing soft hyphen is the visible hyphen of a line-end break (see hyphenateWordAtIndex).
+  const bool trailingSoftHyphen = utf8EndsWithSoftHyphen(word.data(), word.size());
   std::string sanitized(word);
   if (hasSoftHyphen) {
     stripSoftHyphensInPlace(sanitized);
   }
-  if (appendHyphen) {
+  if (appendHyphen || trailingSoftHyphen) {
     sanitized.push_back('-');
   }
   return renderer.getTextAdvanceX(fontId, sanitized.c_str(), style, characterSpacing);
@@ -363,6 +365,37 @@ bool ParsedText::storeWord(const std::string_view text, WordStore::StoredWord& o
   }
   droppedWords = true;
   return false;
+}
+
+namespace {
+constexpr char INLINE_IMAGE_MARK[] = "\xEF\xBF\xBC";  // U+FFFC OBJECT REPLACEMENT CHARACTER
+constexpr size_t INLINE_IMAGE_MARK_LEN = sizeof(INLINE_IMAGE_MARK) - 1;
+}  // namespace
+
+void ParsedText::addInlineImage(std::shared_ptr<ImageBlock> image, const int16_t yOffset, const bool attachToPrevious,
+                                const uint32_t visibleTextOffset) {
+  if (!image || inlineImages_.size() >= 255) return;
+  char word[INLINE_IMAGE_MARK_LEN + 4];
+  snprintf(word, sizeof(word), "%s%u", INLINE_IMAGE_MARK, static_cast<unsigned>(inlineImages_.size()));
+  inlineImages_.push_back({std::move(image), yOffset});
+  addWord(word, EpdFontFamily::REGULAR, false, attachToPrevious, visibleTextOffset);
+}
+
+const ParsedText::PendingInlineImage* ParsedText::inlineImageFor(const std::string_view word) const {
+  if (inlineImages_.empty()) return nullptr;
+  if (word.size() <= INLINE_IMAGE_MARK_LEN || word.compare(0, INLINE_IMAGE_MARK_LEN, INLINE_IMAGE_MARK) != 0) {
+    return nullptr;
+  }
+  size_t id = 0;
+  for (size_t i = INLINE_IMAGE_MARK_LEN; i < word.size(); ++i) {
+    if (word[i] < '0' || word[i] > '9') return nullptr;
+    id = id * 10 + static_cast<size_t>(word[i] - '0');
+  }
+  return id < inlineImages_.size() ? &inlineImages_[id] : nullptr;
+}
+
+const ParsedText::PendingInlineImage* ParsedText::inlineImageAt(const size_t wordIndex) const {
+  return inlineImages_.empty() ? nullptr : inlineImageFor(wordAt(wordIndex));
 }
 
 void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle, const bool underline,
@@ -673,7 +706,7 @@ void ParsedText::ensureRubyCapacity() {
 int ParsedText::hangingIndent() const { return std::max<int>(blockStyle.textIndent, -blockStyle.leftInset()); }
 
 int ParsedText::resolveFirstLineIndent(const bool isFirstLine, const GfxRenderer& renderer, const int fontId) const {
-  if (firstLineConsumed || !isFirstLine) {
+  if (firstLineConsumed || indentSuppressed || !isFirstLine) {
     return 0;
   }
   if (preformatted) {
@@ -723,6 +756,12 @@ void ParsedText::prepareLayout(const GfxRenderer& renderer, const int fontId, co
     }
   }
 
+  if (blockStyle.alignIfSingleLine) {
+    blockStyle.alignIfSingleLine = false;
+    singleLinePending = true;
+    singleLineAlignment = blockStyle.alignment;
+    blockStyle.alignment = blockStyle.proseAlignment;
+  }
   isNaturalAlign =
       blockStyle.alignment == CssTextAlign::Justify ||
       (blockStyle.isRtl ? blockStyle.alignment == CssTextAlign::Right : blockStyle.alignment == CssTextAlign::Left);
@@ -775,7 +814,7 @@ void ParsedText::measureNaturalWidths(const GfxRenderer& renderer, const int fon
   if (runAt != nullptr && otherFontId != 0 && otherFontId != fontId) {
     prepareLayout(renderer, otherFontId, characterSpacing, wordSpacingPercent, paragraphIndent);
     for (size_t j = 0; j < wordWidths.size(); ++j) {
-      if ((runOf(j) & 1u) == 0) continue;
+      if ((runOf(j) & 1u) == 0 || inlineImageAt(j)) continue;
       wordWidths[j] = measureFocusWordWidth(renderer, otherFontId, wordAt(j), wordStyles[j], wordFocusBoundary[j],
                                             blockStyle.characterSpacing, wordSpacingPercent);
     }
@@ -818,8 +857,9 @@ void ParsedText::measureNaturalWidths(const GfxRenderer& renderer, const int fon
 void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fontId, const uint16_t viewportWidth,
                                        const std::function<void(std::shared_ptr<TextBlock>, uint32_t)>& processLine,
                                        const bool includeLastLine, const int8_t characterSpacing,
-                                       const uint8_t wordSpacingPercent, const uint8_t paragraphIndent) {
-  if (words.empty()) {
+                                       const uint8_t wordSpacingPercent, const uint8_t paragraphIndent,
+                                       const size_t maxLines) {
+  if (words.empty() || maxLines == 0) {
     return;
   }
   prepareLayout(renderer, fontId, characterSpacing, wordSpacingPercent, paragraphIndent);
@@ -838,19 +878,29 @@ void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
   std::vector<size_t> lineBreakIndices;
   {
     LayoutProfile::Scope profScope(LayoutProfile::totals.breaksUs);
-    if (hyphenationEnabled) {
-      // Use greedy layout that can split words mid-loop when a hyphenated prefix fits.
-      lineBreakIndices =
-          computeHyphenatedLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore);
+    if (hyphenationEnabled || maxLines != SIZE_MAX) {
+      // Greedy layout that can split words mid-loop when a hyphenated prefix fits. A bounded
+      // layout must take it too: it leaves the words after its last line unsplit for a later width.
+      lineBreakIndices = computeHyphenatedLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues,
+                                                     wordNoSpaceBefore, maxLines);
     } else {
       lineBreakIndices = computeLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore);
     }
   }
-  const size_t lineCount = includeLastLine ? lineBreakIndices.size() : lineBreakIndices.size() - 1;
+  // A bounded layout may stop before the paragraph ends; only a line that ends it is its last.
+  const bool allLinesComputed = lineBreakIndices.back() == words.size();
+  const size_t lineCount = lineBreakIndices.size() - (!includeLastLine && allLinesComputed ? 1 : 0);
+  if (singleLinePending && lineCount > 0) {
+    singleLinePending = false;
+    if (!firstLineConsumed && allLinesComputed && includeLastLine && lineBreakIndices.size() == 1) {
+      blockStyle.alignment = singleLineAlignment;
+      isNaturalAlign = false;
+    }
+  }
 
   LayoutProfile::Scope linesScope(LayoutProfile::totals.linesUs);
   for (size_t i = 0; i < lineCount; ++i) {
-    extractingLastLine_ = includeLastLine && i + 1 == lineCount;
+    extractingLastLine_ = includeLastLine && allLinesComputed && i + 1 == lineCount;
     extractLine(i, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore, lineBreakIndices, processLine, renderer,
                 fontId);
   }
@@ -988,6 +1038,10 @@ std::vector<uint16_t> ParsedText::calculateWordWidths(const GfxRenderer& rendere
   wordWidths.reserve(words.size());
 
   for (size_t i = 0; i < words.size(); ++i) {
+    if (const auto* img = inlineImageAt(i)) {
+      wordWidths.push_back(static_cast<uint16_t>(std::max<int>(0, img->image->getWidth())));
+      continue;
+    }
     wordWidths.push_back(measureFocusWordWidth(renderer, fontId, wordAt(i), wordStyles[i], wordFocusBoundary[i],
                                                blockStyle.characterSpacing, wordSpacingPercent));
   }
@@ -1238,15 +1292,18 @@ std::vector<size_t> ParsedText::computeLineBreaks(const GfxRenderer& renderer, c
 std::vector<size_t> ParsedText::computeHyphenatedLineBreaks(const GfxRenderer& renderer, const int fontId,
                                                             const int pageWidth, std::vector<uint16_t>& wordWidths,
                                                             std::vector<bool>& continuesVec,
-                                                            std::vector<bool>& noSpaceBeforeVec) {
+                                                            std::vector<bool>& noSpaceBeforeVec,
+                                                            const size_t maxLines) {
   const int firstLineIndent = resolveFirstLineIndent(true, renderer, fontId);
 
   std::vector<size_t> lineBreakIndices;
   size_t currentIndex = 0;
   bool isFirstLine = !firstLineConsumed;
 
-  while (currentIndex < wordWidths.size()) {
+  while (currentIndex < wordWidths.size() && lineBreakIndices.size() < maxLines) {
     const size_t lineStart = currentIndex;
+    // The last point the line may break at, so a continuation group that overflows moves whole.
+    size_t lastFittingBreak = lineStart;
     int lineWidth = 0;
 
     // First line has reduced width due to text-indent
@@ -1275,18 +1332,24 @@ std::vector<size_t> ParsedText::computeHyphenatedLineBreaks(const GfxRenderer& r
       if (lineWidth + candidateWidth <= effectivePageWidth) {
         lineWidth += candidateWidth;
         ++currentIndex;
+        if (currentIndex == wordWidths.size() ||
+            TokenBoundary::allowsBreak(continuesVec[currentIndex], noSpaceBeforeVec[currentIndex])) {
+          lastFittingBreak = currentIndex;
+        }
         continue;
       }
 
-      // Word would overflow — try to split based on hyphenation points
+      // Word would overflow — try to split based on hyphenation points. With hyphenation off
+      // (a bounded layout) only an overlong first word is split, as computeLineBreaks would.
       const int availableWidth = effectivePageWidth - lineWidth - spacing;
       const bool allowFallbackBreaks = isFirstWord;  // Only for first word on line
 
-      if (availableWidth > 0 &&
+      if (availableWidth > 0 && (hyphenationEnabled || isFirstWord) &&
           hyphenateWordAtIndex(currentIndex, availableWidth, renderer, fontId, wordWidths, allowFallbackBreaks)) {
         // Prefix now fits; append it to this line and move to next line
         lineWidth += spacing + wordWidths[currentIndex];
         ++currentIndex;
+        lastFittingBreak = currentIndex;
         break;
       }
 
@@ -1297,6 +1360,8 @@ std::vector<size_t> ParsedText::computeHyphenatedLineBreaks(const GfxRenderer& r
       }
       break;
     }
+
+    if (lastFittingBreak > lineStart) currentIndex = lastFittingBreak;
 
     // Don't break before a continuation word (e.g., orphaned "?" after "question").
     // Backtrack to the start of the continuation group so the whole group moves to the next line.
@@ -1318,7 +1383,7 @@ bool ParsedText::hyphenateWordAtIndex(const size_t wordIndex, const int availabl
                                       const int fontId, std::vector<uint16_t>& wordWidths,
                                       const bool allowFallbackBreaks) {
   // Guard against invalid indices or zero available width before attempting to split.
-  if (availableWidth <= 0 || wordIndex >= words.size()) {
+  if (availableWidth <= 0 || wordIndex >= words.size() || inlineImageAt(wordIndex)) {
     return false;
   }
 
@@ -1385,14 +1450,19 @@ bool ParsedText::hyphenateWordAtIndex(const size_t wordIndex, const int availabl
   // section-build pressure. The parser caps words at MAX_WORD_SIZE (200) bytes; anything
   // larger skips the split rather than overflow (the word then breaks whole, as when no
   // breakpoint fits).
+  //
+  // The inserted hyphen is stored as a soft hyphen, which draws as '-', so a hyphen the author
+  // wrote ("second-") stays told apart from one layout added ("egali-").
   char prefixBuf[208];
-  if (chosenOffset + 1 > sizeof(prefixBuf)) {
+  if (chosenOffset + SOFT_HYPHEN_BYTES > sizeof(prefixBuf)) {
     return false;
   }
   memcpy(prefixBuf, word.data(), chosenOffset);
   size_t prefixLen = chosenOffset;
-  if (chosenNeedsHyphen) {
-    prefixBuf[prefixLen++] = '-';
+  const bool insertHyphen = chosenNeedsHyphen && !utf8EndsWithSoftHyphen(prefixBuf, prefixLen);
+  if (insertHyphen) {
+    memcpy(prefixBuf + prefixLen, SOFT_HYPHEN_UTF8, SOFT_HYPHEN_BYTES);
+    prefixLen += SOFT_HYPHEN_BYTES;
   }
   WordStore::StoredWord prefixStored;
   if (!wordStore.append(prefixBuf, prefixLen, prefixStored)) {
@@ -1416,7 +1486,7 @@ bool ParsedText::hyphenateWordAtIndex(const size_t wordIndex, const int availabl
   // An inserted '-' counts as covered: measureFocusWordWidth() measured the hyphen bold
   // whenever the boundary spans the whole text before it, so the rendered styling must match
   // or justified spacing drifts by the bold/regular hyphen advance delta.
-  if (wordFocusBoundary[wordIndex] + (chosenNeedsHyphen ? 1u : 0u) >= words[wordIndex].len) {
+  if (wordFocusBoundary[wordIndex] + (chosenNeedsHyphen ? SOFT_HYPHEN_BYTES : 0u) >= words[wordIndex].len) {
     wordStyles[wordIndex] = static_cast<EpdFontFamily::Style>(wordStyles[wordIndex] | EpdFontFamily::BOLD);
     wordFocusBoundary[wordIndex] = 0;
   }
@@ -1496,7 +1566,10 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
     // in layoutAndExtractLines.
     std::string word{wordAt(lastBreakAt + i)};  // brace-init: `word(` is an Arduino macro
     if (containsSoftHyphen(word)) {
+      // Keep a trailing one: it is the visible hyphen of a break inside the word.
+      const bool trailing = utf8EndsWithSoftHyphen(word.data(), word.size());
       stripSoftHyphensInPlace(word);
+      if (trailing) word.append(SOFT_HYPHEN_UTF8, SOFT_HYPHEN_BYTES);
     }
     lineWords.push_back(std::move(word));
     lineWordStyles.push_back(wordStyles[lastBreakAt + i]);
@@ -1533,7 +1606,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
 
   // Calculate spacing (account for indent reducing effective page width on first line)
   const int effectivePageWidth = pageWidth - firstLineIndent;
-  const bool isLastLine = breakIndex == lineBreakIndices.size() - 1;
+  const bool isLastLine = lineBreakIndices[breakIndex] == words.size();
 
   // For RTL, implicit/default Left alignment becomes Right alignment.
   // Explicit text-align:left must remain left for CSS correctness.
@@ -1839,6 +1912,17 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
     }
   }
 
+  // Inline images: the line carries each image at its word slot; the slot's text is blanked.
+  std::vector<TextBlock::InlineImage> lineImages;
+  if (!inlineImages_.empty()) {
+    for (size_t i = 0; i < lineWordCount; i++) {
+      if (const auto* img = inlineImageFor(lineWords[i])) {
+        lineImages.push_back({static_cast<uint16_t>(i), img->yOffset, img->image});
+        lineWords[i].clear();
+      }
+    }
+  }
+
   // Fast path: no word on this line carries focus emphasis, so pass empty boundary/suffixX
   // vectors. TextBlock pays zero per-word RAM cost for these annotations when they are empty.
   bool lineHasFocusSplit = false;
@@ -1861,6 +1945,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
       droppedWords = true;
       return;
     }
+    if (!lineImages.empty()) block->setInlineImages(std::move(lineImages));
     processLine(std::move(block), lineVisibleOffset);
     return;
   }
@@ -1886,5 +1971,6 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
     droppedWords = true;  // see the other branch above
     return;
   }
+  if (!lineImages.empty()) block->setInlineImages(std::move(lineImages));
   processLine(std::move(block), lineVisibleOffset);
 }

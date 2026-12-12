@@ -4,6 +4,7 @@
 #include <GfxRenderer.h>
 #include <Logging.h>
 #include <Serialization.h>
+#include <Utf8.h>
 
 #include <new>
 
@@ -23,6 +24,7 @@ void renderFilteredPageElements(const std::vector<std::shared_ptr<PageElement>>&
 
 void PageLine::render(GfxRenderer& renderer, const int fontId, const int xOffset, const int yOffset) {
   block->render(renderer, fontId, xPos + xOffset, yPos + yOffset);
+  block->renderInlineImages(renderer, xPos + xOffset, yPos + yOffset, false);
 }
 
 bool PageLine::serialize(HalFile& file) {
@@ -257,13 +259,78 @@ std::unique_ptr<PageBorderBox> PageBorderBox::deserialize(HalFile& file) {
   return box;
 }
 
+PageDropCap::PageDropCap(const int32_t fontId, const uint16_t scale256, const EpdFontFamily::Style style,
+                         const char* utf8, const uint16_t width, const uint16_t height, const int16_t xPos,
+                         const int16_t yPos)
+    : PageElement(xPos, yPos), fontId(fontId), scale256(scale256), width(width), height(height), style(style) {
+  strncpy(text, utf8, MAX_TEXT_BYTES);
+}
+
+void PageDropCap::render(GfxRenderer& renderer, const int sectionFontId, const int xOffset, const int yOffset) {
+  // A font that is no longer registered draws from the section font instead.
+  const int drawFontId = renderer.hasFont(fontId) ? fontId : sectionFontId;
+  int x = xPos + xOffset;
+  const auto* cursor = reinterpret_cast<const unsigned char*>(text);
+  while (const uint32_t cp = utf8NextCodepoint(&cursor)) {
+    x += renderer.drawScaledCodepoint(drawFontId, cp, style, x, yPos + yOffset, scale256);
+  }
+}
+
+bool PageDropCap::serialize(HalFile& file) {
+  serialization::writePod(file, xPos);
+  serialization::writePod(file, yPos);
+  serialization::writePod(file, fontId);
+  serialization::writePod(file, scale256);
+  serialization::writePod(file, width);
+  serialization::writePod(file, height);
+  serialization::writePod(file, static_cast<uint8_t>(style));
+  const auto length = static_cast<uint8_t>(strnlen(text, MAX_TEXT_BYTES));
+  serialization::writePod(file, length);
+  return file.write(reinterpret_cast<const uint8_t*>(text), length) == length;
+}
+
+std::unique_ptr<PageDropCap> PageDropCap::deserialize(HalFile& file) {
+  int16_t xPos = 0;
+  int16_t yPos = 0;
+  int32_t fontId = 0;
+  uint16_t scale256 = 0;
+  uint16_t width = 0;
+  uint16_t height = 0;
+  uint8_t style = 0;
+  uint8_t length = 0;
+  serialization::readPod(file, xPos);
+  serialization::readPod(file, yPos);
+  serialization::readPod(file, fontId);
+  serialization::readPod(file, scale256);
+  serialization::readPod(file, width);
+  serialization::readPod(file, height);
+  serialization::readPod(file, style);
+  serialization::readPod(file, length);
+  char text[MAX_TEXT_BYTES + 1] = {};
+  if (length == 0 || length > MAX_TEXT_BYTES || scale256 == 0 || style > EpdFontFamily::BOLD_ITALIC ||
+      file.read(reinterpret_cast<uint8_t*>(text), length) != length) {
+    LOG_ERR("PGE", "Deserialization failed: invalid drop cap");
+    return nullptr;
+  }
+  auto dropCap = makeUniqueNoThrow<PageDropCap>(fontId, scale256, static_cast<EpdFontFamily::Style>(style), text, width,
+                                                height, xPos, yPos);
+  if (!dropCap) LOG_ERR("PGE", "Deserialization failed: could not allocate PageDropCap");
+  return dropCap;
+}
+
 void Page::render(GfxRenderer& renderer, const int fontId, const int xOffset, const int yOffset) const {
   renderFilteredPageElements(elements, renderer, fontId, xOffset, yOffset, [](const PageElement&) { return true; });
 }
 
 void Page::renderImages(GfxRenderer& renderer, const int fontId, const int xOffset, const int yOffset) const {
-  renderFilteredPageElements(elements, renderer, fontId, xOffset, yOffset,
-                             [](const PageElement& element) { return element.getTag() == TAG_PageImage; });
+  for (const auto& element : elements) {
+    if (element->getTag() == TAG_PageImage) {
+      element->render(renderer, fontId, xOffset, yOffset);
+    } else if (element->getTag() == TAG_PageLine) {
+      static_cast<const PageLine&>(*element).getBlock()->renderInlineImages(renderer, element->xPos + xOffset,
+                                                                            element->yPos + yOffset, false);
+    }
+  }
 }
 
 void Page::renderWithImagePlaceholders(GfxRenderer& renderer, const int fontId, const int xOffset,
@@ -271,6 +338,10 @@ void Page::renderWithImagePlaceholders(GfxRenderer& renderer, const int fontId, 
   for (const auto& element : elements) {
     if (element->getTag() == TAG_PageImage) {
       static_cast<const PageImage&>(*element).renderPlaceholder(renderer, xOffset, yOffset);
+    } else if (element->getTag() == TAG_PageLine) {
+      const auto& block = static_cast<const PageLine&>(*element).getBlock();
+      block->render(renderer, fontId, element->xPos + xOffset, element->yPos + yOffset);
+      block->renderInlineImages(renderer, element->xPos + xOffset, element->yPos + yOffset, true);
     } else {
       element->render(renderer, fontId, xOffset, yOffset);
     }
@@ -369,6 +440,12 @@ std::unique_ptr<Page> Page::deserialize(HalFile& file) {
         return nullptr;
       }
       page->elements.push_back(std::move(box));
+    } else if (tag == TAG_PageDropCap) {
+      auto dropCap = PageDropCap::deserialize(file);
+      if (!dropCap) {
+        return nullptr;
+      }
+      page->elements.push_back(std::move(dropCap));
     } else {
       LOG_ERR("PGE", "Deserialization failed: Unknown tag %u", tag);
       return nullptr;

@@ -24,6 +24,8 @@ class ReadingStatsActivity final : public Activity {
 
   void onEnter() override;
   void onExit() override;
+  void onResume() override;
+  bool followsDisplayOrientation() const override { return true; }
   void loop() override;
   void render(RenderLock&&) override;
 

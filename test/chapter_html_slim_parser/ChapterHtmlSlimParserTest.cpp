@@ -625,6 +625,12 @@ struct PageParse {
   std::vector<int> lineGridCells;        // each line's BlockStyle::gridCell
   std::vector<uint32_t> lineFamilies;    // each line's BlockStyle::embeddedFamily
   std::vector<std::vector<int>> lineYs;  // per page, each line's y
+  std::vector<int> lineXs;               // each line's x
+  struct DropCap {
+    std::string text;
+    int x, y, width, height, page;
+  };
+  std::vector<DropCap> dropCaps;
   bool boxFirst = true;
   std::unique_ptr<ChapterHtmlSlimParser> parser;
 
@@ -632,7 +638,16 @@ struct PageParse {
   // otherLangPercent / bookLanguage: setOtherLanguageSize (bookLanguage as a tag, "" = none).
   PageParse(const std::string& body, const int lines, const int fontId = 0, const bool embeddedStyle = true,
             const uint8_t paragraphSpacing = 0, const int heightPx = 0, const uint8_t otherLangPercent = 0,
-            const char* bookLanguage = "", const uint8_t publisherFonts = 0) {
+            const char* bookLanguage = "", const uint8_t publisherFonts = 0, const char* cssText = nullptr) {
+    if (cssText) {
+      const std::string cssPath = ::testing::TempDir() + "page_parse.css";
+      FILE* f = std::fopen(cssPath.c_str(), "wb");
+      std::fputs(cssText, f);
+      std::fclose(f);
+      HalFile cssFile;
+      EXPECT_TRUE(cssFile.open(cssPath.c_str(), "rb"));
+      EXPECT_TRUE(css.loadFromStream(cssFile));
+    }
     parser = std::make_unique<ChapterHtmlSlimParser>(
         nullptr, path, renderer, fontId, 1.0f, paragraphSpacing, 0, static_cast<uint16_t>(renderer.getScreenWidth()),
         static_cast<uint16_t>(heightPx > 0 ? heightPx : lines * 16), false, false,
@@ -654,8 +669,15 @@ struct PageParse {
               continue;
             }
             sawOther = true;
+            if (element->getTag() == TAG_PageDropCap) {
+              const auto& cap = static_cast<const PageDropCap&>(*element);
+              dropCaps.push_back(
+                  {cap.getText(), cap.xPos, cap.yPos, cap.getWidth(), cap.getHeight(), static_cast<int>(pages.size())});
+              continue;
+            }
             if (element->getTag() != TAG_PageLine) continue;
             ys.push_back(element->yPos);
+            lineXs.push_back(element->xPos);
             const auto& lineStyle = static_cast<const PageLine&>(*element).getBlock()->getBlockStyle();
             linePts.push_back(lineStyle.fontPt);
             lineOtherLang.push_back(lineStyle.otherLang);
@@ -1258,4 +1280,135 @@ TEST(ChapterHtmlSlimParserFontSizes, ANonBuiltInFontKeepsOneSize) {
   PageParse p("<h1>Title</h1>", 12, /*fontId=*/0);
   ASSERT_EQ(p.linePts.size(), 1u);
   EXPECT_EQ(p.linePts[0], 0);
+}
+
+// ---- Drop caps ----
+namespace {
+std::string words(const int n) {
+  std::string out;
+  for (int i = 0; i < n; ++i) out += i == 0 ? "word" : " word";
+  return out;
+}
+}  // namespace
+
+TEST(ChapterHtmlSlimParserDropCap, FirstLetterRuleSpansItsLines) {
+  const std::string body = "<p class=\"first\">W" + words(4 * wordsPerLine()) + "</p>";
+  PageParse parse(body, 40, 0, true, 0, 0, 0, "", 0, "p.first::first-letter { float: left; initial-letter: 3; }");
+  ASSERT_EQ(parse.dropCaps.size(), 1u);
+  const auto& cap = parse.dropCaps[0];
+  EXPECT_EQ(cap.text, "W");
+  ASSERT_GE(parse.lineXs.size(), 4u);
+  // Three lines wrap beside the letter, the fourth returns to the margin.
+  EXPECT_EQ(parse.lineXs[0], cap.x + cap.width);
+  EXPECT_EQ(parse.lineXs[1], cap.x + cap.width);
+  EXPECT_EQ(parse.lineXs[2], cap.x + cap.width);
+  EXPECT_EQ(parse.lineXs[3], cap.x);
+  // Baseline on the third line: its top plus the stub's 12 px ascender.
+  EXPECT_EQ(cap.y, parse.lineYs[0][2] + 12);
+}
+
+TEST(ChapterHtmlSlimParserDropCap, LeadingPunctuationJoinsTheLetter) {
+  const std::string body = "<p>\xE2\x80\x9CW" + words(3 * wordsPerLine()) + "</p>";
+  PageParse parse(body, 40, 0, true, 0, 0, 0, "", 0, "p::first-letter { initial-letter: 2; }");
+  ASSERT_EQ(parse.dropCaps.size(), 1u);
+  EXPECT_EQ(parse.dropCaps[0].text, "\xE2\x80\x9CW");
+}
+
+TEST(ChapterHtmlSlimParserDropCap, FloatedSpanIsADropCap) {
+  const std::string body = "<p><span class=\"cap\">I</span>t" + words(3 * wordsPerLine()) + "</p>";
+  PageParse parse(body, 40, 0, true, 0, 0, 0, "", 0, ".cap { float: left; }");
+  ASSERT_EQ(parse.dropCaps.size(), 1u);
+  EXPECT_EQ(parse.dropCaps[0].text, "I");
+  ASSERT_GE(parse.lineXs.size(), 4u);
+  EXPECT_GT(parse.lineXs[2], parse.lineXs[3]);  // a bare float spans three lines
+}
+
+TEST(ChapterHtmlSlimParserDropCap, SpanWithSeveralWordsStaysText) {
+  const std::string body = "<p><span class=\"cap\">Once upon</span> " + words(3 * wordsPerLine()) + "</p>";
+  PageParse parse(body, 40, 0, true, 0, 0, 0, "", 0, ".cap { float: left; }");
+  EXPECT_TRUE(parse.dropCaps.empty());
+  ASSERT_GE(parse.lineXs.size(), 2u);
+  EXPECT_EQ(parse.lineXs[0], parse.lineXs[1]);
+}
+
+TEST(ChapterHtmlSlimParserDropCap, LetterWithoutBodyIsOrdinaryText) {
+  PageParse parse("<p><span class=\"cap\">W</span></p><p>" + words(4) + "</p>", 40, 0, true, 0, 0, 0, "", 0,
+                  ".cap { float: left; }");
+  EXPECT_TRUE(parse.dropCaps.empty());
+  EXPECT_EQ(parse.pages.size(), 1u);
+  EXPECT_EQ(parse.pages[0], "LL");
+}
+
+TEST(ChapterHtmlSlimParserDropCap, SpannedLinesStayOnTheLettersPage) {
+  // Two lines of room left: the letter and its three lines move to the next page together.
+  const std::string body =
+      "<p>" + words(8 * wordsPerLine()) + "</p><p class=\"c\">W" + words(4 * wordsPerLine()) + "</p>";
+  PageParse parse(body, 10, 0, true, 0, 0, 0, "", 0, "p.c::first-letter { initial-letter: 3; }");
+  ASSERT_EQ(parse.dropCaps.size(), 1u);
+  EXPECT_EQ(parse.dropCaps[0].page, 1);
+}
+
+// ---- <br> line breaks and prose-only reader alignment ----
+// Spacing level 3 puts an 8 px gap after each paragraph (stub lines are 16 px).
+
+TEST(ChapterHtmlSlimParserLineBreaks, BrInParagraphAddsNoParagraphGap) {
+  PageParse p("<p>one<br/>two</p><p>three</p>", 40, 0, true, 3);
+  ASSERT_EQ(p.lineYs.size(), 1u);
+  EXPECT_EQ(p.lineYs[0], (std::vector<int>{0, 16, 40}));
+}
+
+TEST(ChapterHtmlSlimParserLineBreaks, BrInHeadingAddsNoParagraphGap) {
+  PageParse p("<h2>Chapter One<br/>The Start</h2>", 40, 0, true, 3);
+  ASSERT_EQ(p.lineYs.size(), 1u);
+  ASSERT_EQ(p.lineYs[0].size(), 2u);
+  EXPECT_EQ(p.lineYs[0][1] - p.lineYs[0][0], 16);
+}
+
+TEST(ChapterHtmlSlimParserLineBreaks, BrDirectlyInDivKeepsParagraphGap) {
+  // <br>-per-paragraph markup (CJK web novels): each line is a paragraph.
+  PageParse p("<div>one<br/>two<br/>three</div>", 40, 0, true, 3);
+  ASSERT_EQ(p.lineYs.size(), 1u);
+  EXPECT_EQ(p.lineYs[0], (std::vector<int>{0, 24, 48}));
+}
+
+TEST(ChapterHtmlSlimParserLineBreaks, DoubleBrKeepsItsBlankLine) {
+  PageParse withBr("<p>one<br/><br/>two</p>", 40, 0, true, 3);
+  ASSERT_EQ(withBr.lineYs.size(), 1u);
+  ASSERT_EQ(withBr.lineYs[0].size(), 2u);
+  // Paragraph gap plus a blank line, as before.
+  EXPECT_EQ(withBr.lineYs[0][1] - withBr.lineYs[0][0], 16 + 8 + 16);
+}
+
+TEST(ChapterHtmlSlimParserLineBreaks, TrailingBrKeepsTheParagraphGap) {
+  PageParse p("<p>one<br/></p><p>two</p>", 40, 0, true, 3);
+  ASSERT_EQ(p.lineYs.size(), 1u);
+  ASSERT_EQ(p.lineYs[0].size(), 2u);
+  EXPECT_EQ(p.lineYs[0][1] - p.lineYs[0][0], 16 + 8 + 16);
+}
+
+TEST(ChapterHtmlSlimParserProseAlignment, OwnCenteredBlockKeepsCenter) {
+  // Reader alignment Justify (PageParse's 0): the book's centered ornament stays centered.
+  PageParse p("<p>body text</p><p style=\"text-align: center\">* * *</p><p>more</p>", 40);
+  ASSERT_EQ(p.pages.size(), 1u);
+  EXPECT_EQ(p.pages[0], "LCL");
+}
+
+TEST(ChapterHtmlSlimParserProseAlignment, CenteredWrapperCentersOnlyOneLineChildren) {
+  ASSERT_GT(wordsPerLine(), 1);
+  PageParse p("<div style=\"text-align: center\"><p>* * *</p>" + paragraph(3) + "</div>", 40);
+  ASSERT_EQ(p.pages.size(), 1u);
+  EXPECT_EQ(p.pages[0], "CLLL");
+}
+
+TEST(ChapterHtmlSlimParserProseAlignment, VerseMarkupKeepsBookAlignment) {
+  ASSERT_GT(wordsPerLine(), 1);
+  PageParse p("<div epub:type=\"verse\" style=\"text-align: center\">" + paragraph(2) + "</div>", 40);
+  ASSERT_EQ(p.pages.size(), 1u);
+  EXPECT_EQ(p.pages[0], "CC");
+}
+
+TEST(ChapterHtmlSlimParserProseAlignment, EmbeddedStyleOffIgnoresBookAlignment) {
+  PageParse p("<p style=\"text-align: center\">* * *</p>", 40, 0, false);
+  ASSERT_EQ(p.pages.size(), 1u);
+  EXPECT_EQ(p.pages[0], "L");
 }

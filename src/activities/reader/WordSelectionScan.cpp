@@ -21,6 +21,7 @@
 #include "VerticalClipCells.h"
 #include "util/BookKatakanaWords.h"
 #include "util/CjkScript.h"
+#include "util/DictTabs.h"
 
 namespace {
 
@@ -258,6 +259,19 @@ void WordSelectionScan::reset() {
   // Chinese and Cantonese both segment whole runs; Japanese keeps the deinflecting greedy scan.
   chineseMode_ =
       std::strcmp(DictIndex::languageFolder(), "zh") == 0 || std::strcmp(DictIndex::languageFolder(), "yue") == 0;
+  grammarIdxSize_ = 0;
+  grammarStops_ = false;
+  if (std::strcmp(DictIndex::languageFolder(), "jp") == 0 && DictTabs::grammarDictIndex() >= 0) {
+    HalFile f;
+    if (Storage.openFileForRead("WLS", DictIndex::grammarIdxPath(), f)) {
+      grammarIdxSize_ = static_cast<uint32_t>(f.size());
+    }
+    grammarStops_ = grammarIdxSize_ > 0;
+  }
+  grammarCells_.clear();
+  pendingGrammarCell_ = SIZE_MAX;
+  grammarProbes_ = 0;
+  grammarMs_ = 0;
   phase = Phase::Scan;
   scanPos = 0;
   recordFrom = 0;
@@ -275,6 +289,8 @@ void WordSelectionScan::restartStepScan() {
   // rebuilt from scratch by the re-walk (they must stay in lockstep, so both clear together).
   selectableGlyphs.clear();
   selectToAllIdx.clear();
+  grammarCells_.clear();
+  pendingGrammarCell_ = SIZE_MAX;
   phase = Phase::Scan;
   scanPos = 0;
   recordFrom = 0;
@@ -495,15 +511,12 @@ void WordSelectionScan::initFromPage(const Page& page, const LineGeometry* geome
       if (word.empty()) continue;
       lineHadWord = true;
       // A word broken by layout hyphenation ends the line with a hyphen the AUTHOR never wrote
-      // ("Mu-" / "sik"), and the two halves reach the scan as separate words. Drop that hyphen and
-      // suppress the space after it, so the lookup text reads "Musik" and the word resolves (#225).
-      //
-      // Only a LINE-FINAL hyphen qualifies, which is the strongest signal available here: the
-      // layout's own continuation flag lives in ParsedText and does not survive into the page. A
-      // real hyphen falling at a line end is therefore joined too. That is deliberate -- a wrong
-      // join simply finds nothing, exactly as today, while the right one is the whole feature.
+      // ("Mu-" / "sik"), stored as U+00AD; the two halves reach the scan as separate words. Drop
+      // that hyphen and suppress the space after it, so the lookup text reads "Musik" (#225). A
+      // line-final hyphen the author wrote ("second-" / "generation") stays, with no space.
       const bool lineFinal = wi + 1 == block.wordCount();
-      const bool joinHyphen = lineFinal && word.size() > 1 && word.back() == '-';
+      const bool softBreak = lineFinal && word.size() > 2 && utf8EndsWithSoftHyphen(word.data(), word.size());
+      const bool joinHyphen = softBreak || (lineFinal && word.size() > 1 && word.back() == '-');
       const size_t boxAfterWord = boxAt + [&word] {
         size_t count = 0;
         for (size_t b = 0; b < word.size();
@@ -511,7 +524,7 @@ void WordSelectionScan::initFromPage(const Page& page, const LineGeometry* geome
           count++;
         return count;
       }();
-      if (joinHyphen) word.remove_suffix(1);
+      if (softBreak) word.remove_suffix(2);
       // Insert a separating space only between two ASCII-word boundaries -- unless the previous
       // line ended mid-word, where a space is exactly what must not appear.
       if (!joinToPrevious && lastCp && isAsciiWord(static_cast<unsigned char>(lastCp)) &&
@@ -698,6 +711,7 @@ bool WordSelectionScan::step(const uint32_t maxMillis) {
       // no bits every cell reports unmapped.
       if (scannedBits.empty()) {
         phase = Phase::Done;
+        logGrammarStats();
         break;
       }
       // contextStart, not allGlyphs.size(): the context cells past it are never walked, so they
@@ -706,6 +720,7 @@ bool WordSelectionScan::step(const uint32_t maxMillis) {
       const size_t resume = nextUnscanned(0);
       if (resume >= contextStart) {
         phase = Phase::Done;
+        logGrammarStats();
         break;
       }
       recordFrom = resume;
@@ -765,6 +780,9 @@ constexpr uint32_t WLSCAN_MAGIC =
 // One cached selectable entry on disk: a 4-byte allGlyphs index followed by the match's cell
 // span. Written and read byte-wise -- see the memcpy in tryLoadCache/saveCache.
 constexpr size_t kRecordBytes = sizeof(uint32_t) + sizeof(uint8_t);
+// The span byte's top bit marks a grammar stop (WordSelectionScan::isGrammarCell).
+constexpr uint8_t kGrammarBit = 0x80;
+constexpr uint8_t kSpanMask = 0x7F;
 
 // Cheap fingerprint of the dictionary content: a changed/replaced vocab index (vocab.idx, or
 // legacy jmdict.idx -- whichever resolves) invalidates cached scans (segmentation depends on
@@ -801,9 +819,11 @@ uint32_t WordSelectionScan::glyphContentHash() const {
 uint32_t WordSelectionScan::segmentationFingerprint() const {
   // companion: our own segmentation changes (usually-kana short words, see passesDisplayFilter)
   // salt the fingerprint, so a cache from before them is rescanned without bumping matcha's magic.
-  constexpr uint32_t kCompanionSegSalt = 0x4B414E31;  // "KAN1"
+  // KAN2: grammar left word splitting and became stops of its own; the grammar index size counts
+  // too, since it decides where those stops fall.
+  constexpr uint32_t kCompanionSegSalt = 0x4B414E32;  // "KAN2"
   return dictFingerprint() ^ (static_cast<uint32_t>(glossaryCount_) * 2654435761u) ^ kataFingerprint_ ^
-         kCompanionSegSalt;
+         (grammarIdxSize_ * 40503u) ^ kCompanionSegSalt;
 }
 
 void WordSelectionScan::setBookKatakana(const std::string& bookPath) {
@@ -882,6 +902,7 @@ bool WordSelectionScan::tryLoadCache(const std::string& path, const uint16_t spi
 
   selectableGlyphs.clear();
   selectToAllIdx.clear();
+  grammarCells_.clear();
   reserveGlyphsSafe(selectableGlyphs, hdr.count);
   // Same guard as reserveGlyphsSafe, for the same reason: reserve() allocates through `new`,
   // which aborts the device under -fno-exceptions rather than returning null. A cache load must
@@ -914,7 +935,19 @@ bool WordSelectionScan::tryLoadCache(const std::string& path, const uint16_t spi
     // The glyph itself comes from the freshly rebuilt allGlyphs (positions are re-derived from
     // the page every open); only the span is restored from the record.
     GlyphRef entry = allGlyphs[idx];
-    entry.matchLen = rec[sizeof(idx)];
+    entry.matchLen = rec[sizeof(idx)] & kSpanMask;
+    if ((rec[sizeof(idx)] & kGrammarBit) && grammarStops_) {
+      if (grammarCells_.size() == grammarCells_.capacity()) {
+        if (!fitsWithMargin((grammarCells_.capacity() + 16) * sizeof(uint32_t))) {
+          selectableGlyphs.clear();
+          selectToAllIdx.clear();
+          grammarCells_.clear();
+          return false;
+        }
+        grammarCells_.reserve(grammarCells_.capacity() + 16);
+      }
+      grammarCells_.push_back(idx);
+    }
     // companion: the index list grows guarded too -- a skipped reserve above leaves it to grow,
     // and a bare push_back past capacity aborts on OOM. A miss just rescans the page.
     const bool indexFits = selectToAllIdx.size() < selectToAllIdx.capacity() ||
@@ -1010,7 +1043,8 @@ bool WordSelectionScan::saveCache(const std::string& path, const uint16_t spineI
     uint8_t rec[kRecordBytes];
     const uint32_t idx = static_cast<uint32_t>(selectToAllIdx[i]);
     memcpy(rec, &idx, sizeof(idx));
-    rec[sizeof(idx)] = i < selectableGlyphs.size() ? selectableGlyphs[i].matchLen : 0;
+    const uint8_t span = i < selectableGlyphs.size() ? std::min<uint8_t>(selectableGlyphs[i].matchLen, kSpanMask) : 0;
+    rec[sizeof(idx)] = static_cast<uint8_t>(span | (isGrammarCell(selectToAllIdx[i]) ? kGrammarBit : 0));
     f.write(rec, sizeof(rec));
   }
   // Newest first, then the pages carried over -- so the oldest falls off the end naturally.
@@ -1035,6 +1069,10 @@ void WordSelectionScan::scanOnePosition() {
   if (i < skipUntil) return;
 
   if (chineseMode_ && isCJK(g.codepoint) && scanChineseRun(i)) return;
+  if (i == pendingGrammarCell_) {
+    pendingGrammarCell_ = SIZE_MAX;
+    if (tryGrammarStop(i)) return;
+  }
 
   const uint32_t paraIdx = g.paragraphIndex;
 
@@ -1392,8 +1430,60 @@ void WordSelectionScan::scanOnePosition() {
     // The match itself is untouched: the whole point is that the split word still resolves.
     if (i + span > contextStart) span = contextStart - i;
     entry.matchLen = static_cast<uint8_t>(std::min<size_t>(span, 255));
-    pushSelectable(entry, i, i);
+    if (!pushSelectable(entry, i, i)) return;
+    // A verb or i-adjective: a grammar pattern right after it (食べる前に) is a stop of its own.
+    constexpr uint8_t kPredicateBits = DictIndexRecord::POS_V1 | DictIndexRecord::POS_V5 | DictIndexRecord::POS_VS |
+                                       DictIndexRecord::POS_VK | DictIndexRecord::POS_ADJ_I;
+    if (grammarStops_ && digitGlyphs == 0 && (result.deinflected || (result.entry.posFlags & kPredicateBits))) {
+      pendingGrammarCell_ = scanStart + static_cast<size_t>(std::max(matchChars, 1));
+    }
   }
+}
+
+bool WordSelectionScan::tryGrammarStop(const size_t i) {
+  if (!grammarStops_ || chineseMode_ || i < recordFrom || i >= contextStart || i == 0) return false;
+  const uint32_t paraIdx = allGlyphs[i].paragraphIndex;
+  if (allGlyphs[i - 1].paragraphIndex != paraIdx) return false;
+  const uint32_t startMs = millis();
+  std::string text;
+  int chars = 0;
+  for (size_t j = i; j < allGlyphs.size() && chars < WordLookup::MAX_CONJUGATION_CHARS; j++) {
+    if (allGlyphs[j].paragraphIndex != paraIdx || allGlyphs[j].codepoint == 0) break;
+    encodeUtf8(allGlyphs[j].codepoint, text);
+    chars++;
+  }
+  grammarProbes_++;
+  const size_t bytes = WordLookup::grammarPatternAt(text, 0);
+  grammarMs_ += millis() - startMs;
+  if (bytes == 0) return false;
+  size_t span = 0;
+  for (size_t b = 0; b < bytes; b++) {
+    if ((static_cast<unsigned char>(text[b]) & 0xC0) != 0x80) span++;
+  }
+  if (span < 2) return false;
+  skipUntil = i + span;
+  if (i + span > contextStart) span = contextStart - i;
+  GlyphRef entry = allGlyphs[i];
+  entry.matchLen = static_cast<uint8_t>(std::min<size_t>(span, kSpanMask));
+  // The list is small (a few stops a page); when it cannot grow the pattern is still selectable,
+  // only as a plain word.
+  constexpr size_t kGrow = 16;
+  if (grammarCells_.size() < grammarCells_.capacity() ||
+      fitsWithMargin((grammarCells_.capacity() + kGrow) * sizeof(uint32_t))) {
+    if (grammarCells_.size() == grammarCells_.capacity()) grammarCells_.reserve(grammarCells_.capacity() + kGrow);
+    grammarCells_.push_back(static_cast<uint32_t>(i));
+  }
+  if (!pushSelectable(entry, i, i)) {
+    if (!grammarCells_.empty() && grammarCells_.back() == i) grammarCells_.pop_back();
+    return true;
+  }
+  return true;
+}
+
+void WordSelectionScan::logGrammarStats() const {
+  if (!grammarStops_) return;
+  SdDebugLog::log("WLS", "grammar stops=%u probes=%u ms=%lu", static_cast<unsigned>(grammarCells_.size()),
+                  static_cast<unsigned>(grammarProbes_), static_cast<unsigned long>(grammarMs_));
 }
 
 bool WordSelectionScan::pushSelectable(const GlyphRef& entry, const size_t cell, const size_t runStart) {

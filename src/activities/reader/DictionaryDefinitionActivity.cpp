@@ -696,7 +696,8 @@ namespace {
 // Height of the 'x' glyph, or 0 when the font has none.
 int xHeightOf(const EpdFontFamily& family) {
   if (!family.hasCodepoint('x')) return 0;
-  const EpdGlyph* glyph = family.getGlyph('x');
+  EpdGlyph glyphScratch;
+  const EpdGlyph* glyph = family.getGlyph('x', glyphScratch);
   return glyph ? glyph->height : 0;
 }
 }  // namespace
@@ -1972,34 +1973,60 @@ bool DictionaryDefinitionActivity::cardActionable() const {
 void DictionaryDefinitionActivity::probeCurrentCard() {
   currentHasCard_ = false;
   currentCount_ = 1;
+  placeOffer_ = false;
   if (cachePath.empty() || currentWord_.empty()) return;
   uint32_t ignoredHash = 0;
   currentHasCard_ = FlashcardDeck::cardDict(cachePath, currentWord_, ignoredHash, &currentCount_);
+  placeOffer_ = currentHasCard_ && !pageCardWord_.empty() && currentWord_ == pageCardWord_ &&
+                !FlashcardDeck::hasPlace(cachePath, currentWord_, pageCardExcerpt_, pageCardChapter_);
 }
 
 bool DictionaryDefinitionActivity::addOfferStands() const {
-  return !cachePath.empty() && !currentWord_.empty() && !currentHasCard_ && !controller.isActive();
+  if (cachePath.empty() || currentWord_.empty() || controller.isActive()) return false;
+  if (!currentHasCard_) return true;
+  return placeOffer_ && !setOfferStands(DictUtils::activeDictHash(cachePath.c_str()));
+}
+
+const char* DictionaryDefinitionActivity::addOfferLabel() const {
+  return currentHasCard_ ? tr(STR_ADD_PLACE) : tr(STR_ADD_CARD);
 }
 
 bool DictionaryDefinitionActivity::addCurrentCard() {
   if (!addOfferStands()) return false;
+  if (currentHasCard_) {
+    const auto r = FlashcardDeck::addPlace(cachePath, currentWord_, pageCardExcerpt_, pageCardChapter_);
+    SdDebugLog::log("DDA", "card place add: %s result=%d chapterBytes=%u", currentWord_.c_str(), static_cast<int>(r),
+                    static_cast<unsigned>(pageCardChapter_.size()));
+    if (r == FlashcardDeck::AddPlaceResult::Failed) return false;  // offer stays up to be retried
+    probeCurrentCard();
+    requestUpdate();
+    return true;
+  }
   // No re-count window, unlike the automatic enrol at the reader's word-select
   // (DictionaryWordSelectActivity.cpp:630): that throttle exists to stop a re-LOOKUP of the same
   // word inflating its tally, and swallowing a button the user deliberately pressed would look
   // exactly like the press doing nothing.
-  // `today` only dates the new card (no excerpt, so it never counts as forgetting a word).
+  // `today` only dates the new card: this path never re-enrolls, so it never counts as forgetting.
   uint8_t dow = 0, day = 0, month = 0, hour = 0, minute = 0;
   uint16_t year = 0;
   const uint32_t today = halClock.isAvailable() && halClock.getLocalDateTime(dow, day, month, year, hour, minute)
                              ? readingHistoryDayIndex(year, month, day)
                              : 0;
-  if (!FlashcardDeck::enroll(cachePath, currentWord_, "", "", DictUtils::activeDictHash(cachePath.c_str()), 0, 0,
-                             today)) {
+  const bool fromPage = !pageCardWord_.empty() && currentWord_ == pageCardWord_;
+  const bool fromChain = !fromPage && !chainCardWord_.empty() && currentWord_ == chainCardWord_;
+  if (!FlashcardDeck::enroll(
+          cachePath, currentWord_, fromPage ? pageCardExcerpt_ : (fromChain ? chainCardExcerpt_ : std::string()),
+          fromPage ? pageCardChapter_ : std::string(), DictUtils::activeDictHash(cachePath.c_str()), 0, 0, today)) {
     LOG_ERR("DDA", "add card failed for '%s'", currentWord_.c_str());
     SdDebugLog::log("DDA", "card add FAILED: %s", currentWord_.c_str());
     return false;  // offer stays up to be retried
   }
-  SdDebugLog::log("DDA", "card added: %s", currentWord_.c_str());
+  SdDebugLog::log("DDA", "card added: %s fromPage=%d fromChain=%d excerptBytes=%u chapterBytes=%u",
+                  currentWord_.c_str(), fromPage ? 1 : 0, fromChain ? 1 : 0,
+                  static_cast<unsigned>(fromPage    ? pageCardExcerpt_.size()
+                                        : fromChain ? chainCardExcerpt_.size()
+                                                    : 0),
+                  fromPage ? static_cast<unsigned>(pageCardChapter_.size()) : 0u);
   probeCurrentCard();
   // The offer disappearing and the "x1" badge arriving ARE the confirmation, drawn from the state
   // this just changed -- the same argument setCardDictToActive() makes.
@@ -2015,11 +2042,19 @@ bool DictionaryDefinitionActivity::setOfferStands(const uint32_t activeHash) con
   return activeHash != 0 && activeHash != cardDictHash_;
 }
 
+const std::string& DictionaryDefinitionActivity::deleteTargetWord() const {
+  static const std::string kNone;
+  if (cardActionable()) return historyWord;
+  if (!cachePath.empty() && currentHasCard_ && !controller.isActive()) return currentWord_;
+  return kNone;
+}
+
 void DictionaryDefinitionActivity::promptDeleteCard() {
   // Captured by value: the callback runs after this frame, and a deck rewrite or a chain
   // navigation in between could leave historyWord naming something else by then. Same reason
   // FlashcardReviewActivity::promptDelete copies the word out before prompting.
-  const std::string word = historyWord;
+  const std::string word = deleteTargetWord();
+  if (word.empty()) return;
   SdDebugLog::log("DDA", "delete prompt: %s free=%u largest=%u", word.c_str(), static_cast<unsigned>(ESP.getFreeHeap()),
                   static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
   startActivityForResultNoThrow<ConfirmationActivity>(
@@ -2033,6 +2068,14 @@ void DictionaryDefinitionActivity::promptDeleteCard() {
         // same word inside the window would be suppressed against a card that no longer exists
         // and the underline would not come back.
         FlashcardDeck::clearEnrollCooldown();
+        if (word != historyWord) {
+          // A card added on this screen: the word-select card and its offers are untouched, so
+          // stay on the definition with Add Card offered again.
+          SdDebugLog::log("DDA", "card deleted (this screen): %s", word.c_str());
+          probeCurrentCard();
+          requestUpdate();
+          return;
+        }
         // Read once in onEnter() and never refreshed, so it has to be corrected here or both
         // offers keep standing over a card that is gone. Retiring the Set offer too is right:
         // there is nothing left to point at a dictionary.
@@ -2123,6 +2166,8 @@ void DictionaryDefinitionActivity::openPhraseMenu(const int fromIdx, const int t
   if (!wordMenu_) {
     LOG_ERR("DDA", "OOM: word menu");
     isWordSelectMode = false;
+    chainExcerptPending_ =
+        navigator.buildSentenceExcerpt(fromIdx, toIdx, FlashcardDeck::EXCERPT_MAX, kChainExcerptWords);
     controller.lookupOrPopup(navigator.buildPhrase(fromIdx, toIdx));
     return;
   }
@@ -2168,6 +2213,8 @@ void DictionaryDefinitionActivity::openPhraseMenu(const int fromIdx, const int t
                     // for a single word is exactly what lookupSelected would have used.
                     isWordSelectMode = false;
                     const std::string phrase = navigator.buildPhrase(fromIdx, toIdx);
+                    chainExcerptPending_ =
+                        navigator.buildSentenceExcerpt(fromIdx, toIdx, FlashcardDeck::EXCERPT_MAX, kChainExcerptWords);
                     // The words + rows + text pool go back to the heap before the chained
                     // definition wraps, which is the allocation that matters on the X3;
                     // lookupOrPopup has copied what it needs by then.
@@ -2273,6 +2320,14 @@ void DictionaryDefinitionActivity::loop() {
         // both arrive here with getLookupWord() equal to the word being displayed.
         if (!wasDictSwitch) {
           currentWord_ = controller.getLookupWord();
+          // A chained word's card takes the definition sentence it was chosen in.
+          if (!wasBackNav && !chainExcerptPending_.empty()) {
+            chainCardWord_ = currentWord_;
+            chainCardExcerpt_ = std::move(chainExcerptPending_);
+            SdDebugLog::log("DDA", "chain excerpt word=%s text=%.160s", chainCardWord_.c_str(),
+                            chainCardExcerpt_.c_str());
+          }
+          chainExcerptPending_.clear();
           probeCurrentCard();
           // wrapText() above marked the page while currentWord_ still named the word being left,
           // so the spans it found belong to the wrong definition. A switch needs no second pass:
@@ -2951,7 +3006,8 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   // which rises well above the capitals, so a label drawn at footerY reads low.
   int capH = labelH;
   if (const auto font = renderer.getFontMap().find(SMALL_FONT_ID); font != renderer.getFontMap().end()) {
-    if (const EpdGlyph* h = font->second.getGlyph('H')) capH = std::clamp<int>(h->top, 1, labelH);
+    EpdGlyph hScratch;
+    if (const EpdGlyph* h = font->second.getGlyph('H', hScratch)) capH = std::clamp<int>(h->top, 1, labelH);
   }
   const int chipTextY = footerY - (labelH - capH) / 2;
   int cursorX = leftPadding;
@@ -2973,7 +3029,7 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   // feedback, and a name long enough to crowd them out would otherwise make Delete
   // unreachable on a board where the chip is the only way to reach it.
   const char* setLabel = tr(STR_SET_CARD_DICT);
-  const char* addLabel = tr(STR_ADD_CARD);
+  const char* addLabel = addOfferLabel();
   const char* delLabel = tr(STR_DELETE);
   const int setChipSpan = drawSetChip ? renderer.getTextWidth(SMALL_FONT_ID, setLabel) + 2 * kTouchPad : 0;
   const int addChipSpan = drawAddChip ? renderer.getTextWidth(SMALL_FONT_ID, addLabel) + 2 * kTouchPad : 0;
@@ -3106,7 +3162,7 @@ void DictionaryDefinitionActivity::render(RenderLock&&) {
   const char* btn2 = showLookupButton ? tr(STR_LOOKUP_SHORT) : "";
   // The "next" slot names whichever of the two card actions Right is currently bound to, so the
   // button and its label can never disagree about what a press will do.
-  const char* btn4 = offerSet ? tr(STR_SET_CARD_DICT) : (addOfferStands() ? tr(STR_ADD_CARD) : "");
+  const char* btn4 = offerSet ? tr(STR_SET_CARD_DICT) : (addOfferStands() ? addOfferLabel() : "");
   const auto labels = mappedInput.mapLabels("", btn2, deleteOfferStands() ? tr(STR_DELETE) : "", btn4);
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 

@@ -35,7 +35,7 @@ class RecentBooksStoreTest : public ::testing::Test {
   }
   static void add(const std::string& path) { RECENT_BOOKS.addBook(path, "T " + path, "A", "/c" + path); }
 
-  // Every path in file order, via scan(), each confirmed by readAt() at its offset.
+  // Every path in file order, via scan(), each confirmed by readAtFile() at its offset.
   static std::vector<std::string> all() {
     struct Ctx {
       std::vector<std::string> paths;
@@ -51,7 +51,7 @@ class RecentBooksStoreTest : public ::testing::Test {
         &ctx);
     for (size_t i = 0; i < ctx.paths.size(); i++) {
       RecentBook book;
-      EXPECT_TRUE(RECENT_BOOKS.readAt(ctx.offsets[i], book));
+      EXPECT_TRUE(RecentBooksStore::readAtFile(RecentBooksStore::HISTORY_FILE, ctx.offsets[i], book));
       EXPECT_EQ(book.path, ctx.paths[i]);
     }
     return ctx.paths;

@@ -186,9 +186,13 @@ void ImageViewerActivity::render(RenderLock&&) {
 
   // The reader's image settings, so the viewer draws the image as the page does.
   renderer.setImageDitherMode(SETTINGS.imageDither);
+  renderer.setImageToneGamma(static_cast<uint8_t>(SETTINGS.imageToneGammaX100()));
   const uint8_t aaMode = SETTINGS.getReaderTextAntiAliasing();
   const bool bwImages = SETTINGS.imageRendering == CrossPointSettings::IMAGES_DISPLAY_BW;
-  const bool oneBit = oneBitImagePanel(renderer) || aaMode == CrossPointSettings::TEXT_AA_OFF || bwImages;
+  // EEGO A4 with Images = Gray: the panel's 4-gray image waveform (see absoluteGrayImagePage).
+  const bool absolute = ReaderUtils::absoluteGrayImagePage(renderer, /*hasLargeImage=*/true);
+  const bool oneBit =
+      !absolute && (oneBitImagePanel(renderer) || aaMode == CrossPointSettings::TEXT_AA_OFF || bwImages);
   renderer.setOneBitImages(oneBit);
 
   const ViewerImage& image = images_[index_];
@@ -202,8 +206,44 @@ void ImageViewerActivity::render(RenderLock&&) {
     }
     block_->setCacheTag(kCacheTag);
   }
-  block_->render(renderer, fit_.x, fit_.y);
+  const auto drawScreen = [&]() {
+    block_->render(renderer, fit_.x, fit_.y);
+    drawCounter();
+  };
+  drawScreen();
 
+  if (absolute) {
+    const unsigned long start = millis();
+    // Absolute planes carry the whole screen, the counter included.
+    const bool painted = renderer.displayGrayscaleBase(renderer.imageGrayMode());
+    if (painted) {
+      for (const auto plane : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
+        renderer.clearScreen(0xFF);
+        renderer.setRenderMode(plane);
+        drawScreen();
+        if (plane == GfxRenderer::GRAYSCALE_LSB) {
+          renderer.copyGrayscaleLsbBuffers();
+        } else {
+          renderer.copyGrayscaleMsbBuffers();
+        }
+      }
+      renderer.displayGrayBuffer();
+      renderer.setRenderMode(GfxRenderer::BW);
+      renderer.clearScreen();
+      drawScreen();
+    } else {
+      renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+    }
+    SdDebugLog::log("IMV", "gray=absolute ok=%d ms=%lu", painted ? 1 : 0, millis() - start);
+    return;
+  }
+
+  // A HALF base sets the particles too firmly for the gray planes that follow (presentVerticalPage).
+  renderer.displayBuffer(oneBit ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+  if (!oneBit) ReaderUtils::paintGrayPlanes(renderer, &ImageViewerActivity::drawThunk, this);
+}
+
+void ImageViewerActivity::drawCounter() const {
   if (images_.size() > 1) {
     char label[16];
     snprintf(label, sizeof(label), "%d/%u", index_ + 1, static_cast<unsigned>(images_.size()));
@@ -216,8 +256,4 @@ void ImageViewerActivity::render(RenderLock&&) {
     renderer.fillRect(x - 3, y, w + 6, renderer.getLineHeight(UI_10_FONT_ID) + 2, false);
     renderer.drawText(UI_10_FONT_ID, x, y, label, true);
   }
-
-  // A HALF base sets the particles too firmly for the gray planes that follow (presentVerticalPage).
-  renderer.displayBuffer(oneBit ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
-  if (!oneBit) ReaderUtils::paintGrayPlanes(renderer, &ImageViewerActivity::drawThunk, this);
 }

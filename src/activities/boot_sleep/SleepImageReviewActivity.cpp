@@ -53,6 +53,10 @@ void SleepImageReviewActivity::renderImage() {
     }
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   };
+  // Absolute gray planes carry the whole screen, so the controls are drawn into each one too.
+  BitmapRenderUtils::PlaneHook controlsHook;
+  controlsHook.ctx = const_cast<void*>(static_cast<const void*>(&drawControls));
+  controlsHook.fn = [](void* ctx, const GfxRenderer&) { (*static_cast<decltype(drawControls)*>(ctx))(); };
   const auto logPaint = [](const char* source, const unsigned long prepMs, const unsigned long displayMs,
                            const bool gray) {
     // Runs during boot, before setup() turns the SD log on; the master switch still applies.
@@ -78,12 +82,16 @@ void SleepImageReviewActivity::renderImage() {
       drawControls();
       const unsigned long paintStart = millis();
       if (saved.planes() == SleepReviewFrame::PLANES_GRAY) {
-        renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
+        const bool absolute = beginSleepGray(renderer);
         const unsigned long baseMs = millis() - paintStart;
         shownGrayscale_ = saved.readPlane(renderer);
-        if (shownGrayscale_) renderer.copyGrayscaleLsbBuffers();
+        if (shownGrayscale_) {
+          if (absolute) drawControls();
+          renderer.copyGrayscaleLsbBuffers();
+        }
         shownGrayscale_ = shownGrayscale_ && saved.readPlane(renderer);
         if (shownGrayscale_) {
+          if (absolute) drawControls();
           renderer.copyGrayscaleMsbBuffers();
           renderer.displayGrayBuffer();
         } else {
@@ -125,12 +133,13 @@ void SleepImageReviewActivity::renderImage() {
   // ~0.92 decimation of the threshold field -- which prints as a grid. Same screen size as
   // the sleep render means the same scale, and therefore the same pixels.
   const auto place = BitmapRenderUtils::centeredPlacement(bitmap.getWidth(), bitmap.getHeight(), pageWidth, pageHeight,
-                                                          sleepImageCrops());
+                                                          sleepImageCrops(), sleepImageUpscales());
+  const SleepUpscaleScope upscaleScope(renderer);
   const int x = place.x;
   const int y = place.y;
 
   // The same answer the sleep render used, so this screen shows the image the user actually
-  // woke up to -- the cover filter suppresses the gray planes, and reviewing a filtered
+  // woke up to -- a dot Wallpaper Image suppresses the gray planes, and reviewing a filtered
   // wallpaper through the unfiltered pipeline would show a different picture. Crop and
   // inversion are matched below for the same reason.
   const bool hasGreyscale = bitmap.hasGreyscale() && sleepImageUsesGrayscale(renderer);
@@ -153,11 +162,12 @@ void SleepImageReviewActivity::renderImage() {
   }
   drawControls();
   const unsigned long paintStart = millis();
+  bool absolute = false;
   if (hasGreyscale) {
     // Must be displayGrayscaleBase, not displayBuffer: the gray nudge LUT applied by
     // applyGrayscaleOverlay below is calibrated against the pixel state this base leaves
     // behind (see the same call in SleepActivity).
-    renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
+    absolute = beginSleepGray(renderer);
   } else {
     renderer.displayBuffer(HalDisplay::SCRUB_REFRESH);
   }
@@ -167,7 +177,8 @@ void SleepImageReviewActivity::renderImage() {
   if (hasGreyscale) {
     // Same crop as the BW base above: an uncropped gray pass would land its planes on
     // different pixels than the image they are shading.
-    BitmapRenderUtils::applyGrayscaleOverlay(renderer, bitmap, x, y, pageWidth, pageHeight, place.cropX, place.cropY);
+    BitmapRenderUtils::applyGrayscaleOverlay(renderer, bitmap, x, y, pageWidth, pageHeight, place.cropX, place.cropY,
+                                             absolute ? controlsHook : BitmapRenderUtils::PlaneHook{});
   }
 
   file.close();

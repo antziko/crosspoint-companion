@@ -141,6 +141,36 @@ TEST(CssSelectorSet, LoadFromCacheKeepsOnlyChapterRules) {
   parser.deleteCache();
 }
 
+TEST(CssSelectorSet, FirstLetterRulesSurviveTheCache) {
+  const std::string dir = ::testing::TempDir();
+  const std::string cssPath = tempPath("first_letter.css");
+  writeFile(cssPath,
+            "p.first::first-letter { float: left; initial-letter: 3 2; font-weight: bold; }\n"
+            ".x:FIRST-LETTER { initial-letter: 9; }\n"
+            "a:hover { font-weight: bold; }\n");
+  CssParser parser{dir};
+  {
+    HalFile css;
+    ASSERT_TRUE(css.open(cssPath.c_str(), "rb"));
+    ASSERT_TRUE(parser.loadFromStream(css));
+  }
+  EXPECT_EQ(parser.ruleCount(), 2u);  // :hover stays rejected
+  ASSERT_TRUE(parser.saveToCache());
+
+  CssParser::SelectorSet set;
+  ASSERT_TRUE(scanText(set, "<body><p class=\"first x\">x</p></body>"));
+  ASSERT_TRUE(parser.loadFromCache(&set));
+  ASSERT_TRUE(parser.hasFirstLetterRules());
+  const CssStyle letter = parser.resolveStyle("p", "first", true);
+  EXPECT_TRUE(letter.floatLeft);
+  EXPECT_EQ(letter.initialLetter, 3);
+  EXPECT_EQ(letter.fontWeight, CssFontWeight::Bold);
+  EXPECT_EQ(parser.resolveStyle("p", "x", true).initialLetter, 6);  // clamped
+  // The element's own style is untouched.
+  EXPECT_FALSE(parser.resolveStyle("p", "first").defined.floatLeft);
+  parser.deleteCache();
+}
+
 CssFontWeight weightOf(const char* declaration) { return CssParser::parseInlineStyle(declaration).fontWeight; }
 
 TEST(CssFontWeight, SemiboldAndHeavierAreBold) {

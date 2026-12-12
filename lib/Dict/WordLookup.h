@@ -34,6 +34,12 @@ class WordLookup {
   static bool lookup(const std::string& paragraphText, size_t byteOffset, WordLookupResult& out,
                      bool needDefinition = true, uint32_t precedingCp = 0);
 
+  // Bytes of the longest grammar pattern (DICT_GRAMMAR, two or more characters) starting at
+  // byteOffset, or 0. A conjugated pattern counts through its dictionary form: と思った finds
+  // と思う. Up to MAX_WINDOW_CHARS exact probes, ending early once no grammar headword starts with
+  // the window, then a few deinflection probes when the text runs on in hiragana.
+  static size_t grammarPatternAt(const std::string& text, size_t byteOffset);
+
   // Maximum number of characters to consider in the scanning window.
   static constexpr int MAX_WINDOW_CHARS = 8;
   // A conjugation may run on to this many characters (食べさせられなかった) when everything from

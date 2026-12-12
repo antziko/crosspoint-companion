@@ -14,7 +14,7 @@ inline void flashTap(const GfxRenderer& renderer, const int x, const int y, cons
   if (w <= 0 || h <= 0) return;
   RenderLock lock;
   renderer.invertRect(x, y, w, h);
-  renderer.displayWindowRegion(x, y, w, h);
+  renderer.displayFastWindow(x, y, w, h);  // as TouchActionBar::paint: no raw window drive
 }
 
 // The standard touch behaviour of an on-screen button: drawn pressed while a finger rests on

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -71,9 +72,10 @@ class FlashcardDeckTest : public ::testing::Test {
 
   // Remove the deck + all sync sidecars + temp files from a cache dir.
   static void cleanupDir(const std::string& dir) {
-    for (const char* f :
-         {"dictionary_flashcards.txt", "dictionary_flashcards.tmp", "dictionary_flashcards.ver",
-          "dictionary_flashcards.tomb", "dictionary_flashcards.tomb.tmp", "dictionary_flashcards.sync"}) {
+    for (const char* f : {"dictionary_flashcards.txt", "dictionary_flashcards.tmp", "dictionary_flashcards.ver",
+                          "dictionary_flashcards.tomb", "dictionary_flashcards.tomb.tmp", "dictionary_flashcards.sync",
+                          "dictionary_flashcards.ctx", "dictionary_flashcards.ctx.tmp", "dictionary_flashcards.pver",
+                          "dictionary_flashcards.pver.tmp", "dictionary_flashcards.full"}) {
       std::remove((dir + "/" + f).c_str());
     }
   }
@@ -637,24 +639,19 @@ TEST_F(FlashcardDeckTest, LookupCountSurvivesGradeAndSuspend) {
   EXPECT_EQ(at(0).count, 2u);
 }
 
-TEST_F(FlashcardDeckTest, LookupCountIsLocalNotSynced) {
-  // A re-enrolled (count=3) card uploaded and merged onto a fresh peer arrives at
-  // count 1: the lookup tally is per-device, never on the wire.
+TEST_F(FlashcardDeckTest, LookupCountMergesAsMax) {
+  // The lookup count travels on the S line and merges as the larger, never the sum.
   FlashcardDeck::enroll(cachePath, "alpha", "ctx", "Ch1");
   FlashcardDeck::enroll(cachePath, "alpha", "ctx", "Ch1");
   FlashcardDeck::enroll(cachePath, "alpha", "ctx", "Ch1");
   EXPECT_EQ(at(0).count, 3u);
-
-  uint8_t blob[2048];
-  FlashcardDeck::BlobStats st;
-  const size_t n = FlashcardDeck::serializeForUpload(cachePath, blob, sizeof(blob), &st);
-  ASSERT_GT(n, 0u);
-
   const std::string peer = makeDevice();
-  FlashcardDeck::mergeBlob(peer, blob, n, nullptr);
+  syncRound(cachePath, peer);
   FlashcardDeck::Entry e;
   ASSERT_TRUE(findCard(peer, "alpha", e));
-  EXPECT_EQ(e.count, 1u);  // peer starts its own tally
+  EXPECT_EQ(e.count, 3u);
+  syncRound(peer, cachePath);  // back again: still 3, not 6
+  EXPECT_EQ(at(0).count, 3u);
 }
 
 // Excerpt pipes used to round-trip verbatim: the excerpt is the line remainder, so a '|' in it
@@ -1752,4 +1749,331 @@ TEST(FlashcardDeckRuby, StripKeepsBaseAndReportsReading) {
   // Plain text passes through unchanged, and a short buffer never ends mid-character.
   EXPECT_EQ(FlashcardDeck::stripRuby("abc", 3, out, 63), 3);
   EXPECT_EQ(FlashcardDeck::stripRuby(in.data(), static_cast<int>(in.size()), out, 5), 3);
+}
+
+// ---------------------------------------------------------------------------
+// Places
+// ---------------------------------------------------------------------------
+
+TEST_F(FlashcardDeckTest, PlacesAddDedupeAndCap) {
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "vertical", "first vertical line", "Ch1 3/20"));
+  EXPECT_EQ(FlashcardDeck::placeCount(cachePath, "vertical"), 1);
+  EXPECT_EQ(FlashcardDeck::addPlace(cachePath, "absent", "x", "Ch1 1/2"), FlashcardDeck::AddPlaceResult::NoCard);
+  // The card's own page and sentence count as saved.
+  EXPECT_TRUE(FlashcardDeck::hasPlace(cachePath, "vertical", "other words", "Ch1 3/20"));
+  EXPECT_TRUE(FlashcardDeck::hasPlace(cachePath, "vertical", "first vertical line", "Ch1 4/22"));
+  EXPECT_EQ(FlashcardDeck::addPlace(cachePath, "vertical", "first vertical line", "Ch1 4/22"),
+            FlashcardDeck::AddPlaceResult::AlreadySaved);
+  for (int i = 0; i < 6; i++) {
+    const std::string ex = "vertical sentence " + std::to_string(i);
+    const std::string ch = "Ch2 " + std::to_string(i + 1) + "/30";
+    EXPECT_FALSE(FlashcardDeck::hasPlace(cachePath, "vertical", ex, ch));
+    EXPECT_EQ(FlashcardDeck::addPlace(cachePath, "vertical", ex, ch), FlashcardDeck::AddPlaceResult::Added);
+    EXPECT_TRUE(FlashcardDeck::hasPlace(cachePath, "vertical", ex, ch));
+  }
+  EXPECT_EQ(FlashcardDeck::placeCount(cachePath, "vertical"), FlashcardDeck::MAX_PLACES);
+  FlashcardDeck::Entry e;
+  ASSERT_TRUE(FlashcardDeck::loadPlace(cachePath, "vertical", 0, e));
+  EXPECT_EQ(e.excerpt, "first vertical line");  // the first place always stays
+  ASSERT_TRUE(FlashcardDeck::loadPlace(cachePath, "vertical", 1, e));
+  EXPECT_EQ(e.excerpt, "vertical sentence 2");  // the oldest extras went
+  ASSERT_TRUE(FlashcardDeck::loadPlace(cachePath, "vertical", 4, e));
+  EXPECT_EQ(e.excerpt, "vertical sentence 5");
+  EXPECT_EQ(e.chapter, "Ch2 6/30");
+  EXPECT_FALSE(FlashcardDeck::loadPlace(cachePath, "vertical", 5, e));
+}
+
+TEST_F(FlashcardDeckTest, PlacesRemoveAndPromote) {
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "helix", "a helix here", "A 1/5"));
+  EXPECT_FALSE(FlashcardDeck::removePlace(cachePath, "helix", 0));  // only place: delete the card instead
+  ASSERT_EQ(FlashcardDeck::addPlace(cachePath, "helix", "helix two", "B 2/5"), FlashcardDeck::AddPlaceResult::Added);
+  ASSERT_EQ(FlashcardDeck::addPlace(cachePath, "helix", "helix three", "C 3/5"), FlashcardDeck::AddPlaceResult::Added);
+  EXPECT_EQ(FlashcardDeck::placeIndexOf(cachePath, "helix", "helix three", 11), 2);
+  EXPECT_EQ(FlashcardDeck::placeIndexOf(cachePath, "helix", "a helix here", 12), 0);
+  ASSERT_TRUE(FlashcardDeck::removePlace(cachePath, "helix", 0));  // place 0 takes the first extra
+  FlashcardDeck::Entry e;
+  ASSERT_TRUE(findCard(cachePath, "helix", e));
+  EXPECT_EQ(e.excerpt, "helix two");
+  EXPECT_EQ(e.chapter, "B 2/5");
+  EXPECT_EQ(FlashcardDeck::placeCount(cachePath, "helix"), 2);
+  ASSERT_TRUE(FlashcardDeck::setPlacePage(cachePath, "helix", 1, 4, 6));
+  ASSERT_TRUE(FlashcardDeck::loadPlace(cachePath, "helix", 1, e));
+  EXPECT_EQ(e.chapter, "C 4/6");
+  EXPECT_EQ(e.excerpt, "helix three");
+  ASSERT_TRUE(FlashcardDeck::removePlace(cachePath, "helix", 1));
+  EXPECT_EQ(FlashcardDeck::placeCount(cachePath, "helix"), 1);
+}
+
+TEST_F(FlashcardDeckTest, PlacesGoWithTheCardAndAnchorTheBook) {
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "pews", "the pews", "A 1/5"));
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "nave", "the nave", "A 1/5"));
+  ASSERT_EQ(FlashcardDeck::addPlace(cachePath, "pews", "more pews", "B 2/5"), FlashcardDeck::AddPlaceResult::Added);
+  ASSERT_EQ(FlashcardDeck::addPlace(cachePath, "nave", "a nave", "B 3/5"), FlashcardDeck::AddPlaceResult::Added);
+  int anchors = 0;
+  FlashcardDeck::forEachCardAnchor(
+      cachePath,
+      [](void* ctx, const char*, int, const char*, int, int page, int, const char*, int) {
+        if (page > 0) ++*static_cast<int*>(ctx);
+        return true;
+      },
+      &anchors);
+  EXPECT_EQ(anchors, 4);
+  ASSERT_TRUE(FlashcardDeck::remove(cachePath, "pews"));
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "pews", "pews again", "C 1/5"));
+  EXPECT_EQ(FlashcardDeck::placeCount(cachePath, "pews"), 1);  // the old places did not come back
+  EXPECT_EQ(FlashcardDeck::placeCount(cachePath, "nave"), 2);
+}
+
+TEST_F(FlashcardDeckTest, ReLookupKeepsAnAnchoredCardsPlace) {
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "skein", "a skein of wool", "A 1/5"));
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "skein", "another skein", "B 2/5"));
+  FlashcardDeck::Entry e;
+  ASSERT_TRUE(findCard(cachePath, "skein", e));
+  EXPECT_EQ(e.excerpt, "a skein of wool");
+  EXPECT_EQ(e.chapter, "A 1/5");
+  EXPECT_EQ(e.count, 2u);
+  // A card with no page yet takes the first page it is looked up on.
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "loom", "", ""));
+  ASSERT_EQ(FlashcardDeck::addPlace(cachePath, "loom", "the loom", "C 3/5"), FlashcardDeck::AddPlaceResult::Added);
+  ASSERT_TRUE(findCard(cachePath, "loom", e));
+  EXPECT_EQ(e.chapter, "C 3/5");
+  EXPECT_EQ(FlashcardDeck::placeCount(cachePath, "loom"), 1);
+}
+
+// --------------------------------------------------------------------------
+// Schedule and places sync
+// --------------------------------------------------------------------------
+
+namespace {
+Sched stamped(uint8_t box, uint32_t last, uint8_t misses, uint32_t ver, uint16_t tag, uint32_t bver = 0,
+              uint16_t btag = 0) {
+  Sched s = sched(box, last, false, misses);
+  s.schedVer = ver;
+  s.schedTag = tag;
+  s.baseVer = bver;
+  s.baseTag = btag;
+  return s;
+}
+}  // namespace
+
+TEST(FlashcardSchedSync, ConflictRule) {
+  using FD = FlashcardDeck;
+  const Sched mine = stamped(FD::FAMILIAR_BOX, 100, 0, 5, 1);
+  // Same stamp: nothing to do.
+  EXPECT_FALSE(FD::takeIncomingSched(mine, mine));
+  // Made on top of ours: taken, even with an earlier day and a higher box.
+  EXPECT_TRUE(FD::takeIncomingSched(mine, stamped(FD::MASTERED_BOX, 90, 0, 3, 2, 5, 1)));
+  // Ours made on top of it: kept.
+  EXPECT_FALSE(
+      FD::takeIncomingSched(stamped(FD::FAMILIAR_BOX, 100, 0, 6, 1, 4, 2), stamped(FD::INBOX_BOX, 200, 0, 4, 2)));
+  // The same device's later and earlier changes.
+  EXPECT_TRUE(FD::takeIncomingSched(mine, stamped(FD::LEARNING_BOX, 90, 0, 9, 1)));
+  EXPECT_FALSE(FD::takeIncomingSched(mine, stamped(FD::LEARNING_BOX, 120, 0, 4, 1)));
+  // Concurrent: the later day wins.
+  EXPECT_TRUE(FD::takeIncomingSched(mine, stamped(FD::MASTERED_BOX, 101, 0, 2, 2)));
+  EXPECT_FALSE(FD::takeIncomingSched(mine, stamped(FD::LEARNING_BOX, 99, 3, 9, 2)));
+  // Concurrent, same day: the lower box wins; Suspended is lowest.
+  EXPECT_TRUE(FD::takeIncomingSched(mine, stamped(FD::LEARNING_BOX, 100, 0, 2, 2)));
+  EXPECT_FALSE(FD::takeIncomingSched(mine, stamped(FD::MASTERED_BOX, 100, 0, 9, 2)));
+  EXPECT_TRUE(FD::takeIncomingSched(mine, stamped(FD::SUSPENDED, 100, 0, 2, 2)));
+  // No clock on one side: the day is skipped, the lower box decides.
+  EXPECT_TRUE(FD::takeIncomingSched(stamped(FD::MASTERED_BOX, 0, 0, 5, 1), stamped(FD::LEARNING_BOX, 200, 0, 4, 2)));
+  EXPECT_FALSE(FD::takeIncomingSched(stamped(FD::LEARNING_BOX, 0, 0, 5, 1), stamped(FD::MASTERED_BOX, 200, 0, 4, 2)));
+  // Same box: more misses wins; then the higher stamp.
+  EXPECT_TRUE(FD::takeIncomingSched(mine, stamped(FD::FAMILIAR_BOX, 100, 2, 2, 2)));
+  EXPECT_TRUE(FD::takeIncomingSched(mine, stamped(FD::FAMILIAR_BOX, 100, 0, 5, 2)));
+  EXPECT_FALSE(FD::takeIncomingSched(mine, stamped(FD::FAMILIAR_BOX, 100, 0, 5, 0 + 0)));
+  // Unstamped.
+  EXPECT_FALSE(FD::takeIncomingSched(mine, stamped(FD::LEARNING_BOX, 300, 0, 0, 0)));
+  EXPECT_TRUE(FD::takeIncomingSched(stamped(FD::MASTERED_BOX, 300, 0, 0, 0), stamped(FD::LEARNING_BOX, 1, 0, 1, 2)));
+}
+
+TEST(FlashcardSchedSync, ConcurrentRuleIsSymmetric) {
+  using FD = FlashcardDeck;
+  const Sched all[] = {
+      stamped(FD::LEARNING_BOX, 100, 0, 5, 1), stamped(FD::FAMILIAR_BOX, 100, 0, 5, 2),
+      stamped(FD::FAMILIAR_BOX, 101, 0, 4, 3), stamped(FD::SUSPENDED, 0, 1, 7, 4),
+      stamped(FD::MASTERED_BOX, 0, 0, 7, 5),   stamped(FD::FAMILIAR_BOX, 100, 3, 6, 6),
+      stamped(FD::FAMILIAR_BOX, 100, 3, 6, 7),
+  };
+  for (const auto& a : all)
+    for (const auto& b : all) {
+      if (&a == &b) continue;
+      EXPECT_NE(FD::takeIncomingSched(a, b), FD::takeIncomingSched(b, a));
+    }
+}
+
+TEST_F(FlashcardDeckTest, ScheduleSyncsToPeer) {
+  const std::string B = makeDevice();
+  FlashcardDeck::setDeviceTag(1);
+  FlashcardDeck::enroll(cachePath, "cat", "ctx", "Ch1");
+  syncRound(cachePath, B);
+  ASSERT_TRUE(FlashcardDeck::grade(cachePath, "cat", true, 10));
+  ASSERT_TRUE(FlashcardDeck::grade(cachePath, "cat", true, 20));
+  syncRound(cachePath, B);
+  FlashcardDeck::Entry e;
+  ASSERT_TRUE(findCard(B, "cat", e));
+  EXPECT_EQ(e.box, FlashcardDeck::FAMILIAR_BOX);
+  EXPECT_EQ(e.lastDay, 20u);
+  // B carries on from there; A takes B's later review.
+  FlashcardDeck::setDeviceTag(2);
+  ASSERT_TRUE(FlashcardDeck::grade(B, "cat", true, 30));
+  syncRound(B, cachePath);
+  EXPECT_EQ(at(0).box, FlashcardDeck::MASTERED_BOX);
+  EXPECT_EQ(at(0).lastDay, 30u);
+}
+
+TEST_F(FlashcardDeckTest, NewCardArrivesWithItsSchedule) {
+  const std::string B = makeDevice();
+  FlashcardDeck::setDeviceTag(1);
+  FlashcardDeck::enroll(cachePath, "owl", "ctx", "Ch1");
+  ASSERT_TRUE(FlashcardDeck::grade(cachePath, "owl", false, 12));
+  syncRound(cachePath, B);
+  FlashcardDeck::Entry e;
+  ASSERT_TRUE(findCard(B, "owl", e));
+  EXPECT_EQ(e.box, FlashcardDeck::LEARNING_BOX);
+  EXPECT_EQ(e.misses, 1);
+  EXPECT_EQ(e.lastDay, 12u);
+}
+
+TEST_F(FlashcardDeckTest, ConcurrentReviewsConvergeInEitherOrder) {
+  for (int order = 0; order < 2; order++) {
+    const std::string A = makeDevice();
+    const std::string B = makeDevice();
+    FlashcardDeck::setDeviceTag(1);
+    FlashcardDeck::enroll(A, "fox", "ctx", "Ch1");
+    ASSERT_TRUE(FlashcardDeck::grade(A, "fox", true, 5));
+    ASSERT_TRUE(FlashcardDeck::grade(A, "fox", true, 10));  // Familiar
+    syncRound(A, B);
+    // Both review on day 20 without syncing: A right, B wrong.
+    ASSERT_TRUE(FlashcardDeck::grade(A, "fox", true, 20));
+    FlashcardDeck::setDeviceTag(2);
+    ASSERT_TRUE(FlashcardDeck::grade(B, "fox", false, 20));
+    if (order == 0) {
+      syncRound(A, B);
+      syncRound(B, A);
+    } else {
+      syncRound(B, A);
+      syncRound(A, B);
+    }
+    FlashcardDeck::Entry ea, eb;
+    ASSERT_TRUE(findCard(A, "fox", ea));
+    ASSERT_TRUE(findCard(B, "fox", eb));
+    EXPECT_EQ(ea.box, FlashcardDeck::LEARNING_BOX) << "order " << order;  // the cautious result
+    EXPECT_EQ(eb.box, FlashcardDeck::LEARNING_BOX) << "order " << order;
+  }
+}
+
+TEST_F(FlashcardDeckTest, StampRoundTripsAndOldLinesParse) {
+  FlashcardDeck::setDeviceTag(7);
+  FlashcardDeck::enroll(cachePath, "elm", "ctx", "Ch1");
+  ASSERT_TRUE(FlashcardDeck::grade(cachePath, "elm", true, 10));
+  std::ifstream in(cachePath + "/dictionary_flashcards.txt");
+  std::string line;
+  std::getline(in, line);
+  EXPECT_NE(line.find("v"), std::string::npos);
+  EXPECT_NE(line.find(".7"), std::string::npos);
+  EXPECT_EQ(at(0).box, FlashcardDeck::LEARNING_BOX);
+  // An older build's line (no stamp) still reads.
+  {
+    std::ofstream out(cachePath + "/dictionary_flashcards.txt");
+    out << "ash|2|r40x1|Ch2|3|1|0|old\n";
+  }
+  EXPECT_EQ(at(0).box, FlashcardDeck::FAMILIAR_BOX);
+  EXPECT_EQ(at(0).misses, 1);
+  EXPECT_EQ(at(0).lastDay, 40u);
+}
+
+TEST_F(FlashcardDeckTest, LegacyScheduleIsStampedAndSent) {
+  {
+    std::ofstream out(cachePath + "/dictionary_flashcards.txt");
+    out << "ash|3|r40|Ch2|3|1|0|old\n";
+  }
+  const std::string B = makeDevice();
+  FlashcardDeck::setDeviceTag(1);
+  syncRound(cachePath, B);
+  FlashcardDeck::Entry e;
+  ASSERT_TRUE(findCard(B, "ash", e));
+  EXPECT_EQ(e.box, FlashcardDeck::MASTERED_BOX);
+  EXPECT_EQ(e.lastDay, 40u);
+}
+
+TEST_F(FlashcardDeckTest, PlacesSyncAndClear) {
+  const std::string B = makeDevice();
+  FlashcardDeck::setDeviceTag(1);
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "nave", "the nave", "A 1/5"));
+  syncRound(cachePath, B);
+  ASSERT_EQ(FlashcardDeck::addPlace(cachePath, "nave", "nave two", "B 2/5"), FlashcardDeck::AddPlaceResult::Added);
+  ASSERT_EQ(FlashcardDeck::addPlace(cachePath, "nave", "nave three", "C 3/5"), FlashcardDeck::AddPlaceResult::Added);
+  syncRound(cachePath, B);
+  EXPECT_EQ(FlashcardDeck::placeCount(B, "nave"), 3);
+  FlashcardDeck::Entry e;
+  ASSERT_TRUE(FlashcardDeck::loadPlace(B, "nave", 2, e));
+  EXPECT_EQ(e.excerpt, "nave three");
+  // Removing every extra place travels as an empty group.
+  ASSERT_TRUE(FlashcardDeck::removePlace(cachePath, "nave", 2));
+  ASSERT_TRUE(FlashcardDeck::removePlace(cachePath, "nave", 1));
+  syncRound(cachePath, B);
+  EXPECT_EQ(FlashcardDeck::placeCount(B, "nave"), 1);
+}
+
+TEST_F(FlashcardDeckTest, PlaceZeroPromotionTravels) {
+  const std::string B = makeDevice();
+  FlashcardDeck::setDeviceTag(1);
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "helix", "helix one", "A 1/5"));
+  ASSERT_EQ(FlashcardDeck::addPlace(cachePath, "helix", "helix two", "B 2/5"), FlashcardDeck::AddPlaceResult::Added);
+  syncRound(cachePath, B);
+  ASSERT_TRUE(FlashcardDeck::removePlace(cachePath, "helix", 0));
+  syncRound(cachePath, B);
+  FlashcardDeck::Entry e;
+  ASSERT_TRUE(findCard(B, "helix", e));
+  EXPECT_EQ(e.excerpt, "helix two");
+  EXPECT_EQ(FlashcardDeck::placeCount(B, "helix"), 1);
+}
+
+TEST_F(FlashcardDeckTest, CutPlaceGroupIsIgnored) {
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "spire", "the spire", "A 1/5"));
+  const std::string blob = "Pspire|99.3|1|2|B 2/5|spire two\n";  // the second line never came
+  FlashcardDeck::mergeBlob(cachePath, reinterpret_cast<const uint8_t*>(blob.data()), blob.size());
+  EXPECT_EQ(FlashcardDeck::placeCount(cachePath, "spire"), 1);
+  const std::string whole = blob + "Pspire|99.3|2|2|C 3/5|spire three\n";
+  FlashcardDeck::mergeBlob(cachePath, reinterpret_cast<const uint8_t*>(whole.data()), whole.size());
+  EXPECT_EQ(FlashcardDeck::placeCount(cachePath, "spire"), 3);
+}
+
+TEST_F(FlashcardDeckTest, FullBlobReproducesDeck) {
+  FlashcardDeck::setDeviceTag(1);
+  for (int i = 0; i < 40; i++) {
+    const std::string w = "w" + std::to_string(i);
+    ASSERT_TRUE(FlashcardDeck::enroll(cachePath, w, "sentence " + w, "A 1/5"));
+    if (i % 3 == 0) ASSERT_TRUE(FlashcardDeck::grade(cachePath, w, i % 2 == 0, 10));
+  }
+  ASSERT_EQ(FlashcardDeck::addPlace(cachePath, "w5", "five again", "B 2/5"), FlashcardDeck::AddPlaceResult::Added);
+  ASSERT_TRUE(FlashcardDeck::remove(cachePath, "w7"));
+  std::vector<uint8_t> buf(64 * 1024);
+  bool overflow = true;
+  const size_t n = FlashcardDeck::serializeFull(cachePath, buf.data(), buf.size(), &overflow);
+  ASSERT_GT(n, 0u);
+  EXPECT_FALSE(overflow);
+  const std::string B = makeDevice();
+  EXPECT_EQ(FlashcardDeck::mergeBlob(B, buf.data(), n), 39);
+  for (int i = 0; i < 40; i++) {
+    const std::string w = "w" + std::to_string(i);
+    FlashcardDeck::Entry a, b;
+    if (i == 7) {
+      EXPECT_FALSE(findCard(B, w, b));
+      continue;
+    }
+    ASSERT_TRUE(findCard(cachePath, w, a));
+    ASSERT_TRUE(findCard(B, w, b));
+    EXPECT_EQ(a.box, b.box) << w;
+    EXPECT_EQ(a.lastDay, b.lastDay) << w;
+    EXPECT_EQ(a.excerpt, b.excerpt) << w;
+  }
+  EXPECT_EQ(FlashcardDeck::placeCount(B, "w5"), 2);
+  // A second merge of the same blob changes nothing.
+  EXPECT_EQ(FlashcardDeck::mergeBlob(B, buf.data(), n), 0);
+  // Too small a buffer reports overflow.
+  EXPECT_EQ(FlashcardDeck::serializeFull(cachePath, buf.data(), 100, &overflow), 0u);
+  EXPECT_TRUE(overflow);
 }

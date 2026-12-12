@@ -16,6 +16,7 @@
 #include <freertos/task.h>
 
 #include <algorithm>
+#include <cctype>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include "fontIds.h"
 #include "util/BookKatakanaWords.h"
 #include "util/CjkCellSize.h"
+#include "util/DictTabs.h"
 #include "util/Dictionary.h"
 #include "util/DictionaryActivityUtils.h"
 #include "util/DictionaryRegistry.h"
@@ -158,9 +160,12 @@ int cellCjkCodepoints(const char* text, uint32_t out[2], const bool kanjiOnly, i
 // is taller than that padding by the difference.
 void elementExtent(const GfxRenderer& renderer, const PageElement& el, int marginTop, int pad, int& outTop,
                    int& outBottom) {
-  const int top = el.yPos + marginTop;
+  int top = el.yPos + marginTop;
   int bottom = top;
-  if (el.getTag() == TAG_PageLine) {
+  if (el.getTag() == TAG_PageDropCap) {
+    // yPos is the letter's baseline; its ink rises above it.
+    top -= static_cast<const PageDropCap&>(el).getHeight();
+  } else if (el.getTag() == TAG_PageLine) {
     const auto& block = static_cast<const PageLine&>(el).getBlock();
     if (block && block->getBlockStyle().fontPt != 0) {
       bottom = top + std::max(0, renderer.getLineHeight(block->blockFontId(SETTINGS.getReaderFontId())) - pad);
@@ -174,21 +179,6 @@ void elementExtent(const GfxRenderer& renderer, const PageElement& el, int margi
   }
   outTop = top - pad;
   outBottom = bottom + pad;
-}
-
-// The token closes a sentence: it ends in . ! ? or their CJK forms 。！？ (or …), optionally
-// followed by closing quotes/brackets (」』）" ' ’ ”), since a quoted sentence ends inside them.
-bool endsSentence(const char* s) {
-  if (!s || !*s) return false;
-  const auto* p = reinterpret_cast<const unsigned char*>(s);
-  uint32_t c = 0;  // the last codepoint that is not a closer
-  uint32_t cp;
-  while ((cp = utf8NextCodepoint(&p))) {
-    const bool closer = cp == 0x300D || cp == 0x300F || cp == 0xFF09 || cp == ')' || cp == '"' || cp == '\'' ||
-                        cp == 0x2019 || cp == 0x201D;
-    if (!closer) c = cp;
-  }
-  return c == '.' || c == '!' || c == '?' || c == 0x3002 || c == 0xFF01 || c == 0xFF1F || c == 0x2026;
 }
 
 // Single-style prewarm/advance-table bitmask: bit 0 = REGULAR, 1 = BOLD,
@@ -252,7 +242,8 @@ void DictionaryWordSelectActivity::onEnter() {
   enterSessionDict_ = Dictionary::sessionDictPath();
   enterSessionDictWasPromotion_ = Dictionary::sessionPathIsFallbackPromotion();
   // Quote selection looks nothing up, so it never needs the per-word dictionary.
-  if (mode_ == Mode::Dictionary) controller.setPreLookupHook(&preLookupTrampoline, this);
+  // Select mode's Look Up is a Dictionary lookup.
+  if (mode_ != Mode::HighlightRange) controller.setPreLookupHook(&preLookupTrampoline, this);
   std::vector<WordSelectNavigator::WordInfo> words;
   std::vector<WordSelectNavigator::Row> rows;
   std::string textPool;  // sized exactly inside extractWords, from its counting pass
@@ -325,7 +316,7 @@ void DictionaryWordSelectActivity::onEnter() {
         navigator.wordIndexAtPoint(initialPointX_, initialPointY_, renderer.getLineHeight(SETTINGS.getReaderFontId()));
     if (hit >= 0) {
       pointedAtWord = true;
-      if (mode_ == Mode::HighlightRange) {
+      if (mode_ == Mode::HighlightRange || mode_ == Mode::Select) {
         navigator.beginMultiSelectAt(hit);
       } else if (phraseStart_ && !hasPhraseMark_) {
         navigator.beginMultiSelectAt(hit);
@@ -358,7 +349,7 @@ void DictionaryWordSelectActivity::onEnter() {
   navigator.setSkipNumbers(gloss_ != nullptr);
   // A highlight range runs on past the last word instead of wrapping when a next page can take it:
   // the reader turns the page. Not on a vertical page, whose reader keeps highlights to one page.
-  if (mode_ == Mode::HighlightRange && !navigator.isVertical()) {
+  if ((mode_ == Mode::HighlightRange || mode_ == Mode::Select) && !navigator.isVertical()) {
     navigator.setRangeStopsAtPageEnd(highlightCanContinue_);
     if (continuingHighlight_) navigator.beginMultiSelectAt(0);
   }
@@ -407,6 +398,16 @@ void DictionaryWordSelectActivity::onEnter() {
                   tMerge - tExtract, tLoad - tMerge, millis() - tLoad, millis() - tEnter0, wordCount,
                   static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getMinFreeHeap()));
   if (passEmptyPage_) return;  // loop() hands the turn back before any paint
+  if (mode_ == Mode::Select) {
+    // The hold named no word (a margin, a gap): nothing to act on, back to the page.
+    if (!pointedAtWord) {
+      selectMissed_ = true;
+      return;
+    }
+    selectHasDict_ = Dictionary::exists(cachePath.c_str());
+    // A card's underline outranks a highlight under the same word: Remove then names the card.
+    if (!selectDeletable_) openSelectRangeAt(navigator.getCurrentFlatIndex());
+  }
   requestUpdate();
 }
 
@@ -417,6 +418,9 @@ void DictionaryWordSelectActivity::onExit() {
   // has saved itself already; one cut short is simply not cached.
   scan_.reset();
   pendingScanWords_ = {};
+  navigator.setKeptWords(nullptr, 0);
+  grammarWords_ = {};
+  grammarFlat_ = {};
   scanCompacted_ = false;
   dropNextPagePrescan();
   DictIndex::releaseCaches();
@@ -1372,7 +1376,7 @@ void DictionaryWordSelectActivity::mergeHyphenatedWords(std::vector<WordSelectNa
     uint16_t lastLen = words[lastWordIdx].textLen;
     if (lastLen > 0 && utf8EndsWithHyphen(lastWord, lastLen) && lastWord[0] != '-') {
       std::string firstPart(lastWord, lastLen);
-      utf8RemoveTrailingHyphen(firstPart);
+      if (utf8EndsWithSoftHyphen(lastWord, lastLen)) utf8RemoveTrailingHyphen(firstPart);
       std::string merged = firstPart + nextPageFirstWord;
       uint16_t off = WordSelectNavigator::poolAppend(textPool, merged.c_str(), merged.size());
       words[lastWordIdx].lookupOffset = off;
@@ -1383,6 +1387,42 @@ void DictionaryWordSelectActivity::mergeHyphenatedWords(std::vector<WordSelectNa
   rows.erase(
       std::remove_if(rows.begin(), rows.end(), [](const WordSelectNavigator::Row& r) { return r.wordCount == 0; }),
       rows.end());
+
+  // A drop cap's letter is not a token: the word beside it ("ARFARIN") looks up as the whole word
+  // ("WARFARIN"). The word is the topmost one starting at the first spanned line's left edge.
+  for (const auto& el : page->elements) {
+    if (el->getTag() != TAG_PageDropCap) continue;
+    const auto& cap = static_cast<const PageDropCap&>(*el);
+    const char* letter = cap.getText();
+    const auto* cursor = reinterpret_cast<const unsigned char*>(letter);
+    uint32_t last = 0;
+    while (const uint32_t cp = utf8NextCodepoint(&cursor)) {
+      const bool punct = cp < 0x80 ? std::ispunct(static_cast<int>(cp)) != 0
+                                   : (cp >= 0x2010 && cp <= 0x205E) || cp == 0xAB || cp == 0xBB;
+      if (punct) {
+        if (last == 0) letter = reinterpret_cast<const char*>(cursor);  // skip leading punctuation
+        continue;
+      }
+      last = cp;
+    }
+    if (last == 0 || !(last < 0x80 ? std::isalpha(static_cast<int>(last)) != 0 : last >= 0xC0)) continue;
+    const int lineX = cap.xPos + cap.getWidth() + marginLeft;
+    const int capTop = cap.yPos + marginTop - cap.getHeight();
+    const int capBottom = cap.yPos + marginTop;
+    int best = -1;
+    for (size_t i = 0; i < words.size(); ++i) {
+      const auto& w = words[i];
+      if (w.screenY < capTop - renderer.getLineHeight(SETTINGS.getReaderFontId()) || w.screenY > capBottom) continue;
+      if (std::abs(w.screenX - lineX) > 2) continue;
+      if (best < 0 || w.screenY < words[best].screenY) best = static_cast<int>(i);
+    }
+    if (best < 0) continue;
+    auto& w = words[best];
+    std::string merged(letter);
+    merged.append(textPool.data() + w.lookupOffset, w.lookupLen);
+    w.lookupOffset = WordSelectNavigator::poolAppend(textPool, merged.c_str(), merged.size());
+    w.lookupLen = static_cast<uint16_t>(merged.size());
+  }
 }
 
 int DictionaryWordSelectActivity::paraFlat(const int i) const {
@@ -1816,13 +1856,15 @@ std::string DictionaryWordSelectActivity::buildLookupExcerpt() const {
   // Extend left until the previous token ends a sentence, this one opens a paragraph, or page start.
   while (sLo > 0 && (lo - sLo) < MAX_EXCERPT_WORDS && !startsParagraph(sLo)) {
     const auto* prev = navigator.getWordAt(sLo - 1);
-    if (!prev || endsSentence(navigator.getDisplay(*prev)) || gapEndsSentence(gapBefore(sLo))) break;
+    if (!prev || WordSelectNavigator::endsSentence(navigator.getDisplay(*prev)) || gapEndsSentence(gapBefore(sLo)))
+      break;
     sLo--;
   }
   // Extend right until the current token ends a sentence, the next opens a paragraph, or page end.
   while ((sHi - hi) < MAX_EXCERPT_WORDS) {
     const auto* cur = navigator.getWordAt(sHi);
-    if (!cur || endsSentence(navigator.getDisplay(*cur)) || gapEndsSentence(gapBefore(sHi + 1))) break;
+    if (!cur || WordSelectNavigator::endsSentence(navigator.getDisplay(*cur)) || gapEndsSentence(gapBefore(sHi + 1)))
+      break;
     if (!navigator.getWordAt(sHi + 1) || startsParagraph(sHi + 1) || sHi + 1 > sentenceLimit) break;
     sHi++;
   }
@@ -1881,7 +1923,14 @@ void DictionaryWordSelectActivity::applyCardDictForLookup(const std::string& cle
   // recorded != 0 short-circuits before applyCardDict so the common no-card case does not log
   // a "-> none" line on every lookup. A card naming a dictionary that is NOT installed here
   // still reaches applyCardDict and still logs, because that is the case worth diagnosing.
-  const bool applied = hasCard && recorded != 0 && DictUtils::applyCardDict(recorded);
+  bool applied = hasCard && recorded != 0 && DictUtils::applyCardDict(recorded);
+  // A grammar stop opens on the grammar dictionary's full entry; the Words tab stays a tap away.
+  if (!applied && !navigator.isMultiSelecting() && isGrammarStopAt(navigator.getCurrentFlatIndex())) {
+    const int idx = DictTabs::grammarDictIndex();
+    applied = idx >= 0 &&
+              DictUtils::applyCardDict(DictionaryRegistry::nameHash(dictionaryRegistry.getEntries()[idx].name.c_str()));
+    SdDebugLog::log("DWS", "grammar stop lookup '%s' applied=%d", cleanedWord.c_str(), applied ? 1 : 0);
+  }
   if (!applied) {
     // No card, a card recording nothing (legacy line, or a peer that sent no 'D' line), or one
     // naming a dictionary this device does not have -> the screen's entry dictionary, NOT a
@@ -1898,6 +1947,10 @@ void DictionaryWordSelectActivity::applyCardDictForLookup(const std::string& cle
 }
 
 void DictionaryWordSelectActivity::loop() {
+  if (selectMissed_) {
+    DictUtils::cancelAndFinish(*this);
+    return;
+  }
   if (passEmptyPage_) {
     passEmptyPage_ = false;
     SdDebugLog::log("DWS", "gloss page has no stop: turning on dir=%d", startEdge_);
@@ -1931,7 +1984,8 @@ void DictionaryWordSelectActivity::loop() {
         // page words + current selection here (it is reset on activity exit).
         // A word of a CJK book's other language (English in a bilingual book) is looked up but not
         // enrolled; the definition page's Add offer still makes a card of it.
-        if (!cachePath.empty() && !Dictionary::isOtherLangWord(controller.getLookupWord().c_str())) {
+        const bool otherLang = Dictionary::isOtherLangWord(controller.getLookupWord().c_str());
+        if (!cachePath.empty() && !otherLang) {
           // Record WHICH dictionary answered, so the card's back face is later rendered from
           // that one rather than whatever happens to be active at review time — the whole point
           // being that a word saved from a Chinese dictionary must not flip to an English
@@ -1974,6 +2028,11 @@ void DictionaryWordSelectActivity::loop() {
             // and the reader page behind us is where its underline is drawn.
             /*allowCardDelete=*/true);
         if (definition) definition->setDictTabHits(controller.foundSlots());
+        // The page this lookup came from: an Add offer anchors a new card to it, and a word that
+        // already has a card may save it as another place.
+        if (definition && !cachePath.empty()) {
+          definition->setPageCardContext(controller.getLookupWord(), buildLookupExcerpt(), chapterTitle_);
+        }
         if (!definition) {
           LOG_ERR("DWS", "OOM: DictionaryDefinitionActivity");
           forceFullRepaintOnNextRender();
@@ -2078,6 +2137,11 @@ void DictionaryWordSelectActivity::loop() {
       return;
     }
     lookupSelectedWord();
+    return;
+  }
+
+  if (mode_ == Mode::Select) {
+    handleSelectInput();
     return;
   }
 
@@ -2351,6 +2415,7 @@ void DictionaryWordSelectActivity::loop() {
 }
 
 const char* DictionaryWordSelectActivity::confirmHintLabel() const {
+  if (mode_ == Mode::Select) return tr(STR_SELECT);
   return mode_ == Mode::HighlightRange ? tr(STR_ADD_HIGHLIGHT) : tr(STR_LOOKUP_SHORT);
 }
 
@@ -2389,7 +2454,8 @@ void DictionaryWordSelectActivity::handleHighlightInput() {
   }
 }
 
-void DictionaryWordSelectActivity::emitQuoteResult(int fromFlatIdx, int toFlatIdx, std::string previewText) {
+void DictionaryWordSelectActivity::emitQuoteResult(int fromFlatIdx, int toFlatIdx, std::string previewText,
+                                                   const uint8_t* replaced, const int replacedCount) {
   if (fromFlatIdx < 0 || toFlatIdx < 0) {
     DictUtils::cancelAndFinish(*this);  // selection went stale; treat as cancel
     return;
@@ -2405,6 +2471,10 @@ void DictionaryWordSelectActivity::emitQuoteResult(int fromFlatIdx, int toFlatId
   result.startWordIndex = charLoOf(lo);
   result.endWordIndex = charHiOf(hi);
   result.previewText = std::move(previewText);
+  result.editCount =
+      static_cast<uint8_t>(std::clamp(replacedCount, 0, static_cast<int>(HighlightRangeResult::kMaxEdits)));
+  for (int i = 0; i < result.editCount; i++) result.editMarks[i] = replaced[i];
+  result.marksClock = marksClock_;
   setResult(ActivityResult{std::move(result)});
   finish();
 }
@@ -2508,6 +2578,8 @@ void DictionaryWordSelectActivity::planGlossCells(const char* token, const char*
   gloss_->bandCount = 0;
   gloss_->bandMore = false;
   gloss_->bandWholeReading = false;
+  // A grammar pattern (前に) is read as a phrase, not as characters to enlarge.
+  if (gloss_->grammarStop) return;
 
   uint32_t tokenCps[2] = {};
   int kanjiTotal = 0;
@@ -3125,6 +3197,13 @@ void DictionaryWordSelectActivity::selectGlossDict(const std::string& token) {
   }
 }
 
+bool DictionaryWordSelectActivity::useGrammarGlossDict() {
+  const int idx = DictTabs::grammarDictIndex();
+  if (idx < 0) return false;
+  gloss_->useAlt = openGlossAltDict(DictionaryRegistry::nameHash(dictionaryRegistry.getEntries()[idx].name.c_str()));
+  return gloss_->useAlt;
+}
+
 bool DictionaryWordSelectActivity::openGlossAltDict(const uint32_t dictHash) {
   if (gloss_->alt && gloss_->alt->hash == dictHash) return gloss_->alt->ok;
   if (!gloss_->alt) {
@@ -3308,10 +3387,14 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
     snprintf(gloss_->missPhrase, sizeof(gloss_->missPhrase), "%s", ranged ? token.c_str() : "");
     HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossProbe);
     selectGlossDict(token);
+    // A grammar stop (前に after 食べる) reads the grammar dictionary, unless a card chose one.
+    gloss_->grammarStop = !ranged && !gloss_->useAlt && isGrammarStopAt(currIdx) && useGrammarGlossDict();
     // How the box settled, for the segmentation trace below.
     const char* via = "exact";
     std::string viaForm;
     std::string edgeForm;
+    // The forms that led from the token to its entry ("negative · past"), when via is "form".
+    char formNote[80] = "";
     if (token.empty() || (!ranged && DictGloss::isLoneSmallKana(token.c_str()))) {
       // nothing to look up (a lone っ/ー is a segmentation leftover, see isLoneSmallKana)
       via = "skip";
@@ -3377,7 +3460,9 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
             viaForm = noun;
           }
         }
-        for (const auto& c : Deinflector::deinflect(token)) {
+        const auto cands = Deinflector::deinflect(token);
+        for (size_t ci = 0; ci < cands.size(); ci++) {
+          const auto& c = cands[ci];
           if (n > 0) break;
           if (c.text == token) continue;
           // On the label path a guess must be the class it was guessed as (はいる is godan).
@@ -3396,9 +3481,42 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
           if (n > 0) {
             via = "form";
             viaForm = c.text;
+            Deinflector::describe(cands, ci, formNote, sizeof(formNote));
             break;
           }
           if (++probes >= kMaxFormProbes) break;
+        }
+        // Honorific お/ご + stem + になる and humble お/ご + stem + する are the verb itself
+        // (お帰りになる -> 帰る, お待ちしております -> 待つ).
+        static constexpr char kNiNaru[] = "\xE3\x81\xAB\xE3\x81\xAA\xE3\x82\x8B";  // になる
+        const bool honorificPrefix =
+            token.size() > 3 && (token.compare(0, 3, "\xE3\x81\x8A") == 0 || token.compare(0, 3, "\xE3\x81\x94") == 0);
+        size_t verbProbes = 0;
+        for (size_t ci = 0; n == 0 && honorificPrefix && !kanjiWordHit && ci < cands.size() && verbProbes < 8; ci++) {
+          const std::string& text = cands[ci].text;
+          const bool naru = text.size() > 9 && text.compare(text.size() - 9, 9, kNiNaru) == 0;
+          const bool suru = !naru && text.size() > 6 && text.compare(text.size() - 6, 6, kSuru) == 0;
+          if (!naru && !suru) continue;
+          const std::string stem = text.substr(3, text.size() - 3 - (naru ? 9 : 6));
+          if (stem.empty()) continue;
+          const auto verbs = Deinflector::deinflect(stem + "\xE3\x81\xBE\xE3\x81\x99");  // ます
+          for (size_t vi = 1; n == 0 && vi < verbs.size() && verbProbes < 8; vi++) {
+            const WordCondition vc = verbs[vi].condition;
+            if (vc != WordCondition::V1 && vc != WordCondition::V5 && vc != WordCondition::VK) continue;
+            verbProbes++;
+            n = tryForm(verbs[vi].text, vc, /*mustFit=*/true);
+            if (n == 0) continue;
+            via = "form";
+            viaForm = verbs[vi].text;
+            char inner[64];
+            Deinflector::describe(cands, ci, inner, sizeof(inner));
+            const char* kind = naru ? "honorific" : "humble";
+            if (std::strncmp(inner, kind, std::strlen(kind)) == 0) {
+              snprintf(formNote, sizeof(formNote), "%s", inner);
+            } else {
+              snprintf(formNote, sizeof(formNote), "%s%s%s", kind, inner[0] ? " \xC2\xB7 " : "", inner);
+            }
+          }
         }
         if (n == 0 && !heldForm.empty()) {
           n = DictGloss::readEntry(glossCtx(), glossDictFile(), heldForm.c_str(), gloss_->raw, sizeof(gloss_->raw));
@@ -3447,6 +3565,21 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
           via = "exact";
         }
       }
+    }
+    // The forms and the grammar mark go at the start of the body, before the warm and the fit
+    // read it: "(negative · past) v1 vt. to eat", "Grammar · before ~ing".
+    if (n > 0 && !ranged) {
+      const bool viaForms = std::strcmp(via, "form") == 0 && formNote[0];
+      char note[112] = "";
+      if (gloss_->grammarStop) {
+        snprintf(note, sizeof(note), viaForms ? "%s (%s)" : "%s", tr(STR_GLOSS_GRAMMAR), formNote);
+      } else if (viaForms) {
+        snprintf(note, sizeof(note), "(%s)", formNote);
+      }
+      if (note[0]) n = DictGloss::insertNote(gloss_->raw, n, sizeof(gloss_->raw), note);
+      if (gloss_->grammarStop) SdDebugLog::log("DGL", "grammar stop '%s' note='%s'", token.c_str(), note);
+    } else if (gloss_->grammarStop && n == 0) {
+      SdDebugLog::log("DGL", "grammar stop '%s' not in the grammar dictionary", token.c_str());
     }
     const unsigned long tProbe = millis();
     unsigned long tWarm = tProbe;
@@ -3797,14 +3930,18 @@ void DictionaryWordSelectActivity::drawPageMarks(const int bandTop, const int ba
                          markKey_.markPageCount, bandTop, bandBottom);
 }
 
-// An image may need decoding; a border box or <pre> outline would be redrawn whole over text
+// An image may need decoding; a border box, <pre> outline or drop cap would be redrawn whole over text
 // outside the strip (a shade fill writes both inks), or lose its edges inside it.
 bool DictionaryWordSelectActivity::stripNeedsFullRepaint(int y, int height) const {
   if (!page) return false;
   const int pad = renderer.getLineHeight(SETTINGS.getReaderFontId());
   for (const auto& el : page->elements) {
     const PageElementTag tag = el->getTag();
-    if (tag != TAG_PageImage && tag != TAG_PageBorderBox && tag != TAG_PageBox) continue;
+    const bool inlineImages = tag == TAG_PageLine && static_cast<const PageLine&>(*el).getBlock()->hasInlineImages();
+    if (!inlineImages && tag != TAG_PageImage && tag != TAG_PageBorderBox && tag != TAG_PageBox &&
+        tag != TAG_PageDropCap) {
+      continue;
+    }
     int top, bottom;
     elementExtent(renderer, *el, marginTop, pad, top, bottom);
     if (bottom > y && top < y + height) return true;
@@ -4097,6 +4234,7 @@ bool DictionaryWordSelectActivity::currentMarksRect(const int currIdx, const int
     }
   }
   if (gloss_ && gloss_->place) out = unionRect(out, {gloss_->x, gloss_->y, gloss_->width, gloss_->height});
+  if (mode_ == Mode::Select) out = unionRect(out, selectChrome_);  // handles and bar (drawSelectChrome)
   return out.width > 0 && out.height > 0;
 }
 
@@ -4201,6 +4339,12 @@ void DictionaryWordSelectActivity::render(RenderLock&&) {
       }
 
       prewarmHighlightGlyphs(currIdx);
+      if (mode_ == Mode::Select) {
+        // Pairs with "ERS: hold band": the reader inverted the held word before this screen drew.
+        const auto band = navigator.computeDirtyRect(-1, currIdx, lineHeight, &renderer);
+        SdDebugLog::log("DWS", "select entry band=(%d,%d %dx%d) idx=%d multi=%d", band.x, band.y, band.width,
+                        band.height, currIdx, navigator.isMultiSelecting() ? 1 : 0);
+      }
 
       auto setup = navigator.renderHighlightDifferential(renderer, lineHeight, /*prevWordIdx=*/-1, currIdx);
       bool snapshotPrimed = setup.has_value();
@@ -4215,6 +4359,7 @@ void DictionaryWordSelectActivity::render(RenderLock&&) {
         navigator.renderHighlight(renderer, lineHeight);
       }
       drawGloss();
+      if (mode_ == Mode::Select) drawSelectChrome(lineHeight);
       const auto labels = mappedInput.mapLabels(backHintLabel(), confirmHintLabel(), "", "");
       GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
       countRepaint(false);
@@ -4296,6 +4441,7 @@ void DictionaryWordSelectActivity::render(RenderLock&&) {
   if (gloss_) gloss_->drawnY = kGlossNotDrawn;
   HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossDraw);
   drawGloss();
+  if (mode_ == Mode::Select) drawSelectChrome(lineHeight);
   const unsigned long tGloss = millis();
 
   const auto labels = mappedInput.mapLabels(backHintLabel(), confirmHintLabel(), "", "");
@@ -4352,4 +4498,483 @@ void DictionaryWordSelectActivity::render(RenderLock&&) {
 
   prevHighlightIdx_ = currIdx;
   nextRenderMode_ = snapshotPrimed ? RenderMode::Differential : RenderMode::FullPage;
+}
+
+// ---------------------------------------------------------------------------
+// Select mode: the page hold's range with drag handles and an action bar
+// ---------------------------------------------------------------------------
+
+namespace {
+// Handle drawing: a bar down the range's outer edge, ending in a knob below the line.
+constexpr int kHandleBarW = 2;
+constexpr int kKnobR = 6;
+// Space between the bar row and the range (past the knob on the lower side).
+constexpr int kSelectBarGap = 6;
+
+bool inRect(const WordSelectNavigator::Rect& r, const int x, const int y) {
+  return r.width > 0 && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+}
+}  // namespace
+
+bool DictionaryWordSelectActivity::selectRange(int& lo, int& hi) const {
+  if (!navigator.isMultiSelecting()) return false;
+  const int anchor = navigator.getAnchorFlatIndex();
+  const int cursor = navigator.getCurrentFlatIndex();
+  if (anchor < 0 || cursor < 0) return false;
+  lo = std::min(anchor, cursor);
+  hi = std::max(anchor, cursor);
+  return true;
+}
+
+void DictionaryWordSelectActivity::setPageHighlights(const PageHighlight* highlights, const int count,
+                                                     const uint32_t marksClock) {
+  pageHighlightCount_ = std::clamp(count, 0, kMaxPageHighlights);
+  for (int i = 0; i < pageHighlightCount_; i++) pageHighlights_[i] = highlights[i];
+  marksClock_ = marksClock;
+}
+
+bool DictionaryWordSelectActivity::heldHighlightRange(int& lo, int& hi) const {
+  if (heldHighlight_ < 0 || heldHighlight_ >= pageHighlightCount_ || navigator.wordCount() <= 0) return false;
+  const PageHighlight& h = pageHighlights_[heldHighlight_];
+  const int lastTok = charHiOf(navigator.wordCount() - 1);
+  lo = flatOfChar(h.lo);
+  hi = flatOfChar(std::min<int>(h.hi, lastTok));
+  return lo >= 0 && hi >= lo;
+}
+
+void DictionaryWordSelectActivity::openSelectRangeAt(const int flat) {
+  selectHighlightAt(flat);
+  const int from = heldHighlight_ >= 0 ? selectRestoreLo_ : flat;
+  const int to = heldHighlight_ >= 0 ? selectRestoreHi_ : flat;
+  selectRestoreLo_ = selectRestoreHi_ = -1;
+  navigator.endMultiSelect();
+  if (from < 0 || !navigator.beginMultiSelectAt(from)) return;
+  if (to != from) navigator.selectFlatIndex(to, /*allowSkipped=*/true);
+}
+
+void DictionaryWordSelectActivity::selectHighlightAt(const int flat) {
+  heldHighlight_ = -1;
+  if (flat < 0 || navigator.wordCount() <= 0) return;
+  const int tokLo = charLoOf(flat);
+  const int tokHi = charHiOf(flat);
+  for (int i = 0; i < pageHighlightCount_; i++) {
+    const PageHighlight& h = pageHighlights_[i];
+    if (h.lo > tokHi || h.hi < tokLo) continue;
+    heldHighlight_ = i;
+    int lo = 0;
+    int hi = 0;
+    if (!heldHighlightRange(lo, hi)) {
+      heldHighlight_ = -1;
+      return;
+    }
+    selectRestoreLo_ = lo;
+    selectRestoreHi_ = hi;
+    SdDebugLog::log("DWS", "select held highlight bm=%u tokens=%u..%u words=%d..%d crosses=%d", h.bmIndex, h.lo, h.hi,
+                    lo, hi, h.crossesPage ? 1 : 0);
+    return;
+  }
+}
+
+bool DictionaryWordSelectActivity::lookupSizedRange(const int lo, const int hi) const {
+  int words = 0;
+  bool cjkCells = true;
+  for (int i = lo; i <= hi; i++) {
+    const auto* w = navigator.getWordAt(i);
+    if (!w || w->continuationOf >= 0) continue;  // a hyphenated word's second half is the same word
+    ++words;
+    // One CJK character is 3 UTF-8 bytes, so a word that long or shorter is a single cell.
+    if (w->textLen > 4 || static_cast<unsigned char>(navigator.getDisplay(*w)[0]) < 0xE0) cjkCells = false;
+  }
+  return words <= 4 || (cjkCells && words <= 8);
+}
+
+void DictionaryWordSelectActivity::buildSelectBar(const int lo, const int hi) {
+  int heldLo = 0;
+  int heldHi = 0;
+  const bool onHeld = heldHighlightRange(heldLo, heldHi) && heldLo == lo && heldHi == hi;
+  int count = 0;
+  const auto add = [this, &count](const SelectAct act, const char* label) {
+    selectActs_[count] = act;
+    selectLabels_[count] = label;
+    ++count;
+  };
+  if (selectHasDict_ && lookupSizedRange(lo, hi)) add(SelectAct::LookUp, tr(STR_LOOKUP_SHORT));
+  if (!onHeld) add(SelectAct::Highlight, tr(STR_ADD_HIGHLIGHT));
+  if (onHeld || selectDeletable_) add(SelectAct::Remove, tr(STR_REMOVE));
+  if (count != selectActCount_) {
+    SdDebugLog::log("DWS", "select bar acts=%d range=%d..%d held=%d card=%d", count, lo, hi, onHeld ? 1 : 0,
+                    selectDeletable_ ? 1 : 0);
+    if (selectFocus_ >= count) selectFocus_ = count - 1;
+  }
+  selectActCount_ = count;
+}
+
+WordSelectNavigator::Rect DictionaryWordSelectActivity::selectHandleRect(const bool start, const int lineHeight) const {
+  int lo = 0;
+  int hi = 0;
+  if (!selectRange(lo, hi)) return {};
+  const auto band = navigator.computeDirtyRect(-1, start ? lo : hi, lineHeight, &renderer);
+  if (band.width <= 0) return {};
+  const int half = std::max(lineHeight / 2, kKnobR * 2);
+  if (navigator.isVertical()) {
+    // Columns: a cell high, from past the knob (left of the cell) to the cell's right edge.
+    const int y = start ? band.y : band.y + band.height;
+    return {band.x - kKnobR * 2 - half, y - half, band.width + kKnobR * 2 + half, half * 2};
+  }
+  // Finger-sized: a line height wide, from the band's top to past the knob.
+  const int x = start ? band.x : band.x + band.width;
+  return {x - half, band.y, half * 2, band.height + kKnobR * 2 + half};
+}
+
+void DictionaryWordSelectActivity::grabSelectEnd(const DragEnd end) {
+  int lo = 0;
+  int hi = 0;
+  if (!selectRange(lo, hi)) return;
+  // The cursor is the end that moves: anchor the range at the other end.
+  const int fixed = end == DragEnd::Start ? hi : lo;
+  const int moving = end == DragEnd::Start ? lo : hi;
+  navigator.endMultiSelect();
+  navigator.beginMultiSelectAt(fixed);
+  navigator.selectFlatIndex(moving, /*allowSkipped=*/true);
+}
+
+void DictionaryWordSelectActivity::drawSelectChrome(const int lineHeight) {
+  selectChrome_ = {};
+  int lo = 0;
+  int hi = 0;
+  if (!selectRange(lo, hi)) return;
+  const auto first = navigator.computeDirtyRect(-1, lo, lineHeight, &renderer);
+  const auto last = navigator.computeDirtyRect(-1, hi, lineHeight, &renderer);
+  if (first.width <= 0 || last.width <= 0) return;
+
+  const bool vertical = navigator.isVertical();
+  if (vertical) {
+    // Columns: the row layout turned a quarter. Start across the first cell's top, end across the
+    // last cell's bottom, each knob on the left: the side the next column lies on.
+    const auto drawHandle = [&](const int y, const auto& band) {
+      renderer.fillRect(band.x - kKnobR, y - kHandleBarW / 2, band.width + kKnobR, kHandleBarW, true);
+      renderer.fillRoundedRect(band.x - kKnobR * 2, y - kKnobR, kKnobR * 2, kKnobR * 2, kKnobR, Color::Black);
+      selectChrome_ = unionRect(selectChrome_,
+                                {band.x - kKnobR * 2 - 1, y - kKnobR - 1, band.width + kKnobR * 2 + 1, kKnobR * 2 + 2});
+    };
+    drawHandle(first.y, first);
+    drawHandle(last.y + last.height, last);
+  } else {
+    // Handles: start on the first word's left edge, end on the last word's right edge.
+    const auto drawHandle = [&](const int x, const auto& band) {
+      renderer.fillRect(x - kHandleBarW / 2, band.y, kHandleBarW, band.height + kKnobR, true);
+      renderer.fillRoundedRect(x - kKnobR, band.y + band.height, kKnobR * 2, kKnobR * 2, kKnobR, Color::Black);
+      selectChrome_ = unionRect(selectChrome_, {x - kKnobR - 1, band.y, kKnobR * 2 + 2, band.height + kKnobR * 2 + 1});
+    };
+    drawHandle(first.x, first);
+    drawHandle(last.x + last.width, last);
+  }
+
+  buildSelectBar(lo, hi);
+  if (selectDragging_.load() || selectActCount_ == 0) return;
+  // The bar: above the range's first line, else below its last, inside the safe area.
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer);
+  const int rowH = TouchActionBar::rowHeight(renderer, UI_10_FONT_ID);
+  const int knobBelow = vertical ? kKnobR : kKnobR * 2;
+  int y = first.y - kSelectBarGap - rowH - (vertical ? kKnobR : 0);
+  if (y < safe.y) {
+    y = last.y + last.height + knobBelow + kSelectBarGap;
+    if (y + rowH > safe.y + safe.height) {
+      // A column range from top to bottom: the edge farther from the range's middle.
+      const int mid = (first.y + last.y + last.height) / 2;
+      y = vertical && mid < safe.y + safe.height / 2 ? safe.y + safe.height - rowH : safe.y;
+    }
+  }
+  // A column range centres on its first column; a range on one line on itself.
+  const int centerX = vertical            ? first.x + first.width / 2
+                      : first.y == last.y ? (first.x + last.x + last.width) / 2
+                                          : safe.x + safe.width / 2;
+  if (vertical) {
+    SdDebugLog::log("DWS", "select vertical lo=%d hi=%d first=(%d,%d) last=(%d,%d) bar=(%d,%d) deletable=%d", lo, hi,
+                    first.x, first.y, last.x, last.y + last.height, centerX, y, selectDeletable_ ? 1 : 0);
+  }
+  selectBar_.layoutRow(renderer, UI_10_FONT_ID, selectLabels_, selectActCount_, y, centerX, safe.x,
+                       safe.x + safe.width);
+  selectBar_.draw(renderer, UI_10_FONT_ID, selectLabels_, selectFocus_);
+  int bx = 0, by = 0, bw = 0, bh = 0;
+  selectBar_.bounds(bx, by, bw, bh);
+  selectChrome_ = unionRect(selectChrome_, {bx, by, bw, bh});
+}
+
+void DictionaryWordSelectActivity::runSelectAction(const SelectAct act) {
+  int lo = 0;
+  int hi = 0;
+  if (!selectRange(lo, hi)) {
+    DictUtils::cancelAndFinish(*this);
+    return;
+  }
+  selectFocus_ = -1;
+  switch (act) {
+    case SelectAct::LookUp: {
+      // Kept to put back if the lookup returns here (nothing found, cancelled).
+      selectRestoreLo_ = lo;
+      selectRestoreHi_ = hi;
+      // One word with the gloss box on: the box previews it, as a Look Up from the page menu does.
+      if (lo == hi && SETTINGS.getReaderInlineGloss()) {
+        const auto band =
+            navigator.computeDirtyRect(-1, lo, renderer.getLineHeight(SETTINGS.getReaderFontId()), &renderer);
+        if (band.width > 0) {
+          SelectionActionResult result;
+          result.action = SelectionActionResult::Action::LookUpGloss;
+          result.x = static_cast<int16_t>(band.x + band.width / 2);
+          result.y = static_cast<int16_t>(band.y + band.height / 2);
+          setResult(ActivityResult{result});
+          finish();
+          return;
+        }
+      }
+      const std::string phrase = lo == hi ? std::string() : navigator.buildPhrase(lo, hi);
+      navigator.endMultiSelect();
+      if (lo == hi) {
+        navigator.selectFlatIndex(lo, /*allowSkipped=*/true);
+        lookupSelectedWord();
+      } else {
+        navigator.selectFlatIndex(hi, /*allowSkipped=*/true);
+        controller.lookupOrPopup(phrase);
+      }
+      return;
+    }
+    case SelectAct::Highlight: {
+      // Saved highlights it overlaps that stay on this page merge into it. One that runs onto
+      // another page is left as it is: replacing it with this page's part would cut it short.
+      uint8_t replaced[HighlightRangeResult::kMaxEdits];
+      int replacedCount = 0;
+      if (pageHighlightCount_ > 0) {
+        const int lastTok = charHiOf(navigator.wordCount() - 1);
+        int tokLo = charLoOf(lo);
+        int tokHi = charHiOf(hi);
+        bool grew = true;
+        uint32_t taken = 0;
+        while (grew) {  // a merged highlight can reach one more
+          grew = false;
+          for (int i = 0; i < pageHighlightCount_; i++) {
+            const PageHighlight& h = pageHighlights_[i];
+            if ((taken >> i) & 1u || h.crossesPage || h.hi > lastTok || h.lo > tokHi || h.hi < tokLo) continue;
+            taken |= 1u << i;
+            replaced[replacedCount++] = h.bmIndex;
+            tokLo = std::min<int>(tokLo, h.lo);
+            tokHi = std::max<int>(tokHi, h.hi);
+            grew = true;
+          }
+        }
+        if (replacedCount > 0) {
+          lo = std::min(lo, flatOfChar(tokLo));
+          hi = std::max(hi, flatOfChar(tokHi));
+          SdDebugLog::log("DWS", "select highlight merges=%d words=%d..%d", replacedCount, lo, hi);
+        }
+      }
+      std::string text;
+      const auto* w = navigator.getWordAt(lo);
+      if (lo == hi && w) {
+        // A word split over two lines shows half of itself; its lookup text is the whole word.
+        const bool split = w->continuationIndex >= 0 || w->continuationOf >= 0;
+        text = split ? navigator.getLookup(*w) : navigator.getDisplay(*w);
+      } else {
+        text = navigator.buildPhrase(lo, hi);
+      }
+      emitQuoteResult(lo, hi, std::move(text), replaced, replacedCount);
+      return;
+    }
+    case SelectAct::Remove: {
+      int heldLo = 0;
+      int heldHi = 0;
+      if (heldHighlightRange(heldLo, heldHi) && heldLo == lo && heldHi == hi) {
+        HighlightRangeResult result;
+        result.remove = true;
+        result.editCount = 1;
+        result.editMarks[0] = pageHighlights_[heldHighlight_].bmIndex;
+        result.marksClock = marksClock_;
+        setResult(ActivityResult{std::move(result)});
+        finish();
+        return;
+      }
+      SelectionActionResult result;  // the card under the held word
+      result.action = SelectionActionResult::Action::DeleteMark;
+      setResult(ActivityResult{result});
+      finish();
+      return;
+    }
+  }
+}
+
+void DictionaryWordSelectActivity::handleSelectInput() {
+  const int lineHeight = renderer.getLineHeight(SETTINGS.getReaderFontId());
+
+  // A lookup that came back here (nothing found, cancelled) closed the range: put it back.
+  if (!navigator.isMultiSelecting()) {
+    const int cur = navigator.getCurrentFlatIndex();
+    const bool restore =
+        selectRestoreLo_ >= 0 && navigator.getWordAt(selectRestoreLo_) && navigator.getWordAt(selectRestoreHi_);
+    const int from = restore ? selectRestoreLo_ : cur;
+    const int to = restore ? selectRestoreHi_ : cur;
+    selectRestoreLo_ = selectRestoreHi_ = -1;
+    if (from < 0 || !navigator.beginMultiSelectAt(from)) {
+      DictUtils::cancelAndFinish(*this);
+      return;
+    }
+    if (to != from) navigator.selectFlatIndex(to, /*allowSkipped=*/true);
+    forceFullRepaintOnNextRender();
+    requestUpdate();
+    return;
+  }
+
+  // Ran past the page's last word (side buttons): the highlight carries on to the next page.
+  if (const int edge = navigator.takePageEdge(); edge != 0) {
+    if (edge > 0 && highlightCanContinue_) emitContinueResult();
+    return;
+  }
+
+  if (mappedInput.hasTouch()) {
+    // The bar first: a finger on a button fills it, and its lift there runs the action.
+    if (!selectDragging_.load()) {
+      const int tapped = selectBar_.poll(renderer, mappedInput);
+      if (tapped >= 0 && tapped < selectActCount_) {
+        runSelectAction(selectActs_[tapped]);
+        return;
+      }
+    }
+
+    int tx = 0;
+    int ty = 0;
+    const bool held = mappedInput.isScreenTouchHeld(tx, ty);
+    if (held && !contactJudged_) {
+      contactJudged_ = true;
+      int bx = 0, by = 0, bw = 0, bh = 0;
+      selectBar_.bounds(bx, by, bw, bh);
+      const bool onBar = selectBar_.active() && !selectDragging_.load() && inRect({bx, by, bw, bh}, tx, ty);
+      // The end handle wins where both overlap (a one-word range): extending forward is the common drag.
+      const auto endRect = selectHandleRect(false, lineHeight);
+      const auto startRect = selectHandleRect(true, lineHeight);
+      dragEnd_ = onBar                       ? DragEnd::None
+                 : inRect(endRect, tx, ty)   ? DragEnd::End
+                 : inRect(startRect, tx, ty) ? DragEnd::Start
+                                             : DragEnd::None;
+      if (dragEnd_ != DragEnd::None) {
+        int lo = 0;
+        int hi = 0;
+        selectRange(lo, hi);
+        const auto band = navigator.computeDirtyRect(-1, dragEnd_ == DragEnd::Start ? lo : hi, lineHeight, &renderer);
+        dragOffsetX_ = tx - (band.x + band.width / 2);
+        dragOffsetY_ = ty - (band.y + band.height / 2);
+        dragPastEnd_ = false;
+        grabSelectEnd(dragEnd_);
+        selectBar_.resetPress();
+        selectDragging_.store(true);
+        requestUpdate();  // hides the bar while the handle moves
+      }
+    }
+    if (dragEnd_ != DragEnd::None) {
+      if (held) {
+        const int px = tx - dragOffsetX_;
+        const int py = ty - dragOffsetY_;
+        const int hit = navigator.wordIndexAtPoint(px, py, lineHeight);
+        const int last = static_cast<int>(navigator.wordCount()) - 1;
+        int target = hit;
+        dragPastEnd_ = false;
+        // Not on a column page: blank space below a short column is not past the page's end.
+        if (hit < 0 && dragEnd_ == DragEnd::End && last >= 0 && !navigator.isVertical()) {
+          // Below the last line: hold the end on the page's last word, and carry on at the lift.
+          const auto lastBand = navigator.computeDirtyRect(-1, last, lineHeight, &renderer);
+          if (py > lastBand.y + lastBand.height + lineHeight / 2) {
+            target = last;
+            dragPastEnd_ = highlightCanContinue_;
+          }
+        }
+        if (target >= 0 && target != navigator.getCurrentFlatIndex() &&
+            navigator.selectFlatIndex(target, /*allowSkipped=*/true)) {
+          requestUpdate();
+        }
+        return;
+      }
+      // The lift ends the drag; it is no tap.
+      dragEnd_ = DragEnd::None;
+      contactJudged_ = false;
+      selectDragging_.store(false);
+      if (dragPastEnd_) {
+        dragPastEnd_ = false;
+        emitContinueResult();
+        return;
+      }
+      requestUpdate();  // the bar comes back beside the range
+      return;
+    }
+    if (!held) contactJudged_ = false;
+
+    // A hold on another word starts a new range there.
+    if (mappedInput.wasScreenLongPress(tx, ty)) {
+      const int hit = navigator.wordIndexAtPoint(tx, ty, lineHeight);
+      if (hit >= 0) {
+        // The card Remove offered was the first held word's; this hold names its own highlight.
+        selectDeletable_ = false;
+        openSelectRangeAt(hit);
+        selectFocus_ = -1;
+        requestUpdate();
+      }
+      return;
+    }
+    if (mappedInput.wasScreenTapped(tx, ty)) {
+      int bx = 0, by = 0, bw = 0, bh = 0;
+      selectBar_.bounds(bx, by, bw, bh);
+      if (selectBar_.active() && inRect({bx, by, bw, bh}, tx, ty)) return;  // a gap between buttons
+      const int hit = navigator.wordIndexAtPoint(tx, ty, lineHeight);
+      if (hit < 0) {
+        DictUtils::cancelAndFinish(*this);  // blank page: back to reading
+        return;
+      }
+      int lo = 0;
+      int hi = 0;
+      if (selectRange(lo, hi) && hit >= lo && hit <= hi) return;
+      navigator.endMultiSelect();
+      navigator.beginMultiSelectAt(hit);
+      selectFocus_ = -1;
+      requestUpdate();
+      return;
+    }
+    if (mappedInput.wasSwipe() != MappedInputManager::SwipeDir::None && !mappedInput.wasHomeGesture()) {
+      DictUtils::cancelAndFinish(*this);
+      return;
+    }
+  }
+
+  // Front and side buttons. While the bar has no focus they move the range's end, as in highlight
+  // select; Confirm focuses the bar, whose buttons they then step through.
+  using Button = MappedInputManager::Button;
+  if (selectFocus_ >= 0) {
+    if (mappedInput.wasReleased(Button::Back)) {
+      selectFocus_ = -1;
+      requestUpdate();
+      return;
+    }
+    if (mappedInput.wasReleased(Button::Confirm)) {
+      runSelectAction(selectActs_[std::clamp(selectFocus_, 0, selectActCount_ - 1)]);
+      return;
+    }
+    int step = 0;
+    if (mappedInput.wasPressed(Button::Right) || mappedInput.wasPressed(Button::Down)) step = 1;
+    if (mappedInput.wasPressed(Button::Left) || mappedInput.wasPressed(Button::Up)) step = -1;
+    if (step != 0 && selectActCount_ > 0) {
+      selectFocus_ = (selectFocus_ + step + selectActCount_) % selectActCount_;
+      requestUpdate();
+    }
+    return;
+  }
+  if (mappedInput.wasReleased(Button::Back)) {
+    DictUtils::cancelAndFinish(*this);
+    return;
+  }
+  if (mappedInput.wasReleased(Button::Confirm) && selectActCount_ > 0) {
+    selectFocus_ = 0;
+    requestUpdate();
+    return;
+  }
+  // One step per frame shown, as on the other button paths (see stepFramePending_).
+  if (!stepFramePending_.load() && navigator.handleNavigation(mappedInput, renderer)) {
+    stepFramePending_.store(true);
+    requestUpdate();
+  }
 }

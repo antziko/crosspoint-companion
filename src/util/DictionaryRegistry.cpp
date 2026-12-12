@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstring>
 
+#include "DictTabs.h"
 #include "Dictionary.h"
 
 // Candidate SD card root directories for dictionaries, checked in priority order.
@@ -170,8 +171,20 @@ std::string resolveLangDictPath(const uint8_t lang) {
   std::string path = Dictionary::readLangDictPath(lang);
   if (!inGroup(path)) path = Dictionary::readDictPath(nullptr);
   if (!inGroup(path)) {
-    const int first = dictionaryRegistry.firstIndexInLang(want);
-    path = first >= 0 ? dictionaryRegistry.getEntries()[first].basePath : std::string();
+    // Nothing chosen for this language: its first word dictionary. A grammar or names
+    // dictionary (bee-ja-grammar sorts before jmdict-ja-en) only when the group has nothing else.
+    const auto& entries = dictionaryRegistry.getEntries();
+    int pick = -1;
+    for (int i = 0; i < static_cast<int>(entries.size()); i++) {
+      if (entries[i].lang != want) continue;
+      if (pick < 0) pick = i;
+      const uint8_t slot = DictTabs::slotOf(i);
+      if (slot != DictTabs::kGrammar && slot != DictTabs::kNames) {
+        pick = i;
+        break;
+      }
+    }
+    path = pick >= 0 ? entries[pick].basePath : std::string();
   }
   return path;
 }

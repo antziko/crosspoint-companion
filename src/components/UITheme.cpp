@@ -1,6 +1,7 @@
 #include "UITheme.h"
 
 #include <BoardConfig.h>
+#include <Epub.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HalGPIO.h>
@@ -14,6 +15,7 @@
 #include "CrossPointState.h"
 #include "MappedInputManager.h"
 #include "RecentBooksStore.h"
+#include "SdCardFontSystem.h"
 #include "components/CoverGridHomeUi.h"
 #include "components/UIScale.h"
 #include "components/themes/BaseTheme.h"
@@ -21,6 +23,7 @@
 #include "components/themes/lyra/LyraTheme.h"
 #include "components/themes/roundedraff/RoundedRaffTheme.h"
 #include "components/themes/vega/VegaTheme.h"
+#include "fontIds.h"
 
 // main.cpp's renderer singleton; the compact header height is a font metric, and
 // MappedInputManager.cpp reaches it the same way.
@@ -110,13 +113,15 @@ int UITheme::compactHeaderHeight() {
   // and its title does not sit against the panel's top edge.
   constexpr int kTitlePadding = 10;
   constexpr int kFallbackLineHeight = 20;
+  // The board's header offset lowers the band like the full bar (BaseTheme::drawCompactHeader).
+  const int offset = std::max<int>(0, BoardConfig::ACTIVE.headerOffsetY);
   static int resolved = 0;
   if (resolved == 0) {
     const int lineHeight = renderer.getLineHeight(uiScaleSpec().titleFontId);
-    if (lineHeight <= 0) return kFallbackLineHeight + kTitlePadding * 2;
+    if (lineHeight <= 0) return kFallbackLineHeight + kTitlePadding * 2 + offset;
     resolved = lineHeight + kTitlePadding * 2;
   }
-  return resolved;
+  return resolved + offset;
 }
 
 const ThemeMetrics& UITheme::getMetrics() const {
@@ -228,10 +233,17 @@ Rect UITheme::getSafeHeaderRect(const GfxRenderer& renderer) {
   return Rect{safe.x, safe.y + metrics.topPadding, safe.width, metrics.headerHeight};
 }
 
+namespace {
+// Epub::getThumbBmpPath's gray suffix; only EPUB caches make gray thumbnails.
+const char* grayThumbSuffix(const std::string& coverBmpPath) {
+  return coverBmpPath.find("/epub_") != std::string::npos ? Epub::grayThumbSuffix() : "";
+}
+}  // namespace
+
 std::string UITheme::getCoverThumbPath(std::string coverBmpPath, int coverHeight) {
   size_t pos = coverBmpPath.find("[HEIGHT]", 0);
   if (pos != std::string::npos) {
-    coverBmpPath.replace(pos, 8, std::to_string(coverHeight));
+    coverBmpPath.replace(pos, 8, std::to_string(coverHeight) + grayThumbSuffix(coverBmpPath));
   }
   return coverBmpPath;
 }
@@ -239,7 +251,7 @@ std::string UITheme::getCoverThumbPath(std::string coverBmpPath, int coverHeight
 std::string UITheme::getCoverThumbFitPath(std::string coverBmpPath, const int width, const int height) {
   const size_t pos = coverBmpPath.find("[HEIGHT]", 0);
   if (pos != std::string::npos) {
-    coverBmpPath.replace(pos, 8, std::to_string(width) + "x" + std::to_string(height));
+    coverBmpPath.replace(pos, 8, std::to_string(width) + "x" + std::to_string(height) + grayThumbSuffix(coverBmpPath));
   }
   return coverBmpPath;
 }
@@ -250,33 +262,87 @@ UIIcon UITheme::getFileIcon(const std::string& filename) {
   return filename.back() == '/' ? Folder : None;
 }
 
-int UITheme::getStatusBarHeight() {
-  const ThemeMetrics metrics = UITheme::getInstance().getMetrics();
+const ReaderStatusBarConfig& UITheme::readerStatusBar(const ReaderStatusBarPosition position) {
+  return position == ReaderStatusBarPosition::Top ? SETTINGS.topStatusBar : SETTINGS.bottomStatusBar;
+}
 
+int UITheme::getStatusBarHeight(const ReaderStatusBarPosition position) {
+  return getStatusBarHeight(readerStatusBar(position), position == ReaderStatusBarPosition::Top);
+}
+
+int UITheme::getProgressBarHeight(const ReaderStatusBarPosition position) {
+  return getProgressBarHeight(readerStatusBar(position));
+}
+
+int UITheme::getStatusBarHeight(const ReaderStatusBarConfig& config, const bool top) {
+  const ThemeMetrics metrics = UITheme::getInstance().getMetrics();
+  if (config.hidden) return 0;
   // The Home-key "Toggle Status Bar" hides the text band, so its strip goes back to the page;
-  // the progress bar still draws and keeps its reservation.
-  const bool showStatusBar =
-      !APP_STATE.statusBarHidden &&
-      (SETTINGS.statusBarChapterPageCount || SETTINGS.statusBarBookProgressPercentage ||
-       SETTINGS.statusBarTitle != CrossPointSettings::STATUS_BAR_TITLE::HIDE_TITLE || SETTINGS.statusBarBattery ||
-       SETTINGS.statusBarClock != CrossPointSettings::STATUS_BAR_CLOCK_MODE::STATUS_BAR_CLOCK_HIDE);
-  const bool showProgressBar =
-      SETTINGS.statusBarProgressBar != CrossPointSettings::STATUS_BAR_PROGRESS_BAR::HIDE_PROGRESS;
-  return (showStatusBar ? (metrics.statusBarVerticalMargin) : 0) +
-         (showProgressBar ? (((SETTINGS.statusBarProgressBarThickness + 1) * 2) + metrics.progressBarMarginTop) : 0);
+  // the progress bar still draws and keeps its reservation. A clock slot reserves its lane even
+  // before the time is known, so the page does not reflow when the clock is first set.
+  const bool showStatusBar = !(top ? APP_STATE.topBarHidden : APP_STATE.statusBarHidden) && config.hasTextItems(true);
+  // The theme margin was sized for the built-in small font (line height 23, notosans_8); the bar's
+  // own font widens or narrows the lane by the difference, so a smaller Text Size gives the page room.
+  constexpr int kBuiltinSmallLineHeight = 23;
+  const int fontId = getStatusBarFontId(config);
+  int textLane =
+      showStatusBar
+          ? std::max(0, metrics.statusBarVerticalMargin + renderer.getLineHeight(fontId) - kBuiltinSmallLineHeight)
+          : 0;
+  // The top bar draws its text 2 px below the progress bar, baseline one ascender lower: the lane
+  // has to hold that ink plus a gap, or the page's first line touches the clock.
+  constexpr int kTopTextOffset = 2;
+  constexpr int kTopTextGap = 5;
+  if (showStatusBar && top) {
+    textLane = std::max(textLane, kTopTextOffset + renderer.getFontAscenderSize(fontId) + kTopTextGap);
+  }
+  // Toggle Top Bar hides the text but keeps a strip, so the first line does not sit on the
+  // panel's top edge.
+  constexpr int kHiddenTopPad = 10;
+  if (top && APP_STATE.topBarHidden && config.hasTextItems(true)) textLane = kHiddenTopPad;
+  return textLane + getProgressBarHeight(config);
 }
 
-int UITheme::getProgressBarHeight() {
+int UITheme::getProgressBarHeight(const ReaderStatusBarConfig& config) {
   const ThemeMetrics metrics = UITheme::getInstance().getMetrics();
   const bool showProgressBar =
-      SETTINGS.statusBarProgressBar != CrossPointSettings::STATUS_BAR_PROGRESS_BAR::HIDE_PROGRESS;
-  return (showProgressBar ? (((SETTINGS.statusBarProgressBarThickness + 1) * 2) + metrics.progressBarMarginTop) : 0);
+      !config.hidden && config.progressBar != CrossPointSettings::STATUS_BAR_PROGRESS_BAR::HIDE_PROGRESS;
+  return showProgressBar ? ((config.progressBarThickness + 1) * 2) + metrics.progressBarMarginTop : 0;
 }
 
-// Height the reader's status bar takes above the bottom inset. The EEGO A4 draws
-// its progress bar inside the inset (BaseTheme::drawStatusBar), so the bar takes none.
-int UITheme::getReaderStatusBarHeight() {
-  return getStatusBarHeight() - (BoardConfig::isEegoA4() ? getProgressBarHeight() : 0);
+// Height a reader status bar takes inside the page's margins. The EEGO A4 draws its bottom
+// progress bar inside the bezel inset (BaseTheme::drawReaderStatusBar), so that bar takes none.
+int UITheme::getReaderStatusBarHeight(const ReaderStatusBarPosition position) {
+  const bool insetBar = position == ReaderStatusBarPosition::Bottom && BoardConfig::isEegoA4();
+  return getStatusBarHeight(position) - (insetBar ? getProgressBarHeight(position) : 0);
+}
+
+int UITheme::getStatusBarFontId(const ReaderStatusBarConfig& config) {
+  if (config.font == ReaderStatusBarConfig::FONT_BOOK) {
+    const int id = sdFontSystem.bookBarFontId(config.textSize);
+    if (id != 0) return id;
+  }
+  switch (config.textSize) {
+    case 6:
+    case 7: {
+      const int id = sdFontSystem.statusBarFontId(config.textSize);
+      return id != 0 ? id : SMALL_FONT_ID;
+    }
+    case 10:
+      return UI_10_FONT_ID;
+    case 12:
+      return UI_12_FONT_ID;
+    default:
+      return SMALL_FONT_ID;
+  }
+}
+
+int UITheme::getStatusBarIconDrop(const ReaderStatusBarConfig& config) {
+  // 6 px is right for the small font; other sizes move by half their ascender difference.
+  constexpr int kSmallFontDrop = 6;
+  const int diff =
+      renderer.getFontAscenderSize(getStatusBarFontId(config)) - renderer.getFontAscenderSize(SMALL_FONT_ID);
+  return std::max(0, kSmallFontDrop + diff / 2);
 }
 
 int UITheme::getStatusBarOffsetY(const GfxRenderer& renderer) {
@@ -287,11 +353,45 @@ int UITheme::getStatusBarOffsetY(const GfxRenderer& renderer) {
   return std::min(drop, bottom - (BoardConfig::ACTIVE.viewableInsets.bottom - drop));
 }
 
+int UITheme::getBottomBarTextLift(const GfxRenderer& renderer) {
+  if (!BoardConfig::isEegoA4()) return 0;
+  const auto& config = readerStatusBar(ReaderStatusBarPosition::Bottom);
+  if (config.hidden || config.progressBar == CrossPointSettings::STATUS_BAR_PROGRESS_BAR::HIDE_PROGRESS) return 0;
+  if (getStatusBarHeight(config) <= getProgressBarHeight(config)) return 0;  // no text lane
+  int top, right, bottom, left;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  // Text bottom (drawReaderStatusBar's textY + line height) against the bar's top row, which
+  // sits kEdgeGap + thickness px above the panel edge, with 1 px between them.
+  constexpr int kEdgeGap = 7;
+  const int thickness = (config.progressBarThickness + 1) * 2;
+  const int textBottom = -(getStatusBarHeight(config) - getProgressBarHeight(config)) - bottom - 4 +
+                         getStatusBarOffsetY(renderer) + renderer.getLineHeight(getStatusBarFontId(config));
+  return std::max(0, textBottom - (-kEdgeGap - thickness - 1));
+}
+
 // Centered text implementation that takes the safe area into account
 void UITheme::drawCenteredText(const GfxRenderer& renderer, Rect screen, int fontId, int y, const char* text,
                                bool black, EpdFontFamily::Style style) {
   const int x = screen.x + (screen.width - renderer.getTextWidth(fontId, text, style)) / 2;
   renderer.drawText(fontId, x, y, text, black, style);
+}
+
+void UITheme::drawPlainHeaderTitle(const GfxRenderer& renderer, Rect screen, int fontId, int y, const char* text) {
+  const ThemeMetrics& m = getMetrics();
+  const int width = renderer.getTextWidth(fontId, text, EpdFontFamily::BOLD);
+  // Same corner rule as the compact header: clear the panel's rounded corner at the text's rows.
+  constexpr int kCornerGap = 6;
+  const auto corner = BaseTheme::cornerClearance(renderer, y, renderer.getLineHeight(fontId));
+  const int padLeft = std::max<int>(m.headerSidePadding, corner.left + kCornerGap - screen.x);
+  const int padRight = std::max<int>(m.headerSidePadding,
+                                     corner.right + kCornerGap - (renderer.getScreenWidth() - screen.x - screen.width));
+  int x = screen.x + padLeft;
+  if (m.headerTitleAlign == 1) {
+    x = screen.x + (screen.width - width) / 2;
+  } else if (m.headerTitleAlign == 2) {
+    x = screen.x + screen.width - padRight - width;
+  }
+  renderer.drawText(fontId, x, y, text, true, EpdFontFamily::BOLD);
 }
 
 void UITheme::drawCenteredWrappedText(const GfxRenderer& renderer, Rect bounds, int fontId, const char* text,

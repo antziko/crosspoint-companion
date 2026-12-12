@@ -12,7 +12,8 @@ class JpegToBmpConverter {
  public:
   static bool jpegFileToBmpStream(HalFile& jpegFile, Print& bmpOut, bool crop = true);
   // Convert with custom target size (for thumbnails)
-  static bool jpegFileToBmpStreamWithSize(HalFile& jpegFile, Print& bmpOut, int targetMaxWidth, int targetMaxHeight);
+  static bool jpegFileToBmpStreamWithSize(HalFile& jpegFile, Print& bmpOut, int targetMaxWidth, int targetMaxHeight,
+                                          bool crop = true);
   // Convert to 1-bit BMP (black and white only, no grays) for fast home screen rendering.
   // crop=true fills the target box and lets the image overflow it on one axis (the whole
   // image is still written, just larger than the box). crop=false fits the image INSIDE the

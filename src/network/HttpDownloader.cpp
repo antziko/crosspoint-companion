@@ -427,6 +427,37 @@ bool sendsCallerHeaders(const Sink& sink, const std::string& startUrl, const std
   return sink.headers && urlOrigin(startUrl) == urlOrigin(hopUrl);
 }
 
+// Host of `url` without port, for the Basic-credential rule below.
+std::string_view urlHost(const std::string& url) {
+  std::string_view origin = urlOrigin(url);
+  const size_t scheme = origin.find("://");
+  if (scheme == std::string_view::npos) return {};
+  origin.remove_prefix(scheme + 3);
+  origin = origin.substr(0, origin.find_first_of("?#"));
+  const size_t at = origin.rfind('@');
+  if (at != std::string_view::npos) origin.remove_prefix(at + 1);
+  if (!origin.empty() && origin.front() == '[') {  // IPv6 literal
+    const size_t close = origin.find(']');
+    return close == std::string_view::npos ? origin : origin.substr(0, close + 1);
+  }
+  return origin.substr(0, origin.find(':'));
+}
+
+bool startsWithIgnoreCase(const std::string& text, const char* prefix) {
+  const size_t n = strlen(prefix);
+  return text.size() >= n && strncasecmp(text.c_str(), prefix, n) == 0;
+}
+
+// OPDS Basic credentials follow a redirect only on the starting host (a scheme or port change
+// there is fine: servers upgrade http to https), and never from https down to plain http, which
+// would send them in the clear. A redirect to another host (a CDN, a presigned URL) gets none.
+bool sendsCredentials(const std::string& startUrl, const std::string& hopUrl) {
+  const std::string_view a = urlHost(startUrl);
+  const std::string_view b = urlHost(hopUrl);
+  if (a.empty() || a.size() != b.size() || strncasecmp(a.data(), b.data(), a.size()) != 0) return false;
+  return !(startsWithIgnoreCase(startUrl, "https://") && startsWithIgnoreCase(hopUrl, "http://"));
+}
+
 HttpDownloader::DownloadError statusError(const Sink& sink, const int status) {
   if (sink.headers && (status == 401 || status == 403)) return HttpDownloader::UNAUTHORIZED;
   return HttpDownloader::HTTP_ERROR;
@@ -673,7 +704,9 @@ HttpDownloader::DownloadError runGet(const std::string& startUrl, const std::str
     // setUserAgent replaces SecureHttpClient's built-in UA; addHeader would append
     // a second User-Agent header, which strict servers reject.
     http.setUserAgent("CrossPoint-ESP32-" CROSSPOINT_VERSION);
-    if (!username.empty() && !password.empty()) http.setBasicAuth(username, password);
+    if (!username.empty() && !password.empty() && sendsCredentials(startUrl, url)) {
+      http.setBasicAuth(username, password);
+    }
     if (sendsCallerHeaders(sink, startUrl, url)) {
       for (const auto& h : *sink.headers) http.addHeader(h.first, h.second);
     }
@@ -1711,7 +1744,7 @@ HttpDownloader::DownloadError runGet(const std::string& url, const std::string& 
       return HttpDownloader::HTTP_ERROR;
     }
     esp_http_client_set_header(c, "User-Agent", "CrossPoint-ESP32-" CROSSPOINT_VERSION);
-    if (!username.empty() && !password.empty()) {
+    if (!username.empty() && !password.empty() && sendsCredentials(url, hopUrl)) {
       // Preemptive Basic auth, like the prior addHeader; don't wait for a 401.
       const std::string credentials = username + ":" + password;
       const String header = "Basic " + base64::encode(credentials.c_str());
@@ -1817,6 +1850,14 @@ HttpDownloader::DownloadError runGet(const std::string& url, const std::string& 
     if (e != HttpDownloader::OK) return e;
     for (int hop = 0; isRedirect(status) && hop < MAX_REDIRECTS; ++hop) {
       if (esp_http_client_set_redirection(client) != ESP_OK) break;
+      // The client keeps the headers set for the first hop: take off what this hop must not
+      // get. Scheme and host are enough here, so a long URL cut short only drops more.
+      char next[192];
+      const std::string hopUrl = esp_http_client_get_url(client, next, sizeof(next)) == ESP_OK ? next : "";
+      if (!sendsCredentials(url, hopUrl)) esp_http_client_delete_header(client, "Authorization");
+      if (sink.headers && !sendsCallerHeaders(sink, url, hopUrl)) {
+        for (const auto& h : *sink.headers) esp_http_client_delete_header(client, h.first.c_str());
+      }
       const esp_err_t err = esp_http_client_open(client, 0);
       if (err != ESP_OK) {
         LOG_ERR("HTTP", "redirect open failed: %s", esp_err_to_name(err));

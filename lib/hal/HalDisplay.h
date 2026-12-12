@@ -9,9 +9,16 @@ class HalDisplay {
   // True while book pages are presented; panels with a reading waveform use it.
   void setReaderRefresh(bool reading) { einkDisplay.setReaderRefresh(reading); }
   // True asks text-overlay gray passes for every gray level (image pages).
+  void setDarkHeldDrive(uint8_t mode) { einkDisplay.setDarkHeldDrive(mode); }
   void setOverlayFullTone(bool fullTone) { einkDisplay.setOverlayFullTone(fullTone); }
+  void setFastFrames(uint8_t frames) { einkDisplay.setFastFrames(frames); }
   // True when the panel joins the B/W base and the gray planes in one waveform (X4 Pro
   // one-pass text AA while reading): the base is stashed, displayGrayBuffer() commits both.
+  using GrayscaleMode = freeink::GrayscaleMode;
+  // What a gray pass in `mode` can do on this panel; supported() is false when it has none.
+  freeink::GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const {
+    return einkDisplay.grayscaleCapabilities(mode);
+  }
   bool combinedGrayscaleBase() const {
     return einkDisplay.grayscaleCapabilities().base == freeink::GrayscaleBase::Combined;
   }
@@ -127,6 +134,10 @@ class HalDisplay {
   // displayBuffer(HALF); FAST fallback keeps the OEM differential base waveform
   // ("AA-pre-BW(mid)"). Other panels display normally with `fallback` mode.
   void displayGrayscaleBase(RefreshMode fallback = HALF_REFRESH, bool turnOffScreen = false);
+  // Starts a gray pass in `mode`. Absolute and Direct paint nothing here: the two planes that
+  // follow carry every level (black=00, dark=01, light=10, white=11 in MSB/LSB). False when the
+  // panel has no such mode.
+  bool displayGrayscaleBase(GrayscaleMode mode, RefreshMode fallback = HALF_REFRESH, bool turnOffScreen = false);
 
   void copyGrayscaleBuffers(const uint8_t* lsbBuffer, const uint8_t* msbBuffer);
   void copyGrayscaleLsbBuffers(const uint8_t* lsbBuffer);

@@ -1495,6 +1495,21 @@ std::vector<std::string> Dictionary::getStemVariants(const std::string& word) {
   if (len > 7 && word.compare(0, 4, "over") == 0) add(word.substr(4));
   if (len > 5 && word.compare(0, 2, "re") == 0) add(word.substr(2));
 
+  // A hyphenated compound ("second-generation"): written solid ("e-mail" -> "email"), then its
+  // last part, then its first.
+  const size_t firstHyphen = word.find('-');
+  const size_t lastHyphen = word.rfind('-');
+  if (firstHyphen != std::string::npos && firstHyphen > 0 && lastHyphen + 1 < len) {
+    std::string solid;
+    solid.reserve(len);
+    for (const char c : word) {
+      if (c != '-') solid.push_back(c);
+    }
+    add(solid);
+    add(word.substr(lastHyphen + 1));
+    add(word.substr(0, firstHyphen));
+  }
+
   // Deduplicate preserving insertion order
   std::vector<std::string> deduped;
   deduped.reserve(variants.size());

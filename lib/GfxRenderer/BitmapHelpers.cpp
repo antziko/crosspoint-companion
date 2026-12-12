@@ -1,9 +1,11 @@
 #include "BitmapHelpers.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>  // Added for memset
 
 #include "Bitmap.h"
+#include "OrderedDither.h"
 
 // Brightness/Contrast adjustments:
 constexpr bool USE_BRIGHTNESS = false;       // true: apply brightness/gamma adjustments
@@ -40,7 +42,30 @@ static inline int applyContrast(int gray) {
   return adjusted;
 }
 // Combined brightness/contrast/gamma adjustment
+// 256 B of BSS instead of a heap table: built once per tone change, read per pixel.
+static uint8_t pixelToneLut[256];
+static bool pixelToneActive = false;
+static int wallpaperDither = -1;
+static X4Tone wallpaperCurve = X4Tone::Brighten;
+
+void setWallpaperGrayDither(const int ditherMode, const X4Tone curve) {
+  wallpaperDither = ditherMode;
+  wallpaperCurve = curve;
+}
+
+uint8_t applyPixelTone(const uint8_t gray) { return pixelToneActive ? pixelToneLut[gray] : gray; }
+
+void setPixelToneGamma(const int gammaX100) {
+  pixelToneActive = gammaX100 != 100 && gammaX100 > 0;
+  if (!pixelToneActive) return;
+  const float g = static_cast<float>(gammaX100) / 100.0f;
+  for (int i = 0; i < 256; i++) {
+    pixelToneLut[i] = static_cast<uint8_t>(std::lround(255.0f * std::pow(static_cast<float>(i) / 255.0f, g)));
+  }
+}
+
 int adjustPixel(int gray) {
+  if (pixelToneActive) gray = pixelToneLut[gray < 0 ? 0 : (gray > 255 ? 255 : gray)];
   if (!USE_BRIGHTNESS) return gray;
 
   // Order: contrast first, then brightness, then gamma
@@ -52,6 +77,16 @@ int adjustPixel(int gray) {
 
   return gray;
 }
+int wallpaperGrayLevel(int rawGray, const int x, const int y, AtkinsonDitherer* atkinson) {
+  if (wallpaperDither < 0) return -1;
+  rawGray = rawGray < 0 ? 0 : (rawGray > 255 ? 255 : rawGray);
+  if (wallpaperDither == IMG_DITHER_ERROR_DIFFUSION && atkinson) {
+    return atkinson->processPixel(applyX4Tone(static_cast<uint8_t>(adjustPixel(rawGray)), wallpaperCurve), x);
+  }
+  const uint8_t toned = pixelToneActive ? pixelToneLut[rawGray] : static_cast<uint8_t>(rawGray);
+  return orderedDither4Level(toned, x, y, wallpaperDither == IMG_DITHER_BLUE_NOISE, wallpaperCurve);
+}
+
 // Simple quantization without dithering - divide into 4 levels
 // The thresholds are fine-tuned to the X4 display
 uint8_t quantizeSimple(int gray) {

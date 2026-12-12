@@ -71,4 +71,21 @@ int collect(const int activeIdx, const uint8_t hits, Tab out[kMaxTabs]) {
   return order(slots, members, n, hits, activeIdx, out);
 }
 
+int grammarDictIndex() {
+  static int cached = -1;
+  static int cachedFor = -1;  // registry size the answer was worked out for
+  const auto& entries = dictionaryRegistry.getEntries();
+  const int n = static_cast<int>(entries.size());
+  if (cachedFor == n) return cached;
+  cached = -1;
+  for (int i = 0; i < n; i++) {
+    if (entries[i].lang == DictLang::Japanese && slotOf(i) == kGrammar) {
+      cached = i;
+      break;
+    }
+  }
+  cachedFor = n;
+  return cached;
+}
+
 }  // namespace DictTabs

@@ -84,7 +84,9 @@ void loadConfigFile(const std::string& file, Headers& out);
 // Collects one checked DRAM buffer, capped at maxResponse. Returns HTTP status
 // (including OAuth polling's 4xx bodies), or -1 on OOM, truncation, or transport failure.
 // responseHeaders (optional) receives the response headers in receive order,
-// duplicates kept. shouldAbort (optional) is polled in every wait loop.
+// duplicates kept. shouldAbort (optional) is polled before sending and in every
+// wait loop: an abort during the transfer fails the call, while a response that
+// already completed is returned as is.
 // heapReserve (0 = no check): fail instead of growing the buffer when that would
 // leave less than heapReserve bytes free, or when no free block is large enough.
 int request(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
@@ -102,6 +104,6 @@ int requestToFile(freeink::SecureHttpClient* session, const std::string& url, co
 // extracts the token at `tokenPath` from a 2xx JSON response.
 bool mintPasswordToken(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
                        const std::string& body, const Headers& headers, const std::string& tokenPath,
-                       std::string& outToken);
+                       std::string& outToken, const std::function<bool()>& shouldAbort = nullptr);
 
 }  // namespace pluginhttp

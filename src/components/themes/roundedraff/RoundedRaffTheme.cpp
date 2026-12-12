@@ -107,7 +107,7 @@ bool RoundedRaffTheme::tabIndexFromPoint(const GfxRenderer& renderer, const Rect
 
 void RoundedRaffTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std::vector<RecentBook>& recentBooks,
                                            const int selectorIndex, bool& coverRendered, bool& coverBufferStored,
-                                           bool& bufferRestored, std::function<bool()> storeCoverBuffer) const {
+                                           bool& bufferRestored, std::function<bool()> storeCoverBuffer, int) const {
   const int tileWidth = rect.width - 2 * UITheme::getInstance().getMetrics().contentSidePadding;
   const int tileHeight = rect.height;
   const int tileY = rect.y;
@@ -142,7 +142,8 @@ void RoundedRaffTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, con
             // vertically instead of rescaling the dither.
             drawCoverThumbFill(renderer, bitmap,
                                Rect{tileX + (tileWidth - coverWidth) / 2, imgY, coverWidth,
-                                    RoundedRaffMetrics::values.homeCoverHeight});
+                                    RoundedRaffMetrics::values.homeCoverHeight},
+                               coverBmpPath);
             drawTranslationBadge(renderer, book.path, tileX + (tileWidth - coverWidth) / 2, imgY, coverWidth,
                                  RoundedRaffMetrics::values.homeCoverHeight);
             renderer.maskRoundedRectOutsideCorners(tileX + (tileWidth - coverWidth) / 2, imgY, coverWidth,

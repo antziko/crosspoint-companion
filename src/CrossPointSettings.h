@@ -11,6 +11,7 @@
 #include <iterator>
 
 #include "util/HomeButtonInput.h"
+#include "util/ReaderStatusBarConfig.h"
 
 class CrossPointSettings : public PersistableStore<CrossPointSettings> {
  private:
@@ -30,11 +31,15 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     QUICK_RESUME = 6,
     SLEEP_SCREEN_MODE_COUNT
   };
+  // CROP is labelled Fill: the image covers the whole screen at its own proportions, edges trimmed.
   enum SLEEP_SCREEN_COVER_MODE { FIT = 0, CROP = 1, SLEEP_SCREEN_COVER_MODE_COUNT };
+  // Labelled "Wallpaper Image": Gray, B&W Dots, Inverted Dots, Same as Book Images. Boards
+  // without gray (X3) offer only the two dot options; loadFromFile maps the others to dots.
   enum SLEEP_SCREEN_COVER_FILTER {
     NO_FILTER = 0,
     BLACK_AND_WHITE = 1,
     INVERTED_BLACK_AND_WHITE = 2,
+    SAME_AS_IMAGES = 3,  // Gray, or dots when Images is B&W Dots
     SLEEP_SCREEN_COVER_FILTER_COUNT
   };
 
@@ -270,6 +275,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     PANEL_TILE_READER_MENU,
     PANEL_TILE_STATUS_BAR,
     PANEL_TILE_HOME,
+    PANEL_TILE_TOP_BAR,
+    PANEL_TILE_NONE,  // an empty slot
     PANEL_TILE_COUNT
   };
 
@@ -308,6 +315,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     IMAGES_DISPLAY_BW = 3,
     IMAGE_RENDERING_COUNT
   };
+  // B&W Dots differs from Gray (IMAGES_DISPLAY) only where Gray shows images in gray. The X3
+  // always draws the 1-bit halftone, so there IMAGES_DISPLAY is labelled B&W Dots and the
+  // separate option is hidden. The EEGO A4 and X4 Pro draw Gray with their 4-gray image waveform.
+  static bool imagesBwDiffers();
 
   // How the reader menu opens: the classic full-screen list, or a toolbar
   // overlay (a bottom sheet with Contents / Text / More panels) painted over
@@ -322,7 +333,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // panel's own baseline curve (kHalftoneToneX3 / kHalftoneToneX4) -- so one setting
   // means the same thing on every board and needs no board-conditional bound.
   // The halftone fakes tone with dot density, so this trades midtone brightness
-  // against shadow detail; it does nothing on the 4-level grayscale render.
+  // against shadow detail. On the grayscale render it is a brightness curve ahead of the dither.
   enum WALLPAPER_TONE {
     WALLPAPER_TONE_DARKEST = 0,
     WALLPAPER_TONE_DARKER = 1,
@@ -333,7 +344,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   };
   // Gamma offset (x100) applied to the baseline per step. Higher gamma = darker
   // midtones, so the steps run downward from Darkest to Lightest.
+  enum COVERS_STYLE : uint8_t { COVERS_DOTS = 0, COVERS_GRAY = 1, COVERS_SAME_AS_IMAGES = 2 };
   static constexpr int8_t WALLPAPER_TONE_GAMMA_OFFSET[WALLPAPER_TONE_COUNT] = {16, 8, 0, -8, -16};
+  // Image Tone (stored as wallpaperTone) as a gamma x100: Darkest..Lightest = 132..68.
+  int imageToneGammaX100() const {
+    const uint8_t step = wallpaperTone < WALLPAPER_TONE_COUNT ? wallpaperTone : WALLPAPER_TONE_NORMAL;
+    return 100 + WALLPAPER_TONE_GAMMA_OFFSET[step] * 2;
+  }
 
   enum TILT_PAGE_TURN { TILT_OFF = 0, TILT_NORMAL = 1, TILT_NVERTED = 2, TILT_PAGE_TURN_COUNT };
 
@@ -409,6 +426,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     // Literal (not SCREEN_MARGIN_MIN) because that constant is declared later in the
     // enclosing class and is not visible in this nested default initializer.
     uint8_t screenMargin = 5;
+    // Per-book top/bottom margin (px); SCREEN_MARGIN_SAME_AS_SIDES follows screenMargin.
+    uint8_t screenMarginVertical = 0;
     char sdFontFamilyName[SD_FONT_FAMILY_NAME_SIZE] = "";
     // Per-book min-session threshold. 0xFF = inherit the global setting; otherwise an
     // index into CrossPointSettings::MIN_SESSION_SECONDS (0 = always commit). The field
@@ -469,26 +488,28 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Sleep screen cover mode settings
   uint8_t sleepScreenCoverMode = FIT;
   // Sleep screen cover filter
-  uint8_t sleepScreenCoverFilter = NO_FILTER;
-  // Status bar settings (statusBar retained for migration only)
+  uint8_t sleepScreenCoverFilter = SAME_AS_IMAGES;
+  // LEGACY: the single status-bar mode, read only to migrate a file older than the slot bars.
   uint8_t statusBar = FULL;
-  uint8_t statusBarChapterPageCount = 1;
-  uint8_t statusBarBookProgressPercentage = 1;
-  uint8_t statusBarProgressBar = HIDE_PROGRESS;
-  uint8_t statusBarProgressBarThickness = PROGRESS_BAR_NORMAL;
-  uint8_t statusBarTitle = CHAPTER_TITLE;
-  uint8_t statusBarBattery = 1;
   uint8_t xtcStatusBarMode = XTC_STATUS_BAR_HIDE;
-  // Clock display in status bar (needs a clock: X3 DS3231 RTC, or X4 NTP over WiFi)
-  uint8_t statusBarClock = 0;
-  // Date display in status bar (needs a clock: X3 DS3231 RTC, or X4 NTP over WiFi)
-  uint8_t statusBarDate = 0;
-  // Date format: 0="30 Jun", 1="Mon, 30 Jun", 2="30/06", 3="Mon, 30/06"
+  // Reader status bars, slot by slot (persisted as "readerStatusBars"). The bottom default is
+  // page marks, battery, light | chapter title | page count, percent.
+  ReaderStatusBarConfig topStatusBar{};
+  ReaderStatusBarConfig bottomStatusBar = [] {
+    ReaderStatusBarConfig config;
+    config.slots[ReaderStatusBarConfig::LEFT_FIRST] = ReaderStatusBarItem::PageMarks;
+    config.slots[ReaderStatusBarConfig::LEFT_FIRST + 1] = ReaderStatusBarItem::Battery;
+    config.slots[ReaderStatusBarConfig::LEFT_THIRD] = ReaderStatusBarItem::Light;
+    config.slots[ReaderStatusBarConfig::CENTER] = ReaderStatusBarItem::ChapterTitle;
+    config.slots[ReaderStatusBarConfig::RIGHT_FIRST] = ReaderStatusBarItem::ChapterPageCount;
+    config.slots[ReaderStatusBarConfig::RIGHT_FIRST + 1] = ReaderStatusBarItem::BookProgress;
+    return config;
+  }();
+  // The header status line on every screen but the reader (persisted as "headerStatusBar").
+  HeaderStatusBarConfig headerStatusBar{};
+  // Date format in the reader bars: 0="30 Jun", 1="Mon, 30 Jun", 2="30/06", 3="Mon, 30/06"
   uint8_t dateFormat = 0;
-  // Home top bar display — independent from reader status bar (needs a clock: X3 RTC or X4 NTP)
-  uint8_t homeTopBarClock = 0;
-  uint8_t homeTopBarDate = 0;
-  // Home top bar date format: same codes as dateFormat
+  // Date format in the header status line: same codes as dateFormat
   uint8_t homeTopBarDateFormat = 0;
   // Draw the header band (title, battery, WiFi, clock) on screens other than Home.
   // 0 collapses it everywhere else, handing its height back to the content.
@@ -498,13 +519,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t clockUtcOffsetQ = 48;
   // Clock display format: 0 = 24-hour, 1 = 12-hour
   uint8_t clockFormat = 0;
+  // HalClock::TimeSeparator: gap around the clock's colon (0 none, 1 thin space, 2 space).
+  uint8_t clockSeparator = 1;
   // Index into the timezone table (src/util/Timezones.cpp, append-only).
   // 255 = never chosen; falls back to the legacy UTC offset, then UTC.
   uint8_t clockTimezone = 255;
   // CLOCK_DST_MODE: follow the zone's DST rule, or force it on/off.
   uint8_t clockDst = CLOCK_DST_AUTO;
-  // Show the clock opposite the battery in every header band that draws one.
-  uint8_t clockShowInHeader = 0;
   // Set once an NTP sync succeeds. Used to skip re-syncing on every WiFi connect.
   // Resetting to 0 (e.g. via the web UI) forces a re-sync on next WiFi connect.
   uint8_t clockHasBeenSynced = 0;
@@ -530,16 +551,21 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t quoteHighlightStyle = QUOTE_STYLE_HIGHLIGHT;  // QUOTE_STYLE enum
   // Underline words looked up in the dictionary, on the page they were looked up on.
   uint8_t lookupUnderline = 1;
+  // Page turns after a jump (link, contents, %, bookmark...) before Back stops returning, and
+  // after going back to a jump mark, before the other marks are cleared.
+  static constexpr uint8_t JUMP_BACK_PAGES_MIN = 1;
+  static constexpr uint8_t JUMP_BACK_PAGES_MAX = 15;  // 15 choices: fits OptionPopup::MAX_OPTIONS
+  uint8_t jumpBackPages = 5;
+  // Show the reading-session summary when a book is closed.
+  uint8_t readingSummary = 1;
   // Short power button click behaviour
   uint8_t shortPwrBtn = IGNORE;
-  // X4 Pro: double-click power toggles the frontlight. Disabling frees the
-  // power button for shortPwrBtn actions without the double-click wait.
-  uint8_t doubleClickPwrLight = 1;
   uint8_t homeButtonTapAction = static_cast<uint8_t>(HomeButtonAction::Home);
   uint8_t homeButtonDoubleTapAction = static_cast<uint8_t>(HomeButtonAction::ToggleFrontlight);
   uint8_t homeButtonLongPressAction = static_cast<uint8_t>(HomeButtonAction::ReaderMenu);
-  // Boards without a Home key: a double click of POWER runs this HomeButtonAction. Ignore = off.
-  // While one is set, a single click's shortPwrBtn action waits out the double-click window.
+  // A double click of POWER runs this HomeButtonAction (not on Home-key boards, except EEGO A4).
+  // Ignore = off. While one is set, a single click's shortPwrBtn action waits out the double-click
+  // window. X4 Pro and EEGO A4 default to ToggleFrontlight (seeded in setup()).
   uint8_t powerDoubleClickAction = static_cast<uint8_t>(HomeButtonAction::Ignore);
   // Boards without a Home key: a double click of BACK in the reader runs this HomeButtonAction.
   // Ignore = off. While one is set, a single Back in the reader waits out the double-click window.
@@ -549,6 +575,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t panelTile2 = PANEL_TILE_REFRESH;
   uint8_t panelTile3 = PANEL_TILE_ORIENTATION;
   uint8_t panelTile4 = PANEL_TILE_TOUCH;
+  uint8_t panelTile5 = PANEL_TILE_BOOKMARK;
+  // The square after the Warmth slider (boards with warmth and touch), matching the light button.
+  uint8_t panelTileWarmth = PANEL_TILE_HOME;
   // EPUB reading orientation settings
   // 0 = portrait (default), 1 = landscape clockwise, 2 = inverted, 3 = landscape counter-clockwise
   uint8_t orientation = PORTRAIT;
@@ -623,6 +652,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t refreshFrequency = REFRESH_15;
   // Refresh frequency used instead while night mode is on (default 5 pages)
   uint8_t nightRefreshFrequency = NIGHT_REFRESH_5;
+  // EEGO A4 diagnostic: fast-page held-black drive + VCOM (A=0 .. F=5); B = the tuned default.
+  uint8_t nightHeldDrive = 1;
+  // EEGO A4 diagnostic: cleanup refresh variant (A=0 .. E=4).
+  uint8_t cleanRefreshTest = 0;
+  // EEGO A4 diagnostic: fast-page frame cap (A stock 50/36, B 36, C 30, D 24).
+  uint8_t fastSpeedTest = 0;
   // Scrub the first frame of a new screen
   uint8_t screenChangeClean = SCREEN_CLEAN_NIGHT;
   // Word-select repaints between scrubs
@@ -705,6 +740,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     return 1 + (clamped - SCREEN_MARGIN_RAMP_START) / SCREEN_MARGIN_STEP;
   }
   uint8_t screenMargin = SCREEN_MARGIN_RAMP_START;
+  // Top/bottom margin (px). SCREEN_MARGIN_SAME_AS_SIDES (the default) follows screenMargin, so
+  // settings from before the split read unchanged.
+  static constexpr uint8_t SCREEN_MARGIN_SAME_AS_SIDES = 0;
+  uint8_t screenMarginVertical = SCREEN_MARGIN_SAME_AS_SIDES;
   // Hide battery percentage
   uint8_t hideBatteryPercentage = HIDE_NEVER;
   // Long-press behavior for FRONT page-turn buttons (Left/Right)
@@ -715,8 +754,6 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t uiTheme = LYRA;
   // Sunlight fading compensation
   uint8_t fadingFix = 0;
-  // Power button return from footnotes (1 = enabled, 0 = disabled)
-  uint8_t pwrBtnFootnoteBack = 1;
   // Use book's embedded CSS styles for EPUB rendering (1 = enabled, 0 = disabled)
   uint8_t embeddedStyle = 1;
   // Focus Reading - emphasizes the first part of words with bold
@@ -724,6 +761,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t readerMenuStyle = READER_MENU_LIST;
   // SD card font family name (empty = use built-in fontFamily)
   char sdFontFamilyName[SD_FONT_FAMILY_NAME_SIZE] = "";
+  // Vector SD family drawn for menus and headers ("" = built-in). PSRAM boards only.
+  char uiFontFamilyName[SD_FONT_FAMILY_NAME_SIZE] = "";
   // Pinned fonts in the Font Family picker: newline-separated set of font keys
   // (built-in = "@b<index>", SD = "@s<familyName>"). Pinned fonts sort first.
   // 256 bytes covers ~8 typical SD names; appends are bounds-checked.
@@ -743,6 +782,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t pluginHubPromptHidden = 0;
   // Show hidden files/directories (starting with '.') in the file browser (0 = hidden, 1 = show)
   uint8_t showHiddenFiles = 0;
+  // Show each file's extension in the file browser (0 = name only, 1 = full file name)
+  uint8_t showFileExtensions = 0;
   // How the Recent Books screen renders: a list, or a bookshelf of cover
   // thumbnails at the given column count. The shelf column count is folded into
   // this one enum so the Settings row and the on-screen picker share it.
@@ -751,6 +792,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   static constexpr uint8_t RECENT_VIEW_SHELF_3COL = 2;
   static constexpr uint8_t RECENT_VIEW_COUNT = 3;
   uint8_t recentBooksView = RECENT_VIEW_LIST;
+  // Home and Library covers in 4-gray (X4 Pro, EEGO A4): 2-bit thumbnails plus a gray pass.
+  // Home/Library covers: COVERS_* (dots, gray, or whatever Book Pictures uses).
+  uint8_t grayCovers = 0;
   // Remove a book from the Recent Books list when its End-of-Book screen is reached (0 = off, 1 = on)
   uint8_t removeReadBooksFromRecents = 0;
   // Move epub to /Read/ folder on SD card when finished (0 = disabled, 1 = enabled)
@@ -1019,7 +1063,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // picker can resolve a preview fontId without mutating the active setting.
   static int computeBuiltinFontId(uint8_t family, uint8_t size);
   float getReaderLineCompression() const;
-  uint8_t getReaderScreenMargin() const;
+  uint8_t getReaderScreenMargin() const;    // left and right
+  uint8_t getReaderVerticalMargin() const;  // top and bottom
   unsigned long getSleepTimeoutMs() const;
   int getRefreshFrequency() const;
   // Pages between maintenance refreshes in night mode, or 0 for "follow

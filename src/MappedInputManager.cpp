@@ -455,7 +455,9 @@ bool MappedInputManager::wasLightPanelGesture() const {
 }
 
 bool MappedInputManager::powerLightDoubleClickEnabled() {
-  return (BoardConfig::isX4Pro() || BoardConfig::isEegoA4()) && SETTINGS.doubleClickPwrLight && Frontlight.present();
+  return (BoardConfig::isX4Pro() || BoardConfig::isEegoA4()) &&
+         SETTINGS.powerDoubleClickAction == static_cast<uint8_t>(HomeButtonAction::ToggleFrontlight) &&
+         Frontlight.present();
 }
 
 #if FREEINK_CAP_TOUCH
@@ -465,6 +467,9 @@ bool MappedInputManager::wasPowerConfirmClick() const {
   // first release as Confirm; main.cpp supplies that one-frame event. With the frontlight
   // shortcut off there is no window to wait for, so the release counts directly.
   if (powerLightDoubleClickEnabled()) return powerConfirmClickFrame;
+  // Any other double-click action defers the single click the same way (main.cpp's
+  // handlePowerDoubleClick), so Confirm must not also fire on the first release.
+  if (powerDoubleClickEnabled()) return powerShortPressFrame;
   return gpio.wasReleased(HalGPIO::BTN_POWER) && gpio.getPowerButtonHeldTime() <= SETTINGS.getPowerButtonDuration();
 }
 #endif
@@ -502,8 +507,11 @@ void MappedInputManager::suppressNextRelease(const Button button) const {
 }
 
 bool MappedInputManager::powerDoubleClickEnabled() const {
-  return !gpio.hasHomeKey() && SETTINGS.powerDoubleClickAction != static_cast<uint8_t>(HomeButtonAction::Ignore) &&
-         SETTINGS.powerDoubleClickAction < static_cast<uint8_t>(HomeButtonAction::Count);
+  // The frontlight toggle has its own handler (main.cpp's handleX4ProFrontlightDoubleClick).
+  return (!gpio.hasHomeKey() || BoardConfig::isEegoA4() || BoardConfig::isX4Pro()) &&
+         SETTINGS.powerDoubleClickAction != static_cast<uint8_t>(HomeButtonAction::Ignore) &&
+         SETTINGS.powerDoubleClickAction < static_cast<uint8_t>(HomeButtonAction::Count) &&
+         !powerLightDoubleClickEnabled();
 }
 
 bool MappedInputManager::backDoubleClickEnabled() const {
@@ -512,7 +520,9 @@ bool MappedInputManager::backDoubleClickEnabled() const {
 }
 
 bool MappedInputManager::wasPowerShortPress() const {
-  return powerDoubleClickEnabled() ? powerShortPressFrame : wasReleased(Button::Power);
+  // Either double-click handler defers the single click until its window passes (main.cpp).
+  return powerDoubleClickEnabled() || powerLightDoubleClickEnabled() ? powerShortPressFrame
+                                                                     : wasReleased(Button::Power);
 }
 
 bool MappedInputManager::consumeSuppressedRelease() const {

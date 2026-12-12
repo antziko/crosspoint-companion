@@ -12,7 +12,7 @@
 #include "FsHelpers.h"
 
 namespace {
-constexpr uint8_t BOOK_CACHE_VERSION = 12;  // v12: TOC titles stored without soft hyphens
+constexpr uint8_t BOOK_CACHE_VERSION = 13;  // v13: the page list goes to pages.bin (layout unchanged)
 constexpr char bookBinFile[] = "/book.bin";
 constexpr char tmpSpineBinFile[] = "/spine.bin.tmp";
 constexpr char tmpTocBinFile[] = "/toc.bin.tmp";
@@ -139,6 +139,8 @@ bool BookMetadataCache::beginTocPass() {
 
   // Wrapper OOM is fine: createTocEntry falls back to unbuffered writes.
   passOut = makeUniqueNoThrow<serialization::BufferedFileWriter>(tocFile, BUILD_IO_BUFFER_SIZE);
+  // OOM: the book just has no printed page numbers.
+  pageListWriter = makeUniqueNoThrow<PageList::Writer>(PageList::path(cachePath));
   return true;
 }
 
@@ -150,6 +152,13 @@ bool BookMetadataCache::endTocPass() {
   }
   // Explicit close() required: member variables persist beyond function scope
   tocFile.close();
+  if (pageListWriter) {
+    pageListWriter->finish();
+    pageListWriter.reset();
+  } else {
+    const auto stale = PageList::path(cachePath);  // no list left from an earlier build
+    if (Storage.exists(stale.c_str())) Storage.remove(stale.c_str());
+  }
   spineFile.close();
 
   spineHrefIndex.reset();
@@ -381,7 +390,9 @@ bool BookMetadataCache::buildBookBin(const std::string& epubPath, const BookMeta
     const std::string hashDirName = cachePath.substr(slash + 1);  // e.g. epub_<hash>
     char titleBuf[80];
     char authorBuf[64];
-    FsHelpers::sanitizePathComponentForFat32(metadata.title.c_str(), titleBuf, sizeof(titleBuf));
+    // A saved-translations book shares its original's title: tag it as the file browser does.
+    const std::string labelTitle = FsHelpers::isTranslationSidecar(epubPath) ? "[T] " + metadata.title : metadata.title;
+    FsHelpers::sanitizePathComponentForFat32(labelTitle.c_str(), titleBuf, sizeof(titleBuf));
     FsHelpers::sanitizePathComponentForFat32(metadata.author.c_str(), authorBuf, sizeof(authorBuf));
     std::string labelPath = parentDir + "/" + hashDirName + "--" + (titleBuf[0] != '\0' ? titleBuf : "untitled");
     if (authorBuf[0] != '\0') {
@@ -437,13 +448,7 @@ void BookMetadataCache::createSpineEntry(const std::string& href) {
   spineCount++;
 }
 
-void BookMetadataCache::createTocEntry(const std::string& title, const std::string& href, const std::string& anchor,
-                                       const uint8_t level) {
-  if (!buildMode || !tocFile || !spineFile) {
-    LOG_DBG("BMC", "createTocEntry called but not in build mode");
-    return;
-  }
-
+int16_t BookMetadataCache::spineIndexForHref(const std::string& href) {
   int16_t spineIndex = -1;
 
   if (spineHrefIndex) {
@@ -477,6 +482,24 @@ void BookMetadataCache::createTocEntry(const std::string& title, const std::stri
       LOG_DBG("BMC", "createTocEntry: Could not find spine item for TOC href %s", href.c_str());
     }
   }
+
+  return spineIndex;
+}
+
+void BookMetadataCache::createPageListEntry(const std::string& label, const std::string& href,
+                                            const std::string& anchor) {
+  if (!buildMode || !spineFile || !pageListWriter) return;
+  pageListWriter->add(spineIndexForHref(href), label, anchor);
+}
+
+void BookMetadataCache::createTocEntry(const std::string& title, const std::string& href, const std::string& anchor,
+                                       const uint8_t level) {
+  if (!buildMode || !tocFile || !spineFile) {
+    LOG_DBG("BMC", "createTocEntry called but not in build mode");
+    return;
+  }
+
+  const int16_t spineIndex = spineIndexForHref(href);
 
   // Tools that pre-hyphenate a book (Calibre's "Insert soft hyphens") also add U+00AD to the
   // nav document's titles. A title is drawn as stored, and the fonts draw U+00AD as a hyphen.

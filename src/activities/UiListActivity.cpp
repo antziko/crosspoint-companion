@@ -288,6 +288,6 @@ void UiListActivity::render(RenderLock&&) {
       this);
   drawFooter();
   probe.markDrawn();
-  renderer.displayBuffer();
+  presentListFrame();
   probe.log("ULA", name.c_str());
 }

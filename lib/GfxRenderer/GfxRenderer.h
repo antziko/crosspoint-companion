@@ -59,12 +59,16 @@ class GfxRenderer {
   RenderMode renderMode;
   Orientation orientation;
   bool fadingFix;
+  // The current gray pass writes absolute planes (white=11) rather than overlay masks.
+  mutable bool absoluteGrayPlanes = false;
+  void invertAbsolutePlaneForNight() const;
   mutable bool forceCleanRefreshOnce_ = false;  // one-shot HALF_REFRESH override (see forceCleanRefreshNextPaint)
   // Panel-activation history, for the sleep-path ghost trace. Both halves answer a question the
   // timing lines cannot: how long the frame now on the glass has been held (image sticking is set
   // by dwell, not by frame count) and how many differential paints have accumulated since the last
   // deep clean. Reset by deepCleanPanel, so the counts always describe one clean-to-clean span.
   mutable unsigned long lastPaintMs_ = 0;
+  mutable uint32_t paintSerial_ = 0;                // B/W panel activations since boot
   mutable uint16_t paintCounts_[4] = {0, 0, 0, 0};  // indexed by HalDisplay::RefreshMode
   mutable uint16_t windowPaints_ = 0;               // displayFastWindow paints that drove only their rect
   // `windowed`: a FAST that drove only a rectangle. Counted apart from the full-panel FASTs and
@@ -89,6 +93,7 @@ class GfxRenderer {
   uint32_t frameBufferSize = HalDisplay::BUFFER_SIZE;
   // Display > Image Dither, raw setting value (IMG_DITHER_* in OrderedDither.h).
   uint8_t imageDitherMode_ = IMG_DITHER_BLUE_NOISE;
+  uint8_t imageToneGammaX100_ = 100;
   // True when images should render as a 1-bit halftone instead of 4-level gray
   // (always on X3; on X4 when text AA is off, for true black + no two-stage flash).
   bool oneBitImages_ = false;
@@ -134,6 +139,10 @@ class GfxRenderer {
   static constexpr unsigned long CLEAN_GAP_SCRUB_MS = 180000;  // 3 minutes
   mutable unsigned long lastCleanPaintMs_ = 0;                 // last non-FAST activation (0 = none yet)
   bool cleanGapScrub_ = false;
+  // Night mode, where enabled: every Nth consecutive FAST paint is upgraded (0 = off). Progress
+  // and list screens repaint every few seconds, so a time gap never elapses there.
+  uint8_t nightFastScrubEvery_ = 0;
+  mutable uint16_t fastSinceClean_ = 0;
   HalDisplay::RefreshMode applyDwellScrub(HalDisplay::RefreshMode refreshMode) const;
 
   // Tiled grayscale strip target. When active, drawPixel()/clearScreen()
@@ -151,6 +160,7 @@ class GfxRenderer {
   mutable int _stripY0 = 0;
   mutable int _stripRows = 0;
   mutable bool _stripActive = false;
+  bool bitmapUpscale_ = false;
 
   // CJK UI font fallback map: primary (built-in, Latin-only) UI font id -> a
   // size-matched SD-card font id that carries CJK glyphs. When a string drawn
@@ -159,12 +169,15 @@ class GfxRenderer {
   // appears at the same point size as the surrounding UI text. Populated by the
   // app-level SD font setup when an SD family is loaded. See resolveTextFontId().
   std::map<int, int> fallbackFontMap_;
+  std::map<int, int> uiBuiltinFallback_;
 
   // If `text` contains a CJK codepoint that `fontId` cannot render and `fontId`
   // has a registered fallback, returns the fallback id; otherwise returns
   // fontId unchanged. The whole string is routed as a unit so each draw/measure
   // call stays single-font (consistent bit depth, metrics, wrapping).
   int resolveTextFontId(int fontId, const char* text, EpdFontFamily::Style style) const;
+  int resolveUiBuiltinFontId(int fontId, const char* text, EpdFontFamily::Style style) const;
+  int resolveFallbackMapFontId(int fontId, const char* text, EpdFontFamily::Style style) const;
 
   // Batch-load `text`'s glyphs into an SD-card font's resident mini tables
   // before a per-glyph measure/draw loop runs. Call only when
@@ -232,10 +245,22 @@ class GfxRenderer {
   // getTextWidth() calls since boot; a paint diffs it to see how much measuring it did.
   uint32_t textWidthCalls() const { return textWidthCalls_; }
   bool isSdCardFont(int fontId) const { return sdCardFonts_.count(fontId) > 0; }
+  bool hasFont(int fontId) const { return fontMap.count(fontId) > 0; }
   // Register/clear size-matched CJK UI fallbacks (see fallbackFontMap_).
   // setFallbackFont maps a primary UI font id to an SD font id of the same size.
   void setFallbackFont(int primaryFontId, int fallbackFontId) { fallbackFontMap_[primaryFontId] = fallbackFontId; }
   void clearFallbackFonts() { fallbackFontMap_.clear(); }
+  bool hasFallbackFont(int primaryFontId) const { return fallbackFontMap_.count(primaryFontId) > 0; }
+  // A UI font id bound to an SD face: a string with a character the face lacks but `builtinId`
+  // (the built-in it replaced) has is drawn whole in the built-in. CJK still goes to the
+  // setFallbackFont map first. builtinId 0 removes the pairing.
+  void setUiBuiltinFallback(int fontId, int builtinId) {
+    if (builtinId == 0) {
+      uiBuiltinFallback_.erase(fontId);
+    } else {
+      uiBuiltinFallback_[fontId] = builtinId;
+    }
+  }
   // The font `text` is actually drawn from with fontId (its CJK fallback when it routes there).
   int textFontId(int fontId, const char* text, EpdFontFamily::Style style) const {
     return resolveTextFontId(fontId, text, style);
@@ -274,6 +299,7 @@ class GfxRenderer {
   void setFadingFix(const bool enabled) { fadingFix = enabled; }
   // See CLEAN_GAP_SCRUB_MS.
   void setCleanGapScrub(const bool enabled) { cleanGapScrub_ = enabled; }
+  void setNightFastScrubEvery(const uint8_t every) { nightFastScrubEvery_ = every; }
 
   // Screen ops
   int getScreenWidth() const;
@@ -292,11 +318,7 @@ class GfxRenderer {
   // A FAST paint drawn now would not be a plain FAST: it would consume an armed promotion or
   // clean refresh meant for the next screen, or be upgraded by the dwell scrub.
   bool hasPendingPromotion() const { return promotedRefreshPending_ || forceCleanRefreshOnce_ || dwellScrubDue(); }
-  // Push only the logical rectangle (lx,ly,lw,lh) to the panel using a windowed
-  // sub-rectangle refresh. The logical rect is mapped to byte-aligned native panel
-  // coordinates via the current orientation transform. Falls back to a full
-  // FAST_REFRESH if the mapping produces an invalid rect.
-  // EXPERIMENTAL — safe for single isolated refreshes; see HalDisplay::displayWindow.
+  // Same as displayFastWindow: windowed on the X3, a full FAST paint elsewhere.
   void displayWindowRegion(int lx, int ly, int lw, int lh) const;
   // FAST paint of the logical rectangle only, on panels whose windowed refresh is proven (X3).
   // Everything else -- other panels, an armed promotion or clean, a dwell scrub due, an invalid
@@ -380,6 +402,8 @@ class GfxRenderer {
   // Milliseconds the current frame has been on the glass, i.e. since the last panel
   // activation. 0 when nothing has been painted yet.
   unsigned long msSinceLastPaint() const;
+  // Bumped by every B/W panel activation (not by gray passes).
+  uint32_t paintSerial() const { return paintSerial_; }
   // Paints since the last deepCleanPanel, by refresh mode (FAST, HALF, FULL, SCRUB order —
   // index with HalDisplay::RefreshMode). Saturating: a long session must not wrap the count.
   uint16_t paintCount(HalDisplay::RefreshMode mode) const;
@@ -458,6 +482,9 @@ class GfxRenderer {
   // (used for dimmed list rows and chapter/status footers). Surrounding pixels
   // should already be white for the stipple to read as grey.
   void dimRegionCheckerboard(int x, int y, int width, int height) const;
+  // Lighter dim: clears one pixel in four (even column on even row), so strokes stay joined.
+  // Works in night mode too: the cleared pixels are the text's, whichever colour the glass shows.
+  void dimRegionSparse(int x, int y, int width, int height) const;
   // Fast clear-to-white over a rectangle. Equivalent in effect to
   // fillRect(x, y, w, h, false) but uses byte-aligned memset for the
   // middle of each panel-memory row, with bit-mask OR only at the byte
@@ -531,6 +558,13 @@ class GfxRenderer {
   int drawTtfGlyphScaled(int fontId, uint32_t cp, int x, int yTop, int num, bool black = true, int den = 1) const;
   // cp resolves to a TTF face, so drawTtfGlyphScaled can draw it at a fractional scale.
   bool isTtfGlyph(int fontId, uint32_t cp) const;
+  // A drop cap: cp drawn at scale256/256 times its size with its baseline at baselineY. A regular
+  // TTF glyph is rasterized at that size; any other is upscaled from its bitmap (bilinear, then
+  // thresholded to ink). Returns the scaled advance.
+  int drawScaledCodepoint(int fontId, uint32_t cp, EpdFontFamily::Style style, int x, int baselineY,
+                          int scale256) const;
+  // Unscaled advance (fixed point) and ink top above the baseline of cp; false when it has no glyph.
+  bool getCodepointMetrics(int fontId, uint32_t cp, EpdFontFamily::Style style, int32_t& advanceFP, int& top) const;
   int drawGlyphScaled(int fontId, uint32_t cp, int x, int yTop, int scale, bool black = true,
                       EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
   int getSpaceWidth(int fontId, EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
@@ -597,7 +631,19 @@ class GfxRenderer {
   int getTextHeight(int fontId) const;
 
   // Grayscale functions
-  void setRenderMode(const RenderMode mode) { this->renderMode = mode; }
+  void setRenderMode(RenderMode mode);
+  // True between displayGrayscaleBase(GrayscaleMode::Absolute/Direct) and displayGrayBuffer():
+  // planes start white (clearScreen(0xFF)) and text draws black in both.
+  bool grayPlanesAreAbsolute() const { return absoluteGrayPlanes; }
+  freeink::GrayscaleCapabilities grayscaleCapabilities(HalDisplay::GrayscaleMode mode) const {
+    return display.grayscaleCapabilities(mode);
+  }
+  // The full-planes gray mode for an image: Direct (base and grays in one waveform) where the
+  // panel has it, else Absolute. Check grayscaleCapabilities() of the result before using it.
+  HalDisplay::GrayscaleMode imageGrayMode() const {
+    return grayscaleCapabilities(HalDisplay::GrayscaleMode::Direct).supported() ? HalDisplay::GrayscaleMode::Direct
+                                                                                : HalDisplay::GrayscaleMode::Absolute;
+  }
   RenderMode getRenderMode() const { return renderMode; }
   // Grayscale preconditioning settle pass (no-op on X4). The rect overload
   // takes the gray region in LOGICAL screen coordinates and rotates it to the
@@ -609,6 +655,9 @@ class GfxRenderer {
   // follows (X3: OEM differential base waveform; others: plain display with
   // `fallback`).
   void displayGrayscaleBase(HalDisplay::RefreshMode fallback = HalDisplay::HALF_REFRESH) const;
+  // Starts a gray pass in `mode`; false (nothing painted) when the panel lacks it.
+  bool displayGrayscaleBase(HalDisplay::GrayscaleMode mode,
+                            HalDisplay::RefreshMode fallback = HalDisplay::HALF_REFRESH) const;
   // displayBuffer's mode policy (promotion, dwell scrub, forced clean), but the B/W base is
   // stashed for the gray pass that follows; only for display.combinedGrayscaleBase() panels.
   void displayCombinedGrayscaleBase(HalDisplay::RefreshMode refreshMode) const;
@@ -631,6 +680,11 @@ class GfxRenderer {
   // the Bitmap path. Bridges the lib/src boundary so lib code never includes
   // CrossPointSettings.
   void setImageDitherMode(uint8_t mode) { imageDitherMode_ = mode; }
+  // Image Tone as a gamma x100 (100 = none), applied to book pictures ahead of their curve.
+  void setImageToneGamma(uint8_t gammaX100) { imageToneGammaX100_ = gammaX100; }
+  uint8_t imageToneGamma() const { return imageToneGammaX100_; }
+  // drawBitmap also enlarges a bitmap smaller than its bounds (nearest neighbour). Wallpapers only.
+  void setBitmapUpscale(bool upscale) { bitmapUpscale_ = upscale; }
   uint8_t imageDitherMode() const { return imageDitherMode_; }
   // EPUB convenience: blue-noise vs Bayer for the stateless ordered path.
   // Error-diffusion isn't possible on JPEG block decode, so it maps to blue
@@ -656,7 +710,9 @@ class GfxRenderer {
   void cleanupGrayscaleWithFrameBuffer() const;
 
   // Font helpers
-  const uint8_t* getGlyphBitmap(const EpdFontData* fontData, const EpdGlyph* glyph) const;
+  // glyphIndex: the number EpdFont::getGlyph reported. Compressed built-in faces need it,
+  // since compact records are expanded into a caller's scratch and have no table address.
+  const uint8_t* getGlyphBitmap(const EpdFontData* fontData, const EpdGlyph* glyph, uint32_t glyphIndex) const;
 
   // Lend the 48 KB framebuffer's bytes to a memory-hungry phase (chapter
   // builds) WITHOUT freeing the allocation, so it never moves and repeated

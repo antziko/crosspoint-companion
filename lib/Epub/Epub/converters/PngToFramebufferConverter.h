@@ -1,5 +1,7 @@
 #pragma once
 
+#include <OrderedDither.h>
+
 #include "ImageToFramebufferDecoder.h"
 
 class PngToFramebufferConverter final : public ImageToFramebufferDecoder {
@@ -13,5 +15,7 @@ class PngToFramebufferConverter final : public ImageToFramebufferDecoder {
   }
 
   static bool supportsFormat(const std::string& extension);
+  // The X4 tone curve this image is drawn with (classifyImageTone), from a quick sample.
+  static X4Tone probeTone(const std::string& imagePath);
   const char* getFormatName() const override { return "PNG"; }
 };
