@@ -2049,7 +2049,7 @@ const std::string& DictionaryDefinitionActivity::deleteTargetWord() const {
   return kNone;
 }
 
-void DictionaryDefinitionActivity::promptDeleteCard() {
+void DictionaryDefinitionActivity::promptDeleteCard(const bool confirm) {
   // Captured by value: the callback runs after this frame, and a deck rewrite or a chain
   // navigation in between could leave historyWord naming something else by then. Same reason
   // FlashcardReviewActivity::promptDelete copies the word out before prompting.
@@ -2057,40 +2057,48 @@ void DictionaryDefinitionActivity::promptDeleteCard() {
   if (word.empty()) return;
   SdDebugLog::log("DDA", "delete prompt: %s free=%u largest=%u", word.c_str(), static_cast<unsigned>(ESP.getFreeHeap()),
                   static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
+  if (!confirm) {
+    deleteCardNow(word);
+    return;
+  }
   startActivityForResultNoThrow<ConfirmationActivity>(
       [this, word](const ActivityResult& res) {
         if (res.isCancelled) {
           requestUpdate();  // back to the definition, card untouched
           return;
         }
-        FlashcardDeck::remove(cachePath, word);
-        // The re-count throttle keys on the word, not the card, so without this a lookup of the
-        // same word inside the window would be suppressed against a card that no longer exists
-        // and the underline would not come back.
-        FlashcardDeck::clearEnrollCooldown();
-        if (word != historyWord) {
-          // A card added on this screen: the word-select card and its offers are untouched, so
-          // stay on the definition with Add Card offered again.
-          SdDebugLog::log("DDA", "card deleted (this screen): %s", word.c_str());
-          probeCurrentCard();
-          requestUpdate();
-          return;
-        }
-        // Read once in onEnter() and never refreshed, so it has to be corrected here or both
-        // offers keep standing over a card that is gone. Retiring the Set offer too is right:
-        // there is nothing left to point at a dictionary.
-        cardDictExists_ = false;
-        cardDictHash_ = 0;
-        SdDebugLog::log("DDA", "card deleted: %s", word.c_str());
-        // Close the definition: the delete is the last thing the user came here to do, and the
-        // screen it would return to still describes a card that no longer exists. Exiting is
-        // also what repairs the callers -- word-select finishes with us and lets the reader
-        // repaint its underlines (openWordSelect's result handler calls reloadLookupMarks), and
-        // the review session re-probes the deck and drops the card it was about to grade
-        // (FlashcardReviewActivity.cpp:346-362). Both already run on the ordinary Back.
-        DictUtils::cancelAndFinish(*this);
+        deleteCardNow(word);
       },
       renderer, mappedInput, tr(STR_FLASHCARD_DELETE_TITLE), word);
+}
+
+void DictionaryDefinitionActivity::deleteCardNow(const std::string& word) {
+  FlashcardDeck::remove(cachePath, word);
+  // The re-count throttle keys on the word, not the card, so without this a lookup of the
+  // same word inside the window would be suppressed against a card that no longer exists
+  // and the underline would not come back.
+  FlashcardDeck::clearEnrollCooldown();
+  if (word != historyWord) {
+    // A card added on this screen: the word-select card and its offers are untouched, so
+    // stay on the definition with Add Card offered again.
+    SdDebugLog::log("DDA", "card deleted (this screen): %s", word.c_str());
+    probeCurrentCard();
+    requestUpdate();
+    return;
+  }
+  // Read once in onEnter() and never refreshed, so it has to be corrected here or both
+  // offers keep standing over a card that is gone. Retiring the Set offer too is right:
+  // there is nothing left to point at a dictionary.
+  cardDictExists_ = false;
+  cardDictHash_ = 0;
+  SdDebugLog::log("DDA", "card deleted: %s", word.c_str());
+  // Close the definition: the delete is the last thing the user came here to do, and the
+  // screen it would return to still describes a card that no longer exists. Exiting is
+  // also what repairs the callers -- word-select finishes with us and lets the reader
+  // repaint its underlines (openWordSelect's result handler calls reloadLookupMarks), and
+  // the review session re-probes the deck and drops the card it was about to grade
+  // (FlashcardReviewActivity.cpp:346-362). Both already run on the ordinary Back.
+  DictUtils::cancelAndFinish(*this);
 }
 
 bool DictionaryDefinitionActivity::setCardDictToActive() {
@@ -2546,6 +2554,14 @@ void DictionaryDefinitionActivity::loop() {
   // (EpubReaderActivity.cpp:941-947).
   int hx = 0;
   int hy = 0;
+  // A hold on the Delete chip deletes without asking.
+  if (footerPress_.pressed() == FOOTER_DEL && mappedInput.peekScreenLongPress(hx, hy) &&
+      footerHit(this, hx, hy) == FOOTER_DEL) {
+    mappedInput.takeScreenLongPress();
+    footerPress_.reset();
+    promptDeleteCard(/*confirm=*/false);
+    return;
+  }
   if (mappedInput.wasScreenLongPress(hx, hy)) {
     // The footer label first: a hold there opens the dictionary picker, and letting the body
     // branch see it would look the dictionary's own NAME up instead.

@@ -58,7 +58,9 @@ class LookedUpWordsActivity final : public Activity {
   // Refresh totalCount from SD and invalidate the cached window.
   void refreshCount();
   // Touch delete: the Confirm-only delete mode cannot be answered without a Confirm button.
-  void promptDeleteAt(int uiIndex);
+  // confirm false: the trash was held, so delete without asking.
+  void promptDeleteAt(int uiIndex, bool confirm = true);
+  void deleteNow(int fileIndex);
   // Fetch entry at a newest-first UI index, paging the window in if needed.
   // Returns nullptr only if the index is out of range.
   const LookupHistory::Entry* entryAt(int uiIndex);

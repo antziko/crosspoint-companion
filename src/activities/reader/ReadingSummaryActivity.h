@@ -6,8 +6,8 @@
 #include "activities/Activity.h"
 #include "activities/TouchActionBar.h"
 
-// One screen shown as a book closes: what this reading session did. Any button or a tap
-// dismisses it; the caller then leaves the reader as it was going to.
+// One screen shown as a book closes: what this reading session did. Done (any other button, or a
+// tap) lets the caller leave the reader as it was going to; Cancel (Back) returns to the book.
 class ReadingSummaryActivity final : public Activity {
  public:
   struct Summary {
@@ -30,6 +30,8 @@ class ReadingSummaryActivity final : public Activity {
   void render(RenderLock&& lock) override;
 
  private:
+  void cancel();
+
   Summary summary_;
   TouchActionBar actionBar_;
   // Set once a button goes down on this screen, so the release of the press that closed the

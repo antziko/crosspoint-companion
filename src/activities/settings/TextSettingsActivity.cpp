@@ -48,7 +48,8 @@ constexpr StrId DICT_ROW_NAME_IDS[] = {
 constexpr StrId CARD_ROW_NAME_IDS[] = {
     StrId::STR_TS_FONT_SIZE,  StrId::STR_LINE_SPACING,    StrId::STR_TS_LETTER_SPACING, StrId::STR_TS_OTHER_FONT_SIZE,
     StrId::STR_TS_CARD_TYPE,  StrId::STR_TS_SESSION_SIZE, StrId::STR_TS_LEARNING_LIMIT, StrId::STR_TS_REVIEW_EVERY,
-    StrId::STR_TS_CARDS_EACH, StrId::STR_TS_TODAY_WORDS,  StrId::STR_TS_RECOUNT};
+    StrId::STR_TS_CARDS_EACH, StrId::STR_TS_TODAY_WORDS,  StrId::STR_TS_ASK_ON_OPEN,    StrId::STR_TS_ASK_AGAIN,
+    StrId::STR_TS_RECOUNT};
 
 constexpr StrId LANG_ROW_NAME_IDS[] = {StrId::STR_TS_LANGUAGE,   StrId::STR_TS_VERTICAL,    StrId::STR_TS_FURIGANA,
                                        StrId::STR_TS_OTHER_SIZE, StrId::STR_TS_OTHER_LINES, StrId::STR_TS_OTHER_DICT};
@@ -1473,6 +1474,10 @@ int TextSettingsActivity::cardOptionCount(const CardRow row) const {
       return static_cast<int>(std::size(kInlineCardIds));
     case CardRow::TodayWords:
       return static_cast<int>(std::size(CrossPointSettings::FC_TODAY_WORDS));
+    case CardRow::AskOnOpen:
+      return 2;
+    case CardRow::AskAgain:
+      return static_cast<int>(std::size(CrossPointSettings::FC_ASK_AGAIN_HOURS));
     case CardRow::Recount:
       return kRecountOptions;
     default:
@@ -1521,6 +1526,16 @@ std::string TextSettingsActivity::cardOptionLabel(const CardRow row, const int o
       snprintf(buf, sizeof(buf), tr(STR_FC_N_WORDS), n);
       return buf;
     }
+    case CardRow::AskOnOpen:
+      return option == 0 ? tr(STR_STATE_OFF) : tr(STR_STATE_ON);
+    case CardRow::AskAgain: {
+      const int h = CrossPointSettings::FC_ASK_AGAIN_HOURS[std::clamp<int>(
+          option, 0, std::size(CrossPointSettings::FC_ASK_AGAIN_HOURS) - 1)];
+      if (h == 0) return tr(STR_TOMORROW);
+      char buf[16];
+      snprintf(buf, sizeof(buf), tr(STR_HOURS_SHORT), h);
+      return buf;
+    }
     case CardRow::Recount: {
       if (option <= 0) return tr(STR_STATE_OFF);
       char buf[16];
@@ -1560,6 +1575,10 @@ int TextSettingsActivity::cardCurrent(const CardRow row) const {
       return std::min<int>(SETTINGS.flashcardInlineCardsIdx, std::size(kInlineCardIds) - 1);
     case CardRow::TodayWords:
       return std::min<int>(SETTINGS.flashcardTodayWordsIdx, std::size(CrossPointSettings::FC_TODAY_WORDS) - 1);
+    case CardRow::AskOnOpen:
+      return SETTINGS.flashcardAskOnOpen ? 1 : 0;
+    case CardRow::AskAgain:
+      return std::min<int>(SETTINGS.flashcardAskAgainIdx, std::size(CrossPointSettings::FC_ASK_AGAIN_HOURS) - 1);
     case CardRow::Recount:
       return std::min<int>(SETTINGS.flashcardRecountMins / CrossPointSettings::FC_RECOUNT_STEP, kRecountOptions - 1);
     default:
@@ -1615,6 +1634,12 @@ void TextSettingsActivity::setCardOption(const CardRow row, const int option) {
       break;
     case CardRow::TodayWords:
       SETTINGS.flashcardTodayWordsIdx = u8(option);
+      break;
+    case CardRow::AskOnOpen:
+      SETTINGS.flashcardAskOnOpen = option ? 1 : 0;
+      break;
+    case CardRow::AskAgain:
+      SETTINGS.flashcardAskAgainIdx = u8(option);
       break;
     case CardRow::Recount:
       SETTINGS.flashcardRecountMins = u8(option * CrossPointSettings::FC_RECOUNT_STEP);

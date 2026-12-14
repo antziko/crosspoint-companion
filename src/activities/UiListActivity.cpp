@@ -130,7 +130,11 @@ void UiListActivity::loop() {
     requestUpdate();
     if (swipeDel.kind == SwipeDelete::Kind::Delete) {
       activeNav().selected = swipeDel.row;
-      swipeDelete(swipeDel.row);
+      if (swipeDel.held) {
+        swipeDeleteHeld(swipeDel.row);
+      } else {
+        swipeDelete(swipeDel.row);
+      }
     }
     return;
   }

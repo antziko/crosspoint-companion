@@ -88,7 +88,9 @@ class DictNotesActivity final : public Activity {
   // Confirm, then delete the selected note. A pushed ConfirmationActivity rather than an inline
   // confirm mode: the inline ones are answered with Confirm/Back, which a touch-only board does
   // not have.
-  void promptDelete();
+  // confirm false: the trash was held, so delete without asking.
+  void promptDelete(bool confirm = true);
+  void deleteNow(uint32_t hash, int index);
 
   void renderDictionaries();
   void renderList();

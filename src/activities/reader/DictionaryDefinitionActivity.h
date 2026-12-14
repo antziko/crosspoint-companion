@@ -479,7 +479,9 @@ class DictionaryDefinitionActivity final : public Activity {
   // underline on the reader page (see LookupMarks), so this is how a reader removes that mark
   // mid-read. The LookupHistory entry is deliberately left alone: the word stays in the
   // looked-up list, and looking it up again re-enrolls a fresh card.
-  void promptDeleteCard();
+  // confirm false: the Delete chip was held, so delete without asking.
+  void promptDeleteCard(bool confirm = true);
+  void deleteCardNow(const std::string& word);
   // Commit the dictionary on show to this word's flashcard. Deliberate and explicit —
   // switching to read a second opinion must never rewrite the card by itself.
   // Returns false without doing anything when the offer does not stand, so the Right press

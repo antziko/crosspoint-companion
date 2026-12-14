@@ -108,20 +108,32 @@ void FlashcardListActivity::showPlace(const int index) {
   requestUpdate();
 }
 
-void FlashcardListActivity::promptRemovePlace() {
+void FlashcardListActivity::promptRemovePlace(const bool confirm) {
   if (placeCount_ < 2) return;
   const std::string word = detail.word;
   const int index = placeIndex_;
+  if (!confirm) {
+    removePlaceNow(word, index);
+    return;
+  }
   startActivityForResultNoThrow<ConfirmationActivity>(
       [this, word, index](const ActivityResult& res) {
-        if (!res.isCancelled && FlashcardDeck::removePlace(cachePath, word, index)) {
-          windowStart = -1;  // the list row's place count changed
-          placeCount_ = std::max(1, FlashcardDeck::placeCount(cachePath, word));
-          showPlace(std::min(index, placeCount_ - 1));
+        if (res.isCancelled) {
+          requestUpdate();
+          return;
         }
-        requestUpdate();
+        removePlaceNow(word, index);
       },
       renderer, mappedInput, tr(STR_REMOVE_PLACE_TITLE), word);
+}
+
+void FlashcardListActivity::removePlaceNow(const std::string& word, const int index) {
+  if (FlashcardDeck::removePlace(cachePath, word, index)) {
+    windowStart = -1;  // the list row's place count changed
+    placeCount_ = std::max(1, FlashcardDeck::placeCount(cachePath, word));
+    showPlace(std::min(index, placeCount_ - 1));
+  }
+  requestUpdate();
 }
 
 void FlashcardListActivity::flipDetail() {
@@ -339,8 +351,13 @@ void FlashcardListActivity::loop() {
         [](void* self, const int row) { return row < static_cast<FlashcardListActivity*>(self)->totalCount; }, this);
     if (swipe.kind != SwipeDeleteReveal::Kind::None) {
       if (swipe.kind == SwipeDeleteReveal::Kind::Delete) {
-        // The same Cancel/Delete prompt as the Confirm hold, answered from the tap bar.
+        // The same Cancel/Delete prompt as the Confirm hold, answered from the tap bar. A held
+        // trash skips it.
         selectedIndex = swipe.row;
+        if (swipe.held) {
+          deleteSelected();
+          return;
+        }
         deleteConfirmMode = true;
       }
       requestUpdate();
@@ -654,7 +671,7 @@ bool FlashcardListActivity::handleTapBar() {
   const Rect bar = tapBarRect();
   // A touch in the gap between two buttons belongs to neither.
   const ButtonRow row{bar.x, bar.y, bar.width, bar.height, count, TAP_BUTTON_GAP};
-  const ButtonPress::Result r = tapPress_.poll(mappedInput, &ButtonRow::hit, &row);
+  const ButtonPress::Result r = tapPress_.poll(mappedInput, &ButtonRow::hit, &row, /*holds=*/true);
   switch (r.event) {
     case ButtonPress::Event::Pressed:
       paintTapBar(r.index);
@@ -664,15 +681,16 @@ bool FlashcardListActivity::handleTapBar() {
       return false;
     case ButtonPress::Event::None:
       return false;
+    case ButtonPress::Event::Held:
     case ButtonPress::Event::Tapped:
       break;
   }
-  if (!r.shownPressed) paintTapBar(r.index);
-  runTapAction(actions[r.index]);
+  if (r.event == ButtonPress::Event::Tapped && !r.shownPressed) paintTapBar(r.index);
+  runTapAction(actions[r.index], r.event == ButtonPress::Event::Held);
   return true;
 }
 
-void FlashcardListActivity::runTapAction(const Tap action) {
+void FlashcardListActivity::runTapAction(const Tap action, const bool held) {
   switch (action) {
     case Tap::Back:
       if (phase == Phase::Detail) {
@@ -689,8 +707,12 @@ void FlashcardListActivity::runTapAction(const Tap action) {
       jumpToDetailPage();
       break;
     case Tap::Delete:
-      // The detail card is the selected row, so the list's confirm prompt deletes it.
+      // The detail card is the selected row, so the list's confirm prompt deletes it. Held: no prompt.
       phase = Phase::List;
+      if (held) {
+        deleteSelected();
+        break;
+      }
       deleteConfirmMode = true;
       confirmReleaseConsumed = false;
       requestUpdate();
@@ -706,7 +728,7 @@ void FlashcardListActivity::runTapAction(const Tap action) {
       showPlace((placeIndex_ + 1) % placeCount_);
       break;
     case Tap::RemovePlace:
-      promptRemovePlace();
+      promptRemovePlace(/*confirm=*/!held);
       break;
   }
 }

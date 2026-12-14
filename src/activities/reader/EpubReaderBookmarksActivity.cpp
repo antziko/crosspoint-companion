@@ -169,6 +169,10 @@ bool EpubReaderBookmarksActivity::canSwipeDelete(const int /*index*/) const { re
 
 void EpubReaderBookmarksActivity::swipeDelete(const int /*index*/) { showDeleteConfirmation(); }
 
+void EpubReaderBookmarksActivity::swipeDeleteHeld(const int /*index*/) {
+  if (!confirmPopup.isActive()) deleteSelectedBookmark();
+}
+
 bool EpubReaderBookmarksActivity::handleCustomInput() {
   if (confirmPopup.handleInput(mappedInput, [this] { requestUpdate(); })) {
     // The popup acts on button press; if that input closed it, the trailing

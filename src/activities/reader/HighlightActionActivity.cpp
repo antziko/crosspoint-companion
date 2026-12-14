@@ -5,6 +5,7 @@
 #include <algorithm>
 
 #include "HalDisplay.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 
 HighlightActionActivity::HighlightActionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
@@ -69,6 +70,18 @@ void HighlightActionActivity::render(RenderLock&& lock) {
   renderer.displayBuffer(HalDisplay::RefreshMode::FAST_REFRESH);
 }
 
+void HighlightActionActivity::promptDelete() {
+  startActivityForResultNoThrow<ConfirmationActivity>(
+      [this](const ActivityResult& res) {
+        if (res.isCancelled) {
+          requestUpdate();  // back to the choice, highlight kept
+          return;
+        }
+        finishWith(ACTION_DELETE);
+      },
+      renderer, mappedInput, tr(STR_DELETE), quoteText);
+}
+
 void HighlightActionActivity::finishWith(int action) {
   setResult(MenuResult{action});
   finish();
@@ -89,9 +102,15 @@ void HighlightActionActivity::loop() {
     return;
   }
   {
-    const int hit = actionBar_.poll(renderer, mappedInput);
+    bool held = false;
+    const int hit = actionBar_.poll(renderer, mappedInput, &held);
     if (hit == 0) {
-      finishWith(ACTION_DELETE);
+      // A held Delete deletes at once; a tap asks first.
+      if (held) {
+        finishWith(ACTION_DELETE);
+      } else {
+        promptDelete();
+      }
       return;
     }
     if (hit == 1) {
@@ -101,7 +120,7 @@ void HighlightActionActivity::loop() {
   }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
-    finishWith(ACTION_DELETE);
+    promptDelete();
     return;
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {

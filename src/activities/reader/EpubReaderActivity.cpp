@@ -648,6 +648,7 @@ void EpubReaderActivity::onEnter() {
   // gate so the freshly seeded book reconciles progress with the server immediately.
   openSyncPromptArmed_ = !pluginDocument && KOREADER_STORE.hasCredentials() &&
                          (importedSiblingStats || (SETTINGS.syncPromptOnOpen && syncPromptThresholdReached()));
+  reviewPromptArmed_ = SETTINGS.flashcardAskOnOpen != 0;
 
   // Trigger first update
   requestUpdate();
@@ -1169,7 +1170,10 @@ int EpubReaderActivity::markIndexOnCurrentPage(const bool quote) const {
 
 void EpubReaderActivity::cleanRefreshForNightQuotes(const uint32_t pageKey) {
   const bool turned = pageKey != shownPageKey_;
-  if (SETTINGS.screenInverted && turned && (quoteOnThisPaint_ || quoteOnShownPage_)) {
+  // Turning AWAY from a filled highlight: FAST would leave the block's charge behind as a ghost
+  // on this page. Turning onto one stays FAST. An underline leaves nothing to clear.
+  const bool filled = SETTINGS.quoteHighlightStyle == CrossPointSettings::QUOTE_STYLE_HIGHLIGHT;
+  if (SETTINGS.screenInverted && filled && turned && quoteOnShownPage_) {
     pagesUntilFullRefresh = CrossPointSettings::REFRESH_COUNTDOWN_FORCE_FULL;
   }
   shownPageKey_ = pageKey;
@@ -1643,6 +1647,10 @@ void EpubReaderActivity::loop() {
     openSyncPromptArmed_ = false;
     showOpenSyncPrompt();
     return;  // prompt pushed; resume handling next loop iteration
+  }
+  if (reviewPromptArmed_ && !openSyncPromptArmed_ && hasPage() && pageShownAtMs > 0) {
+    reviewPromptArmed_ = false;
+    if (showReviewPrompt()) return;
   }
 
   // Lazily resume a partial's extension build once the reader nears its watermark. Far from
@@ -2587,6 +2595,7 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
     wordSelect->setHighlightCanContinue(section->currentPage + 1 < highlightPages);
     // Remove offers the card under the held word, else the saved highlight it is in.
     wordSelect->setSelectDeletable(pageActionHasMark_);
+    wordSelect->setCardRemoveTitle(this, &EpubReaderActivity::cardRemoveTitle);
     SelectPageHighlight highlights[DictionaryWordSelectActivity::kMaxPageHighlights];
     int highlightCount = 0;
     {
@@ -2638,9 +2647,10 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
         openWordSelect(/*framebufferContainsPage=*/false, act->x, act->y);
         return;
       }
-      // DeleteMark: Remove on the card under the held word (highlights come back as HighlightRangeResult).
+      // DeleteMark: Remove on a card word (highlights come back as HighlightRangeResult).
+      adoptSelectedCard(*act);
       if (pageActionHasMark_) {
-        promptDeleteMarkedCard();
+        promptDeleteMarkedCard(!act->skipConfirm);
       } else {
         requestUpdate();
       }
@@ -3008,18 +3018,24 @@ void EpubReaderActivity::openPageActionMenu(const int x, const int y) {
         openHighlightSelect(pageActionX_, pageActionY_);
         break;
       case Act::DeleteCard:
-        promptDeleteMarkedCard();
+        promptDeleteMarkedCard(!pageActionPopup.selectionWasHeld());
         break;
     }
   });
+  pageActionPopup.enableHoldSelect();
   paintPageActionPopup();
 }
 
-void EpubReaderActivity::promptDeleteMarkedCard() {
-  if (!pageActionHasMark_ || !epub) {
-    requestUpdate();
-    return;
-  }
+void EpubReaderActivity::adoptSelectedCard(const SelectionActionResult& act) {
+  // Word select found the card itself: it may be under another word than the one first held.
+  if (!act.hasMark) return;
+  pageActionMark_ = act.mark;
+  pageActionHasMark_ = true;
+  snprintf(pageActionWord_, sizeof(pageActionWord_), "%s", act.word);
+}
+
+bool EpubReaderActivity::resolveMarkedCard(const LookupMarks::Mark& mark, std::string& word, int& place) {
+  if (!epub) return false;
   // The mark carries hashes, not text, and the hash is of the word the PAGE prints -- the card may
   // be filed under something else entirely (a "Did you mean?" suggestion). So the card's own key,
   // and which of its places this page is, are recovered by streaming the deck and re-deriving each
@@ -3029,7 +3045,7 @@ void EpubReaderActivity::promptDeleteMarkedCard() {
     const LookupMarks::Mark* mark;
     std::string found;
     std::string excerpt;
-  } ctx{&pageActionMark_, {}, {}};
+  } ctx{&mark, {}, {}};
   FlashcardDeck::forEachCardAnchor(
       epub->getCachePath(),
       [](void* raw, const char* word, int wordLen, const char* title, int titleLen, int page, int pageCount,
@@ -3053,7 +3069,35 @@ void EpubReaderActivity::promptDeleteMarkedCard() {
       },
       &ctx);
 
-  if (ctx.found.empty()) {
+  if (ctx.found.empty()) return false;
+
+  // A card saved on other pages too loses only this page.
+  const std::string cachePath = epub->getCachePath();
+  place =
+      FlashcardDeck::placeCount(cachePath, ctx.found) > 1
+          ? FlashcardDeck::placeIndexOf(cachePath, ctx.found, ctx.excerpt.c_str(), static_cast<int>(ctx.excerpt.size()))
+          : -1;
+  word = std::move(ctx.found);
+  return true;
+}
+
+const char* EpubReaderActivity::cardRemoveTitle(void* self, const LookupMarks::Mark* mark) {
+  auto* reader = static_cast<EpubReaderActivity*>(self);
+  if (!mark && !reader->pageActionHasMark_) return nullptr;
+  std::string word;
+  int place = -1;
+  if (!reader->resolveMarkedCard(mark ? *mark : reader->pageActionMark_, word, place)) return nullptr;
+  return place >= 0 ? tr(STR_REMOVE_PLACE_TITLE) : tr(STR_FLASHCARD_DELETE_TITLE);
+}
+
+void EpubReaderActivity::promptDeleteMarkedCard(const bool confirm) {
+  if (!pageActionHasMark_ || !epub) {
+    requestUpdate();
+    return;
+  }
+  std::string found;
+  int place = -1;
+  if (!resolveMarkedCard(pageActionMark_, found, place)) {
     // The mark outlived its card (deleted from the flashcard list, or dropped by a sync while the
     // menu was up). Rebuild the table so the stale underline goes too.
     LOG_ERR("EPUB", "hold delete: no card behind the mark");
@@ -3061,37 +3105,38 @@ void EpubReaderActivity::promptDeleteMarkedCard() {
     requestUpdate();
     return;
   }
-
-  // A card saved on other pages too loses only this page.
-  const std::string cachePath = epub->getCachePath();
-  const int place =
-      FlashcardDeck::placeCount(cachePath, ctx.found) > 1
-          ? FlashcardDeck::placeIndexOf(cachePath, ctx.found, ctx.excerpt.c_str(), static_cast<int>(ctx.excerpt.size()))
-          : -1;
+  if (!confirm) {
+    deleteMarkedCard(found, place);
+    return;
+  }
   // Captured by value: the confirmation runs a frame or more later.
-  const std::string word = ctx.found;
+  const std::string word = found;
   startActivityForResultNoThrow<ConfirmationActivity>(
       [this, word, place](const ActivityResult& res) {
         if (res.isCancelled) {
           requestUpdate();  // back to the page, card untouched
           return;
         }
-        const std::string cachePath = epub->getCachePath();
-        if (place >= 0) {
-          FlashcardDeck::removePlace(cachePath, word, place);
-          SdDebugLog::log("EPUB", "hold delete place %d: %s", place, word.c_str());
-        } else {
-          FlashcardDeck::remove(cachePath, word);
-          // The re-count throttle keys on the word, not the card: without this a lookup of the
-          // same word inside the window is suppressed against a card that no longer exists, and
-          // the underline never comes back.
-          FlashcardDeck::clearEnrollCooldown();
-          SdDebugLog::log("EPUB", "hold delete: %s", word.c_str());
-        }
-        reloadLookupMarks();  // drops this underline
-        requestUpdate();
+        deleteMarkedCard(word, place);
       },
       renderer, mappedInput, place >= 0 ? tr(STR_REMOVE_PLACE_TITLE) : tr(STR_FLASHCARD_DELETE_TITLE), pageActionWord_);
+}
+
+void EpubReaderActivity::deleteMarkedCard(const std::string& word, const int place) {
+  const std::string cachePath = epub->getCachePath();
+  if (place >= 0) {
+    FlashcardDeck::removePlace(cachePath, word, place);
+    SdDebugLog::log("EPUB", "hold delete place %d: %s", place, word.c_str());
+  } else {
+    FlashcardDeck::remove(cachePath, word);
+    // The re-count throttle keys on the word, not the card: without this a lookup of the
+    // same word inside the window is suppressed against a card that no longer exists, and
+    // the underline never comes back.
+    FlashcardDeck::clearEnrollCooldown();
+    SdDebugLog::log("EPUB", "hold delete: %s", word.c_str());
+  }
+  reloadLookupMarks();  // drops this underline
+  requestUpdate();
 }
 
 void EpubReaderActivity::paintPageActionPopup() {
@@ -5312,14 +5357,26 @@ void EpubReaderActivity::recordSyncPromptSkip() {
 }
 
 bool EpubReaderActivity::wantsManualSleepPrompt() const {
-  // Opt-in, reader page only, pointless without credentials, and only past the reading threshold.
-  return SETTINGS.syncPromptOnSleep && epub && !pluginDocument && KOREADER_STORE.hasCredentials() &&
-         syncPromptThresholdReached();
+  // The session summary, or the opt-in sync prompt (needs credentials and the reading threshold).
+  return sessionSummaryPending() || (SETTINGS.syncPromptOnSleep && epub && !pluginDocument &&
+                                     KOREADER_STORE.hasCredentials() && syncPromptThresholdReached());
 }
 
 bool EpubReaderActivity::onManualSleepRequested() {
-  if (!wantsManualSleepPrompt()) {
-    return false;  // let the main loop sleep normally
+  // Summary first; its Done goes on to the sync prompt, or to sleep. A session too short for a
+  // summary goes straight there.
+  if (showSessionSummary([this] {
+        if (!showSleepSyncPrompt()) APP_STATE.requestManualSleep = true;
+      })) {
+    return true;
+  }
+  return showSleepSyncPrompt();  // false: the main loop sleeps normally
+}
+
+bool EpubReaderActivity::showSleepSyncPrompt() {
+  if (!(SETTINGS.syncPromptOnSleep && epub && !pluginDocument && KOREADER_STORE.hasCredentials() &&
+        syncPromptThresholdReached())) {
+    return false;
   }
 
   // Take over the gesture: ask Sync / Skip / Cancel before sleeping. The reader stays on the
@@ -5384,6 +5441,89 @@ void EpubReaderActivity::showOpenSyncPrompt() {
             renderer, mappedInput);
       },
       renderer, mappedInput, tr(STR_SYNC_BEFORE_READING), tr(STR_SYNC_BEFORE_READING_BODY), tr(STR_SKIP), tr(STR_SYNC));
+}
+
+bool EpubReaderActivity::showReviewPrompt() {
+  if (!epub) return false;
+  // Without a clock no card is scheduled and Later could not be timed.
+  uint8_t dayOfWeek = 0, day = 0, month = 0, hour = 0, minute = 0;
+  uint16_t year = 0;
+  if (!halClock.isAvailable() || !halClock.getLocalDateTime(dayOfWeek, day, month, year, hour, minute)) return false;
+  const uint32_t today = readingHistoryDayIndex(year, month, day);
+  const uint32_t nowMin = today * 1440u + hour * 60u + minute;
+
+  // "<wait> <laters>": a local minute stamp with no prompt before it, then how many times Later
+  // was pressed since the last graded review. A stamp more than a day ahead was written under a
+  // wrong clock and is ignored, or it could silence the prompt for years.
+  std::string askPath = epub->getCachePath() + "/flashcard_ask.txt";
+  uint32_t laters = 0;
+  if (Storage.exists(askPath.c_str())) {
+    char stamp[24] = {};
+    if (Storage.readFileToBuffer(askPath.c_str(), stamp, sizeof(stamp)) > 0) {
+      char* end = nullptr;
+      const uint32_t wait = strtoul(stamp, &end, 10);
+      laters = strtoul(end, nullptr, 10);
+      if (nowMin < wait && wait - nowMin <= 1440u) return false;
+    }
+  }
+
+  // The session Review would start: new words first, the rest from ready cards (buildSession).
+  const FlashcardDeck::Stats stats = FlashcardDeck::computeStats(epub->getCachePath(), today);
+  const int size = SETTINGS.flashcardSessionSize();
+  const int fresh = FlashcardDeck::newWordQuota(size, stats.boxHist[FlashcardDeck::LEARNING_BOX], stats.inboxReady,
+                                                SETTINGS.flashcardLearningLimit());
+  const int cards = fresh + std::min(size - fresh, stats.ready);
+  SdDebugLog::log("ERS", "review ask cards=%d new=%d ready=%d laters=%u", cards, fresh, stats.ready,
+                  static_cast<unsigned>(laters));
+  if (cards <= 0) return false;
+
+  char body[80];
+  int n = fresh > 0 ? snprintf(body, sizeof(body), tr(STR_FC_ASK_BODY_NEW), cards, fresh)
+                    : snprintf(body, sizeof(body), tr(STR_FC_ASK_BODY), cards);
+  if (laters > 0 && n > 0 && n < static_cast<int>(sizeof(body))) {
+    snprintf(body + n, sizeof(body) - n, tr(STR_FC_ASK_LATER_N), static_cast<int>(laters));
+  }
+  const int hours = SETTINGS.flashcardAskAgainHours();
+  char laterLabel[24];
+  if (hours == 0) {
+    snprintf(laterLabel, sizeof(laterLabel), "%s", tr(STR_TOMORROW));
+  } else {
+    snprintf(laterLabel, sizeof(laterLabel), tr(STR_FC_ASK_LATER_H), hours);
+  }
+  const uint32_t wakeMin = hours == 0 ? (today + 1) * 1440u : nowMin + static_cast<uint32_t>(hours) * 60u;
+  return startActivityForResultNoThrow<ConfirmationActivity>(
+      [this, askPath = std::move(askPath), wakeMin, laters](const ActivityResult& res) {
+        // Either answer waits the Ask Again After time before the next offer; Later (or Back)
+        // also counts.
+        const auto save = [askPath](const uint32_t wake, const uint32_t count) {
+          char line[24];
+          snprintf(line, sizeof(line), "%u %u", static_cast<unsigned>(wake), static_cast<unsigned>(count));
+          Storage.writeFile(askPath.c_str(), String(line));
+        };
+        suppressPageTurnUntilRelease_ = true;
+        ignoreBackUntilRelease = true;
+        if (res.isCancelled) {
+          save(wakeMin, laters + 1);
+          requestUpdate();
+          return;
+        }
+        save(wakeMin, laters);
+        auto review = makeUniqueNoThrow<FlashcardReviewActivity>(renderer, mappedInput, epub->getCachePath());
+        if (!review) {
+          LOG_ERR("EPUB", "OOM: FlashcardReviewActivity");
+          requestUpdate();
+          return;
+        }
+        askReviewGraded_ = false;
+        review->startOnEnter(&askReviewGraded_);
+        startActivityForResult(std::move(review), [this, save, wakeMin](const ActivityResult&) {
+          // A graded card is a real review: the Later count starts over.
+          if (askReviewGraded_) save(wakeMin, 0);
+          ignoreBackUntilRelease = true;
+          requestUpdate();
+        });
+      },
+      renderer, mappedInput, tr(STR_FC_ASK_TITLE), body, laterLabel, tr(STR_FC_ASK_REVIEW));
 }
 
 bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {
@@ -7202,32 +7342,48 @@ bool EpubReaderActivity::handleHomeGesture() {
   return true;
 }
 
+bool EpubReaderActivity::sessionSummaryPending() const {
+  return !summaryShown_ && SETTINGS.readingSummary && epub && !pluginDocument && sessionStartMs > 0;
+}
+
+bool EpubReaderActivity::showSessionSummary(std::function<void()> then) {
+  if (!sessionSummaryPending()) return false;
+  ReadingSummaryActivity::Summary s;
+  s.title = bookDisplayTitle(epub->getPath(), epub->getTitle());
+  const uint32_t wallSecs = static_cast<uint32_t>((millis() - sessionStartMs) / 1000UL);
+  s.seconds = wallSecs > sessionIdleExcessSecs ? wallSecs - sessionIdleExcessSecs : 0;
+  s.pages = summaryPages_;
+  s.startBp = summaryStartBp_;
+  s.endBp = summaryStartBp_ >= 0 ? getProgressBasisPoints() : -1;
+  const auto& t = SessionTally::get();
+  s.lookups = t.lookups;
+  s.cardsAdded = t.cardsAdded;
+  s.highlights = t.highlights;
+  s.bookmarks = t.bookmarks;
+  // A glance into the book is not a session worth a screen.
+  const bool worthIt = s.seconds >= 60 || s.pages >= 3 || t.lookups || t.cardsAdded || t.highlights || t.bookmarks;
+  SdDebugLog::log("ERS", "summary secs=%lu pages=%u bp=%d..%d look=%u cards=%u hl=%u bm=%u show=%d",
+                  static_cast<unsigned long>(s.seconds), s.pages, s.startBp, s.endBp, s.lookups, s.cardsAdded,
+                  s.highlights, s.bookmarks, worthIt ? 1 : 0);
+  if (!worthIt) return false;
+  summaryShown_ = true;  // once: the summary's own dismissal comes back through its caller
+  return startActivityForResultNoThrow<ReadingSummaryActivity>(
+      [this, then = std::move(then)](const ActivityResult& res) {
+        if (res.isCancelled) {
+          // Back to the book: the session goes on, and the next exit shows its summary.
+          summaryShown_ = false;
+          suppressPageTurnUntilRelease_ = true;
+          ignoreBackUntilRelease = true;
+          requestUpdate();
+          return;
+        }
+        then();
+      },
+      renderer, mappedInput, std::move(s));
+}
+
 void EpubReaderActivity::leaveReader(std::function<void()> leave) {
-  if (!summaryShown_ && SETTINGS.readingSummary && epub && !pluginDocument && sessionStartMs > 0) {
-    summaryShown_ = true;  // once: the summary's own dismissal comes back through here
-    ReadingSummaryActivity::Summary s;
-    s.title = bookDisplayTitle(epub->getPath(), epub->getTitle());
-    const uint32_t wallSecs = static_cast<uint32_t>((millis() - sessionStartMs) / 1000UL);
-    s.seconds = wallSecs > sessionIdleExcessSecs ? wallSecs - sessionIdleExcessSecs : 0;
-    s.pages = summaryPages_;
-    s.startBp = summaryStartBp_;
-    s.endBp = summaryStartBp_ >= 0 ? getProgressBasisPoints() : -1;
-    const auto& t = SessionTally::get();
-    s.lookups = t.lookups;
-    s.cardsAdded = t.cardsAdded;
-    s.highlights = t.highlights;
-    s.bookmarks = t.bookmarks;
-    // A glance into the book is not a session worth a screen.
-    const bool worthIt = s.seconds >= 60 || s.pages >= 3 || t.lookups || t.cardsAdded || t.highlights || t.bookmarks;
-    SdDebugLog::log("ERS", "summary secs=%lu pages=%u bp=%d..%d look=%u cards=%u hl=%u bm=%u show=%d",
-                    static_cast<unsigned long>(s.seconds), s.pages, s.startBp, s.endBp, s.lookups, s.cardsAdded,
-                    s.highlights, s.bookmarks, worthIt ? 1 : 0);
-    if (worthIt &&
-        startActivityForResultNoThrow<ReadingSummaryActivity>(
-            [this, leave](const ActivityResult&) { leaveReader(leave); }, renderer, mappedInput, std::move(s))) {
-      return;
-    }
-  }
+  if (showSessionSummary([this, leave] { leaveReader(leave); })) return;
   if (!pendingReadFolderMove || readFolderMoveConfirmed || !epub) {
     leave();
     return;

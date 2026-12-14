@@ -1657,6 +1657,8 @@ void loop() {
 
   if (handlePowerDoubleClick()) {
     lastActivityTime = millis();
+    // A click sleep, released already: the reader may still ask first (summary, sync).
+    if (activityManager.wantsManualSleepPrompt() && activityManager.onManualSleepRequested()) return;
     enterDeepSleep();
     // This should never be hit as `enterDeepSleep` calls esp_deep_sleep_start
     return;
@@ -1686,6 +1688,7 @@ void loop() {
   if (SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP && x4ProDoubleClickPwrLight &&
       lastX4ProPowerClickAt != 0 && millis() - lastX4ProPowerClickAt > POWER_DOUBLE_CLICK_MS) {
     lastX4ProPowerClickAt = 0;
+    if (activityManager.wantsManualSleepPrompt() && activityManager.onManualSleepRequested()) return;
     enterDeepSleep();
     // This should never be hit as `enterDeepSleep` calls esp_deep_sleep_start
     return;

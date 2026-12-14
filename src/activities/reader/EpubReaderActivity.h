@@ -254,6 +254,11 @@ class EpubReaderActivity final : public Activity {
   // Armed in onEnter() when the "sync prompt on open" gate passes; consumed once in loop() after
   // the first page renders, to show the open/wake sync prompt without blocking the initial paint.
   bool openSyncPromptArmed_ = false;
+  // Armed in onEnter() when Ask on Open is set; consumed once after the first page (and any
+  // open sync prompt) to offer a flashcard review.
+  bool reviewPromptArmed_ = false;
+  // Set by the review the prompt starts once a card is graded; that resets the Later count.
+  bool askReviewGraded_ = false;
   // One-shot: after the open sync prompt is dismissed with Skip, swallow the page-turn (and Back)
   // that the answering button release would otherwise bleed into the resumed reader. Cleared once
   // all navigation buttons are released.
@@ -583,8 +588,8 @@ class EpubReaderActivity final : public Activity {
   // Whether the last paint of the current page drew a margin block. A toggle that changes
   // either has to repaint the page, not just the status bar, or a removed block stays on screen.
   mutable bool paintedMarginMark_ = false;
-  // Night mode: a page showing a quote highlight, and the page after it, get the clean (HALF)
-  // refresh -- FAST leaves the dithered band's charge behind as ghosting. Keyed on the page so a
+  // Night mode: the page after one showing a filled quote highlight gets the clean (HALF)
+  // refresh -- FAST leaves the band's charge behind as ghosting. Keyed on the page so a
   // repaint of the same page (menu closed, status bar) does not flash again.
   bool quoteOnThisPaint_ = false;
   bool quoteOnShownPage_ = false;
@@ -907,7 +912,15 @@ class EpubReaderActivity final : public Activity {
   // Confirm, then delete the flashcard behind `pageActionMark_`, dropping the word's page
   // underline with it. The mark carries hashes, not text, so the card's own key is recovered by
   // streaming the deck -- see the definition for why it cannot simply be the printed word.
-  void promptDeleteMarkedCard();
+  // confirm false: the Delete/Remove button was held, so delete without asking.
+  void promptDeleteMarkedCard(bool confirm = true);
+  void deleteMarkedCard(const std::string& word, int place);
+  // The card behind an underline: its deck key, and which place this page is (-1: its only one).
+  bool resolveMarkedCard(const LookupMarks::Mark& mark, std::string& word, int& place);
+  // For word select's Remove prompt: its title, or nullptr when no card is behind the mark
+  // (nullptr mark: the held word's, pageActionMark_).
+  static const char* cardRemoveTitle(void* self, const LookupMarks::Mark* mark);
+  void adoptSelectedCard(const SelectionActionResult& act);
   // First paint of the page action menu, and its highlight repaints. Drawn over the page
   // without clearing; the page comes back via requestUpdate() when the menu closes.
   void paintPageActionPopup();
@@ -934,6 +947,9 @@ class EpubReaderActivity final : public Activity {
   // Show the "sync before continuing" prompt on open/wake (Sync runs KOReaderSyncActivity then
   // returns to the reader; Skip resumes reading). Called once after the first page render.
   void showOpenSyncPrompt();
+  // Offers a review when this book's deck has cards ready and Later's wait has run out.
+  // Returns whether the prompt was pushed.
+  bool showReviewPrompt();
 
   // --- Inline flashcard review ("review while reading") ----------------------------
   // Configured review interval in minutes, or 0 when the feature is off.
@@ -1003,6 +1019,12 @@ class EpubReaderActivity final : public Activity {
   // Runs leave() to exit the reader, first asking Cancel / Skip / Move when the book sits
   // on the end screen with a read-folder move armed. Cancel keeps the reader open.
   void leaveReader(std::function<void()> leave);
+  // Shows this session's reading summary when it is worth a screen; Done runs then(), Cancel
+  // returns to the book. Returns whether it was shown.
+  bool showSessionSummary(std::function<void()> then);
+  bool sessionSummaryPending() const;
+  // The "sync before sleep" prompt; true when it was wanted and shown.
+  bool showSleepSyncPrompt();
   // True when a contents jump to (spineIndex, anchor) would actually land on a different page.
   // Mirrors the Go-to-% path's targetPercent != initialPercent test. A spine-index comparison
   // alone is not enough: nested TOCs and multi-chapter XHTML files put several entries in one

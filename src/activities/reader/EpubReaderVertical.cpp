@@ -830,6 +830,10 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
   // Remove offers the card under the held word, else the saved highlight it is in (as openWordSelect).
   if (select) {
     wordSelect->setSelectDeletable(pageActionHasMark_);
+    wordSelect->setCardRemoveTitle(this, &EpubReaderActivity::cardRemoveTitle);
+    wordSelect->setCardProbe({this, [](void* self, const int x, const int y, LookupMarks::Mark& out) {
+                                return static_cast<EpubReaderActivity*>(self)->verticalLookupMarkAt(x, y, out);
+                              }});
     SelectPageHighlight highlights[DictionaryWordSelectActivity::kMaxPageHighlights];
     int highlightCount = 0;
     {
@@ -869,8 +873,9 @@ void EpubReaderActivity::openVerticalWordSelect(bool framebufferContainsPage, co
         return;
       }
       // DeleteMark: Remove on the card under the held word (highlights come back as HighlightRangeResult).
+      if (act->action == SelectionActionResult::Action::DeleteMark) adoptSelectedCard(*act);
       if (act->action == SelectionActionResult::Action::DeleteMark && pageActionHasMark_) {
-        promptDeleteMarkedCard();
+        promptDeleteMarkedCard(!act->skipConfirm);
       } else {
         requestUpdate();
       }

@@ -38,6 +38,13 @@ class FlashcardReviewActivity final : public Activity {
         inlineNextMinutes(nextMinutes),
         inlineSkipMinutes(skipMinutes) {}
 
+  // Skip the overview and start a session at once (the book-open review prompt). *graded,
+  // owned by the caller and outliving this activity, is set once any card is graded.
+  void startOnEnter(bool* graded) {
+    startOnEnter_ = true;
+    gradedOut_ = graded;
+  }
+
   void onEnter() override;
   void onExit() override;
   void onResume() override;
@@ -131,6 +138,8 @@ class FlashcardReviewActivity final : public Activity {
   uint16_t inlineNextMinutes = 0;  // gap if the user leaves having graded something
   uint16_t inlineSkipMinutes = 0;  // gap if the user skips without grading anything
   bool isInline() const { return inlineCap > 0; }
+  bool startOnEnter_ = false;
+  bool* gradedOut_ = nullptr;
   // Finish an inline session, handing the reader the skip flag (which picks the deferral) and
   // the tally (which it renders as a toast over the page). No-op outside inline mode.
   void finishInline(bool skipped);

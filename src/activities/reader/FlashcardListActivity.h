@@ -112,7 +112,9 @@ class FlashcardListActivity final : public Activity {
   void flipDetail();  // look the detail card up in the dictionary
   void jumpToDetailPage();
   void showPlace(int index);  // load place `index` of the detail card and repaint
-  void promptRemovePlace();
+  // confirm false: Remove Place was held, so remove without asking.
+  void promptRemovePlace(bool confirm = true);
+  void removePlaceNow(const std::string& word, int index);
   void deleteSelected();
   void resolveDetailPosition();
   void renderList();
@@ -141,5 +143,5 @@ class FlashcardListActivity final : public Activity {
   // The on-screen button under a finger still down, drawn filled until it lifts.
   ButtonPress tapPress_;
   void paintTapBar(int filledIdx);  // redraws just the bar, `filledIdx` filled
-  void runTapAction(Tap action);
+  void runTapAction(Tap action, bool held = false);
 };

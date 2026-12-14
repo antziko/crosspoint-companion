@@ -61,6 +61,25 @@ class OptionPopup {
     // so button wrap-around must not select an invisible option.
     const int total = static_cast<int>(ownedStrings.size());
     const int count = total > MAX_OPTIONS ? MAX_OPTIONS : total;
+    if (holdFires && uiReady) {
+      // A hold on an option fires it at once, flagged so a destructive one can skip its prompt.
+      int hx = 0;
+      int hy = 0;
+      if (input.peekScreenLongPress(hx, hy)) {
+        const freeink::ui::Interaction* hit = interactions.publishedHitAt(hx, hy);
+        if (hit && hit->action == ACTION_OPTION) {
+          input.takeScreenLongPress();
+          pressRouted = false;
+          selectedIndex = hit->value;
+          active = false;
+          selectionHeld = true;
+          if (onSelectCallback) onSelectCallback(selectedIndex.load());
+          selectionHeld = false;
+          requestUpdate();
+          return true;
+        }
+      }
+    }
     const freeink::ui::InputSnapshot snap = touchSnapshotFrom(input);
     if (snap.touchPressed || snap.touchReleased || snap.touchHeld) {
       // Interactions are registered on the render task; only route once the
@@ -279,6 +298,9 @@ class OptionPopup {
   }
 
   bool isActive() const { return active; }
+  // After show(): a hold on an option fires it too. Inside onSelect, selectionWasHeld() tells which.
+  void enableHoldSelect() { holdFires = true; }
+  bool selectionWasHeld() const { return selectionHeld; }
 
   // Close without firing the callback (the surface under the popup is going
   // away, e.g. its host screen closes from outside the popup's own input).
@@ -324,10 +346,14 @@ class OptionPopup {
     uiReady = false;
     pressRouted = false;
     readySeenMs = 0;
+    holdFires = false;
+    selectionHeld = false;
     active = count > 0;
   }
 
   bool active = false;
+  bool holdFires = false;
+  bool selectionHeld = false;  // only true while onSelect runs for a hold
   std::string title;
   std::vector<std::string> ownedStrings;
   std::atomic<int> selectedIndex{0};

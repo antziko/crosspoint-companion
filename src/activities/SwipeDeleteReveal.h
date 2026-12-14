@@ -12,8 +12,9 @@
 
 // Swipe to delete for the hand-rolled lists (GUI.drawList + ListTouchTarget), the counterpart
 // of UiAppHost::handleSwipeDelete on the FUI lists. A left swipe on a row reveals a trash
-// button at the row's end; tapping it asks the screen to delete that row. Anything else while it
-// shows -- a button, a right swipe, a hold, a tap elsewhere -- only hides it, and an up/down
+// button at the row's end; tapping it asks the screen to delete that row, holding it deletes the
+// row without the screen's prompt. Anything else while it shows -- a button, a right swipe, a
+// hold or tap elsewhere -- only hides it, and an up/down
 // swipe hides it and still pages. Buttons hide it too because paging would move a different
 // item under the saved rectangle.
 //
@@ -24,7 +25,8 @@ class SwipeDeleteReveal {
   enum class Kind : uint8_t { None, Consumed, Delete };
   struct Result {
     Kind kind = Kind::None;
-    int row = -1;  // the row to delete, for Kind::Delete
+    int row = -1;       // the row to delete, for Kind::Delete
+    bool held = false;  // Kind::Delete: the trash was held, so delete without asking
   };
 
   // Loop task, ahead of the screen's own list input. allowed(ctx, row) says whether that row may
@@ -61,8 +63,14 @@ class SwipeDeleteReveal {
         return result;
       }
       if (input.wasScreenLongPress(x, y)) {
+        if (x >= button_.x && x < button_.x + button_.width && y >= button_.y && y < button_.y + button_.height) {
+          result.kind = Kind::Delete;
+          result.row = row_;
+          result.held = true;
+        } else {
+          result.kind = Kind::Consumed;
+        }
         close();
-        result.kind = Kind::Consumed;
         return result;
       }
     }

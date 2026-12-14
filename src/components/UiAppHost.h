@@ -85,7 +85,8 @@ class UiAppHost {
   struct SwipeDelete {
     enum class Kind : uint8_t { None, Consumed, Delete };
     Kind kind = Kind::None;
-    int row = -1;  // the row to delete, for Kind::Delete
+    int row = -1;       // the row to delete, for Kind::Delete
+    bool held = false;  // Kind::Delete: the trash was held, so the screen may skip its prompt
   };
   // Loop task, before routeTouch(). rowAction is the list's row action; canDelete(ctx, row)
   // says whether that row may be revealed. Consumed and Delete both want a repaint.

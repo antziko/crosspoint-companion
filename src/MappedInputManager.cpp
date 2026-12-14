@@ -166,6 +166,7 @@ void MappedInputManager::update(const bool deferHomeButtonAction) const {
   replayPending_ = false;
   // Per-frame: set again by the first hold query the active screen makes (see holdWasQueried).
   holdQueried = false;
+  longPressTaken = false;
   // Resolve the Home key's tap / double-tap / long-press into one configured action for
   // this frame. Boards without the capacitive key never produce one.
   homeAction = HomeButtonAction::Ignore;
@@ -241,11 +242,25 @@ bool MappedInputManager::wasScreenTouchDown(int& x, int& y) const {
   return true;
 }
 
+bool MappedInputManager::peekScreenLongPress(int& x, int& y) const {
+  holdQueried = true;
+  float nx = 0.0f;
+  float ny = 0.0f;
+  if (longPressTaken || !gpio.wasTouchLongPress(nx, ny)) return false;
+  renderer.tapToLogical(nx, ny, x, y);
+  return true;
+}
+
+void MappedInputManager::takeScreenLongPress() const {
+  longPressTaken = true;
+  gpio.suppressTouchContact();  // the lift must not also tap the button
+}
+
 bool MappedInputManager::wasScreenLongPress(int& x, int& y) const {
   holdQueried = true;
   float nx = 0.0f;
   float ny = 0.0f;
-  if (!gpio.wasTouchLongPress(nx, ny)) return false;
+  if (longPressTaken || !gpio.wasTouchLongPress(nx, ny)) return false;
   // Consuming the long-press implies acting on it: suppress the rest of the
   // contact so the finger lift can't also tap whatever the action opened.
   gpio.suppressTouchContact();
@@ -258,6 +273,14 @@ bool MappedInputManager::isScreenTouchHeld(int& x, int& y) const {
   float nx = 0.0f;
   float ny = 0.0f;
   if (!gpio.isTouchHeldAt(nx, ny)) return false;
+  renderer.tapToLogical(nx, ny, x, y);
+  return true;
+}
+
+bool MappedInputManager::isScreenContactAt(int& x, int& y) const {
+  float nx = 0.0f;
+  float ny = 0.0f;
+  if (!gpio.isTouchContactAt(nx, ny)) return false;
   renderer.tapToLogical(nx, ny, x, y);
   return true;
 }

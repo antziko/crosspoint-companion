@@ -103,6 +103,8 @@ class TextSettingsActivity final : public UiTabListActivity {
     ReviewWhileReading,
     CardsPerReview,
     TodayWords,  // today's looked-up words added to each review while reading
+    AskOnOpen,   // opening a book with cards ready offers a review
+    AskAgain,    // how long Later on that offer waits
     Recount,
     Count
   };

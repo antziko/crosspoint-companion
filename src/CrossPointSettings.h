@@ -402,6 +402,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   static constexpr uint8_t FC_LEARNING_LIMITS[] = {10, 20, 30};
   // Today's words added to each review while reading (0 = off).
   static constexpr uint8_t FC_TODAY_WORDS[] = {0, 1, 2, 3};
+  // Hours a Later on the book-open review prompt waits; 0 = until tomorrow.
+  static constexpr uint8_t FC_ASK_AGAIN_HOURS[] = {1, 3, 6, 0};
 
   // Per-book reader settings override.
   // When active, SETTINGS.getReaderFontId(), getReaderLineCompression(), and the
@@ -627,6 +629,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t flashcardSessionSizeIdx = 1;    // 10 cards
   uint8_t flashcardLearningLimitIdx = 1;  // 20 words
   uint8_t flashcardTodayWordsIdx = 2;     // 2 words
+  // Opening a book with cards ready offers a review; Later waits FC_ASK_AGAIN_HOURS.
+  uint8_t flashcardAskOnOpen = 1;
+  uint8_t flashcardAskAgainIdx = 1;  // 3 hours
+  int flashcardAskAgainHours() const {
+    return FC_ASK_AGAIN_HOURS[flashcardAskAgainIdx < std::size(FC_ASK_AGAIN_HOURS) ? flashcardAskAgainIdx : 1];
+  }
   int flashcardTodayWords() const {
     return FC_TODAY_WORDS[flashcardTodayWordsIdx < std::size(FC_TODAY_WORDS) ? flashcardTodayWordsIdx : 2];
   }

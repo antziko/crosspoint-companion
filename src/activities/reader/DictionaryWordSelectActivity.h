@@ -66,6 +66,18 @@ class DictionaryWordSelectActivity final : public Activity {
   void setPageMarkKey(const PageMarks::PageKey& key) { markKey_ = key; }
   // Rebuilds the shared lookup-mark table from the deck. Run when the definition screen returns
   // to the gloss box, where a card may have just been deleted.
+  // Finds the card underlined at a screen point on a column page, which has no Page here.
+  struct CardProbe {
+    void* ctx = nullptr;
+    bool (*find)(void* ctx, int x, int y, LookupMarks::Mark& out) = nullptr;
+  };
+  void setCardProbe(const CardProbe& probe) { cardProbe_ = probe; }
+  // Remove on a card asks here, so Cancel stays in select mode. title(ctx, mark) names the prompt
+  // (nullptr mark: the held word's card); nullptr leaves the reader to sort it out.
+  void setCardRemoveTitle(void* ctx, const char* (*title)(void*, const LookupMarks::Mark*)) {
+    cardTitleCtx_ = ctx;
+    cardTitle_ = title;
+  }
   void setMarksReloader(void* ctx, void (*reload)(void*)) {
     marksReloadCtx_ = ctx;
     marksReload_ = reload;
@@ -368,6 +380,22 @@ class DictionaryWordSelectActivity final : public Activity {
   enum class SelectAct : uint8_t { LookUp, Highlight, Remove };
   enum class DragEnd : uint8_t { None, Start, End };
   bool selectDeletable_ = false;
+  int selectCardWord_ = -1;  // flat index of the word whose card Remove deletes
+  int entryCardWord_ = -1;   // the held word, when the reader found a card under it
+  LookupMarks::Mark selectCardMark_{};
+  bool selectCardHasMark_ = false;  // selectCardMark_ was found on this page (else the reader's own)
+  CardProbe cardProbe_;
+  void* cardTitleCtx_ = nullptr;
+  const char* (*cardTitle_)(void*, const LookupMarks::Mark*) = nullptr;
+  // The finger that held a word to open the range is still down: sliding it moves the range's end
+  // (no handle to grab). carriedWord_ is the held word; the end follows only once the finger leaves it.
+  bool selectHoldCarried_ = false;
+  bool carriedMoved_ = false;
+  bool carriedContact_ = false;  // the judged contact is the carried (suppressed) hold
+  int carriedWord_ = -1;
+  // When the carried hold took its word (0: disarmed). Held still SELECT_HOLD_LOOKUP_MS more, it looks up.
+  unsigned long carriedSinceMs_ = 0;
+  static constexpr unsigned long SELECT_HOLD_LOOKUP_MS = 500;
   bool selectHasDict_ = false;
   TouchActionBar selectBar_;
   SelectAct selectActs_[TouchActionBar::kMaxButtons] = {};
@@ -387,6 +415,7 @@ class DictionaryWordSelectActivity final : public Activity {
   bool dragPastEnd_ = false;
   // Read by the render task: the bar is hidden while a handle is dragged.
   std::atomic<bool> selectDragging_{false};
+  std::atomic<bool> selectFingerDown_{false};  // a finger holds or drags the range: handles show
   // The hold named no word: leave on the first loop.
   bool selectMissed_ = false;
   // The range a Look Up closed, put back if the lookup comes back to this screen.
@@ -401,6 +430,11 @@ class DictionaryWordSelectActivity final : public Activity {
   // heldHighlight_'s words now (CJK merging renumbers them); false when there is none.
   bool heldHighlightRange(int& lo, int& hi) const;
   // Select the saved highlight under flat word `flat`, if any: seeds selectRestoreLo_/Hi_.
+  // Selects the word at `flat`, or the saved highlight or card it carries, for the bar's Remove.
+  void selectMarkAt(int flat);
+  // The card underlined at word `flat`, as the reader's page draws it.
+  // `found` says `out` was filled (false when only the reader's entry answer is known).
+  bool cardMarkAt(int flat, LookupMarks::Mark* out, bool* found = nullptr) const;
   void selectHighlightAt(int flat);
   // Open the range on `flat`, or on the whole saved highlight it is in.
   void openSelectRangeAt(int flat);
@@ -411,7 +445,8 @@ class DictionaryWordSelectActivity final : public Activity {
   // Every on-screen part of the bar and handles drawn on the last frame (for the windowed refresh).
   WordSelectNavigator::Rect selectChrome_{};
   void handleSelectInput();
-  void runSelectAction(SelectAct act);
+  // held: the button was held, so a Remove skips its confirmation.
+  void runSelectAction(SelectAct act, bool held = false);
   // The range's ends, lo <= hi; false with no range open.
   bool selectRange(int& lo, int& hi) const;
   WordSelectNavigator::Rect selectHandleRect(bool start, int lineHeight) const;

@@ -129,6 +129,10 @@ void FlashcardReviewActivity::onEnter() {
     if (phase == Phase::Overview) finishInline(/*skipped=*/false);
     return;
   }
+  if (startOnEnter_ && sessionAvailable()) {
+    startSession(/*aside=*/false);
+    return;
+  }
   requestUpdate();
 }
 
@@ -302,6 +306,7 @@ void FlashcardReviewActivity::gradeAndAdvance(bool correctRecall) {
     FlashcardDeck::applyAnswer(after, correctRecall, today);
     const bool recorded = FlashcardDeck::grade(cachePath, card.word, correctRecall, today);
     reviewed++;
+    if (gradedOut_) *gradedOut_ = true;
     if (correctRecall) correct++;
     if (before.box == FlashcardDeck::INBOX_BOX) newWords++;
     if (recorded) {

@@ -50,6 +50,8 @@ class UiListActivity : public Activity, protected UiAppHost {
   // configureSwipeDelete(screen, props) right before screen.list(props).
   virtual bool canSwipeDelete(int index) const { return false; }
   virtual void swipeDelete(int index) {}
+  // A held trash: a screen whose single-item delete is cheap to lose deletes without its prompt.
+  virtual void swipeDeleteHeld(int index) { swipeDelete(index); }
   // The selection/viewport state the loop, sync, and row dispatch operate on.
   // Default is the single `nav` member; UiTabListActivity redirects it to the
   // active tab's per-tab state.

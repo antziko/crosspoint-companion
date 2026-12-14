@@ -121,9 +121,12 @@ class TouchActionBar {
   // while a finger rests on it (ButtonPress) and the tap is reported when the finger lifts there.
   // The action that follows repaints the screen. Not for screens showing a grayscale image: use
   // hitIndex there.
-  int poll(const GfxRenderer& renderer, const MappedInputManager& input) const {
+  // With `held`, a hold on a button is reported too (*held set true), for an action that then
+  // skips its confirmation.
+  int poll(const GfxRenderer& renderer, const MappedInputManager& input, bool* held = nullptr) const {
+    if (held) *held = false;
     if (count_ == 0) return -1;
-    const ButtonPress::Result r = press_.poll(input, &hitThunk, this);
+    const ButtonPress::Result r = press_.poll(input, &hitThunk, this, held != nullptr);
     switch (r.event) {
       case ButtonPress::Event::Pressed:
         paint(renderer, r.index);
@@ -133,6 +136,9 @@ class TouchActionBar {
         return -1;
       case ButtonPress::Event::Tapped:
         if (!r.shownPressed) paint(renderer, r.index);
+        return r.index;
+      case ButtonPress::Event::Held:
+        *held = true;  // drawn pressed already: the action repaints
         return r.index;
       case ButtonPress::Event::None:
         break;

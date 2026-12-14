@@ -26,12 +26,24 @@ constexpr MappedInputManager::Button kAnyButton[] = {
 
 void ReadingSummaryActivity::onEnter() {
   Activity::onEnter();
-  actionBar_.layout(renderer, mappedInput.hasTouch(), kRowFont, 1);
+  actionBar_.layout(renderer, mappedInput.hasTouch(), kRowFont, 2);
   requestUpdate(true);
 }
 
+void ReadingSummaryActivity::cancel() {
+  ActivityResult res;
+  res.isCancelled = true;
+  setResult(std::move(res));
+  finish();
+}
+
 void ReadingSummaryActivity::loop() {
-  if (actionBar_.poll(renderer, mappedInput) == 0) {
+  const int hit = actionBar_.poll(renderer, mappedInput);
+  if (hit == 0) {
+    cancel();
+    return;
+  }
+  if (hit == 1) {
     finish();
     return;
   }
@@ -43,7 +55,11 @@ void ReadingSummaryActivity::loop() {
   for (const auto button : kAnyButton) {
     if (mappedInput.wasPressed(button)) armed_ = true;
     if (armed_ && mappedInput.wasReleased(button)) {
-      finish();
+      if (button == MappedInputManager::Button::Back) {
+        cancel();
+      } else {
+        finish();
+      }
       return;
     }
   }
@@ -107,10 +123,10 @@ void ReadingSummaryActivity::render(RenderLock&&) {
 
   const char* done = tr(STR_DONE);
   if (actionBar_.active()) {
-    const char* barLabels[] = {done};
+    const char* barLabels[] = {tr(STR_CANCEL), done};
     actionBar_.draw(renderer, kRowFont, barLabels);
   }
-  const auto labels = mappedInput.mapLabels("", done, "", "");
+  const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), done, "", "");
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   renderer.displayBuffer(HalDisplay::RefreshMode::FAST_REFRESH);
 }

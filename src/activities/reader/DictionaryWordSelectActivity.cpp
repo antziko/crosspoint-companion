@@ -27,6 +27,7 @@
 #include "MappedInputManager.h"
 #include "ReadingTimeHistory.h"  // readingHistoryDayIndex
 #include "SdCardFontSystem.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/BookKatakanaWords.h"
@@ -405,8 +406,18 @@ void DictionaryWordSelectActivity::onEnter() {
       return;
     }
     selectHasDict_ = Dictionary::exists(cachePath.c_str());
+    selectHoldCarried_ = true;
+    selectFingerDown_.store(true);
+    carriedWord_ = navigator.getCurrentFlatIndex();
+    carriedSinceMs_ = millis() | 1;
     // A card's underline outranks a highlight under the same word: Remove then names the card.
-    if (!selectDeletable_) openSelectRangeAt(navigator.getCurrentFlatIndex());
+    if (selectDeletable_) {
+      entryCardWord_ = navigator.getCurrentFlatIndex();
+      selectCardWord_ = entryCardWord_;
+      cardMarkAt(selectCardWord_, &selectCardMark_, &selectCardHasMark_);
+    } else {
+      openSelectRangeAt(navigator.getCurrentFlatIndex());
+    }
   }
   requestUpdate();
 }
@@ -4552,6 +4563,52 @@ void DictionaryWordSelectActivity::openSelectRangeAt(const int flat) {
   if (to != from) navigator.selectFlatIndex(to, /*allowSkipped=*/true);
 }
 
+bool DictionaryWordSelectActivity::cardMarkAt(const int flat, LookupMarks::Mark* out, bool* found) const {
+  if (found) *found = false;
+  if (flat < 0) return false;
+  // The centre of the word's band, as the reader's hold probes it: unambiguously inside its underline.
+  const int lineHeight = renderer.getLineHeight(SETTINGS.getReaderFontId());
+  const auto band = navigator.computeDirtyRect(-1, flat, lineHeight, &renderer);
+  if (band.width <= 0 || band.height <= 0) return false;
+  const int cx = band.x + band.width / 2;
+  const int cy = band.y + band.height / 2;
+  LookupMarks::Mark mark{};
+  bool hit = false;
+  if (page && markKey_.valid) {
+    RenderLock lock;  // measures text with the fonts the render task draws with
+    const LookupMarks::Mark* m =
+        PageMarks::lookupMarkAtPoint(renderer, *page, SETTINGS.getReaderFontId(), marginLeft, marginTop, cx, cy,
+                                     markKey_.chapterHash, markKey_.pageNumber, markKey_.markPageCount);
+    if (m) mark = *m;
+    hit = m != nullptr;
+  } else if (cardProbe_.find) {
+    // A column page has no Page here: the reader, which lays the columns out, answers.
+    hit = cardProbe_.find(cardProbe_.ctx, cx, cy, mark);
+  } else {
+    return flat == entryCardWord_;  // nothing to ask: only the reader's answer for the held word
+  }
+  if (hit && out) *out = mark;
+  if (found) *found = hit;
+  return hit;
+}
+
+void DictionaryWordSelectActivity::selectMarkAt(const int flat) {
+  // A card word stands alone, as at entry: its card outranks a highlight under it.
+  LookupMarks::Mark mark{};
+  bool found = false;
+  if (cardMarkAt(flat, &mark, &found)) {
+    selectCardWord_ = flat;
+    selectCardMark_ = mark;
+    selectCardHasMark_ = found;
+    SdDebugLog::log("DWS", "select card word=%d", flat);
+    heldHighlight_ = -1;
+    navigator.endMultiSelect();
+    navigator.beginMultiSelectAt(flat);
+    return;
+  }
+  openSelectRangeAt(flat);
+}
+
 void DictionaryWordSelectActivity::selectHighlightAt(const int flat) {
   heldHighlight_ = -1;
   if (flat < 0 || navigator.wordCount() <= 0) return;
@@ -4598,12 +4655,18 @@ void DictionaryWordSelectActivity::buildSelectBar(const int lo, const int hi) {
     selectLabels_[count] = label;
     ++count;
   };
-  if (selectHasDict_ && lookupSizedRange(lo, hi)) add(SelectAct::LookUp, tr(STR_LOOKUP_SHORT));
+  // On touch a tap on the selection looks it up, so the bar carries no Look Up.
+  if (!mappedInput.hasTouch() && selectHasDict_ && lookupSizedRange(lo, hi)) {
+    add(SelectAct::LookUp, tr(STR_LOOKUP_SHORT));
+  }
   if (!onHeld) add(SelectAct::Highlight, tr(STR_ADD_HIGHLIGHT));
-  if (onHeld || selectDeletable_) add(SelectAct::Remove, tr(STR_REMOVE));
+  // The card belongs to the word first held: once the range moves off it, Remove would delete
+  // a card the selection no longer shows.
+  const bool onCard = selectCardWord_ >= 0 && lo == hi && lo == selectCardWord_;
+  if (onHeld || onCard) add(SelectAct::Remove, tr(STR_REMOVE));
   if (count != selectActCount_) {
     SdDebugLog::log("DWS", "select bar acts=%d range=%d..%d held=%d card=%d", count, lo, hi, onHeld ? 1 : 0,
-                    selectDeletable_ ? 1 : 0);
+                    onCard ? 1 : 0);
     if (selectFocus_ >= count) selectFocus_ = count - 1;
   }
   selectActCount_ = count;
@@ -4648,7 +4711,10 @@ void DictionaryWordSelectActivity::drawSelectChrome(const int lineHeight) {
   if (first.width <= 0 || last.width <= 0) return;
 
   const bool vertical = navigator.isVertical();
-  if (vertical) {
+  // On touch the handles show only while a finger holds or drags the range; their grab areas stay
+  // live, so touching an end still picks it up.
+  const bool handles = !mappedInput.hasTouch() || selectFingerDown_.load() || selectDragging_.load();
+  if (handles && vertical) {
     // Columns: the row layout turned a quarter. Start across the first cell's top, end across the
     // last cell's bottom, each knob on the left: the side the next column lies on.
     const auto drawHandle = [&](const int y, const auto& band) {
@@ -4659,7 +4725,7 @@ void DictionaryWordSelectActivity::drawSelectChrome(const int lineHeight) {
     };
     drawHandle(first.y, first);
     drawHandle(last.y + last.height, last);
-  } else {
+  } else if (handles) {
     // Handles: start on the first word's left edge, end on the last word's right edge.
     const auto drawHandle = [&](const int x, const auto& band) {
       renderer.fillRect(x - kHandleBarW / 2, band.y, kHandleBarW, band.height + kKnobR, true);
@@ -4701,7 +4767,7 @@ void DictionaryWordSelectActivity::drawSelectChrome(const int lineHeight) {
   selectChrome_ = unionRect(selectChrome_, {bx, by, bw, bh});
 }
 
-void DictionaryWordSelectActivity::runSelectAction(const SelectAct act) {
+void DictionaryWordSelectActivity::runSelectAction(const SelectAct act, const bool held) {
   int lo = 0;
   int hi = 0;
   if (!selectRange(lo, hi)) {
@@ -4784,17 +4850,68 @@ void DictionaryWordSelectActivity::runSelectAction(const SelectAct act) {
       int heldLo = 0;
       int heldHi = 0;
       if (heldHighlightRange(heldLo, heldHi) && heldLo == lo && heldHi == hi) {
-        HighlightRangeResult result;
-        result.remove = true;
-        result.editCount = 1;
-        result.editMarks[0] = pageHighlights_[heldHighlight_].bmIndex;
-        result.marksClock = marksClock_;
-        setResult(ActivityResult{std::move(result)});
-        finish();
+        const uint8_t bmIndex = pageHighlights_[heldHighlight_].bmIndex;
+        auto removeHighlight = [this, bmIndex] {
+          HighlightRangeResult result;
+          result.remove = true;
+          result.editCount = 1;
+          result.editMarks[0] = bmIndex;
+          result.marksClock = marksClock_;
+          setResult(ActivityResult{std::move(result)});
+          finish();
+        };
+        if (held) {
+          removeHighlight();
+          return;
+        }
+        // A tap asks first; a held Remove deletes at once.
+        startActivityForResultNoThrow<ConfirmationActivity>(
+            [this, removeHighlight](const ActivityResult& res) {
+              if (res.isCancelled) {
+                forceFullRepaintOnNextRender();  // the prompt covered the page
+                requestUpdate();
+                return;
+              }
+              removeHighlight();
+            },
+            renderer, mappedInput, tr(STR_DELETE), navigator.buildPhrase(lo, hi));
         return;
       }
-      SelectionActionResult result;  // the card under the held word
+      if (selectCardWord_ < 0 || lo != hi || lo != selectCardWord_) return;  // range moved off the card
+      SelectionActionResult result;
       result.action = SelectionActionResult::Action::DeleteMark;
+      result.skipConfirm = held;
+      if (selectCardHasMark_) {
+        // A card found here, not necessarily the held word's: the reader deletes this one.
+        result.hasMark = true;
+        result.mark = selectCardMark_;
+        if (const auto* w = navigator.getWordAt(lo)) {
+          size_t len = std::min<size_t>(w->textLen, sizeof(result.word) - 1);
+          const char* text = navigator.getDisplay(*w);
+          while (len > 0 && len < w->textLen && (static_cast<unsigned char>(text[len]) & 0xC0) == 0x80) len--;
+          memcpy(result.word, text, len);
+          result.word[len] = '\0';
+        }
+      }
+      const char* title =
+          !held && cardTitle_ ? cardTitle_(cardTitleCtx_, selectCardHasMark_ ? &selectCardMark_ : nullptr) : nullptr;
+      if (title) {
+        // Asked here rather than by the reader, so Cancel comes back to the selection. The
+        // capture outgrows std::function's inline buffer; one small allocation per prompt.
+        result.skipConfirm = true;
+        startActivityForResultNoThrow<ConfirmationActivity>(
+            [this, result](const ActivityResult& res) {
+              if (res.isCancelled) {
+                forceFullRepaintOnNextRender();  // the prompt covered the page
+                requestUpdate();
+                return;
+              }
+              setResult(ActivityResult{result});
+              finish();
+            },
+            renderer, mappedInput, title, navigator.buildPhrase(lo, hi));
+        return;
+      }
       setResult(ActivityResult{result});
       finish();
       return;
@@ -4832,25 +4949,37 @@ void DictionaryWordSelectActivity::handleSelectInput() {
   if (mappedInput.hasTouch()) {
     // The bar first: a finger on a button fills it, and its lift there runs the action.
     if (!selectDragging_.load()) {
-      const int tapped = selectBar_.poll(renderer, mappedInput);
+      bool held = false;
+      const int tapped = selectBar_.poll(renderer, mappedInput, &held);
       if (tapped >= 0 && tapped < selectActCount_) {
-        runSelectAction(selectActs_[tapped]);
+        runSelectAction(selectActs_[tapped], held);
         return;
       }
     }
 
     int tx = 0;
     int ty = 0;
-    const bool held = mappedInput.isScreenTouchHeld(tx, ty);
+    // The hold that opened the range was consumed as a long-press, so its contact is suppressed:
+    // follow it through the raw contact. Lifted before this first look, the next touch is fresh.
+    const bool followCarried = selectHoldCarried_ || carriedContact_;
+    const bool held = followCarried ? mappedInput.isScreenContactAt(tx, ty) : mappedInput.isScreenTouchHeld(tx, ty);
+    if (selectHoldCarried_ && !held) {
+      selectHoldCarried_ = false;
+      selectFingerDown_.store(false);
+      requestUpdate();  // the handles go with the finger
+    }
     if (held && !contactJudged_) {
       contactJudged_ = true;
       int bx = 0, by = 0, bw = 0, bh = 0;
       selectBar_.bounds(bx, by, bw, bh);
-      const bool onBar = selectBar_.active() && !selectDragging_.load() && inRect({bx, by, bw, bh}, tx, ty);
+      const bool carried = selectHoldCarried_;
+      selectHoldCarried_ = false;
+      const bool onBar = !carried && selectBar_.active() && !selectDragging_.load() && inRect({bx, by, bw, bh}, tx, ty);
       // The end handle wins where both overlap (a one-word range): extending forward is the common drag.
       const auto endRect = selectHandleRect(false, lineHeight);
       const auto startRect = selectHandleRect(true, lineHeight);
       dragEnd_ = onBar                       ? DragEnd::None
+                 : carried                   ? DragEnd::End
                  : inRect(endRect, tx, ty)   ? DragEnd::End
                  : inRect(startRect, tx, ty) ? DragEnd::Start
                                              : DragEnd::None;
@@ -4859,13 +4988,19 @@ void DictionaryWordSelectActivity::handleSelectInput() {
         int hi = 0;
         selectRange(lo, hi);
         const auto band = navigator.computeDirtyRect(-1, dragEnd_ == DragEnd::Start ? lo : hi, lineHeight, &renderer);
-        dragOffsetX_ = tx - (band.x + band.width / 2);
-        dragOffsetY_ = ty - (band.y + band.height / 2);
+        dragOffsetX_ = carried ? 0 : tx - (band.x + band.width / 2);
+        dragOffsetY_ = carried ? 0 : ty - (band.y + band.height / 2);
+        if (!carried) carriedWord_ = -1;
+        carriedMoved_ = !carried;
+        carriedContact_ = carried;
         dragPastEnd_ = false;
         grabSelectEnd(dragEnd_);
         selectBar_.resetPress();
-        selectDragging_.store(true);
-        requestUpdate();  // hides the bar while the handle moves
+        selectFingerDown_.store(true);
+        if (!carried) {
+          selectDragging_.store(true);
+          requestUpdate();  // hides the bar while the handle moves
+        }
       }
     }
     if (dragEnd_ != DragEnd::None) {
@@ -4873,6 +5008,30 @@ void DictionaryWordSelectActivity::handleSelectInput() {
         const int px = tx - dragOffsetX_;
         const int py = ty - dragOffsetY_;
         const int hit = navigator.wordIndexAtPoint(px, py, lineHeight);
+        // A carried hold keeps the opened range (a whole saved highlight) until the finger leaves
+        // the word it held.
+        if (!carriedMoved_) {
+          if (hit == carriedWord_ || hit < 0) {
+            // Still held on the word: past the select hold, it looks the selection up.
+            int lo = 0;
+            int hi = 0;
+            if (carriedSinceMs_ != 0 && millis() - carriedSinceMs_ >= SELECT_HOLD_LOOKUP_MS && selectHasDict_ &&
+                selectRange(lo, hi) && lookupSizedRange(lo, hi)) {
+              carriedSinceMs_ = 0;
+              dragEnd_ = DragEnd::None;
+              carriedContact_ = false;
+              contactJudged_ = false;
+              selectFingerDown_.store(false);
+              SdDebugLog::log("DWS", "select hold-lookup word=%d", carriedWord_);
+              runSelectAction(SelectAct::LookUp);
+            }
+            return;
+          }
+          carriedSinceMs_ = 0;
+          carriedMoved_ = true;
+          SdDebugLog::log("DWS", "select hold-drag from=%d to=%d", carriedWord_, hit);
+          selectDragging_.store(true);  // the bar hides while the end moves
+        }
         const int last = static_cast<int>(navigator.wordCount()) - 1;
         int target = hit;
         dragPastEnd_ = false;
@@ -4893,14 +5052,16 @@ void DictionaryWordSelectActivity::handleSelectInput() {
       }
       // The lift ends the drag; it is no tap.
       dragEnd_ = DragEnd::None;
+      carriedContact_ = false;
       contactJudged_ = false;
       selectDragging_.store(false);
+      selectFingerDown_.store(false);
       if (dragPastEnd_) {
         dragPastEnd_ = false;
         emitContinueResult();
         return;
       }
-      requestUpdate();  // the bar comes back beside the range
+      requestUpdate();  // the handles go and the bar comes back beside the range
       return;
     }
     if (!held) contactJudged_ = false;
@@ -4909,9 +5070,12 @@ void DictionaryWordSelectActivity::handleSelectInput() {
     if (mappedInput.wasScreenLongPress(tx, ty)) {
       const int hit = navigator.wordIndexAtPoint(tx, ty, lineHeight);
       if (hit >= 0) {
-        // The card Remove offered was the first held word's; this hold names its own highlight.
-        selectDeletable_ = false;
-        openSelectRangeAt(hit);
+        selectMarkAt(hit);
+        selectHoldCarried_ = true;
+        selectFingerDown_.store(true);
+        carriedWord_ = hit;
+        carriedSinceMs_ = millis() | 1;
+        contactJudged_ = false;
         selectFocus_ = -1;
         requestUpdate();
       }
@@ -4928,9 +5092,15 @@ void DictionaryWordSelectActivity::handleSelectInput() {
       }
       int lo = 0;
       int hi = 0;
-      if (selectRange(lo, hi) && hit >= lo && hit <= hi) return;
-      navigator.endMultiSelect();
-      navigator.beginMultiSelectAt(hit);
+      // A tap on the selection looks it up, except a card word inside a longer range: the range
+      // shrinks back to it so Remove can name its card.
+      const bool inRange = selectRange(lo, hi) && hit >= lo && hit <= hi;
+      const bool toCard = inRange && lo != hi && cardMarkAt(hit, nullptr);
+      if (inRange && !toCard) {
+        if (selectHasDict_ && lookupSizedRange(lo, hi)) runSelectAction(SelectAct::LookUp);
+        return;
+      }
+      selectMarkAt(hit);
       selectFocus_ = -1;
       requestUpdate();
       return;

@@ -66,7 +66,13 @@ class MappedInputManager {
   // the long-press opened. The SDK owns that latch and self-clears it once the
   // contact ends.
   bool wasScreenLongPress(int& x, int& y) const;
+  // The same hold, looked at without taking it: an on-screen button checks it lands on itself
+  // before takeScreenLongPress(). A taken hold is no longer reported this frame, by either call.
+  bool peekScreenLongPress(int& x, int& y) const;
+  void takeScreenLongPress() const;
   bool isScreenTouchHeld(int& x, int& y) const;
+  // Also follows the finger of a long-press already consumed (its contact is suppressed).
+  bool isScreenContactAt(int& x, int& y) const;
   // Raw release edge, also true when the contact ended in a swipe or drag-off
   // (which wasScreenTapped never reports). InputSnapshot builders forward it
   // off-target so FreeInkUI routing clears its pressed-element state.
@@ -228,5 +234,6 @@ class MappedInputManager {
   mutable bool backReleaseFrame = false;
   // A Home-key Home action turned into Back for this frame (ActivityManager::homeKeyActsAsBack).
   mutable bool homeBackFrame = false;
-  mutable bool holdQueried = false;  // see holdWasQueried(); cleared every update()
+  mutable bool holdQueried = false;     // see holdWasQueried(); cleared every update()
+  mutable bool longPressTaken = false;  // a button acted on this frame's hold; cleared every update()
 };

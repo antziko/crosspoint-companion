@@ -18,19 +18,26 @@
 #include "util/ListSwipeScroll.h"
 #include "util/LookupHistory.h"
 
-void LookedUpWordsActivity::promptDeleteAt(const int uiIndex) {
+void LookedUpWordsActivity::promptDeleteAt(const int uiIndex, const bool confirm) {
   const auto* e = entryAt(uiIndex);
   if (!e) return;
   // The index is resolved now: the window may page before the prompt answers.
   const int fileIndex = fileIndexOf(uiIndex);
+  if (!confirm) {
+    deleteNow(fileIndex);
+    return;
+  }
   startActivityForResultNoThrow<ConfirmationActivity>(
       [this, fileIndex](const ActivityResult& res) {
-        if (res.isCancelled) return;
-        LookupHistory::removeAt(cachePath, fileIndex);
-        refreshCount();
-        if (selectedIndex >= totalCount) selectedIndex = std::max(0, totalCount - 1);
+        if (!res.isCancelled) deleteNow(fileIndex);
       },
       renderer, mappedInput, tr(STR_DELETE), e->word);
+}
+
+void LookedUpWordsActivity::deleteNow(const int fileIndex) {
+  LookupHistory::removeAt(cachePath, fileIndex);
+  refreshCount();
+  if (selectedIndex >= totalCount) selectedIndex = std::max(0, totalCount - 1);
 }
 
 const char* LookedUpWordsActivity::glyphFor(LookupHistory::Status s) {
@@ -140,7 +147,7 @@ void LookedUpWordsActivity::loop() {
     if (swipe.kind != SwipeDeleteReveal::Kind::None) {
       if (swipe.kind == SwipeDeleteReveal::Kind::Delete) {
         selectedIndex = swipe.row;
-        promptDeleteAt(swipe.row);
+        promptDeleteAt(swipe.row, /*confirm=*/!swipe.held);
       }
       requestUpdate();
       return;

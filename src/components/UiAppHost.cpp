@@ -57,6 +57,26 @@ UiAppHost::SwipeDelete UiAppHost::handleSwipeDelete(const MappedInputManager& in
     }
     int x = 0;
     int y = 0;
+    if (input.peekScreenLongPress(x, y)) {
+      bool onDelete = false;
+      {
+        RenderLock lock;
+        fui::Interaction hit;
+        onDelete = routingReady() &&
+                   app.hitPublished(static_cast<int16_t>(x), static_cast<int16_t>(y), ACTION_SWIPE_DELETE, hit) &&
+                   hit.value == openRow;
+        if (onDelete) app.route(fui::InputSnapshot{.touchReleased = true, .touchX = -1, .touchY = -1});
+      }
+      if (onDelete) {
+        input.takeScreenLongPress();
+        app.clearTapFlash();
+        closeSwipeDelete();
+        result.kind = SwipeDelete::Kind::Delete;
+        result.row = openRow;
+        result.held = true;
+        return result;
+      }
+    }
     if (input.wasScreenTapped(x, y)) {
       bool onDelete = false;
       {

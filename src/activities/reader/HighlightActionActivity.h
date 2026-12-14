@@ -26,6 +26,7 @@ class HighlightActionActivity final : public Activity {
 
  private:
   void finishWith(int action);
+  void promptDelete();
 
   std::string quoteText;
 

@@ -24,9 +24,13 @@ inline void flashTap(const GfxRenderer& renderer, const int x, const int y, cons
 //
 // The caller paints: poll() only says what changed. Call it every loop() frame the buttons are
 // on screen, so a release is seen. reset() when a repaint has drawn every button released.
+//
+// With `holds`, a screen hold (the 0.5 s long-press) on the pressed button is reported as Held,
+// and the lift that follows reports nothing. Poll before the screen's own wasScreenLongPress:
+// a hold taken here is not reported there.
 class ButtonPress {
  public:
-  enum class Event : uint8_t { None, Pressed, Released, Tapped };
+  enum class Event : uint8_t { None, Pressed, Released, Tapped, Held };
   struct Result {
     Event event = Event::None;
     int index = -1;             // the button pressed, released or tapped
@@ -36,10 +40,18 @@ class ButtonPress {
   // The button at a logical point, or -1.
   using HitFn = int (*)(const void* ctx, int x, int y);
 
-  Result poll(const MappedInputManager& input, const HitFn hit, const void* ctx) {
+  Result poll(const MappedInputManager& input, const HitFn hit, const void* ctx, const bool holds = false) {
     Result r;
     int x = 0;
     int y = 0;
+    // Asked only while a button is down, so a hold elsewhere still reaches the screen.
+    if (holds && pressed_ >= 0 && input.peekScreenLongPress(x, y) && hit(ctx, x, y) == pressed_) {
+      input.takeScreenLongPress();
+      r.event = Event::Held;
+      r.index = pressed_;
+      pressed_ = -1;
+      return r;
+    }
     if (input.wasScreenTouchDown(x, y)) {
       const int i = hit(ctx, x, y);
       if (i >= 0) {

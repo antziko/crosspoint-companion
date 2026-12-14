@@ -211,9 +211,13 @@ void DictNotesActivity::openNoteText() {
   requestUpdate();
 }
 
-void DictNotesActivity::promptDelete() {
+void DictNotesActivity::promptDelete(const bool confirm) {
   const DictNotes::Note* sel = entryAt(selectedIndex);
   if (!sel) return;
+  if (!confirm) {
+    deleteNow(dictHash_, selectedIndex);
+    return;
+  }
   // Copied by value: the callback runs a frame or more later, by which point the window may
   // have been paged out from under it.
   const int index = selectedIndex;
@@ -225,17 +229,21 @@ void DictNotesActivity::promptDelete() {
           requestUpdate();  // note untouched
           return;
         }
-        DictNotes::removeAt(hash, index);
-        refreshCount();
-        // Out of notes: this dictionary is gone from the picker, so there is nothing to come
-        // back to here.
-        if (totalCount == 0) {
-          goBack();
-          return;
-        }
-        requestUpdate();
+        deleteNow(hash, index);
       },
       renderer, mappedInput, tr(STR_DELETE), body);
+}
+
+void DictNotesActivity::deleteNow(const uint32_t hash, const int index) {
+  DictNotes::removeAt(hash, index);
+  refreshCount();
+  // Out of notes: this dictionary is gone from the picker, so there is nothing to come
+  // back to here.
+  if (totalCount == 0) {
+    goBack();
+    return;
+  }
+  requestUpdate();
 }
 
 void DictNotesActivity::loop() {
@@ -377,7 +385,7 @@ void DictNotesActivity::loop() {
   if (swipe.kind != SwipeDeleteReveal::Kind::None) {
     if (swipe.kind == SwipeDeleteReveal::Kind::Delete) {
       selectedIndex = swipe.row;
-      promptDelete();
+      promptDelete(/*confirm=*/!swipe.held);
     }
     requestUpdate();
     return;

@@ -8,6 +8,8 @@
 #include <utility>
 #include <variant>
 
+#include "util/LookupMarks.h"
+
 struct WifiResult {
   bool connected = false;
   std::string ssid;
@@ -178,6 +180,11 @@ struct SelectionActionResult {
   Action action = Action::DeleteMark;
   int16_t x = -1;
   int16_t y = -1;
+  // DeleteMark on a card word-select found itself (any underlined word, not only the held one).
+  bool hasMark = false;
+  LookupMarks::Mark mark{};
+  char word[40] = {};        // NUL-terminated, cut on a codepoint boundary
+  bool skipConfirm = false;  // DeleteMark: Remove was held, delete without asking
 };
 
 using ResultVariant =

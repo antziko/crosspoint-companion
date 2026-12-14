@@ -269,6 +269,8 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["flashcardSessionSizeIdx"] = s.flashcardSessionSizeIdx;
   doc["flashcardLearningLimitIdx"] = s.flashcardLearningLimitIdx;
   doc["flashcardTodayWordsIdx"] = s.flashcardTodayWordsIdx;
+  doc["flashcardAskOnOpen"] = s.flashcardAskOnOpen;
+  doc["flashcardAskAgainIdx"] = s.flashcardAskAgainIdx;
 
   // Language — managed by LanguageSelectActivity, not in SettingsList. Stored as ISO code
   // string ("EN", "DE", ...) for stability across enum reorders.
@@ -521,6 +523,9 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
                                       std::size(S::FC_LEARNING_LIMITS), s.flashcardLearningLimitIdx);
   s.flashcardTodayWordsIdx = clamp(doc["flashcardTodayWordsIdx"] | s.flashcardTodayWordsIdx,
                                    std::size(S::FC_TODAY_WORDS), s.flashcardTodayWordsIdx);
+  s.flashcardAskOnOpen = clamp(doc["flashcardAskOnOpen"] | s.flashcardAskOnOpen, 2, s.flashcardAskOnOpen);
+  s.flashcardAskAgainIdx = clamp(doc["flashcardAskAgainIdx"] | s.flashcardAskAgainIdx, std::size(S::FC_ASK_AGAIN_HOURS),
+                                 s.flashcardAskAgainIdx);
 
   // Language — stored as code string for stability across enum reorders.
   if (doc["language"].is<const char*>()) {
