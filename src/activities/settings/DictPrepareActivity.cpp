@@ -14,6 +14,7 @@
 #include "Memory.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/DictIndexBuilder.h"
 #include "util/DictPrepareTask.h"
 #include "util/Dictionary.h"
 #include "util/DictionaryActivityUtils.h"
@@ -40,16 +41,6 @@ static int dictPrepReadCallback(struct uzlib_uncomp* u) {
   u->source_limit = reinterpret_cast<const unsigned char*>(ctx->chunkBuf + n);
   return static_cast<int>(ctx->chunkBuf[0]);
 }
-
-// ---------------------------------------------------------------------------
-// .idx.oft header constant (verified against real StarDict .oft files)
-// "StarDict's Cache, Version: 0.2" (30 bytes) + fixed 8-byte magic
-// ---------------------------------------------------------------------------
-static constexpr uint32_t OFT_HEADER_SIZE = 38;
-
-static constexpr uint8_t OFT_HEADER[38] = {'S', 't', 'a', 'r', 'D',  'i',  'c',  't',  '\'', 's',  ' ',  'C', 'a',
-                                           'c', 'h', 'e', ',', ' ',  'V',  'e',  'r',  's',  'i',  'o',  'n', ':',
-                                           ' ', '0', '.', '2', 0xc1, 0xd1, 0xa4, 0x51, 0x00, 0x00, 0x00, 0x00};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -413,298 +404,54 @@ bool DictPrepareActivity::extractFile(const char* dzPath, const char* outPath, S
 }
 
 // ---------------------------------------------------------------------------
-// .oft index generation
+// .oft / .cspt index generation (DictIndexBuilder, shared with the reader's background build)
 // ---------------------------------------------------------------------------
 
-bool DictPrepareActivity::generateOft(const char* srcPath, const char* oftPath, uint8_t skipPerEntry, Step& step) {
-  HalFile src;
-  if (!Storage.openFileForRead("DICT_PREP", srcPath, src)) {
-    LOG_ERR("DICT_PREP", "Failed to open: %s", srcPath);
-    return false;
-  }
-
-  step.total = src.fileSize();
+bool DictPrepareActivity::runIndexBuilder(DictIndexBuilder& builder, Step& step) {
+  step.total = builder.total();
   step.progress = 0;
-
-  HalFile oft;
-  if (!Storage.openFileForWrite("DICT_PREP", oftPath, oft)) {
-    src.close();
-    LOG_ERR("DICT_PREP", "Failed to open for write: %s", oftPath);
-    return false;
-  }
-
-  // Write the 38-byte header.
-  if (oft.write(OFT_HEADER, sizeof(OFT_HEADER)) != sizeof(OFT_HEADER)) {
-    src.close();
-    oft.close();
-    LOG_ERR("DICT_PREP", "Header write failed: %s", oftPath);
-    return false;
-  }
-
-  constexpr size_t PROGRESS_INTERVAL = 65536;
-  size_t lastProgressPos = 0;
   int lastPercent = -1;
-  uint32_t entryCount = 0;
-  bool error = false;
-  uint8_t skipBuf[8];  // large enough for skipPerEntry (max 8)
-
   while (true) {
-    // Record the byte position of this entry before parsing it.
-    const uint32_t entryPos = static_cast<uint32_t>(src.position());
-
-    if (entryPos >= step.total) break;
-
-    // Every 32 entries starting from entry 32, write entryPos to the .oft file.
-    // Entry N in .oft = byte offset of word at ordinal N*32.
-    if (entryCount > 0 && entryCount % 32 == 0) {
-      if (oft.write(&entryPos, 4) != 4) {
-        LOG_ERR("DICT_PREP", "Write failed: %s", oftPath);
-        error = true;
-        break;
-      }
-    }
-
-    // Skip null-terminated word string. StarDict .syn files may contain long phrases;
-    // use a generous limit (4096) to accommodate them without allocating a stack buffer.
-    bool foundNull = false;
-    for (int b = 0; b < 4096; b++) {
-      int ch = src.read();
-      if (ch < 0) {
-        goto done;
-      }
-      if (ch == 0) {
-        foundNull = true;
-        break;
-      }
-    }
-    if (!foundNull) {
-      LOG_ERR("DICT_PREP", "Word too long or read error in %s", srcPath);
-      error = true;
-      break;
-    }
-
-    // Skip fixed-size suffix (offset+size for .idx, or original_word_index for .syn).
-    if (src.read(skipBuf, skipPerEntry) != static_cast<int>(skipPerEntry)) break;
-
-    entryCount++;
-
-    // Periodic progress update.
-    const uint32_t pos = static_cast<uint32_t>(src.position());
-    if (pos - lastProgressPos >= PROGRESS_INTERVAL) {
-      lastProgressPos = pos;
-      updateProgressIfPercentChanged(step, pos, lastPercent);
-      vTaskDelay(1);
-      if (cancelRequested) {
-        error = true;
-        break;
-      }
+    const auto result = builder.step(100);
+    if (result == DictIndexBuilder::Step::Failed) return false;
+    if (result == DictIndexBuilder::Step::Done) return true;
+    updateProgressIfPercentChanged(step, builder.progress(), lastPercent);
+    vTaskDelay(1);
+    if (cancelRequested) {
+      builder.abandon();
+      return false;
     }
   }
+}
 
-done:
-  if (!error) {
-    const uint32_t sentinel = static_cast<uint32_t>(step.total);
-    if (oft.write(&sentinel, 4) != 4) {
-      LOG_ERR("DICT_PREP", "Sentinel write failed: %s", oftPath);
-      error = true;
-    }
+bool DictPrepareActivity::generateOft(const char* srcPath, const char* oftPath, uint8_t skipPerEntry, Step& step) {
+  auto builder = makeUniqueNoThrow<DictIndexBuilder>();
+  if (!builder) {
+    LOG_ERR("DICT_PREP", "OOM: DictIndexBuilder");
+    return false;
   }
-  src.close();
-  oft.close();
-
-  if (error) {
+  if (!builder->beginOft(srcPath, oftPath, skipPerEntry) || !runIndexBuilder(*builder, step)) {
     LOG_ERR("DICT_PREP", "Generation failed: %s", oftPath);
     return false;
   }
-
   step.progress = step.total;
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// .cspt optimized index generation
-// ---------------------------------------------------------------------------
-
 bool DictPrepareActivity::generateCspt(const char* srcPath, const char* oftPath, const char* csptPath,
                                        uint8_t skipPerEntry, Step& step) {
-  // Open source files.
-  HalFile oft;
-  if (!Storage.openFileForRead("DICT_PREP", oftPath, oft)) {
-    LOG_ERR("DICT_PREP", "Failed to open .oft: %s", oftPath);
+  auto builder = makeUniqueNoThrow<DictIndexBuilder>();
+  if (!builder) {
+    LOG_ERR("DICT_PREP", "OOM: DictIndexBuilder");
     return false;
   }
-  HalFile idx;
-  if (!Storage.openFileForRead("DICT_PREP", srcPath, idx)) {
-    oft.close();
-    LOG_ERR("DICT_PREP", "Failed to open src: %s", srcPath);
-    return false;
-  }
-
-  const uint32_t oftFileSize = static_cast<uint32_t>(oft.fileSize());
-  const uint32_t idxFileSize = static_cast<uint32_t>(idx.fileSize());
-
-  // Compute number of OFT page entries (excluding header and sentinel).
-  const uint32_t oftEntryCount = (oftFileSize > OFT_HEADER_SIZE + 4) ? (oftFileSize - OFT_HEADER_SIZE - 4) / 4 : 0;
-  // Total .cspt entries: 2 per .oft page (stride 16 within stride-32 pages), plus page 0.
-  // Page 0 (implicit in .oft, starts at byte 0) contributes 2 sub-entries.
-  // Each of the oftEntryCount explicit pages contributes 2 sub-entries.
-  const uint32_t totalPages = oftEntryCount + 1;  // including implicit page 0
-  const uint32_t csptEntryCount = totalPages * 2;
-
-  step.total = csptEntryCount;
-  step.progress = 0;
-
-  // Open output file and reserve header space.
-  HalFile out;
-  if (!Storage.openFileForWrite("DICT_PREP", csptPath, out)) {
-    oft.close();
-    idx.close();
-    LOG_ERR("DICT_PREP", "Failed to open for write: %s", csptPath);
-    return false;
-  }
-
-  // Write placeholder header (will seek back to fill entryCount at the end).
-  static constexpr uint8_t CSPT_MAGIC[4] = {'C', 'S', 'P', 'T'};
-  uint8_t hdr[12] = {};
-  memcpy(hdr, CSPT_MAGIC, 4);
-  hdr[4] = 1;   // version
-  hdr[5] = 16;  // prefixLen
-  uint16_t stride = 16;
-  memcpy(hdr + 6, &stride, 2);  // LE on ESP32-C3
-  // entryCount at hdr+8 will be filled later.
-  if (out.write(hdr, 12) != 12) {
-    LOG_ERR("DICT_PREP", "Header write failed: %s", csptPath);
-    oft.close();
-    idx.close();
-    out.close();
-    return false;
-  }
-
-  // Helper: write one .cspt entry from the current .idx position.
-  // Reads the headword, truncates/pads to 16 bytes, appends the 4-byte LE idx offset.
-  char prefixBuf[16];
-  uint8_t entryBuf[20];  // 16 prefix + 4 offset
-  uint32_t entriesWritten = 0;
-  int lastPercent = -1;
-
-  auto writeEntry = [&](uint32_t idxOffset) -> bool {
-    memset(prefixBuf, 0, 16);
-    idx.seekSet(idxOffset);
-
-    // Read headword character by character until null terminator, up to 16 chars.
-    for (int i = 0; i < 16; i++) {
-      int ch = idx.read();
-      if (ch <= 0) break;  // null terminator or EOF
-      prefixBuf[i] = static_cast<char>(ch);
-    }
-
-    memcpy(entryBuf, prefixBuf, 16);
-    memcpy(entryBuf + 16, &idxOffset, 4);  // LE on ESP32-C3
-    if (out.write(entryBuf, 20) != 20) {
-      LOG_ERR("DICT_PREP", "Entry write failed: %s", csptPath);
-      return false;
-    }
-    entriesWritten++;
-    updateProgressIfPercentChanged(step, entriesWritten, lastPercent);
-    return true;
-  };
-
-  // Helper: skip N entries in src from current position.
-  auto skipIdxEntries = [&](int count) -> bool {
-    for (int i = 0; i < count; i++) {
-      // Skip null-terminated word.
-      for (int b = 0; b < 4096; b++) {
-        int ch = idx.read();
-        if (ch < 0) return false;
-        if (ch == 0) break;
-      }
-      // Skip fixed-size suffix (8 for .idx = offset+size, 4 for .syn = original_word_index).
-      uint8_t skip[8];  // sized for the larger case; only skipPerEntry bytes are read.
-      if (idx.read(skip, skipPerEntry) != static_cast<int>(skipPerEntry)) return false;
-    }
-    return true;
-  };
-
-  bool error = false;
-
-  // Process each page: implicit page 0 starts at idx byte 0,
-  // explicit pages start at offsets read from .oft.
-  for (uint32_t page = 0; page < totalPages; page++) {
-    if (cancelRequested) {
-      error = true;
-      break;
-    }
-
-    // Determine the byte offset in .idx where this 32-entry page starts.
-    uint32_t pageOffset;
-    if (page == 0) {
-      pageOffset = 0;
-    } else {
-      oft.seekSet(OFT_HEADER_SIZE + (page - 1) * 4);
-      uint8_t raw[4];
-      if (oft.read(raw, 4) != 4) {
-        error = true;
-        break;
-      }
-      memcpy(&pageOffset, raw, 4);  // LE
-    }
-
-    if (pageOffset >= idxFileSize) break;
-
-    // Sub-entry 0: first word of this page (entry 0 of 32).
-    if (!writeEntry(pageOffset)) {
-      error = true;
-      break;
-    }
-
-    // Skip 16 entries to reach entry 16 of this page.
-    idx.seekSet(pageOffset);
-    if (!skipIdxEntries(16)) {
-      // Page has fewer than 17 entries (last page) — no second sub-entry.
-      // Progress update and continue to next page.
-      updateProgressIfPercentChanged(step, entriesWritten, lastPercent);
-      vTaskDelay(1);
-      continue;
-    }
-
-    // Sub-entry 1: word at entry 16 of this page.
-    const uint32_t midOffset = static_cast<uint32_t>(idx.position());
-    if (midOffset >= idxFileSize) {
-      updateProgressIfPercentChanged(step, entriesWritten, lastPercent);
-      vTaskDelay(1);
-      continue;
-    }
-    if (!writeEntry(midOffset)) {
-      error = true;
-      break;
-    }
-
-    updateProgressIfPercentChanged(step, entriesWritten, lastPercent);
-    vTaskDelay(1);
-  }
-
-  if (!error) {
-    // Seek back and write the final entryCount into the header.
-    out.seekSet(8);
-    if (out.write(&entriesWritten, 4) != 4) {
-      LOG_ERR("DICT_PREP", "entryCount write failed: %s", csptPath);
-      error = true;
-    }
-  }
-
-  oft.close();
-  idx.close();
-  out.close();
-
-  if (error) {
+  if (!builder->beginCspt(srcPath, oftPath, csptPath, skipPerEntry) || !runIndexBuilder(*builder, step)) {
     LOG_ERR("DICT_PREP", "CSPT generation failed: %s", csptPath);
     return false;
   }
-
-  // Short last page produces 1 sub-entry instead of 2, so the upper-bound
-  // denominator overshoots actual entries written. Correct it for 100% display.
-  step.total = entriesWritten;
-  step.progress = entriesWritten;
+  // A short last page writes 1 entry instead of 2, so the planned total overshoots: show 100%.
+  step.total = builder->progress();
+  step.progress = step.total;
   return true;
 }
 

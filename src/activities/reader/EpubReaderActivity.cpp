@@ -2153,7 +2153,7 @@ void EpubReaderActivity::loop() {
     // Nothing to act on in this frame: build more of the chapter, or else of the next one.
     if (backgroundBuildWanted()) {
       backgroundBuildTick();
-    } else if (!stepSpxBuild() && !stepLookupPrescan()) {
+    } else if (!stepSpxBuild() && !stepDictIndexBuild() && !stepLookupPrescan()) {
       lookaheadTick();
     }
     // Glyphs went blank for want of memory: give the fonts the dictionary indexes' PSRAM and

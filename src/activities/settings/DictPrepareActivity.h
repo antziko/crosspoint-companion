@@ -8,6 +8,7 @@
 #include "activities/TouchActionBar.h"
 
 class DictPrepareTask;
+class DictIndexBuilder;
 
 // Activity that performs one or more dictionary preparation steps:
 //   1. Extract .dict.dz → .dict  (if .dict.dz present and .dict absent)
@@ -93,6 +94,9 @@ class DictPrepareActivity final : public Activity {
   // skipPerEntry: bytes after the null-terminated word in src to skip
   // (8 for .idx = offset+size; 4 for .syn = original_word_index).
   bool generateCspt(const char* srcPath, const char* oftPath, const char* csptPath, uint8_t skipPerEntry, Step& step);
+
+  // Runs an index build to the end on the prepare task, with progress and cancel.
+  bool runIndexBuilder(DictIndexBuilder& builder, Step& step);
 
   static const char* stepLabel(StepType type);
 };

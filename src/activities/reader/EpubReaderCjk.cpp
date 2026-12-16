@@ -28,6 +28,7 @@
 #include "SdCardFontSystem.h"
 #include "WordSelectionScan.h"
 #include "activities/RenderLock.h"
+#include "util/Dictionary.h"
 #include "util/DictionaryRegistry.h"
 
 namespace {
@@ -265,23 +266,26 @@ void EpubReaderActivity::dropLookupPrescan() {
 
 // Ported from matcha's stepSpxBuild: one ~20 ms slice per idle tick, on every board (the sidecar
 // writes stream through small buffers; 20 KB of largest block is the floor).
-bool EpubReaderActivity::stepSpxBuild() {
-  constexpr unsigned long kSpxRestMs = 1500;  // after the page is up: past a run of turns
-  constexpr uint32_t kSpxSliceMs = 20;
-  constexpr uint32_t kSpxMinAlloc = 20 * 1024;
-  if (spxChecked_ && !spxBuilder_) return false;
-  // The next chapter's lookahead build goes first: a sidecar can take many idle ticks.
-  if (lookahead_ || (section && epub && !verticalSection && currentSpineIndex + 1 < epub->getSpineItemsCount() &&
+bool EpubReaderActivity::backgroundDictWorkAllowed(const uint32_t minAlloc) const {
+  constexpr unsigned long kRestMs = 1500;  // after the page is up: past a run of turns
+  if (!epub) return false;
+  // The next chapter's lookahead build goes first: dictionary work can take many idle ticks.
+  if (lookahead_ || (section && !verticalSection && currentSpineIndex + 1 < epub->getSpineItemsCount() &&
                      currentSpineIndex + 1 != lookaheadDoneSpine_ &&
                      section->currentPage + LOOKAHEAD_START_PAGES >= static_cast<int>(section->pageCount))) {
     return false;
   }
   const bool building = (section && section->isBuilding()) || (verticalSection && verticalSection->isBuilding());
-  if (!epub || !isCjkBook() || !DictIndex::isAvailable() || prescan_ || building || overlay != Overlay::None ||
-      lastRenderCompleteMs == 0 || millis() - lastRenderCompleteMs < kSpxRestMs || anyButtonPressed() ||
-      RenderLock::peek() || ESP.getMaxAllocHeap() < kSpxMinAlloc) {
-    return false;
-  }
+  return !prescan_ && !building && overlay == Overlay::None && lastRenderCompleteMs != 0 &&
+         millis() - lastRenderCompleteMs >= kRestMs && !anyButtonPressed() && !RenderLock::peek() &&
+         ESP.getMaxAllocHeap() >= minAlloc;
+}
+
+bool EpubReaderActivity::stepSpxBuild() {
+  constexpr uint32_t kSpxSliceMs = 20;
+  constexpr uint32_t kSpxMinAlloc = 20 * 1024;
+  if (spxChecked_ && !spxBuilder_) return false;
+  if (!isCjkBook() || !DictIndex::isAvailable() || !backgroundDictWorkAllowed(kSpxMinAlloc)) return false;
   if (!spxBuilder_) {
     spxChecked_ = true;
     auto builder = makeUniqueNoThrow<DictIndex::SpxBuilder>();
@@ -295,6 +299,53 @@ bool EpubReaderActivity::stepSpxBuild() {
   // Done or failed: go on with the next dictionary that needs one. A failure is not recorded, so
   // the next time the book opens tries again.
   if (!spxBuilder_->startNext()) spxBuilder_.reset();
+  return true;
+}
+
+bool EpubReaderActivity::stepDictIndexBuild() {
+  constexpr uint32_t kSliceMs = 20;
+  constexpr uint32_t kMinAlloc = 16 * 1024;
+  if (dictIndexChecked_ && !dictIndexBuilder_ && dictIndexQueue_.empty()) return false;
+  if (!backgroundDictWorkAllowed(kMinAlloc)) return false;
+  if (!dictIndexChecked_) {
+    dictIndexChecked_ = true;
+    // The book's dictionary, then the group a missed lookup sweeps (sweepGroup's order).
+    const std::string active = Dictionary::activeDictPath(epub->getCachePath().c_str());
+    if (active.empty()) return false;
+    dictIndexQueue_.reserve(std::min<size_t>(dictionaryRegistry.count(), 8));
+    dictIndexQueue_.push_back(active);
+    const int startIdx = dictionaryRegistry.indexOf(active);
+    if (SETTINGS.dictFallbackGroup && startIdx >= 0) {
+      const auto& entries = dictionaryRegistry.getEntries();
+      for (int idx = dictionaryRegistry.nextEntryIndexInGroup(startIdx); idx >= 0 && idx != startIdx;
+           idx = dictionaryRegistry.nextEntryIndexInGroup(idx)) {
+        dictIndexQueue_.push_back(entries[idx].basePath);
+      }
+    }
+    return true;  // the checks above cost SD reads: start building next tick
+  }
+  if (!dictIndexBuilder_) {
+    dictIndexBuilder_ = makeUniqueNoThrow<DictIndexBuilder>();
+    if (!dictIndexBuilder_) {
+      dictIndexQueue_.clear();
+      return false;
+    }
+  }
+  if (!dictIndexBuilder_->active()) {
+    // The next index the queue's head lacks; a dictionary with none missing leaves the queue.
+    if (dictIndexQueue_.empty() || !dictIndexBuilder_->beginNextMissing(dictIndexQueue_.front())) {
+      if (!dictIndexQueue_.empty()) dictIndexQueue_.erase(dictIndexQueue_.begin());
+      if (dictIndexQueue_.empty()) dictIndexBuilder_.reset();
+      return true;
+    }
+    SdDebugLog::log("DIDX", "start %s", dictIndexBuilder_->outputPath());
+  }
+  const auto result = dictIndexBuilder_->step(kSliceMs);
+  if (result == DictIndexBuilder::Step::Running) return true;
+  SdDebugLog::log("DIDX", "%s %s", result == DictIndexBuilder::Step::Done ? "done" : "failed",
+                  dictIndexBuilder_->outputPath());
+  // A failure drops this dictionary for the session; the next book open tries again.
+  if (result == DictIndexBuilder::Step::Failed) dictIndexQueue_.erase(dictIndexQueue_.begin());
   return true;
 }
 

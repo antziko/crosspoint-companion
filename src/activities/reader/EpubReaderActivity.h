@@ -26,6 +26,7 @@
 #include "activities/Activity.h"
 #include "components/OptionPopup.h"
 #include "components/themes/BaseTheme.h"  // Rect (indexing popup progress bar)
+#include "util/DictIndexBuilder.h"        // dictIndexBuilder_ member
 #include "util/Dictionary.h"              // Dictionary::SessionOverrideScope member
 #include "util/IndexTerm.h"               // IndexTerm::kMaxEntry (pendingIndexTerm_)
 #include "util/LookupMarks.h"             // LookupMarks::Mark member (the held word's card anchor)
@@ -1148,6 +1149,15 @@ class EpubReaderActivity final : public Activity {
   bool stepSpxBuild();
   std::unique_ptr<DictIndex::SpxBuilder> spxBuilder_;
   bool spxChecked_ = false;
+  // Builds the missing page indexes (.oft/.cspt) of the book's dictionary and its group while the
+  // reader rests, as the Prepare screen would. True when it did work this tick.
+  bool stepDictIndexBuild();
+  // The shared idle gate of the background dictionary work: the page is up and rested, nothing is
+  // building or open over it, no button is down, and the heap has minAlloc in one block.
+  bool backgroundDictWorkAllowed(uint32_t minAlloc) const;
+  std::unique_ptr<DictIndexBuilder> dictIndexBuilder_;
+  std::vector<std::string> dictIndexQueue_;  // dictionary base paths still to check
+  bool dictIndexChecked_ = false;
   // Deleter defined beside the scan code: this header only forward-declares WordSelectionScan.
   struct PrescanDeleter {
     void operator()(WordSelectionScan* scan) const;
