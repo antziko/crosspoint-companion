@@ -78,36 +78,36 @@
 namespace {
 
 // English hyphenation patterns (3/3 minimum prefix/suffix length)
-LanguageHyphenator englishHyphenator(en_patterns, isLatinLetter, toLowerLatin, 3, 3);
+LanguageHyphenator englishHyphenator(en_patterns, isLatinLetter, 3, 3);
 #if CP_HYPH_FR
-LanguageHyphenator frenchHyphenator(fr_patterns, isLatinLetter, toLowerLatin);
+LanguageHyphenator frenchHyphenator(fr_patterns, isLatinLetter);
 #endif
 #if CP_HYPH_DE
-LanguageHyphenator germanHyphenator(de_patterns, isLatinLetter, toLowerLatin);
+LanguageHyphenator germanHyphenator(de_patterns, isLatinLetter);
 #endif
 #if CP_HYPH_RU
-LanguageHyphenator russianHyphenator(ru_patterns, isCyrillicLetter, toLowerCyrillic);
+LanguageHyphenator russianHyphenator(ru_patterns, isCyrillicLetter);
 #endif
 #if CP_HYPH_ES
-LanguageHyphenator spanishHyphenator(es_patterns, isLatinLetter, toLowerLatin);
+LanguageHyphenator spanishHyphenator(es_patterns, isLatinLetter);
 #endif
 #if CP_HYPH_IT
-LanguageHyphenator italianHyphenator(it_patterns, isLatinLetter, toLowerLatin);
+LanguageHyphenator italianHyphenator(it_patterns, isLatinLetter);
 #endif
 #if CP_HYPH_SV
-LanguageHyphenator swedishHyphenator(sv_patterns, isLatinLetter, toLowerLatin);
+LanguageHyphenator swedishHyphenator(sv_patterns, isLatinLetter);
 #endif
 #if CP_HYPH_UK
-LanguageHyphenator ukrainianHyphenator(uk_patterns, isCyrillicLetter, toLowerCyrillic);
+LanguageHyphenator ukrainianHyphenator(uk_patterns, isCyrillicLetter);
 #endif
 #if CP_HYPH_PL
-LanguageHyphenator polishHyphenator(pl_patterns, isLatinLetter, toLowerLatin);
+LanguageHyphenator polishHyphenator(pl_patterns, isLatinLetter);
 #endif
 #if CP_HYPH_FI
-LanguageHyphenator finnishHyphenator(fi_patterns, isLatinLetter, toLowerLatin);
+LanguageHyphenator finnishHyphenator(fi_patterns, isLatinLetter);
 #endif
 #if CP_HYPH_PT
-LanguageHyphenator portugueseHyphenator(pt_patterns, isLatinLetter, toLowerLatin);
+LanguageHyphenator portugueseHyphenator(pt_patterns, isLatinLetter);
 #endif
 
 // Sized by the rows that survive the guards above, so leaving a language out is one

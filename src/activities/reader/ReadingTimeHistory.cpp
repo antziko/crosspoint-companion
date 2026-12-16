@@ -224,6 +224,41 @@ void ReadingTimeHistory::recordDay(uint16_t year, uint8_t month, uint8_t day, ui
   }
 }
 
+void ReadingTimeHistory::removeDay(uint16_t year, uint8_t month, uint8_t day, uint8_t dayOfWeek, uint32_t seconds) {
+  if (seconds == 0) return;
+  if (year < 2000 || year > 2099 || month < 1 || month > 12 || day < 1) return;
+  const auto takeFrom = [seconds](uint32_t& bucket) { bucket = bucket > seconds ? bucket - seconds : 0; };
+
+  const uint32_t dayIdx = readingHistoryDayIndex(year, month, day);
+  if (heatmapAnchorDay == dayIdx) {
+    takeFrom(heatmapAnchorSeconds);
+    heatmapLevelSet(heatmapBits, 0, classifyHeatmapLevel(heatmapAnchorSeconds));
+  }
+
+  const uint8_t mondayOffset = static_cast<uint8_t>((static_cast<uint32_t>(dayOfWeek) + 5U) % 7U);
+  uint16_t wYear;
+  uint8_t wMonth, wDay;
+  readingHistoryDateFromDayIndex(dayIdx - mondayOffset, wYear, wMonth, wDay);
+  for (auto& w : weekly) {
+    if (w.seconds > 0 && w.year == wYear && w.month == wMonth && w.day == wDay) {
+      takeFrom(w.seconds);
+      break;
+    }
+  }
+  for (auto& m : monthly) {
+    if (m.seconds > 0 && m.year == year && m.month == month) {
+      takeFrom(m.seconds);
+      break;
+    }
+  }
+  for (auto& y : yearly) {
+    if (y.seconds > 0 && y.year == year) {
+      takeFrom(y.seconds);
+      break;
+    }
+  }
+}
+
 ReadingTimeHistory::HeatmapLevel ReadingTimeHistory::getHeatmapLevel(size_t daysAgo) const {
   if (heatmapAnchorDay == 0 && heatmapLevelGet(heatmapBits, 0) == 0) return HeatmapLevel::None;
   return static_cast<HeatmapLevel>(heatmapLevelGet(heatmapBits, daysAgo));

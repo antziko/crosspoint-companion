@@ -18,6 +18,7 @@
 
 #include "Epub/Kinsoku.h"
 #include "Epub/Page.h"
+#include "Epub/blocks/WordFont.h"
 #include "VerticalClipCells.h"
 #include "util/BookKatakanaWords.h"
 #include "util/CjkScript.h"
@@ -452,13 +453,26 @@ void WordSelectionScan::measurePage(const Page& page, const GfxRenderer& rendere
       const size_t length = block.wordTextLen(wi);
       const bool placed = wi < placements.size();
       int penX = placed ? placements[wi].x : 0;
+      const WordFont::Fonts wordFont =
+          placed ? WordFont::resolve(placements[wi].fontId, fontId, placements[wi].size) : WordFont::Fonts{fontId, 0};
       for (size_t b = 0; b < length;) {
         const size_t seqLen = utf8SequenceLength(static_cast<unsigned char>(text[b]), length - b);
         // One glyph at a time, in the font and style the line was laid out with. Kerning is
         // left out: it only exists between Latin letters, which are never a lookup target here.
         char utf8[5] = {};
         memcpy(utf8, text + b, seqLen);
-        const int advance = placed ? renderer.getRenderAdvanceX(placements[wi].fontId, utf8, block.wordStyle(wi)) +
+        // A small-caps word draws its lowercase letters as capitals in the small font.
+        int glyphFont = wordFont.fontId;
+        if (wordFont.smallFontId != 0) {
+          const unsigned char* cpAt = reinterpret_cast<const unsigned char*>(utf8);
+          const uint32_t cp = utf8NextCodepoint(&cpAt);
+          const uint32_t upper = utf8ToUpper(cp);
+          if (upper != cp) {
+            glyphFont = wordFont.smallFontId;
+            utf8[utf8EncodeCodepoint(upper, utf8)] = '\0';
+          }
+        }
+        const int advance = placed ? renderer.getRenderAdvanceX(glyphFont, utf8, block.wordStyle(wi)) +
                                          block.getBlockStyle().characterSpacing  // companion: our letterSpacing
                                    : 0;
         boxes[at++] = {static_cast<uint16_t>(std::max(0, penX)),

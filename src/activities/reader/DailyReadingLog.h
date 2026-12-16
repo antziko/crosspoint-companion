@@ -17,6 +17,10 @@ extern const char* const PATH;
 // the days it skips. Rewrites the whole file through one heap buffer of DAYS * 2 bytes.
 bool add(const char* path, uint32_t dayIndex, uint32_t seconds);
 
+// Takes up to `seconds` back off day `dayIndex` (a discarded session). A day outside the window,
+// or no log, is left alone.
+bool subtract(const char* path, uint32_t dayIndex, uint32_t seconds);
+
 // Seconds for the 7 days starting at `firstDay`; 0 for days outside the window. Seeks to
 // each slot, so no buffer beyond `out`. Returns false when there is no log.
 bool readWeek(const char* path, uint32_t firstDay, uint16_t out[7]);

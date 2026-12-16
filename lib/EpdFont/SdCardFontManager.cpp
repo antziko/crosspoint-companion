@@ -100,7 +100,7 @@ int SdCardFontManager::loadFamilyExtraSize(const SdCardFontFamilyInfo& family, G
   return loadFile(family, *file, renderer);
 }
 
-int SdCardFontManager::unloadExtraSizes(GfxRenderer& renderer) {
+int SdCardFontManager::unloadExtraSizes(GfxRenderer& renderer, const int* keep, const int keepCount) {
   int unloaded = 0;
   // Back to front so the erase can't shift an index we still have to visit; stop above 0, the
   // reader-size font.
@@ -109,6 +109,9 @@ int SdCardFontManager::unloadExtraSizes(GfxRenderer& renderer) {
     // same loadFamilyExtraSize() path, so an indiscriminate sweep here would strip the home and
     // settings screens of their CJK glyphs for the rest of the session.
     if (renderer.isFallbackTarget(loaded_[i].fontId)) continue;
+    bool kept = false;
+    for (int k = 0; k < keepCount && !kept; ++k) kept = keep[k] == loaded_[i].fontId;
+    if (kept) continue;
     renderer.removeFont(loaded_[i].fontId);
     delete loaded_[i].font;
     loaded_.erase(loaded_.begin() + static_cast<long>(i));
@@ -118,6 +121,18 @@ int SdCardFontManager::unloadExtraSizes(GfxRenderer& renderer) {
     LOG_DBG("SDMGR", "Unloaded %d extra size(s), %u still resident", unloaded, (unsigned)loaded_.size());
   }
   return unloaded;
+}
+
+bool SdCardFontManager::unloadExtraSize(GfxRenderer& renderer, const int fontId) {
+  for (size_t i = loaded_.size(); i-- > 1;) {
+    if (loaded_[i].fontId != fontId) continue;
+    if (renderer.isFallbackTarget(fontId)) return false;
+    renderer.removeFont(fontId);
+    delete loaded_[i].font;
+    loaded_.erase(loaded_.begin() + static_cast<long>(i));
+    return true;
+  }
+  return false;
 }
 
 void SdCardFontManager::unloadAll(GfxRenderer& renderer) {

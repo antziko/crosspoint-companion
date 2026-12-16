@@ -8,6 +8,7 @@
 
 #include "BookReadingStats.h"
 #include "HalDisplay.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
@@ -17,6 +18,7 @@ constexpr int kRowFont = UI_10_FONT_ID;
 constexpr int kMargin = 20;
 constexpr int kMaxColumnWidth = 380;
 
+constexpr unsigned long kSkipHoldMs = 1000;
 constexpr MappedInputManager::Button kAnyButton[] = {
     MappedInputManager::Button::Back,     MappedInputManager::Button::Confirm,     MappedInputManager::Button::Left,
     MappedInputManager::Button::Right,    MappedInputManager::Button::Up,          MappedInputManager::Button::Down,
@@ -26,7 +28,7 @@ constexpr MappedInputManager::Button kAnyButton[] = {
 
 void ReadingSummaryActivity::onEnter() {
   Activity::onEnter();
-  actionBar_.layout(renderer, mappedInput.hasTouch(), kRowFont, 2);
+  actionBar_.layout(renderer, mappedInput.hasTouch(), kRowFont, 3);
   requestUpdate(true);
 }
 
@@ -37,26 +39,65 @@ void ReadingSummaryActivity::cancel() {
   finish();
 }
 
+void ReadingSummaryActivity::skip() {
+  MenuResult choice;
+  choice.action = ACTION_SKIP;
+  setResult(ActivityResult(choice));
+  finish();
+}
+
+void ReadingSummaryActivity::promptSkip() {
+  startActivityForResultNoThrow<ConfirmationActivity>(
+      [this](const ActivityResult& res) {
+        if (res.isCancelled) {
+          requestUpdate();  // back to the summary, time kept
+          return;
+        }
+        skip();
+      },
+      renderer, mappedInput, tr(STR_SUMMARY_SKIP_PROMPT), tr(STR_SUMMARY_SKIP_BODY), tr(STR_BACK), tr(STR_SKIP));
+}
+
 void ReadingSummaryActivity::loop() {
-  const int hit = actionBar_.poll(renderer, mappedInput);
+  bool held = false;
+  const int hit = actionBar_.poll(renderer, mappedInput, &held);
   if (hit == 0) {
     cancel();
     return;
   }
   if (hit == 1) {
+    if (held) {
+      skip();
+    } else {
+      promptSkip();
+    }
+    return;
+  }
+  if (hit == 2) {
     finish();
     return;
   }
   int tx = 0, ty = 0;
-  if (mappedInput.wasScreenTapped(tx, ty)) {
+  if (mappedInput.wasScreenTapped(tx, ty) && !summary_.choiceOnly) {
     finish();
     return;
   }
   for (const auto button : kAnyButton) {
+    const bool answers = button == MappedInputManager::Button::Back || button == MappedInputManager::Button::Confirm ||
+                         button == MappedInputManager::Button::Left || button == MappedInputManager::Button::Right;
+    if (summary_.choiceOnly && !answers) continue;
     if (mappedInput.wasPressed(button)) armed_ = true;
+    const bool skipButton = button == MappedInputManager::Button::Left || button == MappedInputManager::Button::Right;
+    // Deliberate tier (button-hold tiers): a mistaken hold drops the session's time.
+    if (armed_ && skipButton && mappedInput.wasLongPressed(button, kSkipHoldMs)) {
+      skip();
+      return;
+    }
     if (armed_ && mappedInput.wasReleased(button)) {
       if (button == MappedInputManager::Button::Back) {
         cancel();
+      } else if (skipButton) {
+        promptSkip();
       } else {
         finish();
       }
@@ -121,12 +162,13 @@ void ReadingSummaryActivity::render(RenderLock&&) {
     y += rowH;
   }
 
-  const char* done = tr(STR_DONE);
+  const char* save = tr(STR_SUMMARY_SAVE);
+  const char* skipLabel = tr(STR_SKIP);
   if (actionBar_.active()) {
-    const char* barLabels[] = {tr(STR_CANCEL), done};
+    const char* barLabels[] = {tr(STR_BACK), skipLabel, save};
     actionBar_.draw(renderer, kRowFont, barLabels);
   }
-  const auto labels = mappedInput.mapLabels(tr(STR_CANCEL), done, "", "");
+  const auto labels = mappedInput.mapLabels(tr(STR_BACK), save, skipLabel, skipLabel);
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   renderer.displayBuffer(HalDisplay::RefreshMode::FAST_REFRESH);
 }

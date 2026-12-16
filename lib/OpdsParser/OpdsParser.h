@@ -94,6 +94,8 @@ class OpdsParser final : public Print {
 
   // True if entries were dropped by the memory guard (feed larger than RAM allows).
   bool wasTruncated() const { return truncated; }
+  // Complete entries the feed held, kept or dropped (the denominator of a truncation notice).
+  size_t entryTotal() const { return entriesSeen; }
 
   /**
    * Get the parsed entries (both navigation and book entries).
@@ -161,5 +163,6 @@ class OpdsParser final : public Print {
   const char* errorDetail = "";  // static string from XML_ErrorString
   long errorLine = 0;
   bool truncated = false;         // entries dropped by memory guard
+  size_t entriesSeen = 0;         // complete entries parsed, kept or dropped
   bool loggedGrowthBail = false;  // SD line for the growth shortfall written once per feed
 };

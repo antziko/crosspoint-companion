@@ -17,6 +17,7 @@
 
 #include "CjkBreaks.h"
 #include "TokenBoundary.h"
+#include "blocks/WordFont.h"
 #include "hyphenation/HyphenationCommon.h"
 #include "hyphenation/Hyphenator.h"
 
@@ -123,16 +124,17 @@ std::vector<size_t> explicitHyphenBreakByteOffsets(const std::string& text, cons
     if (cp == 0) break;
 
     if (TokenBoundary::allowsBreakAfterExplicitHyphen(cp)) {
+      uint32_t nextCp = 0;
       while (ptr < end) {
         const auto* const nextStart = ptr;
-        const uint32_t nextCp = utf8NextCodepoint(&ptr);
+        nextCp = utf8NextCodepoint(&ptr);
         if (!TokenBoundary::allowsBreakAfterExplicitHyphen(nextCp)) {
           ptr = nextStart;
           break;
         }
       }
 
-      if (hasLeadingContent && ptr < end) {
+      if (hasLeadingContent && ptr < end && !CjkBreaks::isNoBreakBeforeCjkPunctuation(nextCp)) {
         breakOffsets.push_back(static_cast<size_t>(ptr - start));
       }
       hasLeadingContent = true;
@@ -205,6 +207,13 @@ uint16_t measureWordWidth(const GfxRenderer& renderer, const int fontId, const s
 bool endsWithBreakableHyphen(const std::string_view token) {
   if (token.empty()) return false;
   return TokenBoundary::allowsBreakAfterExplicitHyphen(lastCodepoint(token));
+}
+
+// True when a glued boundary after a hyphen/dash allows a line break before `nextToken`.
+// Closing punctuation (e.g., '.' after a closing em dash) must stay attached to the dash.
+bool allowsBreakAfterPreviousHyphen(const std::string_view prevToken, const std::string_view nextToken) {
+  return endsWithBreakableHyphen(prevToken) && !nextToken.empty() &&
+         !CjkBreaks::isNoBreakBeforeCjkPunctuation(firstCodepoint(nextToken));
 }
 
 // Focus Reading renders the first `focusBoundary` bytes of a token bold and the rest at the
@@ -399,7 +408,8 @@ const ParsedText::PendingInlineImage* ParsedText::inlineImageAt(const size_t wor
 }
 
 void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle, const bool underline,
-                         const bool attachToPrevious, const uint32_t visibleTextOffset, const uint8_t linkId) {
+                         const bool attachToPrevious, const uint32_t visibleTextOffset, const uint8_t linkId,
+                         const uint8_t wordSize) {
   if (word.empty()) return;
 
   // The device fonts carry no combining-mark positioning, so EPUB text stored in NFD
@@ -430,6 +440,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
     wordContinues.push_back(continues);
     wordNoSpaceBefore.push_back(noSpaceBefore);
     wordFocusBoundary.push_back(focusBoundary);
+    wordSizes.push_back(wordSize);
     wordLinkIds.push_back(linkId);
     pushVisibleOffset(tokenOffset);
     if (padRuby && !rubyTexts.empty()) {
@@ -450,7 +461,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
   // space-delimited script that utf8IsCjkBreakable() still covers, so an unconditional collapse
   // ate the spaces between Korean words (#2768). Ruby base boundaries set attachToPrevious
   // explicitly in the parser so Chinese/Japanese furigana stay gap-less.
-  if (attachToPrevious && !words.empty() && endsWithBreakableHyphen(wordStore.view(words.back()))) {
+  if (attachToPrevious && !words.empty() && allowsBreakAfterPreviousHyphen(wordStore.view(words.back()), word)) {
     effectiveAttachToPrevious = true;
     effectiveNoSpaceBefore = true;
   } else if (attachToPrevious && !words.empty() &&
@@ -477,6 +488,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
     wordContinues.reserve(newCapacity);
     wordNoSpaceBefore.reserve(newCapacity);
     wordFocusBoundary.reserve(newCapacity);
+    wordSizes.reserve(newCapacity);
     wordLinkIds.reserve(newCapacity);
     wordVisibleOffsetDeltas.reserve(newCapacity);
   };
@@ -520,7 +532,8 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
   }
 
   // Already-bold text should stay fully bold; focus splitting would make its suffix regular later.
-  if (!this->focusReadingEnabled || (baseStyle & EpdFontFamily::BOLD) != 0) {
+  // A word in its own size or small caps keeps no emphasis either: one font change per word.
+  if (!this->focusReadingEnabled || (baseStyle & EpdFontFamily::BOLD) != 0 || wordSize != 0) {
     if (auto breakOffsets = explicitHyphenBreakByteOffsets(word, effectiveAttachToPrevious); !breakOffsets.empty()) {
       ensureTokenCapacity(breakOffsets.size() + 1);
       bool firstToken = true;
@@ -630,7 +643,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
       // character, continues=true + noSpaceBefore=true records a breakable attachment: it may wrap,
       // but when it stays on the line it receives kerning only, never a space or justification.
       const bool breakAfterPrev =
-          !isFirstSegment && !words.empty() && endsWithBreakableHyphen(wordStore.view(words.back()));
+          !isFirstSegment && !words.empty() && allowsBreakAfterPreviousHyphen(wordStore.view(words.back()), segment);
       processSegment(segment, inWordSegment, isFirstSegment ? effectiveAttachToPrevious : true,
                      isFirstSegment ? effectiveNoSpaceBefore : breakAfterPrev);
 
@@ -645,7 +658,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
   size_t segmentLen = end - segmentStart;
   std::string_view segment(reinterpret_cast<const char*>(segmentStart), segmentLen);
   const bool breakAfterPrev =
-      !isFirstSegment && !words.empty() && endsWithBreakableHyphen(wordStore.view(words.back()));
+      !isFirstSegment && !words.empty() && allowsBreakAfterPreviousHyphen(wordStore.view(words.back()), segment);
   processSegment(segment, inWordSegment, isFirstSegment ? effectiveAttachToPrevious : true,
                  isFirstSegment ? effectiveNoSpaceBefore : breakAfterPrev);
   if (wordStartsRtl) {
@@ -815,8 +828,7 @@ void ParsedText::measureNaturalWidths(const GfxRenderer& renderer, const int fon
     prepareLayout(renderer, otherFontId, characterSpacing, wordSpacingPercent, paragraphIndent);
     for (size_t j = 0; j < wordWidths.size(); ++j) {
       if ((runOf(j) & 1u) == 0 || inlineImageAt(j)) continue;
-      wordWidths[j] = measureFocusWordWidth(renderer, otherFontId, wordAt(j), wordStyles[j], wordFocusBoundary[j],
-                                            blockStyle.characterSpacing, wordSpacingPercent);
+      wordWidths[j] = measureToken(renderer, otherFontId, wordAt(j), wordStyles[j], wordFocusBoundary[j], wordSizes[j]);
     }
   }
   // The same gaps computeLineBreaks puts between words kept on one line.
@@ -861,6 +873,36 @@ void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
                                        const size_t maxLines) {
   if (words.empty() || maxLines == 0) {
     return;
+  }
+  if (firstLineSize_ != 0 && !firstLineConsumed) {
+    // ::first-line: every word is set in the first line's size while that line is broken and
+    // extracted on its own; the words it leaves get their own sizes back.
+    const uint8_t size = firstLineSize_;
+    firstLineSize_ = 0;
+    std::vector<uint8_t> own;
+    if (!reserveNoThrow(own, wordSizes.size())) {
+      LOG_ERR("PTX", "OOM: first-line style dropped");
+    } else {
+      own = wordSizes;
+      for (auto& v : wordSizes) {
+        if (v == 0) v = size;
+      }
+      const size_t before = words.size();
+      layoutAndExtractLines(renderer, fontId, viewportWidth, processLine, includeLastLine, characterSpacing,
+                            wordSpacingPercent, paragraphIndent, 1);
+      // A split last word leaves its remainder first, which maps to that word: index before - r.
+      const size_t r = words.size();
+      for (size_t k = 0; k < r && before >= r; ++k) wordSizes[k] = own[before - r + k];
+      if (!firstLineConsumed) {
+        firstLineSize_ = size;  // nothing was extracted (the line may still grow): next time
+        return;
+      }
+      if (maxLines > 1) {
+        layoutAndExtractLines(renderer, fontId, viewportWidth, processLine, includeLastLine, characterSpacing,
+                              wordSpacingPercent, paragraphIndent, maxLines == SIZE_MAX ? SIZE_MAX : maxLines - 1);
+      }
+      return;
+    }
   }
   prepareLayout(renderer, fontId, characterSpacing, wordSpacingPercent, paragraphIndent);
   if (LayoutProfile::active) {
@@ -922,6 +964,7 @@ void ParsedText::dropPrefix(const size_t consumed) {
   wordContinues.erase(wordContinues.begin(), wordContinues.begin() + consumed);
   wordNoSpaceBefore.erase(wordNoSpaceBefore.begin(), wordNoSpaceBefore.begin() + consumed);
   wordFocusBoundary.erase(wordFocusBoundary.begin(), wordFocusBoundary.begin() + consumed);
+  wordSizes.erase(wordSizes.begin(), wordSizes.begin() + consumed);
   wordLinkIds.erase(wordLinkIds.begin(), wordLinkIds.begin() + consumed);
   eraseVisibleOffsetPrefix(consumed);
   if (!rubyTexts.empty()) {
@@ -936,10 +979,12 @@ std::unique_ptr<ParsedText> ParsedText::takePrefix(const size_t count) {
   if (!head) return nullptr;
   head->preformatted = preformatted;
   head->preIndentSpaces = preIndentSpaces;
-  if (!reserveNoThrow(head->wordStyles, count) || !reserveNoThrow(head->wordContinues, count) ||
-      !reserveNoThrow(head->wordNoSpaceBefore, count) || !reserveNoThrow(head->wordFocusBoundary, count) ||
-      !reserveNoThrow(head->wordLinkIds, count) || !reserveNoThrow(head->wordVisibleOffsetDeltas, count) ||
-      !reserveNoThrow(head->linkTargets, linkTargets.size())) {
+  head->sectionFontId_ = sectionFontId_;
+  head->firstLineSize_ = firstLineSize_;
+  if (!reserveNoThrow(head->wordStyles, count) || !reserveNoThrow(head->wordSizes, count) ||
+      !reserveNoThrow(head->wordContinues, count) || !reserveNoThrow(head->wordNoSpaceBefore, count) ||
+      !reserveNoThrow(head->wordFocusBoundary, count) || !reserveNoThrow(head->wordLinkIds, count) ||
+      !reserveNoThrow(head->wordVisibleOffsetDeltas, count) || !reserveNoThrow(head->linkTargets, linkTargets.size())) {
     return nullptr;
   }
   for (size_t i = 0; i < count; ++i) {
@@ -950,6 +995,7 @@ std::unique_ptr<ParsedText> ParsedText::takePrefix(const size_t count) {
     head->wordContinues.push_back(wordContinues[i]);
     head->wordNoSpaceBefore.push_back(wordNoSpaceBefore[i]);
     head->wordFocusBoundary.push_back(wordFocusBoundary[i]);
+    head->wordSizes.push_back(wordSizes[i]);
     head->wordLinkIds.push_back(wordLinkIds[i]);
     head->pushVisibleOffset(visibleOffsetAt(i));
   }
@@ -958,6 +1004,7 @@ std::unique_ptr<ParsedText> ParsedText::takePrefix(const size_t count) {
   }
   for (const auto& target : linkTargets) head->linkTargets.push_back(target);  // ids index this table
   head->hasRtlWord = hasRtlWord;
+  firstLineSize_ = 0;  // the first line is the head's
   dropPrefix(count);
   return head;
 }
@@ -1033,6 +1080,23 @@ int ParsedText::calculateRubyExtraEndOffset(const size_t lineStartIdx, const siz
   return delta - (delta * (2 * m - 1)) / (2 * m);
 }
 
+uint16_t ParsedText::measureToken(const GfxRenderer& renderer, int fontId, const std::string_view word,
+                                  const EpdFontFamily::Style style, const uint8_t focusBoundary, const uint8_t size,
+                                  const bool appendHyphen) const {
+  if (size != 0) {
+    const WordFont::Fonts fonts = WordFont::resolve(fontId, sectionFontId_ != 0 ? sectionFontId_ : fontId, size);
+    if (fonts.smallFontId != 0) {
+      int width =
+          WordFont::smallCapsAdvance(renderer, fonts, word.data(), word.size(), style, blockStyle.characterSpacing);
+      if (appendHyphen) width += blockStyle.characterSpacing + renderer.getTextAdvanceX(fonts.fontId, "-", style);
+      return static_cast<uint16_t>(std::max(0, width));
+    }
+    fontId = fonts.fontId;
+  }
+  return measureFocusWordWidth(renderer, fontId, word, style, focusBoundary, blockStyle.characterSpacing,
+                               wordSpacingPercent, appendHyphen);
+}
+
 std::vector<uint16_t> ParsedText::calculateWordWidths(const GfxRenderer& renderer, const int fontId) {
   std::vector<uint16_t> wordWidths;
   wordWidths.reserve(words.size());
@@ -1042,8 +1106,7 @@ std::vector<uint16_t> ParsedText::calculateWordWidths(const GfxRenderer& rendere
       wordWidths.push_back(static_cast<uint16_t>(std::max<int>(0, img->image->getWidth())));
       continue;
     }
-    wordWidths.push_back(measureFocusWordWidth(renderer, fontId, wordAt(i), wordStyles[i], wordFocusBoundary[i],
-                                               blockStyle.characterSpacing, wordSpacingPercent));
+    wordWidths.push_back(measureToken(renderer, fontId, wordAt(i), wordStyles[i], wordFocusBoundary[i], wordSizes[i]));
   }
 
   // Adjust widths for ruby groups to comply with JLReq standards
@@ -1393,6 +1456,7 @@ bool ParsedText::hyphenateWordAtIndex(const size_t wordIndex, const int availabl
   const auto style = wordStyles[wordIndex];
 
   const uint8_t focusBoundary = wordFocusBoundary[wordIndex];
+  const uint8_t size = wordSizes[wordIndex];
 
   // Collect candidate breakpoints (byte offsets and hyphen requirements). Focus emphasis is a byte
   // annotation, so the hyphenator sees the whole word and every legal break is reachable.
@@ -1416,9 +1480,8 @@ bool ParsedText::hyphenateWordAtIndex(const size_t wordIndex, const int availabl
     }
 
     const bool needsHyphen = info.requiresInsertedHyphen;
-    const int prefixWidth = measureFocusWordWidth(renderer, fontId, word.substr(0, offset), style,
-                                                  focusBoundaryBefore(focusBoundary, offset),
-                                                  blockStyle.characterSpacing, wordSpacingPercent, needsHyphen);
+    const int prefixWidth = measureToken(renderer, fontId, std::string_view(word).substr(0, offset), style,
+                                         focusBoundaryBefore(focusBoundary, offset), size, needsHyphen);
     if (prefixWidth > availableWidth || prefixWidth <= chosenWidth) {
       continue;  // Skip if too wide or not an improvement
     }
@@ -1479,6 +1542,7 @@ bool ParsedText::hyphenateWordAtIndex(const size_t wordIndex, const int availabl
   // Emphasis follows the text across the split, so a break at or after the boundary leaves the
   // remainder fully regular.
   wordFocusBoundary.insert(wordFocusBoundary.begin() + wordIndex + 1, focusBoundaryAfter(focusBoundary, chosenOffset));
+  wordSizes.insert(wordSizes.begin() + wordIndex + 1, size);
   wordLinkIds.insert(wordLinkIds.begin() + wordIndex + 1, wordLinkIds[wordIndex]);
   wordFocusBoundary[wordIndex] = focusBoundaryBefore(focusBoundary, chosenOffset);
   // Invariant: a boundary is always strictly inside its token, so an all-bold part carries BOLD in
@@ -1520,8 +1584,7 @@ bool ParsedText::hyphenateWordAtIndex(const size_t wordIndex, const int availabl
   // Update cached widths to reflect the new prefix/remainder pairing.
   wordWidths[wordIndex] = static_cast<uint16_t>(chosenWidth);
   const uint16_t remainderWidth =
-      measureFocusWordWidth(renderer, fontId, wordStore.view(remainderStored), style, wordFocusBoundary[wordIndex + 1],
-                            blockStyle.characterSpacing, wordSpacingPercent);
+      measureToken(renderer, fontId, wordStore.view(remainderStored), style, wordFocusBoundary[wordIndex + 1], size);
   wordWidths.insert(wordWidths.begin() + wordIndex + 1, remainderWidth);
   return true;
 }
@@ -1640,12 +1703,14 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
     reorderedContinuesScratch.clear();
     reorderedNoSpaceBeforeScratch.clear();
     reorderedFocusBoundaryScratch.clear();
+    reorderedSizeScratch.clear();
     reorderedWordsScratch.reserve(visualOrderScratch.size());
     reorderedStylesScratch.reserve(visualOrderScratch.size());
     reorderedWidthsScratch.reserve(visualOrderScratch.size());
     reorderedContinuesScratch.reserve(visualOrderScratch.size());
     reorderedNoSpaceBeforeScratch.reserve(visualOrderScratch.size());
     reorderedFocusBoundaryScratch.reserve(visualOrderScratch.size());
+    reorderedSizeScratch.reserve(visualOrderScratch.size());
 
     for (size_t i = 0; i < visualOrderScratch.size(); ++i) {
       const uint16_t src = visualOrderScratch[i];
@@ -1653,6 +1718,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
       reorderedStylesScratch.push_back(lineWordStyles[src]);
       reorderedWidthsScratch.push_back(wordWidths[lastBreakAt + src]);
       reorderedFocusBoundaryScratch.push_back(wordFocusBoundary[lastBreakAt + src]);
+      reorderedSizeScratch.push_back(wordSizes[lastBreakAt + src]);
 
       // Continuation means "no break/gap between two adjacent logical tokens".
       // After visual reordering (common in RTL), an adjacent logical pair can appear
@@ -1859,6 +1925,19 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
   const auto focusBoundaryAt = [&](const size_t idx) {
     return willReorder ? reorderedFocusBoundaryScratch[idx] : wordFocusBoundary[lastBreakAt + idx];
   };
+  // The line's size bytes, or none when every word is in the line's font.
+  std::vector<uint8_t> lineSizes;
+  for (size_t i = 0; i < lineWordCount; i++) {
+    if ((willReorder ? reorderedSizeScratch[i] : wordSizes[lastBreakAt + i]) == 0) continue;
+    if (!reserveNoThrow(lineSizes, lineWordCount)) {
+      LOG_ERR("PTX", "OOM: word sizes dropped from a line");
+      break;
+    }
+    for (size_t k = 0; k < lineWordCount; k++) {
+      lineSizes.push_back(willReorder ? reorderedSizeScratch[k] : wordSizes[lastBreakAt + k]);
+    }
+    break;
+  }
 
   // Sized once from the line's distinct links, never grown: a LinkSpan carries its href
   // inline (~262 B), so an index line of page links doubles into multi-KB blocks mid-parse,
@@ -1937,7 +2016,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
     // TextBlock flattens the vectors into its arena; they stay owned here and die at return.
     auto block = std::make_shared<TextBlock>(lineWords, lineXPos, lineWordStyles, std::vector<uint8_t>{},
                                              std::vector<uint16_t>{}, blockStyle, std::move(lineRubyTexts),
-                                             std::move(lineLinks));
+                                             std::move(lineLinks), lineSizes);
     if (!block->valid()) {
       LOG_ERR("PTX", "Dropping line: TextBlock arena allocation failed");
       // Latch through the same flag as addWord() OOM: the caller releases the consumed words
@@ -1965,7 +2044,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
   }
 
   auto block = std::make_shared<TextBlock>(lineWords, lineXPos, lineWordStyles, outBoundaries, outSuffixX, blockStyle,
-                                           std::move(lineRubyTexts), std::move(lineLinks));
+                                           std::move(lineRubyTexts), std::move(lineLinks), lineSizes);
   if (!block->valid()) {
     LOG_ERR("PTX", "Dropping line: TextBlock arena allocation failed");
     droppedWords = true;  // see the other branch above

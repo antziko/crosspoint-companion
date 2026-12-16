@@ -4,7 +4,7 @@
 
 #include "TokenBoundary.h"
 
-namespace {
+namespace CjkBreaks {
 
 bool isNoBreakBeforeCjkPunctuation(const uint32_t cp) {
   if (TokenBoundary::allowsBreakAfterExplicitHyphen(cp)) {
@@ -23,6 +23,7 @@ bool isNoBreakBeforeCjkPunctuation(const uint32_t cp) {
     case 0x00BB:  // »
     case 0x2019:  // ’
     case 0x201D:  // ”
+    case 0x203A:  // ›
     case 0x3001:  // 、
     case 0x3002:  // 。
     case 0x3009:  // 〉
@@ -49,6 +50,11 @@ bool isNoBreakBeforeCjkPunctuation(const uint32_t cp) {
   }
 }
 
+}  // namespace CjkBreaks
+
+namespace {
+using CjkBreaks::isNoBreakBeforeCjkPunctuation;
+
 bool isNoBreakAfterCjkPunctuation(const uint32_t cp) {
   switch (cp) {
     case '(':
@@ -57,6 +63,7 @@ bool isNoBreakAfterCjkPunctuation(const uint32_t cp) {
     case 0x00AB:  // «
     case 0x2018:  // ‘
     case 0x201C:  // “
+    case 0x2039:  // ‹
     case 0x3008:  // 〈
     case 0x300A:  // 《
     case 0x300C:  // 「

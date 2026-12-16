@@ -286,6 +286,7 @@ void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
     if (!currentFamily.empty()) {
       manager_.unloadAll(renderer);
     }
+    syncCpBookSizes(renderer);
     // Back on a built-in family, which exists only at BUILTIN_READER_POINT_SIZES:
     // a size inherited from an SD family has to come back into that set.
     snapFontPointSizeTo(snapToNearestPointSize(BUILTIN_READER_POINT_SIZES, std::size(BUILTIN_READER_POINT_SIZES),
@@ -314,6 +315,7 @@ void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
       // Resident, but possibly loaded by a font preview, which registers no UI fallbacks:
       // without them every CJK title in the UI (chapter list, flashcards) draws blank.
       if (uiFallbacksFamily_ != currentFamily) setupUiFallbacks(renderer);
+      syncCpBookSizes(renderer);
       return;
     }
     LOG_DBG("SDFS", "Reloading %s: size %u -> %u%s", wantedFamily, manager_.currentPointSize(), wantedPt,
@@ -329,6 +331,7 @@ void SdCardFontSystem::ensureLoaded(GfxRenderer& renderer) {
     if (manager_.loadFamily(*family, renderer, wantedPointSize)) {
       snapFontPointSizeTo(manager_.currentPointSize());
       setupUiFallbacks(renderer);
+      syncCpBookSizes(renderer);
       LOG_DBG("SDFS", "Loaded SD font family: %s", wantedFamily);
     } else {
       LOG_ERR("SDFS", "Failed to load SD font family: %s (clearing)", wantedFamily);
@@ -483,7 +486,84 @@ int SdCardFontSystem::ensureFontSize(const char* familyName, const uint8_t point
   return id;
 }
 
+void SdCardFontSystem::syncCpBookSizes(GfxRenderer& renderer) {
+  cpBookRenderer_ = &renderer;
+  const std::string& family = manager_.currentFamilyName();
+  const int readerId = family.empty() ? 0 : manager_.getFontIdAtSize(family, manager_.currentPointSize());
+  if (readerId == cpBookReaderId_ && (readerId == 0 || BookFontSizes::installedFontId() == readerId)) return;
+  // A different reader font, or a table a TTF took over, means the manager reloaded since, which
+  // freed the old sizes with it.
+  cpBookCount_ = 0;
+  const bool tableWasOurs = cpBookReaderId_ != 0 && BookFontSizes::installedFontId() == cpBookReaderId_;
+  cpBookReaderId_ = readerId;
+  if (readerId != 0) {
+    // Each .cpfont size is a second set of resident tables in internal RAM: one book size
+    // without PSRAM, as many as the table holds with it.
+    const bool havePsram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) > 0;
+    BookFontSizes::installVector(readerId, manager_.currentPointSize(),
+                                 BookFontSizes::Loader{this, &loadCpBookSizeThunk, &snapCpBookSizeThunk},
+                                 havePsram ? MAX_CP_BOOK_SIZES : 1);
+  } else if (tableWasOurs) {
+    BookFontSizes::clear();
+  }
+}
+
+void SdCardFontSystem::unloadCpBookSizes(GfxRenderer& renderer) {
+  if (cpBookReaderId_ == 0 || BookFontSizes::installedFontId() != cpBookReaderId_) return;
+  for (int i = 0; i < cpBookCount_; ++i) manager_.unloadExtraSize(renderer, cpBookIds_[i]);
+  cpBookCount_ = 0;
+  const bool havePsram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) > 0;
+  BookFontSizes::installVector(cpBookReaderId_, manager_.currentPointSize(),
+                               BookFontSizes::Loader{this, &loadCpBookSizeThunk, &snapCpBookSizeThunk},
+                               havePsram ? MAX_CP_BOOK_SIZES : 1);
+}
+
+int SdCardFontSystem::loadCpBookSizeThunk(void* ctx, const uint8_t pt) {
+  return static_cast<SdCardFontSystem*>(ctx)->loadCpBookSize(pt);
+}
+
+uint8_t SdCardFontSystem::snapCpBookSizeThunk(void* ctx, const uint8_t pt) {
+  auto* self = static_cast<SdCardFontSystem*>(ctx);
+  const auto* family = self->registry_.familyWithFiles(self->manager_.currentFamilyName());
+  const SdCardFontFileInfo* file = family ? family->findNearestSize(pt) : nullptr;
+  return file ? file->pointSize : self->manager_.currentPointSize();
+}
+
+int SdCardFontSystem::loadCpBookSize(const uint8_t pt) {
+  const std::string& familyName = manager_.currentFamilyName();
+  if (familyName.empty() || !cpBookRenderer_ || cpBookCount_ >= MAX_CP_BOOK_SIZES) return 0;
+  // Already resident (a CJK UI fallback size, or the dictionary's): costs nothing more.
+  int id = manager_.getFontIdAtSize(familyName, pt);
+  const uint32_t freeBefore = ESP.getFreeHeap();
+  const uint32_t largestBefore = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  if (id == 0) {
+    const auto* family = registry_.familyWithFiles(familyName);
+    if (!family) return 0;
+    // The tables of a size are a few small blocks, but a chapter build and the page render run
+    // after this: decline while the reader is short, and keep the book at the sizes it has.
+    constexpr uint32_t kMinFreeForBookSize = 40 * 1024;
+    constexpr uint32_t kMinLargestForBookSize = 16 * 1024;
+    const bool havePsram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) > 0;
+    if (!havePsram && (freeBefore < kMinFreeForBookSize || largestBefore < kMinLargestForBookSize)) {
+      SdDebugLog::log("MEM", "book-size cp %s @%upt skip: free=%u largest=%u", familyName.c_str(), pt,
+                      (unsigned)freeBefore, (unsigned)largestBefore);
+      return 0;
+    }
+    id = manager_.loadFamilyExtraSize(*family, *cpBookRenderer_, pt);
+    if (id == 0) {
+      SdDebugLog::log("MEM", "book-size cp %s @%upt failed", familyName.c_str(), pt);
+      return 0;
+    }
+  }
+  cpBookIds_[cpBookCount_++] = id;
+  SdDebugLog::log("MEM", "book-size cp %s @%upt id=%d free %u->%u largest %u->%u", familyName.c_str(), pt, id,
+                  (unsigned)freeBefore, (unsigned)ESP.getFreeHeap(), (unsigned)largestBefore,
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  return id;
+}
+
 void SdCardFontSystem::releaseBookSizes(GfxRenderer& renderer) {
+  unloadCpBookSizes(renderer);
 #if CROSSPOINT_VECTOR_FONTS
   // The dictionary size is the reader's to keep between lookups (releaseExtraSizes leaves it);
   // it goes with the book.
@@ -504,7 +584,7 @@ void SdCardFontSystem::releaseExtraSizes(GfxRenderer& renderer) {
   // every definition glyph on the next lookup. releaseBookSizes (reader exit) frees both.
 #endif
   const uint32_t freeBefore = ESP.getFreeHeap();
-  const int unloaded = manager_.unloadExtraSizes(renderer);
+  const int unloaded = manager_.unloadExtraSizes(renderer, cpBookIds_, cpBookCount_);
   if (unloaded > 0) {
     LOG_DBG("SDFS", "Released %d extra font size(s): free %u -> %u, largest %u", unloaded, (unsigned)freeBefore,
             (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));

@@ -51,8 +51,10 @@ constexpr StrId CARD_ROW_NAME_IDS[] = {
     StrId::STR_TS_CARDS_EACH, StrId::STR_TS_TODAY_WORDS,  StrId::STR_TS_ASK_ON_OPEN,    StrId::STR_TS_ASK_AGAIN,
     StrId::STR_TS_RECOUNT};
 
-constexpr StrId LANG_ROW_NAME_IDS[] = {StrId::STR_TS_LANGUAGE,   StrId::STR_TS_VERTICAL,    StrId::STR_TS_FURIGANA,
-                                       StrId::STR_TS_OTHER_SIZE, StrId::STR_TS_OTHER_LINES, StrId::STR_TS_OTHER_DICT};
+constexpr StrId LANG_ROW_NAME_IDS[] = {StrId::STR_TS_LANGUAGE,           StrId::STR_TS_VERTICAL,
+                                       StrId::STR_TS_FURIGANA,           StrId::STR_TS_OTHER_SIZE,
+                                       StrId::STR_TS_OTHER_LINES,        StrId::STR_TS_OTHER_CHAR_SPACING,
+                                       StrId::STR_TS_OTHER_PARA_SPACING, StrId::STR_TS_OTHER_DICT};
 constexpr StrId LANG_VERTICAL_IDS[] = {StrId::STR_BOOK_LANG_AUTO, StrId::STR_STATE_ON, StrId::STR_STATE_OFF};
 
 // LOCAL(feat): Hold Confirm this long on a Font-tab row to pin/unpin (vs a tap = commit).
@@ -193,7 +195,8 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
   for (int r = 0; r < static_cast<int>(LangRow::Count); r++) {
     const auto row = static_cast<LangRow>(r);
     const bool show = bookLangMode() ? row == LangRow::Language || row == LangRow::OtherSize ||
-                                           row == LangRow::OtherLines || (row == LangRow::OtherDict && cjkBook)
+                                           row == LangRow::OtherLines || row == LangRow::OtherLetters ||
+                                           row == LangRow::OtherParas || (row == LangRow::OtherDict && cjkBook)
                                      : row != LangRow::Language && row != LangRow::OtherDict;
     if (show) langRows_[langRowCount_++] = static_cast<uint8_t>(r);
   }
@@ -1725,6 +1728,10 @@ int TextSettingsActivity::langOptionCount(const LangRow row) const {
       return prefix + OtherLanguage::COUNT;
     case LangRow::OtherLines:
       return prefix + CrossPointSettings::LINE_COMPRESSION_COUNT + 1;
+    case LangRow::OtherLetters:
+      return prefix + CrossPointSettings::CHARACTER_SPACING_MAX + 2;
+    case LangRow::OtherParas:
+      return prefix + CrossPointSettings::PARAGRAPH_SPACING_COUNT;
     case LangRow::OtherDict: {
       int n = 1;  // None
       for (const auto& entry : dictionaryRegistry.getEntries()) {
@@ -1739,14 +1746,26 @@ int TextSettingsActivity::langOptionCount(const LangRow row) const {
 
 std::string TextSettingsActivity::langOptionLabel(const LangRow row, int option) const {
   const bool book = bookLangMode();
-  if (book && (row == LangRow::OtherSize || row == LangRow::OtherLines)) {
+  if (book && (row == LangRow::OtherSize || row == LangRow::OtherLines || row == LangRow::OtherLetters ||
+               row == LangRow::OtherParas)) {
     if (option == 0) {
+      int globalOption = 0;
+      switch (row) {
+        case LangRow::OtherSize:
+          globalOption = otherLangSizeIndex(SETTINGS.otherLangPercent);
+          break;
+        case LangRow::OtherLines:
+          globalOption = SETTINGS.otherLangLineSpacingIdx;
+          break;
+        case LangRow::OtherLetters:
+          globalOption = SETTINGS.otherLangCharSpacingIdx;
+          break;
+        default:
+          globalOption = SETTINGS.otherLangParaSpacingIdx;
+          break;
+      }
       char buf[64];
-      const std::string global =
-          row == LangRow::OtherSize ? I18N.get(OTHER_LANG_SIZE_IDS[otherLangSizeIndex(SETTINGS.otherLangPercent)])
-                                    : I18N.get(DICT_LINE_SPACING_IDS[SETTINGS.otherLangLineSpacingIdx %
-                                                                     (CrossPointSettings::LINE_COMPRESSION_COUNT + 1)]);
-      snprintf(buf, sizeof(buf), tr(STR_GLOBAL_VALUE_FMT), global.c_str());
+      snprintf(buf, sizeof(buf), tr(STR_GLOBAL_VALUE_FMT), langOptionLabel(row, globalOption + 1).c_str());
       return buf;
     }
     option--;
@@ -1762,6 +1781,13 @@ std::string TextSettingsActivity::langOptionLabel(const LangRow row, int option)
       return I18N.get(OTHER_LANG_SIZE_IDS[option % OtherLanguage::COUNT]);
     case LangRow::OtherLines:
       return I18N.get(DICT_LINE_SPACING_IDS[option % (CrossPointSettings::LINE_COMPRESSION_COUNT + 1)]);
+    // Option 0 keeps the text's; then the main rows' values.
+    case LangRow::OtherLetters:
+      if (option <= 0 || option > CrossPointSettings::CHARACTER_SPACING_MAX + 1) return tr(STR_SAME_AS_TEXT);
+      return I18N.get(CHARACTER_SPACING_IDS[option - 1]);
+    case LangRow::OtherParas:
+      if (option <= 0 || option >= CrossPointSettings::PARAGRAPH_SPACING_COUNT) return tr(STR_SAME_AS_TEXT);
+      return I18N.get(PARA_SPACING_IDS[option]);
     case LangRow::OtherDict: {
       if (option == 0) return tr(STR_DICT_NONE);
       int n = 1;
@@ -1797,6 +1823,14 @@ int TextSettingsActivity::langCurrent(const LangRow row) const {
       if (book)
         return langPrefs_.otherLangLineSpacing == CjkBookPrefs::GLOBAL ? 0 : 1 + langPrefs_.otherLangLineSpacing;
       return SETTINGS.otherLangLineSpacingIdx;
+    case LangRow::OtherLetters:
+      if (book)
+        return langPrefs_.otherLangCharSpacing == CjkBookPrefs::GLOBAL ? 0 : 1 + langPrefs_.otherLangCharSpacing;
+      return SETTINGS.otherLangCharSpacingIdx;
+    case LangRow::OtherParas:
+      if (book)
+        return langPrefs_.otherLangParaSpacing == CjkBookPrefs::GLOBAL ? 0 : 1 + langPrefs_.otherLangParaSpacing;
+      return SETTINGS.otherLangParaSpacingIdx;
     case LangRow::OtherDict: {
       const char* current = Dictionary::bookOtherDict();
       if (current[0] == '\0') return 0;
@@ -1839,6 +1873,20 @@ void TextSettingsActivity::setLangOption(const LangRow row, const int option) {
         langPrefs_.otherLangLineSpacing = option == 0 ? CjkBookPrefs::GLOBAL : static_cast<uint8_t>(option - 1);
       } else {
         SETTINGS.otherLangLineSpacingIdx = static_cast<uint8_t>(option);
+      }
+      break;
+    case LangRow::OtherLetters:
+      if (book) {
+        langPrefs_.otherLangCharSpacing = option == 0 ? CjkBookPrefs::GLOBAL : static_cast<uint8_t>(option - 1);
+      } else {
+        SETTINGS.otherLangCharSpacingIdx = static_cast<uint8_t>(option);
+      }
+      break;
+    case LangRow::OtherParas:
+      if (book) {
+        langPrefs_.otherLangParaSpacing = option == 0 ? CjkBookPrefs::GLOBAL : static_cast<uint8_t>(option - 1);
+      } else {
+        SETTINGS.otherLangParaSpacingIdx = static_cast<uint8_t>(option);
       }
       break;
     case LangRow::OtherDict: {

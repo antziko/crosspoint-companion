@@ -161,13 +161,47 @@ TEST(CssSelectorSet, FirstLetterRulesSurviveTheCache) {
   ASSERT_TRUE(scanText(set, "<body><p class=\"first x\">x</p></body>"));
   ASSERT_TRUE(parser.loadFromCache(&set));
   ASSERT_TRUE(parser.hasFirstLetterRules());
-  const CssStyle letter = parser.resolveStyle("p", "first", true);
+  const CssStyle letter = parser.resolveStyle("p", "first", CssPseudo::FirstLetter);
   EXPECT_TRUE(letter.floatLeft);
   EXPECT_EQ(letter.initialLetter, 3);
   EXPECT_EQ(letter.fontWeight, CssFontWeight::Bold);
-  EXPECT_EQ(parser.resolveStyle("p", "x", true).initialLetter, 6);  // clamped
+  EXPECT_EQ(parser.resolveStyle("p", "x", CssPseudo::FirstLetter).initialLetter, 6);  // clamped
   // The element's own style is untouched.
   EXPECT_FALSE(parser.resolveStyle("p", "first").defined.floatLeft);
+  parser.deleteCache();
+}
+
+TEST(CssSelectorSet, FontVariantAndFirstLineSurviveTheCache) {
+  const std::string dir = ::testing::TempDir();
+  const std::string cssPath = tempPath("font_variant.css");
+  writeFile(cssPath,
+            ".sc { font-variant: small-caps; }\n"
+            ".asc { font-variant-caps: all-small-caps; }\n"
+            ".n { font-variant: normal; }\n"
+            "p.open::first-line { font-variant: small-caps; }\n"
+            "p.legacy:first-line { font-variant: small-caps; }\n");
+  CssParser parser{dir};
+  {
+    HalFile css;
+    ASSERT_TRUE(css.open(cssPath.c_str(), "rb"));
+    ASSERT_TRUE(parser.loadFromStream(css));
+  }
+  ASSERT_TRUE(parser.saveToCache());
+
+  CssParser::SelectorSet set;
+  ASSERT_TRUE(scanText(set, "<body><p class=\"open legacy sc asc n\">x</p></body>"));
+  ASSERT_TRUE(parser.loadFromCache(&set));
+  EXPECT_TRUE(parser.hasPseudoRules(CssPseudo::FirstLine));
+  EXPECT_FALSE(parser.hasFirstLetterRules());
+  EXPECT_EQ(parser.resolveStyle("span", "sc").fontVariant, CssFontVariant::SmallCaps);
+  EXPECT_EQ(parser.resolveStyle("span", "asc").fontVariant, CssFontVariant::SmallCaps);
+  EXPECT_EQ(parser.resolveStyle("span", "n").fontVariant, CssFontVariant::Normal);
+  EXPECT_EQ(parser.resolveStyle("span", "x").fontVariant, CssFontVariant::Unset);
+  EXPECT_EQ(parser.resolveStyle("p", "open", CssPseudo::FirstLine).fontVariant, CssFontVariant::SmallCaps);
+  EXPECT_EQ(parser.resolveStyle("p", "legacy", CssPseudo::FirstLine).fontVariant, CssFontVariant::SmallCaps);
+  // The element itself and its ::first-letter are untouched.
+  EXPECT_FALSE(parser.resolveStyle("p", "open").hasFontVariant());
+  EXPECT_FALSE(parser.resolveStyle("p", "open", CssPseudo::FirstLetter).hasFontVariant());
   parser.deleteCache();
 }
 

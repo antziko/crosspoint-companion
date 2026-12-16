@@ -5,6 +5,7 @@
 #include <BuildScratch.h>
 #include <FontDecompressor.h>
 #include <HalGPIO.h>
+#include <ImageOpsConfig.h>
 #include <InkExtent.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -20,6 +21,9 @@
 #include "BitmapHelpers.h"
 #include "FontCacheManager.h"
 #include "GlyphBitmap.h"
+#if CROSSPOINT_ACCELERATED_IMAGES
+#include "ImagePackedWriter.h"
+#endif
 
 namespace {
 // Letter tracking applies only between two visible glyphs: never before the first, and
@@ -496,10 +500,7 @@ enum class TextRotation { None, Rotated90CW, Rotated90CCW };
 
 // Shared glyph rendering logic for normal and rotated text.
 // Coordinate mapping and cursor advance direction are selected at compile time via the template parameter.
-// Render a glyph at 50% scale. Used for SUP/SUB style bits.
-//
-// Each destination pixel represents a 2x2 source block. Drawing when that block
-// contains ink preserves thin strokes that nearest-neighbor sampling can skip.
+// Render a glyph at 50% scale. Used for SUP/SUB style bits (and so for ruby).
 //
 // The advance width is also halved in drawText() so layout reserves exactly the right
 // horizontal space for the scaled glyph.
@@ -539,59 +540,47 @@ static void renderCharScaled(const GfxRenderer& renderer, GfxRenderer::RenderMod
   // dstX/dstY index the scaled glyph grid; map them to the screen for the requested rotation.
   const int outerBase = cursorX + glyph->top / 2;
   const int innerBase = cursorY + glyph->left / 2;
-  const auto plot = [&](const int dstX, const int dstY) {
-    if constexpr (Rotation == TextRotation::Rotated90CCW) {
-      renderer.drawPixel(outerBase - dstY, innerBase + dstX, pixelState);
-    } else {
-      renderer.drawPixel(baseX + dstX, baseY + dstY, pixelState);
-    }
+  const bool is2Bit = fontData->is2Bit;
+
+  // Raw sample: 2-bit fonts 0 (white) .. 3 (black); 1-bit fonts 0 or 3.
+  const auto sample = [&](const int pos) -> int {
+    if (is2Bit) return (bitmap[pos >> 2] >> ((3 - (pos & 3)) * 2)) & 0x3;
+    return ((bitmap[pos >> 3] >> (7 - (pos & 7))) & 1) ? 3 : 0;
   };
 
-  if (fontData->is2Bit) {
-    // 2-bit packed format: 4 pixels per byte, MSB first, 2 bits per pixel.
-    // raw value: 0=white, 1=light-gray, 2=dark-gray, 3=black.
-    for (int dstY = 0; dstY < dstH; dstY++) {
-      const int srcY = dstY * 2;
-      for (int dstX = 0; dstX < dstW; dstX++) {
-        const int srcX = dstX * 2;
-        uint8_t coverage = 0;
-        uint8_t maxRaw = 0;
-        for (int sampleY = 0; sampleY < 2 && srcY + sampleY < srcH; sampleY++) {
-          for (int sampleX = 0; sampleX < 2 && srcX + sampleX < srcW; sampleX++) {
-            const int pos = (srcY + sampleY) * srcW + srcX + sampleX;
-            const uint8_t byte = bitmap[pos >> 2];
-            const uint8_t raw = (byte >> ((3 - (pos & 3)) * 2)) & 0x3;
-            coverage += raw;
-            if (raw > maxRaw) maxRaw = raw;
-          }
-        }
-        if (maxRaw >= 2 || coverage >= 2) {
-          plot(dstX, dstY);
-        }
+  // Each destination pixel is the rounded mean of its 2x2 source block, kept as a 2bpp level so
+  // the gray passes anti-alias half-size text (furigana, footnote marks) like full-size text. The
+  // BW pass paints every non-white level, i.e. a block summing to 2 or more: the same pixels the
+  // former ink rule drew, so BW output is unchanged. A 1-bit font keeps a 1-bit row (it draws in
+  // every pass, as full-size 1-bit glyphs do). glyph->width is uint8_t, so dstW <= 128.
+  uint8_t row[32];
+  for (int dstY = 0; dstY < dstH; dstY++) {
+    memset(row, 0, is2Bit ? (dstW + 3) / 4 : (dstW + 7) / 8);
+    const int srcY = dstY * 2;
+    bool anyInk = false;
+    for (int dstX = 0; dstX < dstW; dstX++) {
+      const int srcX = dstX * 2;
+      int sum = 0;
+      for (int sy = 0; sy < 2 && srcY + sy < srcH; sy++) {
+        for (int sx = 0; sx < 2 && srcX + sx < srcW; sx++) sum += sample((srcY + sy) * srcW + srcX + sx);
       }
-    }
-  } else {
-    // 1-bit packed format: 8 pixels per byte, MSB first.
-    for (int dstY = 0; dstY < dstH; dstY++) {
-      const int srcY = dstY * 2;
-      for (int dstX = 0; dstX < dstW; dstX++) {
-        const int srcX = dstX * 2;
-        bool hasInk = false;
-        for (int sampleY = 0; sampleY < 2 && srcY + sampleY < srcH; sampleY++) {
-          for (int sampleX = 0; sampleX < 2 && srcX + sampleX < srcW; sampleX++) {
-            const int pos = (srcY + sampleY) * srcW + srcX + sampleX;
-            const uint8_t byte = bitmap[pos >> 3];
-            const uint8_t bit = 7 - (pos & 7);
-            if ((byte >> bit) & 1) {
-              hasInk = true;
-            }
-          }
-        }
-        if (hasInk) {
-          plot(dstX, dstY);
-        }
+      const int level = (2 * sum + 4) / 8;  // rounded mean of the four samples
+      if (level == 0) continue;
+      if (is2Bit) {
+        row[dstX >> 2] |= static_cast<uint8_t>(level << (6 - (dstX & 3) * 2));
+      } else {
+        row[dstX >> 3] |= static_cast<uint8_t>(0x80u >> (dstX & 7));
       }
+      anyInk = true;
     }
+    if (!anyInk) continue;
+    glyphBitmap::Frame frame;
+    if constexpr (Rotation == TextRotation::Rotated90CCW) {
+      frame = {outerBase - dstY, innerBase, 0, 1, -1, 0};
+    } else {
+      frame = {baseX, baseY + dstY, 1, 0, 0, 1};
+    }
+    renderer.drawGlyphBitmap(row, dstW, 1, frame, is2Bit, renderMode, pixelState);
   }
 }
 
@@ -1952,6 +1941,47 @@ void GfxRenderer::drawIcon(const uint8_t bitmap[], const int x, const int y, con
   }
 }
 
+#if CROSSPOINT_ACCELERATED_IMAGES
+namespace {
+// Packs up to eight unscaled image rows that share one framebuffer byte and writes them
+// together; inactive (scalar per-pixel output) for landscape, other modes or OOM.
+imagePacked::Writer makeImagePackedWriter(const GfxRenderer& renderer, const int width, const int imageX, int first,
+                                          int end, bool enabled) {
+  glyphBitmap::Target target{renderer.getWriteTarget(),  renderer.getDisplayWidth(), renderer.getDisplayWidthBytes(),
+                             renderer.getWriteOriginY(), renderer.getWriteRows(),    {}};
+  auto& frame = target.frame;
+  const auto orientation = renderer.getOrientation();
+  const int w = renderer.getDisplayWidth(), h = renderer.getDisplayHeight();
+  rotateCoordinates(orientation, imageX, 0, &frame.x, &frame.y, w, h);
+  int px, py;
+  rotateCoordinates(orientation, imageX + 1, 0, &px, &py, w, h);
+  frame.dxX = px - frame.x;
+  frame.dxY = py - frame.y;
+  rotateCoordinates(orientation, imageX, 1, &px, &py, w, h);
+  frame.dyX = px - frame.x;
+  frame.dyY = py - frame.y;
+  first = std::max(first, -imageX);
+  end = std::min(end, renderer.getScreenWidth() - imageX);
+  auto plane = glyphBitmap::Plane::BW;
+  switch (renderer.getRenderMode()) {
+    case GfxRenderer::BW:
+      break;
+    case GfxRenderer::GRAYSCALE_LSB:
+      plane = glyphBitmap::Plane::GrayLSB;
+      break;
+    case GfxRenderer::GRAYSCALE_MSB:
+      plane = glyphBitmap::Plane::GrayMSB;
+      break;
+    default:
+      enabled = false;
+      break;
+  }
+  return imagePacked::Writer(target, width, first, end, 0, renderer.getScreenHeight(), plane,
+                             renderer.grayPlanesAreAbsolute(), false, enabled);
+}
+}  // namespace
+#endif
+
 void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, const int maxWidth, const int maxHeight,
                              const float cropX, const float cropY) const {
   if (fontCacheManager_ && fontCacheManager_->isScanning()) return;
@@ -2006,6 +2036,11 @@ void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
   // Enlarging: each source pixel covers the block up to the next one's start.
   const bool upscaled = isScaled && scale > 1.0f;
   LOG_DBG("GFX", "Scaling by %f - %s", scale, isScaled ? "scaled" : "not scaled");
+  // Dithered images are enlarged before the dither, so the dots are screen-sized; stretching
+  // finished dots doubles every few rows and columns into stripes. A file already in the
+  // panel's levels (a pre-dithered wallpaper) is smoothed back to grays and dithered again.
+  // Falls back on OOM.
+  if (upscaled && drawBitmapResampled(bitmap, x, y, cropPixX, cropPixY, scale)) return;
 
   // Calculate output row size (2 bits per pixel, packed into bytes)
   // IMPORTANT: Use int, not uint8_t, to avoid overflow for images > 1020 pixels wide
@@ -2020,6 +2055,14 @@ void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
   auto* outputRow = rowScratch.get();
   auto* rowBytes = rowScratch.get() + outputRowSize;
 
+#if CROSSPOINT_ACCELERATED_IMAGES
+  bool canPack = !isScaled;
+#ifdef BOARD_HAS_PSRAM
+  canPack = canPack && !_grayPairMsb;  // drawPixel also writes that second plane
+#endif
+  auto packed =
+      makeImagePackedWriter(*this, bitmap.getWidth(), x - cropPixX, cropPixX, bitmap.getWidth() - cropPixX, canPack);
+#endif
   for (int bmpY = 0; bmpY < (bitmap.getHeight() - cropPixY); bmpY++) {
     // The BMP's (0, 0) is the bottom-left corner (if the height is positive, top-left if negative).
     // Screen's (0, 0) is the top-left corner.
@@ -2054,6 +2097,9 @@ void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
       continue;
     }
 
+#if CROSSPOINT_ACCELERATED_IMAGES
+    if (packed.writeRow(outputRow, screenY)) continue;
+#endif
     for (int bmpX = cropPixX; bmpX < bitmap.getWidth() - cropPixX; bmpX++) {
       int screenX = bmpX - cropPixX;
       int screenXEnd = screenX + 1;
@@ -2091,6 +2137,9 @@ void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
     }
   }
 
+#if CROSSPOINT_ACCELERATED_IMAGES
+  packed.flush();
+#endif
   const int sourceWidth = bitmap.getWidth() - cropPixX * 2;
   const int sourceHeight = bitmap.getHeight() - cropPixY * 2;
   const int renderedWidth = upscaled   ? static_cast<int>(std::floor(sourceWidth * scale))
@@ -2100,6 +2149,179 @@ void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
                              : isScaled ? static_cast<int>(std::floor((sourceHeight - 1) * scale)) + 1
                                         : sourceHeight;
   preserveImagePolarity(x, y, renderedWidth, renderedHeight);
+}
+
+bool GfxRenderer::drawBitmapResampled(const Bitmap& bitmap, const int x, const int y, const int cropPixX,
+                                      const int cropPixY, const float scale) const {
+  const int srcW = bitmap.getWidth();
+  const int srcH = bitmap.getHeight();
+  const int firstCol = cropPixX;
+  const int lastCol = srcW - cropPixX - 1;
+  const int firstRow = cropPixY;
+  const int lastRow = srcH - cropPixY - 1;
+  if (lastCol < firstCol || lastRow < firstRow) return false;
+  const int dstW = static_cast<int>(std::floor((lastCol - firstCol + 1) * scale));
+  const int dstH = static_cast<int>(std::floor((lastRow - firstRow + 1) * scale));
+  if (dstW <= 0 || dstH <= 0) return false;
+  if (!bitmap.setDitherWidth(dstW)) {
+    LOG_ERR("GFX", "OOM: dither width %d, stretching dithered rows", dstW);
+    return false;
+  }
+
+  // One block: two source luminance rows (bilinear pair), the resampled row, its 2bpp packing,
+  // the raw file row, and per-column source index + weight. ~6 bytes per screen column.
+  const size_t rowBytes = static_cast<size_t>(bitmap.getRowBytes());
+  const size_t packed = static_cast<size_t>((dstW + 3) / 4);
+  // Dithered files (native levels, or dots the tone probe found) are blurred ([1 2 1] each way)
+  // back to grays before the stretch, which takes three more source rows; stretched as they are,
+  // their dots beat against the screen grid as stripes.
+  const bool redither = bitmap.isPreDithered();
+  const size_t ringBytes = redither ? static_cast<size_t>(srcW) * 3 : 0;
+  const size_t total = static_cast<size_t>(srcW) * 2 + static_cast<size_t>(dstW) * 4 + packed + rowBytes + ringBytes;
+  auto block = makeUniqueNoThrow<uint8_t[]>(total);
+  if (!block) {
+    LOG_ERR("GFX", "OOM: resample rows (%u bytes)", static_cast<unsigned>(total));
+    return false;
+  }
+  uint8_t* lumPrev = block.get();
+  uint8_t* lumCur = lumPrev + srcW;
+  uint8_t* lumDst = lumCur + srcW;
+  uint8_t* colWeight = lumDst + dstW;
+  uint8_t* colIndex = colWeight + dstW;  // uint16_t per column, possibly unaligned: memcpy only
+  uint8_t* out = colIndex + static_cast<size_t>(dstW) * 2;
+  uint8_t* raw = out + packed;
+  uint8_t* ring[3] = {raw + rowBytes, raw + rowBytes + srcW, raw + rowBytes + srcW * 2};
+  SdDebugLog::log("GFX", "resample %dx%d->%dx%d redither=%d mode=%d", lastCol - firstCol + 1, lastRow - firstRow + 1,
+                  dstW, dstH, redither ? 1 : 0, static_cast<int>(renderMode));
+
+  // Source coordinate of a destination pixel centre, split into a low index and a 0..255 weight
+  // toward the next one. Edges clamp to the first/last kept row or column.
+  const auto sourceAt = [scale](const int d, const int first, const int last, int& lo, int& weight) {
+    const float s = (static_cast<float>(d) + 0.5f) / scale - 0.5f + static_cast<float>(first);
+    if (s <= static_cast<float>(first)) {
+      lo = first;
+      weight = 0;
+      return;
+    }
+    lo = static_cast<int>(s);
+    if (lo >= last) {
+      lo = last;
+      weight = 0;
+      return;
+    }
+    weight = static_cast<int>((s - static_cast<float>(lo)) * 256.0f);
+    if (weight > 255) weight = 255;
+  };
+  for (int dx = 0; dx < dstW; dx++) {
+    int lo = 0;
+    int w = 0;
+    sourceAt(dx, firstCol, lastCol, lo, w);
+    const uint16_t idx = static_cast<uint16_t>(lo);
+    memcpy(colIndex + dx * 2, &idx, sizeof(idx));
+    colWeight[dx] = static_cast<uint8_t>(w);
+  }
+
+  const auto emitRow = [&](const int dy, const uint8_t* upper, const uint8_t* lower, const int wy) {
+    for (int dx = 0; dx < dstW; dx++) {
+      uint16_t sx = 0;
+      memcpy(&sx, colIndex + dx * 2, sizeof(sx));
+      const int wx = colWeight[dx];
+      const int sx1 = sx < lastCol ? sx + 1 : sx;
+      const int top = upper[sx] * (256 - wx) + upper[sx1] * wx;
+      const int bottom = lower[sx] * (256 - wx) + lower[sx1] * wx;
+      lumDst[dx] = static_cast<uint8_t>((top * (256 - wy) + bottom * wy + (1 << 15)) >> 16);
+    }
+    if (redither) {
+      // The file's tones are final: no curve, only the panel's four levels at screen size.
+      const bool blueNoise = imageDitherBlueNoise();
+      memset(out, 0, packed);
+      for (int dx = 0; dx < dstW; dx++) {
+        const uint8_t level =
+            orderedDither4Level(static_cast<uint8_t>(adjustPixel(lumDst[dx])), dx, dy, blueNoise, X4Tone::None);
+        out[dx / 4] |= static_cast<uint8_t>(level << (6 - (dx % 4) * 2));
+      }
+    } else {
+      bitmap.ditherLumRow(lumDst, dstW, out);
+    }
+    const int screenY = y + dy;
+    if (screenY < 0 || screenY >= getScreenHeight()) return;
+    const int xEnd = std::min(dstW, getScreenWidth() - x);
+    for (int dx = std::max(0, -x); dx < xEnd; dx++) {
+      const uint8_t val = out[dx / 4] >> (6 - ((dx * 2) % 8)) & 0x3;
+      bool set = false;
+      bool state = true;
+      if (renderMode == BW && val < 3) {
+        set = true;
+      } else if (renderMode == GRAYSCALE_LSB || renderMode == GRAYSCALE_MSB) {
+        const auto pixel = grayPlanePixel(val, renderMode == GRAYSCALE_MSB, absoluteGrayPlanes);
+        set = pixel.write;
+        state = pixel.black;
+      }
+      if (set) drawPixel(x + dx, screenY, state);
+    }
+  };
+
+  // Rows arrive in file order: top-down files ascend, bottom-up files descend. A destination row
+  // is emitted once both of its source rows have been read, so the walk follows the file.
+  const bool topDown = bitmap.isTopDown();
+  int nextDst = topDown ? 0 : dstH - 1;
+  bool havePrev = false;
+  // Horizontal [1 2 1] in place, edges clamped.
+  const auto blurRow = [srcW](uint8_t* lum) {
+    uint8_t left = lum[0];
+    for (int i = 0; i < srcW; i++) {
+      const uint8_t centre = lum[i];
+      const uint8_t right = i + 1 < srcW ? lum[i + 1] : centre;
+      lum[i] = static_cast<uint8_t>((left + 2 * centre + right + 2) >> 2);
+      left = centre;
+    }
+  };
+  // In redither mode file row i is read into the ring and row i-1 (now with both neighbours)
+  // is walked, so the loop runs one extra step to walk the last row.
+  for (int i = 0; i < srcH + (redither ? 1 : 0); i++) {
+    int fileRow = i;
+    if (redither) {
+      if (i < srcH) {
+        uint8_t* next = ring[i % 3];
+        if (bitmap.readRowLum(next, raw) != BmpReaderError::Ok) {
+          LOG_ERR("GFX", "Failed to read row %d from bitmap", i);
+          break;
+        }
+        blurRow(next);
+      }
+      if (i == 0) continue;
+      fileRow = i - 1;
+      const uint8_t* mid = ring[fileRow % 3];
+      const uint8_t* before = fileRow > 0 ? ring[(fileRow - 1) % 3] : mid;
+      const uint8_t* after = i < srcH ? ring[i % 3] : mid;
+      for (int c = 0; c < srcW; c++) lumCur[c] = static_cast<uint8_t>((before[c] + 2 * mid[c] + after[c] + 2) >> 2);
+    } else if (bitmap.readRowLum(lumCur, raw) != BmpReaderError::Ok) {
+      LOG_ERR("GFX", "Failed to read row %d from bitmap", i);
+      break;
+    }
+    const int row = topDown ? fileRow : srcH - 1 - fileRow;
+    if (row < firstRow || row > lastRow) continue;
+    while (topDown ? nextDst < dstH : nextDst >= 0) {
+      int lo = 0;
+      int wy = 0;
+      sourceAt(nextDst, firstRow, lastRow, lo, wy);
+      const int hi = wy > 0 ? lo + 1 : lo;
+      if (topDown) {
+        if (hi != row) break;  // hi > row: wait for it
+        emitRow(nextDst, (havePrev && lo != hi) ? lumPrev : lumCur, lumCur, wy);
+        nextDst++;
+      } else {
+        if (lo != row) break;  // lo < row: wait for it
+        emitRow(nextDst, lumCur, (havePrev && lo != hi) ? lumPrev : lumCur, wy);
+        nextDst--;
+      }
+    }
+    std::swap(lumPrev, lumCur);
+    havePrev = true;
+  }
+
+  preserveImagePolarity(x, y, std::min(dstW, getScreenWidth() - x), std::min(dstH, getScreenHeight() - y));
+  return true;
 }
 
 void GfxRenderer::drawBitmap1Bit(const Bitmap& bitmap, const int x, const int y, const int maxWidth,
@@ -2648,15 +2870,26 @@ int GfxRenderer::frameInkPercent() const {
 // next full FAST paint ghosted the previous screen.
 void GfxRenderer::displayWindowRegion(int lx, int ly, int lw, int lh) const { displayFastWindow(lx, ly, lw, lh); }
 
-// The X3 (UC8253) drives a FAST window through PTIN/PTOUT, so pixels outside it take no drive at
-// all -- which is the point: the turbo bank tops up every unchanged pixel one way, and a page held
-// through a gloss-box session built that into a ghost. The SSD1677 window path is not used: it
-// produced alternating transition failures on consecutive partial refreshes.
-constexpr bool kX3WindowedFast = true;
+// Panels whose FAST window leaves pixels outside it undriven: the X3 (UC8253, PTIN/PTOUT), the
+// X4 Pro (UC8279 scan limit) and the EEGO A4 (UC8279C held-black LUT). Unchanged pixels then take
+// no top-up drive, which a page held through a gloss-box session otherwise built into a ghost. The
+// SSD1677 window path is not used: it produced alternating transition failures on consecutive
+// partial refreshes.
+static bool panelWindowCapable() {
+  switch (BoardConfig::ACTIVE.displayController) {
+    case BoardConfig::DisplayController::UC8253:
+    case BoardConfig::DisplayController::UC8279:
+    case BoardConfig::DisplayController::UC8279C:
+      return true;
+    case BoardConfig::DisplayController::UC8179:
+      return BoardConfig::isX4Pro() || BoardConfig::isX4Classic();
+    default:
+      return false;
+  }
+}
 
 void GfxRenderer::displayFastWindow(const int lx, const int ly, const int lw, const int lh) const {
-  const bool windowCapable =
-      kX3WindowedFast && BoardConfig::ACTIVE.displayController == BoardConfig::DisplayController::UC8253;
+  const bool windowCapable = panelWindowCapable();
   const AlignedMemRect mem = screenRectToAlignedMemRect(orientation, lx, ly, lw, lh, panelWidth, panelHeight);
   if (!windowCapable || !mem.valid || promotedRefreshPending_ || forceCleanRefreshOnce_ || dwellScrubDue() ||
       display.isInverted()) {

@@ -353,6 +353,24 @@ static std::string join(const std::vector<std::string>& v) {
   return out;
 }
 
+// A small-caps word measures its lowercase letters as capitals in the small font; the stub's
+// width is the byte length of each run measured, so the runs show up in the sum.
+static void testSmallCapsMeasuresRunsInCapitals() {
+  GfxRenderer renderer;
+  const WordFont::Fonts fonts{1, 2};
+  CHECK(PageTokens::measureAdvance(renderer, fonts, "Hello", EpdFontFamily::REGULAR) == 5, "Hello = H + ELLO");
+  CHECK(std::strcmp(renderer.lastMeasured, "ELLO") == 0, "last run uppercased");
+  CHECK(PageTokens::measureAdvance(renderer, fonts, "Hel\xC2\xADlo", EpdFontFamily::REGULAR) == 5,
+        "mid soft hyphen draws nothing");
+  CHECK(PageTokens::measureAdvance(renderer, fonts, "Hello\xC2\xAD", EpdFontFamily::REGULAR) == 5,
+        "trailing soft hyphen is not part of a token's width");
+  CHECK(PageTokens::measureAdvance(renderer, fonts, "Hello", 3, EpdFontFamily::REGULAR) == 3, "prefix form");
+  CHECK(PageTokens::measureAdvance(renderer, fonts, "Hello", EpdFontFamily::REGULAR, 2) == 7, "tracking between runs");
+  const WordFont::Fonts plain{1, 0};
+  CHECK(PageTokens::measureAdvance(renderer, plain, "Hello", EpdFontFamily::REGULAR) == 5, "plain word");
+  CHECK(std::strcmp(renderer.lastMeasured, "Hello") == 0, "plain word keeps its case");
+}
+
 static void testTextPartsSkipUnselectableWords() {
   std::printf("nextTextPart skips a word carrying no letter or digit\n");
   // The defect this exists for: an en-dash standing between two words is a snippet
@@ -586,7 +604,7 @@ static void testContinuedQuoteTextJoins() {
   CHECK(text == "one two three", "joined with one space");
   text = "exter-";
   QuoteSpan::appendContinued(text, "nity began");
-  CHECK(text == "externity began", "a hyphen across the break rejoins the word");
+  CHECK(text == "exter-nity began", "a hyphen the book wrote is kept, with no space");
   text = "exter\xC2\xAD";
   QuoteSpan::appendContinued(text, "nity");
   CHECK(text == "externity", "a soft hyphen too");
@@ -610,6 +628,7 @@ int main() {
   testTextPartsKeepEveryOtherMark();
   testTextPartsExhaust();
   testTextPartsAgreeWithThePageWalk();
+  testSmallCapsMeasuresRunsInCapitals();
   testWholeSnippetMatchesItsWords();
   testSnippetAbsentFromThePageDoesNotMatch();
   testSnippetCutMidWordStillMatches();

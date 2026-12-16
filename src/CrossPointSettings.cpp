@@ -263,6 +263,8 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["langFurigana"] = s.langFurigana;
   doc["otherLangPercent"] = s.otherLangPercent;
   doc["otherLangLineSpacingIdx"] = s.otherLangLineSpacingIdx;
+  doc["otherLangCharSpacingIdx"] = s.otherLangCharSpacingIdx;
+  doc["otherLangParaSpacingIdx"] = s.otherLangParaSpacingIdx;
 
   // Flashcard style, session size, Learning limit — not in SettingsList.
   doc["flashcardCardStyle"] = s.flashcardCardStyle;
@@ -513,6 +515,10 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   if (!OtherLanguage::isValidPercent(s.otherLangPercent)) s.otherLangPercent = 0;
   s.otherLangLineSpacingIdx =
       clamp(doc["otherLangLineSpacingIdx"] | s.otherLangLineSpacingIdx, S::LINE_COMPRESSION_COUNT + 1, 0);
+  s.otherLangCharSpacingIdx =
+      clamp(doc["otherLangCharSpacingIdx"] | s.otherLangCharSpacingIdx, S::CHARACTER_SPACING_MAX + 2, 0);
+  s.otherLangParaSpacingIdx =
+      clamp(doc["otherLangParaSpacingIdx"] | s.otherLangParaSpacingIdx, S::PARAGRAPH_SPACING_COUNT, 0);
 
   // Flashcard style, session size, Learning limit — not in SettingsList.
   s.flashcardCardStyle =

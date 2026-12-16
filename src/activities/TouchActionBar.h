@@ -135,8 +135,7 @@ class TouchActionBar {
         paint(renderer, -1);
         return -1;
       case ButtonPress::Event::Tapped:
-        if (!r.shownPressed) paint(renderer, r.index);
-        return r.index;
+        return r.index;  // the action repaints
       case ButtonPress::Event::Held:
         *held = true;  // drawn pressed already: the action repaints
         return r.index;

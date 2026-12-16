@@ -308,8 +308,11 @@ inline int definitionScrollSwipe(const MappedInputManager& input) {
   }
 }
 
+// Touch off disables the tap like other page taps; Confirm, the Home key and the
+// menu swipe still open the menu.
 inline bool isTouchMenuTap(const GfxRenderer& renderer, const MappedInputManager& input) {
   if (!input.hasTouch()) return false;
+  if (!SETTINGS.touchReaderControls) return false;
   if (resolveShowReaderMenu(input) != CrossPointSettings::READER_MENU_TAP) return false;
   int x = 0;
   int y = 0;

@@ -13,6 +13,7 @@
 
 #include "BookmarkStore.h"
 #include "CrossPointSettings.h"
+#include "LineGap.h"
 #include "LookupMarks.h"
 #include "PageTokenScan.h"
 #include "QuoteSpan.h"
@@ -712,6 +713,7 @@ bool drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int 
     const uint16_t blockWordCount = block->wordCount();
 
     for (uint16_t w = 0; w < blockWordCount; w++) {
+      const WordFont::Fonts wordFont = WordFont::resolve(lineFont, fontId, block->wordSize(w));
       const char* text = block->wordText(w);
       const size_t len = block->wordTextLen(w);
       bool isCjk = false;
@@ -741,10 +743,10 @@ bool drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int 
           measured = true;
           const EpdFontFamily::Style style = block->wordStyle(w);
           x = static_cast<int16_t>(line->xPos + block->wordXpos(w) + marginLeft);
-          if (partStart > 0) x += PageTokens::measureAdvance(renderer, lineFont, text, partStart, style, tracking);
+          if (partStart > 0) x += PageTokens::measureAdvance(renderer, wordFont, text, partStart, style, tracking);
           // The whole-token form copies nothing; only a dash-split part needs the sub-range one.
-          width = unsplit ? PageTokens::measureAdvance(renderer, lineFont, text, style, tracking)
-                          : PageTokens::measureAdvance(renderer, lineFont, text + partStart, partLen, style, tracking);
+          width = unsplit ? PageTokens::measureAdvance(renderer, wordFont, text, style, tracking)
+                          : PageTokens::measureAdvance(renderer, wordFont, text + partStart, partLen, style, tracking);
         };
 
         for (size_t i = 0; i < rangeCount; i++) {
@@ -797,8 +799,8 @@ bool drawForPage(const GfxRenderer& renderer, const Page& page, int fontId, int 
           if ((lead == 0 && trail == 0) || lead + trail >= partLen) return;
           const EpdFontFamily::Style style = block->wordStyle(w);
           if (lead > 0)
-            lx = static_cast<int16_t>(x + PageTokens::measureAdvance(renderer, lineFont, t, lead, style, tracking));
-          lw = PageTokens::measureAdvance(renderer, lineFont, t + lead, partLen - lead - trail, style, tracking);
+            lx = static_cast<int16_t>(x + PageTokens::measureAdvance(renderer, wordFont, t, lead, style, tracking));
+          lw = PageTokens::measureAdvance(renderer, wordFont, t + lead, partLen - lead - trail, style, tracking);
         };
 
         for (size_t i = 0; i < lookupCount; i++) {
@@ -881,19 +883,12 @@ bool invertWordAtPoint(const GfxRenderer& renderer, const Page& page, const int 
     const int16_t naturalSpaceWidth =
         static_cast<int16_t>(renderer.getTextAdvanceX(fontId, " ", EpdFontFamily::REGULAR));
 
-    // Per-line inter-word gap, derived from the first word's xpos diff; a justified line
-    // stretches it, so it cannot be a global space width. The half-space threshold separates a
-    // real gap from a continuation token's kerning. Verbatim from extractWords, because an
-    // undersized gap widens every box on the line and swallows the space after the word.
-    int16_t lineGapWidth = naturalSpaceWidth;
-    if (blockWordCount >= 2 && block->wordTextLen(0) > 0) {
-      const int16_t firstWidth =
-          PageTokens::measureAdvance(renderer, fontId, block->wordText(0), block->wordStyle(0), tracking);
-      const int16_t derivedGap = static_cast<int16_t>(block->wordXpos(1) - block->wordXpos(0) - firstWidth);
-      if (derivedGap > naturalSpaceWidth / 2) lineGapWidth = derivedGap;
-    }
+    // The same per-line gap extractWords derives.
+    const int16_t lineGapWidth =
+        PageTokens::lineGapWidth(renderer, *block, fontId, sectionFontId, naturalSpaceWidth, tracking);
 
     for (uint16_t w = 0; w < blockWordCount; w++) {
+      const WordFont::Fonts wordFont = WordFont::resolve(fontId, sectionFontId, block->wordSize(w));
       const char* text = block->wordText(w);
       const size_t len = block->wordTextLen(w);
       bool isCjk = false;
@@ -912,12 +907,12 @@ bool invertWordAtPoint(const GfxRenderer& renderer, const Page& page, const int 
         int16_t boxX = screenX;
         int16_t boxWidth;
         if (!unsplit) {
-          if (partStart > 0) boxX += PageTokens::measureAdvance(renderer, fontId, text, partStart, style, tracking);
-          boxWidth = PageTokens::measureAdvance(renderer, fontId, text + partStart, partLen, style, tracking);
+          if (partStart > 0) boxX += PageTokens::measureAdvance(renderer, wordFont, text, partStart, style, tracking);
+          boxWidth = PageTokens::measureAdvance(renderer, wordFont, text + partStart, partLen, style, tracking);
         } else if (isCjk) {
           // CJK carries no inter-word gap for the xpos diff to subtract, and a justified CJK
           // line hides justifyExtra in it; measuring is exact and the glyph is already cached.
-          boxWidth = PageTokens::measureAdvance(renderer, fontId, text, style, tracking);
+          boxWidth = PageTokens::measureAdvance(renderer, wordFont, text, style, tracking);
         } else if (w + 1 < blockWordCount && block->focusBoundary(w) > 0) {
           // A Focus Reading word's bold prefix outruns a plain measure: the layout's xpos diff
           // with the trailing inter-word gap removed, as extractWords does.
@@ -926,7 +921,7 @@ bool invertWordAtPoint(const GfxRenderer& renderer, const Page& page, const int 
         } else {
           // Measured and capped at the next token, as extractWords does: per-pair kerning makes
           // the line-wide gap a pixel or two off for many words.
-          boxWidth = PageTokens::measureAdvance(renderer, fontId, text, style, tracking);
+          boxWidth = PageTokens::measureAdvance(renderer, wordFont, text, style, tracking);
           if (w + 1 < blockWordCount) {
             const int16_t raw = static_cast<int16_t>(block->wordXpos(w + 1) - block->wordXpos(w));
             boxWidth = std::max(static_cast<int16_t>(1), std::min(boxWidth, raw));
@@ -1011,6 +1006,7 @@ const LookupMarks::Mark* lookupMarkAtPoint(const GfxRenderer& renderer, const Pa
     const uint16_t blockWordCount = block->wordCount();
 
     for (uint16_t w = 0; w < blockWordCount; w++) {
+      const WordFont::Fonts wordFont = WordFont::resolve(fontId, sectionFontId, block->wordSize(w));
       const char* text = block->wordText(w);
       const size_t len = block->wordTextLen(w);
       bool isCjk = false;
@@ -1032,10 +1028,10 @@ const LookupMarks::Mark* lookupMarkAtPoint(const GfxRenderer& renderer, const Pa
           measured = true;
           const EpdFontFamily::Style style = block->wordStyle(w);
           tokenX = static_cast<int16_t>(line->xPos + block->wordXpos(w) + marginLeft);
-          if (partStart > 0) tokenX += PageTokens::measureAdvance(renderer, fontId, text, partStart, style, tracking);
+          if (partStart > 0) tokenX += PageTokens::measureAdvance(renderer, wordFont, text, partStart, style, tracking);
           tokenWidth = unsplit
-                           ? PageTokens::measureAdvance(renderer, fontId, text, style, tracking)
-                           : PageTokens::measureAdvance(renderer, fontId, text + partStart, partLen, style, tracking);
+                           ? PageTokens::measureAdvance(renderer, wordFont, text, style, tracking)
+                           : PageTokens::measureAdvance(renderer, wordFont, text + partStart, partLen, style, tracking);
         };
 
         uint16_t tokenLen = 0;
@@ -1121,6 +1117,7 @@ void drawTermBox(const GfxRenderer& renderer, const Page& page, const int sectio
     const int rowY = line->yPos + marginTop + block->getRubyShift(ascender);
     const uint16_t blockWordCount = block->wordCount();
     for (uint16_t w = 0; w < blockWordCount && index <= end; w++) {
+      const WordFont::Fonts wordFont = WordFont::resolve(fontId, sectionFontId, block->wordSize(w));
       const char* text = block->wordText(w);
       const size_t len = block->wordTextLen(w);
       bool isCjk = false;
@@ -1133,7 +1130,7 @@ void drawTermBox(const GfxRenderer& renderer, const Page& page, const int sectio
       // through "Apple-NeXT" or before "computer)," would cut the word it is meant to frame.
       if (first > end || index <= start) continue;
       const int x = line->xPos + block->wordXpos(w) + marginLeft;
-      const int width = PageTokens::measureAdvance(renderer, fontId, text, block->wordStyle(w), tracking);
+      const int width = PageTokens::measureAdvance(renderer, wordFont, text, block->wordStyle(w), tracking);
       if (runOpen && runY != rowY) flush();
       if (!runOpen) {
         runOpen = true;

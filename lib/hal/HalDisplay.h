@@ -12,6 +12,7 @@ class HalDisplay {
   void setDarkHeldDrive(uint8_t mode) { einkDisplay.setDarkHeldDrive(mode); }
   void setOverlayFullTone(bool fullTone) { einkDisplay.setOverlayFullTone(fullTone); }
   void setFastFrames(uint8_t frames) { einkDisplay.setFastFrames(frames); }
+  void setGrayLutTest(uint8_t mode) { einkDisplay.setGrayLutTest(mode); }
   // True when the panel joins the B/W base and the gray planes in one waveform (X4 Pro
   // one-pass text AA while reading): the base is stashed, displayGrayBuffer() commits both.
   using GrayscaleMode = freeink::GrayscaleMode;
@@ -100,6 +101,14 @@ class HalDisplay {
 
   // Power management
   void deepSleep();
+  // How light the panel's four image gray levels look (black, dark, light, white; 0-255).
+  void imageGrayLevels(uint8_t levels[4]) const { einkDisplay.imageGrayLevels(levels); }
+  // Measures and records VCOM_DC where the panel supports it (EEGO A4). Takes
+  // several seconds and disturbs the image on screen: redraw afterwards.
+  void refreshVcom() { einkDisplay.refreshVcom(); }
+#if FREEINK_DEVICE_EEGO_A4
+  uint8_t calibrateVcom() { return einkDisplay.calibrateVcom(); }
+#endif
   // Park the panel's analog domain (its DC-DC / driver rails) while nothing is queued,
   // leaving the controller's logic and RAM up so the next paint only pays a power-on.
   // No-op on panels that already power down after each refresh. The image on the glass

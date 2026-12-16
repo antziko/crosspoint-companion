@@ -661,11 +661,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Refresh frequency used instead while night mode is on (default 5 pages)
   uint8_t nightRefreshFrequency = NIGHT_REFRESH_5;
   // EEGO A4 diagnostic: fast-page held-black drive + VCOM (A=0 .. F=5); B = the tuned default.
-  uint8_t nightHeldDrive = 1;
+  uint8_t nightHeldDrive = 3;
   // EEGO A4 diagnostic: cleanup refresh variant (A=0 .. E=4).
   uint8_t cleanRefreshTest = 0;
   // EEGO A4 diagnostic: fast-page frame cap (A stock 50/36, B 36, C 30, D 24).
   uint8_t fastSpeedTest = 0;
+  uint8_t grayLutTest = 0;  // EEGO diagnostic: 4-gray waveform variant
   // Scrub the first frame of a new screen
   uint8_t screenChangeClean = SCREEN_CLEAN_NIGHT;
   // Word-select repaints between scrubs
@@ -717,6 +718,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t langFurigana = 1;
   uint8_t otherLangPercent = 0;         // OtherLanguage::PERCENTS; 0 = the book's CSS
   uint8_t otherLangLineSpacingIdx = 0;  // 0 = as the text, else LINE_COMPRESSION index + 1
+  uint8_t otherLangCharSpacingIdx = 0;  // 0 = as the text, else characterSpacing value + 1
+  uint8_t otherLangParaSpacingIdx = 0;  // 0 = as the text, else a PARAGRAPH_SPACING level (ZERO..EXTRA)
   // Stroke thickness of TTF/OTF reader fonts. Stored unsigned; 0..6 maps to -3..+3 steps
   // (0 = the design weight) through getReaderTextWeight().
   static constexpr uint8_t TEXT_WEIGHT_OFFSET = 3;

@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <BitmapHelpers.h>
 #include <BoardConfig.h>
 #include <Epub.h>
 #include <FontCacheManager.h>
@@ -72,6 +73,12 @@
 #include "util/SysTaskStacks.h"
 #include "util/Timezones.h"
 #include "util/TouchDiag.h"
+
+#if FREEINK_DRIVER_UC8279C
+namespace freeink {
+uint8_t ucVcomFromHistory(uint8_t fallback);  // SDK UcVcom.h (driver-private header)
+}  // namespace freeink
+#endif
 
 GfxRenderer renderer(display);
 MappedInputManager mappedInputManager(gpio, renderer);
@@ -497,6 +504,13 @@ void setupDisplayAndFonts(bool seamless = false) {
   // After display.begin(): on the X3 it re-selects the board profile, which would
   // drop a calibration applied earlier.
   screencal::loadAndApply();
+  if (BoardConfig::isX4Pro()) {
+    // Only the X4 Pro's driver reports measured image gray levels; the others report
+    // even spacing and keep the X4-tuned dither thresholds.
+    uint8_t levels[4];
+    display.imageGrayLevels(levels);
+    setPanelGrayLevels(levels);
+  }
   renderer.begin();
   activityManager.begin();
   // Let the theme ask which screen is in the foreground without components/ including
@@ -1030,6 +1044,10 @@ void setup() {
       break;
     case BootResume::Splash:
       activityManager.goToBoot();
+#if FREEINK_DEVICE_EEGO_A4
+      // The A4 splash logo otherwise shows through the first Home selection.
+      needsWakeRefresh = BoardConfig::isEegoA4();
+#endif
       break;
   }
 
@@ -1427,25 +1445,27 @@ void loop() {
   // long push toward the inverse + target. The SD log names the pair whenever it changes, so the
   // GFX refresh timings after it belong to that test.
   if (BoardConfig::isEegoA4()) {
-    const uint8_t night = SETTINGS.nightHeldDrive < 6 ? SETTINGS.nightHeldDrive : 1;
+    const uint8_t night = SETTINGS.nightHeldDrive < 4 ? SETTINGS.nightHeldDrive : 3;
     const uint8_t clean = SETTINGS.cleanRefreshTest < 5 ? SETTINGS.cleanRefreshTest : 0;
     const uint8_t speed = SETTINGS.fastSpeedTest < 4 ? SETTINGS.fastSpeedTest : 0;
     static constexpr uint8_t kFastFrames[4] = {0, 36, 30, 24};
+    const uint8_t grayLut = SETTINGS.grayLutTest < 4 ? SETTINGS.grayLutTest : 0;
     static int lastLogged = -1;
-    if (lastLogged != (night * 8 + clean) * 4 + speed) {
-      lastLogged = (night * 8 + clean) * 4 + speed;
-      // The panel's auto-measured VCOM_DC, which the driver stores in NVS (0 = measurement failed, 0x3c used).
-      uint8_t vcom = 0xff;
-      nvs_handle_t nvs;
-      if (nvs_open("freeink_epd", NVS_READONLY, &nvs) == ESP_OK) {
-        nvs_get_u8(nvs, "vcom_dc", &vcom);
-        nvs_close(nvs);
-      }
-      SdDebugLog::log("DISP", "panel test night=%c clean=%c speed=%c frames=%u vcomMeasured=0x%02x", 'A' + night,
-                      'A' + clean, 'A' + speed, static_cast<unsigned>(kFastFrames[speed]), static_cast<unsigned>(vcom));
+    if (lastLogged != ((night * 8 + clean) * 4 + speed) * 4 + grayLut) {
+      lastLogged = ((night * 8 + clean) * 4 + speed) * 4 + grayLut;
+      // Median of the recorded VCOM_DC readings (0 = fewer than three yet, 0x3c used).
+#if FREEINK_DRIVER_UC8279C
+      const uint8_t vcom = freeink::ucVcomFromHistory(0);
+#else
+      const uint8_t vcom = 0xff;
+#endif
+      SdDebugLog::log("DISP", "panel test night=%c clean=%c speed=%c frames=%u gray=%c vcomMeasured=0x%02x",
+                      'A' + night, 'A' + clean, 'A' + speed, static_cast<unsigned>(kFastFrames[speed]), 'A' + grayLut,
+                      static_cast<unsigned>(vcom));
     }
     display.setDarkHeldDrive(static_cast<uint8_t>(night | (clean << 5)));
     display.setFastFrames(kFastFrames[speed]);
+    display.setGrayLutTest(grayLut);
   }
 
   // Handle incoming serial commands,
@@ -1861,7 +1881,7 @@ void loop() {
       // also runs at normal clock, but that only happens when USB (externally
       // powered), WiFi, or a render Lock (full speed wanted anyway) is active.
       powerManager.setPowerSaving(false);
-      if (gpio.isDebouncePending()) {
+      if (gpio.isDebouncePending() || gpio.consumeTouchEdge()) {
         // A raw button-state change is mid-debounce: commitment needs a second
         // matching sample, so poll again quickly instead of sleeping a slice —
         // a tap shorter than the 50 ms cadence would otherwise land in a single

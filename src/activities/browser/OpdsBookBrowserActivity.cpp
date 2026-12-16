@@ -96,6 +96,10 @@ inline size_t minContiguousForUrl(const std::string& url) {
 
 // On-SD filename for a book entry (no directory). Single source of truth so the
 // downloader and the "already downloaded" indicator never diverge.
+// Staging path for the "Server Filename" format (one download runs at a time).
+constexpr char OPDS_STAGING_DIR[] = "/.crosspoint/tmp";
+constexpr char OPDS_STAGING_FILE[] = "/.crosspoint/tmp/opds-download.epub";
+
 std::string bookFileName(const OpdsEntry& book) {
   // Filename order is user-configurable (#2571). Default is Title-Author, this
   // branch's long-standing download convention. bookFileNameCandidates() below
@@ -653,6 +657,7 @@ void OpdsBookBrowserActivity::screenHeader(UiScreen& screen, const bool withSear
 
 void OpdsBookBrowserActivity::buildBrowsingScreen(UiScreen& screen) {
   screenHeader(screen, true);
+  buildTruncationNotice(screen);
 
   if (entries.empty()) {
     screen.centeredText(tr(STR_NO_ENTRIES), screen.theme().smallText);
@@ -701,6 +706,23 @@ void OpdsBookBrowserActivity::buildBrowsingScreen(UiScreen& screen) {
   }
   listNav.syncToProps(screen.body(), rowHeight, screen.theme().listRowGap, static_cast<int>(entries.size()), props);
   screen.list(props);
+}
+
+// One centered line at the bottom when the feed had more entries than fit (the
+// 64-entry cap or the low-heap guard); the list takes the space above it.
+void OpdsBookBrowserActivity::buildTruncationNotice(UiScreen& screen) {
+  char countText[80];
+  const char* message = truncationNotice.text(countText, sizeof(countText), tr(STR_OPDS_FEED_ENTRY_LIMIT_FORMAT),
+                                              tr(STR_OPDS_FEED_ITEMS_TRUNCATED));
+  if (!message) return;
+  fui::TextStyle style = screen.theme().smallText;
+  style.align = fui::TextAlign::Center;
+  style.maxLines = 1;  // the renderer ellipsizes a line that does not fit
+  const int16_t lineHeight = screen.target().lineHeight(style.font);
+  const fui::Rect band = screen.takeBottom(static_cast<int16_t>(lineHeight + screen.theme().spaceMd));
+  screen.target().text(
+      fui::Rect{band.x, static_cast<int16_t>(band.y + screen.theme().spaceMd / 2), band.width, lineHeight}, message,
+      style);
 }
 
 void OpdsBookBrowserActivity::buildDownloadScreen(UiScreen& screen) {
@@ -1062,6 +1084,7 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path, const bool allo
     prevUrl = parser.getPrevPageUrl();
     // Takes the arena as well as the vector: entries are pointers into it (OpdsParser.h).
     entries = parser.takeEntries(entriesArena);
+    truncationNotice = {parser.wasTruncated(), entries.size(), parser.entryTotal()};
   }  // parser destroyed here: expat + its buffers return to the heap before the work below
 
   // Sort the page alphabetically (case-insensitive) by title, navigation folders
@@ -1201,6 +1224,7 @@ void OpdsBookBrowserActivity::rebuildRowItems() {
 // the next render.
 void OpdsBookBrowserActivity::releaseEntries() {
   closeRouting();
+  truncationNotice.clear();
   std::vector<OpdsEntry>().swap(entries);
   // The arena goes with them: it holds every title/author/href, and it is the larger half
   // of a feed's footprint now that the entry vector is 20 bytes per row. Freeing the
@@ -1278,7 +1302,13 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
   // Rebuilt from the owned copies, so the name survives releaseEntries() below.
   const OpdsEntry bookCopy{OpdsEntryType::BOOK, bookTitle.c_str(), bookAuthor.c_str(), bookHref.c_str()};
   std::string filename = bookFilePath(folder, bookCopy);
-  LOG_DBG("OPDS", "Downloading: %s -> %s", downloadUrl.c_str(), filename.c_str());
+  // The server's file name is known only once the response arrives, so stage
+  // the book in a hidden folder and move it into place afterwards.
+  const bool serverFilename =
+      static_cast<OpdsFilenameFormat>(SETTINGS.opdsFilenameFormat) == OpdsFilenameFormat::ServerFilename &&
+      Storage.ensureDirectoryExists(OPDS_STAGING_DIR);
+  const std::string downloadPath = serverFilename ? std::string(OPDS_STAGING_FILE) : filename;
+  LOG_DBG("OPDS", "Downloading: %s -> %s", downloadUrl.c_str(), downloadPath.c_str());
 
   // Free the feed list before connecting. A large feed (e.g. 50 bookmarks)
   // holds ~33KB and fragments the heap, so even with shrunk mbedtls buffers the
@@ -1332,8 +1362,8 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
   unsigned long lastProgressUpdateMs = 0;
   cancelFetch = false;
   goHomeAfterCancel = false;
-  const auto result = HttpDownloader::downloadToFile(
-      downloadUrl, filename,
+  auto result = HttpDownloader::downloadToFile(
+      downloadUrl, downloadPath,
       [this, &lastShown, &lastRenderedPercent, &lastProgressUpdateMs](const size_t downloaded, const size_t total) {
         // Poll Back so a slow book download can be aborted instead of rebooting
         // (fires per chunk; downloader checks cancelFetch before the next read).
@@ -1382,6 +1412,16 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
       },
       &cancelFetch, server.username, server.password, &httpDetail);
   transferStartMs = 0;
+  if (result == HttpDownloader::OK && serverFilename) {
+    const std::string name = opdsServerFilename(HttpDownloader::lastContentDisposition(), downloadUrl);
+    if (!name.empty()) filename.replace(filename.rfind('/') + 1, std::string::npos, name);
+    SdDebugLog::log("OPDS", "server filename: %s", name.empty() ? "(none, fallback)" : name.c_str());
+    if (!Storage.replaceFile(downloadPath.c_str(), filename.c_str())) {
+      LOG_ERR("OPDS", "Failed to move download to %s", filename.c_str());
+      Storage.remove(downloadPath.c_str());
+      result = HttpDownloader::FILE_ERROR;
+    }
+  }
 
   // The transfer is over and TLS has let go of its buffers: bring the SD font (and with it the
   // UI CJK fallback) back, or the reloaded list draws CJK titles as blanks.

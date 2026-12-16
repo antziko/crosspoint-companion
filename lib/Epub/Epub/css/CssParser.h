@@ -56,14 +56,16 @@ class CssParser {
   // v12: font-weight/font-style `inherit` is stored as its own value
   // v16: font-family (defined bit 27) and its hash end each style record. Vector-font builds use
   //      a different number, so a card moved between boards re-parses with or without families.
+  // v18/118: text-transform byte ends each style record.
+  // v19/119: then a font-variant byte; ::first-line rules are kept under their own key.
   // (BOARD_HAS_PSRAM is the gate VectorFontSupport.h derives CROSSPOINT_VECTOR_FONTS from; host
   // tests set CSS_PARSE_FONT_FAMILIES.)
 #if defined(BOARD_HAS_PSRAM) || defined(CSS_PARSE_FONT_FAMILIES)
   static constexpr bool PARSES_FONT_FAMILIES = true;
-  static constexpr uint8_t CSS_CACHE_VERSION = 117;
+  static constexpr uint8_t CSS_CACHE_VERSION = 119;
 #else
   static constexpr bool PARSES_FONT_FAMILIES = false;
-  static constexpr uint8_t CSS_CACHE_VERSION = 17;
+  static constexpr uint8_t CSS_CACHE_VERSION = 19;
 #endif
   // Per-rule border record in the cache: width + style for 4 sides, declared masks, shade.
   static constexpr size_t BORDER_RECORD_BYTES = 10;
@@ -181,16 +183,20 @@ class CssParser {
    *
    * @param tagName The HTML element name (e.g., "p", "div")
    * @param classAttr The class attribute value (may contain multiple space-separated classes)
-   * @param firstLetter Resolve the element's ::first-letter rules instead of its own
+   * @param pseudo Resolve the element's ::first-letter or ::first-line rules instead of its own
    * @return Combined style with all applicable rules merged
    */
   [[nodiscard]] CssStyle resolveStyle(const std::string& tagName, const std::string& classAttr,
-                                      bool firstLetter = false) const;
+                                      CssPseudo pseudo = CssPseudo::None) const;
 
-  // Stored ::first-letter rules carry this suffix on their selector key.
+  // Stored ::first-letter / ::first-line rules carry this suffix on their selector key.
   static constexpr const char* FIRST_LETTER_SUFFIX = "::first-letter";
-  /** True when any ::first-letter rule is stored, so callers can skip that lookup. */
-  [[nodiscard]] bool hasFirstLetterRules() const { return hasFirstLetterRules_; }
+  static constexpr const char* FIRST_LINE_SUFFIX = "::first-line";
+  /** True when any rule for `pseudo` is stored, so callers can skip that lookup. */
+  [[nodiscard]] bool hasPseudoRules(const CssPseudo pseudo) const {
+    return (pseudoRules_ & (1u << static_cast<uint8_t>(pseudo))) != 0;
+  }
+  [[nodiscard]] bool hasFirstLetterRules() const { return hasPseudoRules(CssPseudo::FirstLetter); }
 
   /**
    * Parse an inline style attribute string.
@@ -214,7 +220,7 @@ class CssParser {
    */
   void clear() {
     rulesBySelector_.clear();
-    hasFirstLetterRules_ = false;
+    pseudoRules_ = 0;
     stylePool_.clear();
     fontFaces_.clear();
     // Reset the bail latch with the store it guards. Without this a low-heap bail on one section
@@ -265,7 +271,7 @@ class CssParser {
   // block, no doubling copy. It still supports the sorted-vector algorithm — random-access
   // iterators for findRule()'s std::lower_bound binary search and the cache-load std::sort.
   std::deque<std::pair<std::string, uint16_t>> rulesBySelector_;
-  bool hasFirstLetterRules_ = false;
+  uint8_t pseudoRules_ = 0;  // bit (1 << CssPseudo) per pseudo-element with stored rules
 
   // Vertical-rule helpers: see collectVerticalStyles / appendChapterVerticalStyles.
   static void addVerticalRule(std::vector<VerticalBlockRule>& out, std::string_view selector, const CssStyle& css);

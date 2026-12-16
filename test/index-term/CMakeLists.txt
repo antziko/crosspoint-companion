@@ -11,6 +11,7 @@ target_include_directories(IndexTermTest PRIVATE
   ${REPO_ROOT}/src
   ${REPO_ROOT}/src/util
   ${REPO_ROOT}/lib/EpdFont
+  ${REPO_ROOT}/lib/Epub
   ${REPO_ROOT}/lib/Utf8
 )
 

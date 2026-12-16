@@ -24,6 +24,7 @@ class RecentBooksActivity final : public UiListActivity {
   int listCount() const override { return static_cast<int>(offsets.size()); }
   void buildScreen(UiScreen& screen) override;
   void activateIndex(int index) override;
+  bool markOpeningCover(int index, const std::string& path);
   void onRowLongPress(int index) override;
   bool canSwipeDelete(int index) const override;
   void swipeDelete(int index) override;

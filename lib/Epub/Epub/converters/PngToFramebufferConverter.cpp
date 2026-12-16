@@ -17,6 +17,7 @@
 #include "DirectPixelWriter.h"
 #include "DitherUtils.h"
 #include "PixelCache.h"
+#include "PortraitImageRows.h"
 
 namespace {
 
@@ -48,6 +49,9 @@ struct PngContext {
   // a sampled luminance probe before the real decode. Defaults to Brighten
   // (= mild lift, prior behaviour for dark images) so a probe failure is safe.
   X4Tone tone{X4Tone::Brighten};
+
+  // Batches finished rows across callbacks into framebuffer bytes on the S3 boards.
+  portraitImage::LevelBatch levels;
 };
 
 // File I/O callbacks use pFile->fHandle to access the HalFile*,
@@ -303,6 +307,7 @@ int pngDrawCallback(PNGDRAW* pDraw) {
 
     pw.beginRow(outY);
     if (caching) cw.beginRow(outY, ctx->config->y);
+    uint8_t* const levels = ctx->levels.beginRow(pw, outXBase, std::min(dstWidth, screenWidth - outXBase), outY);
 
     int srcX = 0;
     int error = 0;
@@ -313,7 +318,10 @@ int pngDrawCallback(PNGDRAW* pDraw) {
         uint8_t gray = ctx->grayLineBuffer[srcX];
 
         uint8_t ditheredGray = ditherPixel(gray, outX, outY, useDithering, oneBit, blueNoise, tone);
-        pw.writePixel(outX, ditheredGray);
+        if (levels)
+          levels[outX - outXBase] = ditheredGray;
+        else
+          pw.writePixel(outX, ditheredGray);
         if (caching) cw.writePixel(outX, ditheredGray);
       }
 
@@ -576,7 +584,10 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
 
   unsigned long decodeStart = millis();
   ctx.lastYieldMs = decodeStart;
+  // After the cache: that allocation comes first, and this one can fail safely.
+  ctx.levels.allocate(std::min(ctx.dstWidth, ctx.screenWidth - config.x), "PNG");
   rc = png->decode(&ctx, 0);
+  ctx.levels.flush();  // rows still pending when the decode ended, also on failure
   unsigned long decodeTime = millis() - decodeStart;
 
   ctx.grayLineBuffer = nullptr;

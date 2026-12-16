@@ -233,11 +233,15 @@ bool MappedInputManager::wasScreenTapped(int& x, int& y) const {
 }
 
 bool MappedInputManager::wasScreenTouchDown(int& x, int& y) const {
+  return wasScreenTouchDownFor(x, y, TOUCH_DOWN_SELECT_DELAY_MS);
+}
+
+bool MappedInputManager::wasScreenTouchDownFor(int& x, int& y, const unsigned long minHeldMs) const {
   float nx = 0.0f;
   float ny = 0.0f;
   unsigned long heldMs = 0;
   if (!gpio.isTouchTapCandidate(nx, ny, heldMs)) return false;
-  if (heldMs < TOUCH_DOWN_SELECT_DELAY_MS) return false;
+  if (heldMs < minHeldMs) return false;
   renderer.tapToLogical(nx, ny, x, y);
   return true;
 }

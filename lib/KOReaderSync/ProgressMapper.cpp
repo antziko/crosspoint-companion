@@ -1,5 +1,7 @@
 #include "ProgressMapper.h"
 
+#include "KOReaderXPath.h"
+
 #include <GfxRenderer.h>
 #include <Logging.h>
 
@@ -702,9 +704,13 @@ SavedProgressPosition ProgressMapper::toSavedProgress(const std::shared_ptr<Epub
   return result;
 }
 
-bool ProgressMapper::resolveXPathAnchor(const std::shared_ptr<Epub>& epub, const std::string& xpath, XPathAnchor& out) {
+bool ProgressMapper::resolveXPathAnchor(const std::shared_ptr<Epub>& epub, const std::string& rawXPath,
+                                        XPathAnchor& out) {
   out = XPathAnchor{};
-  if (!epub || xpath.empty()) return false;
+  if (!epub || rawXPath.empty()) return false;
+  // Normalised here, not where it is stored: annotation sync keys on the peer's exact string.
+  std::string xpath = rawXPath;
+  normalizeEpubBodies(xpath);
 
   const int docFrag = DocFragmentPath::index(xpath);
   if (docFrag < 1) return false;

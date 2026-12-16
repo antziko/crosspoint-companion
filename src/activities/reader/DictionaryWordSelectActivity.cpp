@@ -38,6 +38,7 @@
 #include "util/DictionaryRegistry.h"
 #include "util/FlashcardDeck.h"
 #include "util/HangTrace.h"
+#include "util/LineGap.h"
 #include "util/LookupMarks.h"
 #include "util/PageTokenScan.h"
 
@@ -415,6 +416,7 @@ void DictionaryWordSelectActivity::onEnter() {
       entryCardWord_ = navigator.getCurrentFlatIndex();
       selectCardWord_ = entryCardWord_;
       cardMarkAt(selectCardWord_, &selectCardMark_, &selectCardHasMark_);
+      keepCardWordHighlight(selectCardWord_);
     } else {
       openSelectRangeAt(navigator.getCurrentFlatIndex());
     }
@@ -638,24 +640,8 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
     // its byte length excluding the NUL).
     const uint16_t blockWordCount = block->wordCount();
 
-    // Per-line gap = xPos[1] - xPos[0] - firstWordWidth. Justified blocks
-    // stretch the gap (ParsedText.cpp:514-553 adds justifyExtra), so a
-    // global space-width can't be reused — we measure per-block.
-    int16_t lineGapWidth = lineSpaceWidth;
-    if (blockWordCount >= 2 && block->wordTextLen(0) > 0) {
-      const EpdFontFamily::Style firstStyle = block->wordStyle(0);
-      const std::string firstWord(block->wordText(0), block->wordTextLen(0));
-      const int16_t firstWidth = PageTokens::measureAdvance(renderer, lineFont, firstWord, firstStyle, tracking);
-      const int16_t derivedGap = static_cast<int16_t>(block->wordXpos(1) - block->wordXpos(0) - firstWidth);
-      // When wordList[1] is a continuation (attached punctuation etc., ParsedText.cpp:537-544)
-      // the layout inserts no inter-word gap, so derivedGap collapses to the kerning offset
-      // (~1-3 px). Real gaps are always >= getSpaceAdvance(...), so a half-space threshold
-      // cleanly separates a real gap from a continuation kerning without needing Block to
-      // expose continuesVec. Without the threshold, an undersized lineGapWidth propagates as
-      // a per-word width overestimate (~4-6 px) — the highlight rectangle bleeds past the
-      // word into the inter-word space.
-      if (derivedGap > lineSpaceWidth / 2) lineGapWidth = derivedGap;
-    }
+    const int16_t lineGapWidth =
+        PageTokens::lineGapWidth(renderer, *block, lineFont, SETTINGS.getReaderFontId(), lineSpaceWidth, tracking);
 
     // Ruby-annotated lines shift their base text down by half an ascender (see
     // TextBlock::getRubyShift). Move the tap targets in lockstep so the selection
@@ -667,6 +653,7 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
     }
 
     for (uint16_t wIdx = 0; wIdx < blockWordCount; wIdx++) {
+      const WordFont::Fonts wordFont = WordFont::resolve(lineFont, SETTINGS.getReaderFontId(), block->wordSize(wIdx));
       int16_t screenX = line->xPos + block->wordXpos(wIdx) + marginLeft;
       int16_t screenY = line->yPos + marginTop + rubyShift;
       const EpdFontFamily::Style wordStyle = block->wordStyle(wIdx);
@@ -727,7 +714,7 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
           // land inside the box either. Measuring is exact and costs nothing here — CJK
           // tokens are single characters and prebuildAdvanceTable() already made this an
           // in-RAM advance-table hit.
-          wordWidth = PageTokens::measureAdvance(renderer, lineFont, wordText, wordStyle, tracking);
+          wordWidth = PageTokens::measureAdvance(renderer, wordFont, wordText, wordStyle, tracking);
         } else if (wIdx + 1 < blockWordCount && block->focusBoundary(wIdx) > 0) {
           // A Focus Reading word draws a bold prefix that a plain measure undercounts, so it
           // keeps the layout's xpos diff with the trailing gap removed.
@@ -738,7 +725,7 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
           // against both flanking letters and the left word's style, so the first pair's gap is a
           // pixel or two off for many words, which clipped the band's right edge. Capped at the
           // distance to the next token so the band never runs into it.
-          wordWidth = PageTokens::measureAdvance(renderer, lineFont, wordText, wordStyle, tracking);
+          wordWidth = PageTokens::measureAdvance(renderer, wordFont, wordText, wordStyle, tracking);
           if (wIdx + 1 < blockWordCount) {
             const int16_t raw = static_cast<int16_t>(block->wordXpos(wIdx + 1) - block->wordXpos(wIdx));
             wordWidth = std::max(static_cast<int16_t>(1), std::min(wordWidth, raw));
@@ -790,8 +777,8 @@ void DictionaryWordSelectActivity::extractWords(std::vector<WordSelectNavigator:
           // is fine here. Soft-hyphen stripping matches the rest of
           // extractWords and matches layout's preprocessor.
           int16_t offsetX =
-              prefix.empty() ? 0 : PageTokens::measureAdvance(renderer, lineFont, prefix, wordStyle, tracking);
-          int16_t partWidth = PageTokens::measureAdvance(renderer, lineFont, part, wordStyle, tracking);
+              prefix.empty() ? 0 : PageTokens::measureAdvance(renderer, wordFont, prefix, wordStyle, tracking);
+          int16_t partWidth = PageTokens::measureAdvance(renderer, wordFont, part, wordStyle, tracking);
           {
             uint16_t off = WordSelectNavigator::poolAppend(textPool, part.c_str(), part.size());
             WordSelectNavigator::WordInfo wi;
@@ -4601,12 +4588,21 @@ void DictionaryWordSelectActivity::selectMarkAt(const int flat) {
     selectCardMark_ = mark;
     selectCardHasMark_ = found;
     SdDebugLog::log("DWS", "select card word=%d", flat);
-    heldHighlight_ = -1;
+    keepCardWordHighlight(flat);
     navigator.endMultiSelect();
     navigator.beginMultiSelectAt(flat);
     return;
   }
   openSelectRangeAt(flat);
+}
+
+void DictionaryWordSelectActivity::keepCardWordHighlight(const int flat) {
+  // The card word stays the selection; a highlight of just that word is offered beside the card.
+  selectHighlightAt(flat);
+  selectRestoreLo_ = selectRestoreHi_ = -1;
+  int lo = 0;
+  int hi = 0;
+  if (heldHighlightRange(lo, hi) && (lo != flat || hi != flat)) heldHighlight_ = -1;
 }
 
 void DictionaryWordSelectActivity::selectHighlightAt(const int flat) {
@@ -4630,6 +4626,7 @@ void DictionaryWordSelectActivity::selectHighlightAt(const int flat) {
                     lo, hi, h.crossesPage ? 1 : 0);
     return;
   }
+  SdDebugLog::log("DWS", "select no highlight at word=%d tokens=%d..%d of %d", flat, tokLo, tokHi, pageHighlightCount_);
 }
 
 bool DictionaryWordSelectActivity::lookupSizedRange(const int lo, const int hi) const {
@@ -4663,7 +4660,12 @@ void DictionaryWordSelectActivity::buildSelectBar(const int lo, const int hi) {
   // The card belongs to the word first held: once the range moves off it, Remove would delete
   // a card the selection no longer shows.
   const bool onCard = selectCardWord_ >= 0 && lo == hi && lo == selectCardWord_;
-  if (onHeld || onCard) add(SelectAct::Remove, tr(STR_REMOVE));
+  if (onHeld && onCard) {
+    add(SelectAct::Remove, tr(STR_REMOVE_HIGHLIGHT_SHORT));
+    add(SelectAct::RemoveCard, tr(STR_REMOVE_CARD_SHORT));
+  } else if (onHeld || onCard) {
+    add(SelectAct::Remove, tr(STR_REMOVE));
+  }
   if (count != selectActCount_) {
     SdDebugLog::log("DWS", "select bar acts=%d range=%d..%d held=%d card=%d", count, lo, hi, onHeld ? 1 : 0,
                     onCard ? 1 : 0);
@@ -4846,10 +4848,11 @@ void DictionaryWordSelectActivity::runSelectAction(const SelectAct act, const bo
       emitQuoteResult(lo, hi, std::move(text), replaced, replacedCount);
       return;
     }
-    case SelectAct::Remove: {
+    case SelectAct::Remove:
+    case SelectAct::RemoveCard: {
       int heldLo = 0;
       int heldHi = 0;
-      if (heldHighlightRange(heldLo, heldHi) && heldLo == lo && heldHi == hi) {
+      if (act == SelectAct::Remove && heldHighlightRange(heldLo, heldHi) && heldLo == lo && heldHi == hi) {
         const uint8_t bmIndex = pageHighlights_[heldHighlight_].bmIndex;
         auto removeHighlight = [this, bmIndex] {
           HighlightRangeResult result;

@@ -238,4 +238,24 @@ int16_t measureAdvance(const GfxRenderer& renderer, int fontId, const char* text
   return measureAdvance(renderer, fontId, std::string(text, len), style, tracking);
 }
 
+int16_t measureAdvance(const GfxRenderer& renderer, const WordFont::Fonts& fonts, const char* text,
+                       EpdFontFamily::Style style, const int8_t tracking) {
+  if (!text) return 0;
+  return measureAdvance(renderer, fonts, text, std::strlen(text), style, tracking);
+}
+
+int16_t measureAdvance(const GfxRenderer& renderer, const WordFont::Fonts& fonts, const char* text, size_t len,
+                       EpdFontFamily::Style style, const int8_t tracking) {
+  if (!text) return 0;
+  if (fonts.smallFontId == 0) return measureAdvance(renderer, fonts.fontId, text, len, style, tracking);
+  // Soft hyphens inside a part draw nothing; forEachRun drops them except a trailing one, which a
+  // token part never ends with (layout keeps it only where a line breaks).
+  size_t end = len;
+  while (end >= SOFT_HYPHEN_BYTES &&
+         std::memcmp(text + end - SOFT_HYPHEN_BYTES, SOFT_HYPHEN_UTF8, SOFT_HYPHEN_BYTES) == 0) {
+    end -= SOFT_HYPHEN_BYTES;
+  }
+  return static_cast<int16_t>(WordFont::smallCapsAdvance(renderer, fonts, text, end, style, tracking));
+}
+
 }  // namespace PageTokens

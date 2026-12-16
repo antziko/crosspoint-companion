@@ -1,6 +1,7 @@
 #pragma once
 
 #include <EpdFontFamily.h>
+#include <Epub/blocks/WordFont.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -96,5 +97,18 @@ int16_t measureAdvance(const GfxRenderer& renderer, int fontId, const char* text
 // not NUL-terminated.
 int16_t measureAdvance(const GfxRenderer& renderer, int fontId, const char* text, size_t len,
                        EpdFontFamily::Style style, int8_t tracking = 0);
+
+// The same, for a word with its own size or small caps (TextBlock::wordSize, WordFont::resolve).
+int16_t measureAdvance(const GfxRenderer& renderer, const WordFont::Fonts& fonts, const char* text,
+                       EpdFontFamily::Style style, int8_t tracking = 0);
+inline int16_t measureAdvance(const GfxRenderer& renderer, const WordFont::Fonts& fonts, const std::string& word,
+                              EpdFontFamily::Style style, int8_t tracking = 0);
+int16_t measureAdvance(const GfxRenderer& renderer, const WordFont::Fonts& fonts, const char* text, size_t len,
+                       EpdFontFamily::Style style, int8_t tracking = 0);
+
+inline int16_t measureAdvance(const GfxRenderer& renderer, const WordFont::Fonts& fonts, const std::string& word,
+                              const EpdFontFamily::Style style, const int8_t tracking) {
+  return measureAdvance(renderer, fonts, word.data(), word.size(), style, tracking);
+}
 
 }  // namespace PageTokens

@@ -377,7 +377,8 @@ class DictionaryWordSelectActivity final : public Activity {
                        int replacedCount = 0);
 
   // --- Select mode (see Mode::Select) ---
-  enum class SelectAct : uint8_t { LookUp, Highlight, Remove };
+  enum class SelectAct : uint8_t { LookUp, Highlight, Remove, RemoveCard };
+  void keepCardWordHighlight(int flat);
   enum class DragEnd : uint8_t { None, Start, End };
   bool selectDeletable_ = false;
   int selectCardWord_ = -1;  // flat index of the word whose card Remove deletes

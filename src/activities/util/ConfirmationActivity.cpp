@@ -9,12 +9,14 @@
 
 ConfirmationActivity::ConfirmationActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                            const std::string& heading, const std::string& body,
-                                           const std::string& cancelLabel, const std::string& confirmLabel)
+                                           const std::string& cancelLabel, const std::string& confirmLabel,
+                                           const bool requireChoice)
     : Activity("Confirmation", renderer, mappedInput),
       heading(heading),
       body(body),
       cancelLabel(cancelLabel),
-      confirmLabel(confirmLabel) {}
+      confirmLabel(confirmLabel),
+      requireChoice(requireChoice) {}
 
 void ConfirmationActivity::onEnter() {
   Activity::onEnter();
@@ -112,7 +114,7 @@ void ConfirmationActivity::loop() {
 
   // Back — the front button, or the left-edge back gesture on touch boards — answers
   // no. Without it a board with no Left button has no way out of the prompt at all.
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+  if (!requireChoice && mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     finishWith(true);
     return;
   }

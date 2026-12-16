@@ -1,6 +1,7 @@
 #include "TextBlock.h"
 
 #include <BidiUtils.h>
+#include <EpdFontData.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -11,13 +12,16 @@
 
 #include "../../../../src/fontIds.h"
 #include "../CjkBreaks.h"
+#include "WordFont.h"
 
-size_t TextBlock::arenaSize(const uint16_t wordCount, const bool hasFocus, const uint16_t textBytes) {
+size_t TextBlock::arenaSize(const uint16_t wordCount, const bool hasFocus, const bool hasSize,
+                            const uint16_t textBytes) {
   // Layout documented in TextBlock.h: 16-bit arrays first, then 8-bit arrays, then text.
   size_t size = static_cast<size_t>(wordCount) * (sizeof(uint16_t) + sizeof(int16_t) + sizeof(uint8_t));
   if (hasFocus) {
     size += static_cast<size_t>(wordCount) * (sizeof(uint16_t) + sizeof(uint8_t));
   }
+  if (hasSize) size += wordCount;
   return size + textBytes;
 }
 
@@ -37,13 +41,18 @@ void TextBlock::bindArenaPointers() {
     focusBoundaryArr = base + off;
     off += wc;
   }
+  if (sizePresent) {
+    wordSizeArr = base + off;
+    off += wc;
+  }
   textArr = reinterpret_cast<const char*>(base + off);
 }
 
 TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<int16_t>& wordXpos,
                      const std::vector<EpdFontFamily::Style>& wordStyles, const std::vector<uint8_t>& focusBoundary,
                      const std::vector<uint16_t>& focusSuffixX, const BlockStyle& blockStyle,
-                     std::vector<std::string> rubyTexts, std::vector<LinkSpan> linkSpans)
+                     std::vector<std::string> rubyTexts, std::vector<LinkSpan> linkSpans,
+                     const std::vector<uint8_t>& wordSizes)
     : blockStyle(blockStyle), rubyTexts(std::move(rubyTexts)), linkSpans(std::move(linkSpans)) {
   // Same invariant as deserialize(): a block never holds an all-empty rubyTexts, so a
   // ruby-less line costs nothing beyond its arena. The layout engine hands one over for
@@ -56,6 +65,14 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
   // Focus annotations are optional: empty vectors mean no word in this block has a split.
   // When present, they must be sized in lockstep with words[].
   const bool hasFocus = !focusBoundary.empty();
+  bool hasSize = false;
+  for (const uint8_t v : wordSizes) hasSize = hasSize || v != 0;
+  if (hasSize && wordSizes.size() != words.size()) {
+    LOG_ERR("TXB", "Construction failed: size mismatch (words=%u, sizes=%u)", static_cast<uint32_t>(words.size()),
+            static_cast<uint32_t>(wordSizes.size()));
+    isValid = false;
+    return;
+  }
   if (words.size() != wordXpos.size() || words.size() != wordStyles.size() || words.size() > 10000 ||
       (hasFocus && (words.size() != focusBoundary.size() || words.size() != focusSuffixX.size()))) {
     LOG_ERR("TXB", "Construction failed: size mismatch (words=%u, xpos=%u, styles=%u, boundary=%u, suffixX=%u)",
@@ -68,6 +85,7 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
 
   numWords = static_cast<uint16_t>(words.size());
   focusPresent = hasFocus;
+  sizePresent = hasSize;
   if (numWords == 0) {
     return;  // valid empty block, no arena
   }
@@ -80,12 +98,13 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
     LOG_ERR("TXB", "Construction failed: text size %u exceeds arena limit", static_cast<uint32_t>(totalText));
     numWords = 0;
     focusPresent = false;
+    sizePresent = false;
     isValid = false;
     return;
   }
   textBytes = static_cast<uint16_t>(totalText);
 
-  const size_t size = arenaSize(numWords, focusPresent, textBytes);
+  const size_t size = arenaSize(numWords, focusPresent, sizePresent, textBytes);
   arena = makeUniqueNoThrow<uint8_t[]>(size);
   if (!arena) {
     // Shed rebuildable caches (SD-font mini data, render glyph cache) and retry once before
@@ -98,6 +117,7 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
     numWords = 0;
     textBytes = 0;
     focusPresent = false;
+    sizePresent = false;
     isValid = false;
     return;
   }
@@ -125,6 +145,7 @@ TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<in
       boundary[i] = focusBoundary[i];
     }
   }
+  if (sizePresent) memcpy(const_cast<uint8_t*>(wordSizeArr), wordSizes.data(), numWords);
 }
 
 bool TextBlock::hasRuby() const {
@@ -142,7 +163,7 @@ void TextBlock::wordPlacements(const GfxRenderer& renderer, const int sectionFon
   const int wordY = y + (suppressRuby ? 0 : getRubyShift(renderer.getFontAscenderSize(fontId)));
   out.reserve(numWords);
   for (uint16_t i = 0; i < numWords; i++) {
-    out.push_back({static_cast<int16_t>(xposArr[i] + x), static_cast<int16_t>(wordY), fontId});
+    out.push_back({static_cast<int16_t>(xposArr[i] + x), static_cast<int16_t>(wordY), fontId, wordSize(i)});
   }
 }
 
@@ -157,6 +178,25 @@ void TextBlock::render(const GfxRenderer& renderer, const int sectionFontId, con
 
   const bool scanning = renderer.isFontCacheScanning();
   const int ascender = renderer.getFontAscenderSize(fontId);
+  // Loop-invariant: hoisted out of the word loop so rubyTexts is scanned once,
+  // not once per word.
+  const int rubyShift = getRubyShift(ascender);
+
+  // Grayscale strip passes render the whole page once per strip band, and each
+  // out-of-band word would still run shaping and measurement before the
+  // per-glyph cull drops it. Skip the entire line when its ink cannot reach the
+  // active band; the query is always true outside strip mode, so full-page
+  // passes are unaffected. Ruby hangs above the line top by its shift, and the
+  // band below covers a full descent margin, so it over-approximates the ink.
+  // A CenterRaised combining mark is lifted until its bottom clears the base
+  // glyph's top by MIN_GAP_PX (raiseAboveBase), and a mark's ink can reach the
+  // ascender, so line ink can rise that far above the line top too. The box
+  // spans the full width: a negative text-indent puts ink left of x, and in
+  // portrait the strip bands run along logical X.
+  const int topOverhang = rubyShift + ascender + combiningMark::MIN_GAP_PX;
+  if (!renderer.glyphIntersectsStrip(0, y - topOverhang, renderer.getScreenWidth(), y + rubyShift + 2 * ascender)) {
+    return;
+  }
 
   // Resolve ruby positions. Layout (extractLine) has already reserved extraStartOffset on the
   // left and extraEndOffset on the right, so the centered rubyX is always within the page margins.
@@ -273,10 +313,6 @@ void TextBlock::render(const GfxRenderer& renderer, const int sectionFontId, con
     }
   };
 
-  // Loop-invariant: hoisted out of the word loop so rubyTexts is scanned once,
-  // not once per word.
-  const int rubyShift = getRubyShift(ascender);
-
   for (uint16_t i = 0; i < numWords; i++) {
     const char* word = wordText(i);
     const int wordX = xposArr[i] + x;
@@ -289,7 +325,11 @@ void TextBlock::render(const GfxRenderer& renderer, const int sectionFontId, con
     // drawText, so these offsets are chosen relative to the full-size ascender:
     //   SUP: raise by 40% of ascender — sits clearly above the cap-height
     //   SUB: lower by 25% of ascender — descends below baseline without clashing with ascenders below
-    int wordY = y + rubyShift;
+    // A word in its own size (WordFont) sits on the line's baseline.
+    const WordFont::Fonts wf = WordFont::resolve(fontId, sectionFontId, wordSize(i));
+    const int wordFontId = wf.fontId;
+    const int sizeDrop = WordFont::baselineDrop(renderer, fontId, wordFontId);
+    int wordY = y + rubyShift + sizeDrop;
     if ((currentStyle & EpdFontFamily::SUP) != 0) {
       wordY -= ascender * 2 / 5;
     } else if ((currentStyle & EpdFontFamily::SUB) != 0) {
@@ -298,7 +338,10 @@ void TextBlock::render(const GfxRenderer& renderer, const int sectionFontId, con
 
     const int drawX = wordX;
 
-    if (boundary > 0) {
+    if (wf.smallFontId != 0) {
+      WordFont::drawSmallCaps(renderer, wf, drawX, wordY, word, wordTextLen(i),
+                              static_cast<EpdFontFamily::Style>(currentStyle & ~EpdFontFamily::HEAVY), tracking);
+    } else if (boundary > 0) {
       // Focus split: draw bold prefix, then the regular suffix at a pre-computed x offset.
       // The bold prefix is bounded to 9 codepoints by the clamp on targetBoldChars in
       // ParsedText::addWord; 9 UTF-8 codepoints occupy at most 9 * 4 = 36 bytes, +1 for null = 37.
@@ -318,10 +361,10 @@ void TextBlock::render(const GfxRenderer& renderer, const int sectionFontId, con
     } else if ((currentStyle & EpdFontFamily::HEAVY) != 0) {
       // Heavier than the face's bold: struck twice, a pixel apart.
       const auto drawStyle = static_cast<EpdFontFamily::Style>(currentStyle & ~EpdFontFamily::HEAVY);
-      renderer.drawText(fontId, drawX, wordY, word, true, drawStyle, baseDir, tracking);
-      renderer.drawText(fontId, drawX + 1, wordY, word, true, drawStyle, baseDir, tracking);
+      renderer.drawText(wordFontId, drawX, wordY, word, true, drawStyle, baseDir, tracking);
+      renderer.drawText(wordFontId, drawX + 1, wordY, word, true, drawStyle, baseDir, tracking);
     } else {
-      renderer.drawText(fontId, drawX, wordY, word, true, currentStyle, baseDir, tracking);
+      renderer.drawText(wordFontId, drawX, wordY, word, true, currentStyle, baseDir, tracking);
     }
 
     // Horizontal ruby text rendering
@@ -363,8 +406,10 @@ void TextBlock::render(const GfxRenderer& renderer, const int sectionFontId, con
       // Pen advance, not ink extent: the rule has to span what drawText actually advanced,
       // tracking included. Rendered mode keeps it off the advance-only SD fast path, and
       // getTextAdvanceX already halves SUP/SUB advances itself.
-      int lineWidth = renderer.getTextAdvanceX(fontId, word, currentStyle, tracking, baseDir,
-                                               GfxRenderer::TextMeasureMode::Rendered);
+      int lineWidth = wf.smallFontId != 0
+                          ? WordFont::smallCapsAdvance(renderer, wf, word, wordTextLen(i), currentStyle, tracking)
+                          : renderer.getTextAdvanceX(wordFontId, word, currentStyle, tracking, baseDir,
+                                                     GfxRenderer::TextMeasureMode::Rendered);
 
       // Do not decorate the synthetic em-space used for paragraph indentation.
       if (wordTextLen(i) >= 3 && static_cast<uint8_t>(word[0]) == 0xE2 && static_cast<uint8_t>(word[1]) == 0x80 &&
@@ -382,7 +427,7 @@ void TextBlock::render(const GfxRenderer& renderer, const int sectionFontId, con
           continue;
         }
 
-        const int lineY = wordY + line.yOffset;
+        const int lineY = wordY - sizeDrop + line.yOffset;
         if (line.active() && line.yPos != lineY) {
           flushDecoration(line);
         }
@@ -409,10 +454,11 @@ bool TextBlock::serialize(HalFile& file) const {
   // exactly the on-disk layout (see TextBlock.h), so one write covers all
   // per-word arrays and the text blob.
   serialization::writePod(file, numWords);
-  serialization::writePod(file, static_cast<uint8_t>((focusPresent ? 1 : 0) | (hasInlineImages() ? 2 : 0)));
+  serialization::writePod(
+      file, static_cast<uint8_t>((focusPresent ? 1 : 0) | (hasInlineImages() ? 2 : 0) | (sizePresent ? 4 : 0)));
   serialization::writePod(file, textBytes);
   if (numWords > 0) {
-    const size_t size = arenaSize(numWords, focusPresent, textBytes);
+    const size_t size = arenaSize(numWords, focusPresent, sizePresent, textBytes);
     if (file.write(arena.get(), size) != size) {
       LOG_ERR("TXB", "Serialization failed: arena write (%u bytes)", static_cast<uint32_t>(size));
       return false;
@@ -486,9 +532,10 @@ std::unique_ptr<TextBlock> TextBlock::deserialize(HalFile& file) {
   block->numWords = wc;
   block->textBytes = textBytes;
   block->focusPresent = (hasFocus & 1) != 0;
+  block->sizePresent = (hasFocus & 4) != 0;
 
   if (wc > 0) {
-    const size_t size = arenaSize(wc, block->focusPresent, textBytes);
+    const size_t size = arenaSize(wc, block->focusPresent, block->sizePresent, textBytes);
     block->arena = makeUniqueNoThrow<uint8_t[]>(size);
     if (!block->arena) {
       LOG_ERR("TXB", "OOM: arena %u bytes", static_cast<uint32_t>(size));

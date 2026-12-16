@@ -5,6 +5,8 @@
 #include <HalDisplay.h>
 #include <stdint.h>
 
+#include <algorithm>
+
 #include "PixelCache.h"
 
 // Direct framebuffer writer that eliminates per-pixel overhead from the image
@@ -102,6 +104,28 @@ struct DirectPixelWriter {
   inline void beginRow(int logicalY) {
     rowPhyXBase = phyXBase + logicalY * phyXStepY;
     rowPhyYBase = phyYBase + logicalY * phyYStepY;
+  }
+
+  // For the current row (set via beginRow), narrow [colStart, colEnd) to the columns whose
+  // pixels fall inside the active strip band; on a full-frame pass the range is unchanged.
+  // xBase is the logical X of column 0. init() only sets phyYStepX to 0, +1 or -1.
+  inline void bandColRange(int xBase, int width, int& colStart, int& colEnd) const {
+    colStart = 0;
+    colEnd = width;
+    if (phyYStepX == 0) {
+      // phyY is constant across the row: the whole row is in-band or out.
+      const int sy = rowPhyYBase - originY;
+      if (static_cast<unsigned>(sy) >= static_cast<unsigned>(clipRows)) colEnd = 0;
+      return;
+    }
+    // phyY = rowPhyYBase + logicalX * phyYStepX; solve originY <= phyY < originY + clipRows.
+    const int loY = originY;
+    const int hiY = originY + clipRows - 1;
+    const int xLo = phyYStepX > 0 ? loY - rowPhyYBase : rowPhyYBase - hiY;
+    const int xHi = phyYStepX > 0 ? hiY - rowPhyYBase : rowPhyYBase - loY;
+    colStart = std::max(0, xLo - xBase);
+    colEnd = std::min(width, xHi - xBase + 1);
+    if (colStart > colEnd) colStart = colEnd;
   }
 
   // Write a single 2-bit dithered pixel value to the framebuffer.

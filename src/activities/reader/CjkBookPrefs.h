@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Epub/OtherLanguage.h>
+#include <Epub/ReaderRenderSpec.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
@@ -47,6 +48,10 @@ struct CjkBookPrefs {
   uint8_t otherLangPercent = GLOBAL;
   // Other-language line spacing: 0 = as the text, else a LINE_COMPRESSION index + 1.
   uint8_t otherLangLineSpacing = GLOBAL;
+  // Other-language letter spacing: 0 = as the text, else a characterSpacing value + 1.
+  uint8_t otherLangCharSpacing = GLOBAL;
+  // Other-language paragraph spacing: 0 = as the text, else a PARAGRAPH_SPACING level (ZERO..EXTRA).
+  uint8_t otherLangParaSpacing = GLOBAL;
 
   static constexpr uint8_t SNIFFED_NONE = 0xFF;
   // Bumped when the sniff learns something new (v1: Cantonese), so a book sniffed before is
@@ -86,6 +91,25 @@ struct CjkBookPrefs {
                                                                     : CrossPointSettings::lineSpacingMultiplier(v - 1);
   }
 
+  uint8_t effectiveOtherLangCharSpacing() const {
+    return otherLangCharSpacing == GLOBAL ? SETTINGS.otherLangCharSpacingIdx : otherLangCharSpacing;
+  }
+  uint8_t effectiveOtherLangParaSpacing() const {
+    return otherLangParaSpacing == GLOBAL ? SETTINGS.otherLangParaSpacingIdx : otherLangParaSpacing;
+  }
+  // The other-language letter spacing in px, ReaderRenderSpec::OTHER_LANG_SAME when it keeps the text's.
+  int8_t otherLangCharSpacingPx() const {
+    const uint8_t v = effectiveOtherLangCharSpacing();
+    return v == 0 || v > CrossPointSettings::CHARACTER_SPACING_MAX + 1
+               ? ReaderRenderSpec::OTHER_LANG_SAME
+               : static_cast<int8_t>(v - 1 - CrossPointSettings::CHARACTER_SPACING_OFFSET);
+  }
+  // The paragraph level after other-language paragraphs, 0 when it keeps the text's.
+  uint8_t otherLangParaLevel() const {
+    const uint8_t v = effectiveOtherLangParaSpacing();
+    return v < CrossPointSettings::PARAGRAPH_SPACING_COUNT ? v : 0;
+  }
+
   // Vertical (tategaki) only ever applies to a CJK book. Auto: Japanese is vertical; Chinese
   // follows the publisher's page progression.
   bool verticalOn(const CjkScript script, const bool spineRtl) const {
@@ -103,7 +127,7 @@ struct CjkBookPrefs {
     HalFile f;
     if (!Storage.exists(path(cachePath).c_str())) return false;
     if (!Storage.openFileForRead("CJK", path(cachePath), f)) return false;
-    uint8_t data[7] = {0, 0, 0xFF, 0xFF, 0, GLOBAL, GLOBAL};
+    uint8_t data[9] = {0, 0, 0xFF, 0xFF, 0, GLOBAL, GLOBAL, GLOBAL, GLOBAL};
     const int n = f.read(data, sizeof(data));
     if (n < 1) return false;
     if (data[0] < cjk::LANGUAGE_CHOICE_COUNT) languageOverride = data[0];
@@ -117,6 +141,8 @@ struct CjkBookPrefs {
     // Before the Lang tab (6 bytes), 0 was the default: it now follows the global default.
     if (n >= 6 && OtherLanguage::isValidPercent(data[5]) && (n >= 7 || data[5] != 0)) otherLangPercent = data[5];
     if (n >= 7 && data[6] <= CrossPointSettings::LINE_COMPRESSION_COUNT) otherLangLineSpacing = data[6];
+    if (n >= 8 && data[7] <= CrossPointSettings::CHARACTER_SPACING_MAX + 1) otherLangCharSpacing = data[7];
+    if (n >= 9 && data[8] < CrossPointSettings::PARAGRAPH_SPACING_COUNT) otherLangParaSpacing = data[8];
     return true;
   }
 
@@ -126,13 +152,15 @@ struct CjkBookPrefs {
       LOG_ERR("CJK", "Cannot save cjk.bin");
       return false;
     }
-    const uint8_t data[7] = {languageOverride,
+    const uint8_t data[9] = {languageOverride,
                              detectedLanguage,
                              static_cast<uint8_t>(verticalOverride),
                              static_cast<uint8_t>(furiganaOverride),
                              SNIFF_VERSION,
                              otherLangPercent,
-                             otherLangLineSpacing};
+                             otherLangLineSpacing,
+                             otherLangCharSpacing,
+                             otherLangParaSpacing};
     return f.write(data, sizeof(data)) == sizeof(data);
   }
 };

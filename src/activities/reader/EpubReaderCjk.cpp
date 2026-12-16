@@ -168,6 +168,8 @@ ReaderRenderSpec EpubReaderActivity::readerSpec(const uint16_t viewportWidth, co
   spec.otherLangPercent = cjkPrefs.effectiveOtherLangPercent();
   spec.otherLangLineCompression = cjkPrefs.otherLangLineCompression();
   spec.otherLangLineSpacing = cjkPrefs.effectiveOtherLangLineSpacing();
+  spec.otherLangCharSpacing = cjkPrefs.otherLangCharSpacingPx();
+  spec.otherLangParaSpacing = cjkPrefs.otherLangParaLevel();
   // Judged against the language the book is read as (Book Language override included).
   spec.bookLanguage = OtherLanguage::code(effectiveLanguage_.c_str());
   return spec;

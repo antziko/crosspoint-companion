@@ -81,6 +81,13 @@ enum class CssVerticalAlign : uint8_t { Baseline = 0, Super = 1, Sub = 2 };
 // list-style-type — only None and Disc (bullet) are relevant for rendering
 enum class CssListStyleType : uint8_t { Disc = 0, None = 1 };
 
+// Unset: no declaration (kept out of CssPropertyFlags, whose 32 cache bits are spoken for).
+enum class CssTextTransform : uint8_t { None = 0, Uppercase = 1, Lowercase = 2, Capitalize = 3, Unset = 4 };
+// font-variant / font-variant-caps: small-caps or normal (Unset = not declared).
+enum class CssFontVariant : uint8_t { Normal = 0, SmallCaps = 1, Unset = 2 };
+// The pseudo-element a rule styles: the element itself, its ::first-letter or its ::first-line.
+enum class CssPseudo : uint8_t { None = 0, FirstLetter = 1, FirstLine = 2 };
+
 enum class CssBorderStyle : uint8_t { None = 0, Solid = 1, Double = 2, Dotted = 3, Dashed = 4 };
 
 // One box edge. Width is in CSS pixels; a side draws only when both width and style are set.
@@ -237,6 +244,8 @@ struct CssStyle {
   uint32_t fontFamily = 0;
   bool floatLeft = false;     // float: left (marks drop-cap spans and ::first-letter rules)
   uint8_t initialLetter = 0;  // initial-letter: lines a drop cap spans, 0 = normal
+  CssTextTransform textTransform = CssTextTransform::Unset;  // text-transform
+  CssFontVariant fontVariant = CssFontVariant::Unset;        // font-variant(-caps)
 
   CssPropertyFlags defined;  // Tracks which properties were explicitly set
 
@@ -315,6 +324,8 @@ struct CssStyle {
       verticalAlign = base.verticalAlign;
       defined.verticalAlign = 1;
     }
+    if (base.hasTextTransform()) textTransform = base.textTransform;
+    if (base.hasFontVariant()) fontVariant = base.fontVariant;
     if (base.hasListStyleType()) {
       listStyleType = base.listStyleType;
       defined.listStyleType = 1;
@@ -390,6 +401,10 @@ struct CssStyle {
   [[nodiscard]] bool hasDirection() const { return defined.direction; }
   [[nodiscard]] bool hasVerticalAlign() const { return defined.verticalAlign; }
   [[nodiscard]] bool hasListStyleType() const { return defined.listStyleType; }
+  [[nodiscard]] bool hasTextTransform() const { return textTransform != CssTextTransform::Unset; }
+  [[nodiscard]] bool hasFontVariant() const { return fontVariant != CssFontVariant::Unset; }
+  // Any property set, including text-transform and font-variant (which have no `defined` bit).
+  [[nodiscard]] bool anySet() const { return defined.anySet() || hasTextTransform() || hasFontVariant(); }
   [[nodiscard]] bool hasPageBreakBefore() const { return defined.pageBreakBefore; }
   [[nodiscard]] bool hasPageBreakAfter() const { return defined.pageBreakAfter; }
 
@@ -413,6 +428,8 @@ struct CssStyle {
     fontFamily = 0;
     floatLeft = false;
     initialLetter = 0;
+    textTransform = CssTextTransform::Unset;
+    fontVariant = CssFontVariant::Unset;
     defined.clearAll();
   }
 
@@ -430,6 +447,7 @@ struct CssStyle {
            borderBottom == o.borderBottom && borderLeft == o.borderLeft &&
            borderWidthsDefined == o.borderWidthsDefined && borderStylesDefined == o.borderStylesDefined &&
            shaded == o.shaded && fontSize == o.fontSize && fontFamily == o.fontFamily && floatLeft == o.floatLeft &&
-           initialLetter == o.initialLetter && defined == o.defined;
+           initialLetter == o.initialLetter && textTransform == o.textTransform && fontVariant == o.fontVariant &&
+           defined == o.defined;
   }
 };

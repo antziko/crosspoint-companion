@@ -941,6 +941,21 @@ void DictionaryLookupController::runLookup() {
         }
       }
     }
+    // The index compare folds ASCII only, so a capitalized Greek, Cyrillic or accented Latin word
+    // (the first word of a sentence) is retried in lowercase.
+    if (!foundLocation.found && !lookupCancelRequested) {
+      std::string lowered;
+      lowered.reserve(lookupWord.size());
+      const auto* p = reinterpret_cast<const unsigned char*>(lookupWord.c_str());
+      while (*p) utf8AppendCodepoint(utf8ToLower(utf8NextCodepoint(&p)), lowered);
+      if (lowered != lookupWord) {
+        DictLocation loc = Dictionary::locateIn(ctx, lowered, probeCbs, /*collectAll=*/true);
+        if (loc.found) {
+          stemWord_ = lowered;
+          foundLocation = std::move(loc);
+        }
+      }
+    }
     if (!foundLocation.found && !lookupCancelRequested) {
       for (const auto& stem : Dictionary::getStemVariants(lookupWord)) {
         DictLocation loc = Dictionary::locateIn(ctx, stem, probeCbs, /*collectAll=*/true);

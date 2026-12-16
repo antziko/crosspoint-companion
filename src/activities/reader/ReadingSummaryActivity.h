@@ -6,10 +6,14 @@
 #include "activities/Activity.h"
 #include "activities/TouchActionBar.h"
 
-// One screen shown as a book closes: what this reading session did. Done (any other button, or a
-// tap) lets the caller leave the reader as it was going to; Cancel (Back) returns to the book.
+// One screen shown as a book closes: what this reading session did. Back returns to the book.
+// Save (Confirm, a side button, or a tap off the bar) leaves and keeps the reading time. Skip
+// (Left/Right) leaves with MenuResult{ACTION_SKIP}: the caller drops this session's time. Skip
+// loses data, so a tap asks first and a hold skips at once. Opened by sleep (choiceOnly), only
+// Save (Confirm or the bar), Skip and Back answer it: a stray tap or page key must not sleep.
 class ReadingSummaryActivity final : public Activity {
  public:
+  static constexpr int ACTION_SKIP = 1;
   struct Summary {
     std::string title;
     uint32_t seconds = 0;
@@ -20,6 +24,7 @@ class ReadingSummaryActivity final : public Activity {
     uint16_t cardsAdded = 0;
     uint16_t highlights = 0;
     uint16_t bookmarks = 0;
+    bool choiceOnly = false;
   };
 
   ReadingSummaryActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, Summary summary)
@@ -31,6 +36,8 @@ class ReadingSummaryActivity final : public Activity {
 
  private:
   void cancel();
+  void skip();
+  void promptSkip();
 
   Summary summary_;
   TouchActionBar actionBar_;

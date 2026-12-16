@@ -12,6 +12,24 @@ struct BmpHeader;
 
 // Helper functions
 uint8_t quantize(int gray, int x, int y);
+
+// How light the panel's four image gray levels look (black, dark, light, white;
+// 0 = black, 255 = white), as its display driver measured them. Once set, the
+// 4-level ditherers quantize to these, splitting at the midpoints, instead of
+// the X4 tuning. Left unset on panels whose driver reports only even spacing.
+inline uint8_t g_panelGrayLevels[4] = {0, 85, 170, 255};
+inline bool g_panelGrayLevelsSet = false;
+inline void setPanelGrayLevels(const uint8_t levels[4]) {
+  memcpy(g_panelGrayLevels, levels, sizeof(g_panelGrayLevels));
+  g_panelGrayLevelsSet = true;
+}
+inline uint8_t quantizePanelLevel(const int value, int& levelValue) {
+  const uint8_t* levels = g_panelGrayLevels;
+  uint8_t level = 0;
+  while (level < 3 && value * 2 >= levels[level] + levels[level + 1]) ++level;
+  levelValue = levels[level];
+  return level;
+}
 uint8_t quantizeSimple(int gray);
 uint8_t quantize1bit(int gray, int x, int y);
 int adjustPixel(int gray);
@@ -222,7 +240,9 @@ class AtkinsonDitherer {
     // Quantize to 4 levels
     uint8_t quantized;
     int quantizedValue;
-    if (false) {  // original thresholds
+    if (g_panelGrayLevelsSet) {  // measured panel levels (setPanelGrayLevels)
+      quantized = quantizePanelLevel(adjusted, quantizedValue);
+    } else if (false) {  // original thresholds
       if (adjusted < 43) {
         quantized = 0;
         quantizedValue = 0;
@@ -348,7 +368,9 @@ class FloydSteinbergDitherer {
     // Quantize to 4 levels (0, 85, 170, 255)
     uint8_t quantized;
     int quantizedValue;
-    if (false) {  // original thresholds
+    if (g_panelGrayLevelsSet) {  // measured panel levels (setPanelGrayLevels)
+      quantized = quantizePanelLevel(adjusted, quantizedValue);
+    } else if (false) {  // original thresholds
       if (adjusted < 43) {
         quantized = 0;
         quantizedValue = 0;

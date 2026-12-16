@@ -149,6 +149,9 @@ class HalGPIO {
   bool rawInputActive();
   unsigned long getHeldTime() const;
   unsigned long getPowerButtonHeldTime() const;
+  // True once since the last call if the touch controller signalled a report
+  // (GT911 INT edge). Lets an idle wait end on a touch as it does on a button.
+  bool consumeTouchEdge();
   bool hasTouch() const;
   // A finger is on the screen now, as of the last update() or pumpButtons().
   bool isTouchContactDown() const;

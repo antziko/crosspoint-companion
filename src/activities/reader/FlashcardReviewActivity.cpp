@@ -1122,7 +1122,6 @@ bool FlashcardReviewActivity::handleTapBar() {
     case ButtonPress::Event::Tapped:
       break;
   }
-  if (!r.shownPressed) paintTapBar(r.index);
   const size_t cursorBefore = cursor;
   runTapAction(actions[r.index]);
   // Prev/Next at the session's ends change nothing and paint nothing: repaint to clear the fill.

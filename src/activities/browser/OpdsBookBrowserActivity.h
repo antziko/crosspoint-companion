@@ -9,6 +9,7 @@
 #include "activities/Activity.h"
 #include "components/UiAppHost.h"
 #include "util/ButtonNavigator.h"
+#include "util/OpdsTruncationNotice.h"
 
 /**
  * Activity for browsing and downloading books from an OPDS server.
@@ -31,6 +32,7 @@ class OpdsBookBrowserActivity final : public Activity, private UiAppHost {
   ButtonNavigator buttonNavigator;
   BrowserState state = BrowserState::LOADING;
   std::vector<OpdsEntry> entries;
+  OpdsTruncationNotice truncationNotice;
   // Owns the text every entry above points at. Taken from the parser together with the
   // vector (OpdsParser::takeEntries) and released with it in releaseEntries() — an entry
   // outliving this arena is a dangling read, not an empty string.
@@ -96,6 +98,7 @@ class OpdsBookBrowserActivity final : public Activity, private UiAppHost {
   void retryFromError();
   void screenHeader(UiScreen& screen, bool withSearch);
   void buildBrowsingScreen(UiScreen& screen);
+  void buildTruncationNotice(UiScreen& screen);
   // allowCache: re-parse this depth's cached body if one is on the card, skipping the
   // network entirely. Opt-in, and only the two callers that return to a page they just
   // left pass true (navigateBack, the post-download reload) — a forward navigation or an

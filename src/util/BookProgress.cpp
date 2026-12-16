@@ -1,6 +1,7 @@
 #include "BookProgress.h"
 
 #include <Epub.h>
+#include <Epub/BookMetadataCache.h>
 #include <FsHelpers.h>
 #include <HalStorage.h>
 #include <Logging.h>
@@ -24,20 +25,26 @@ int loadBookProgress(const std::string& path) {
       LOG_ERR("HOME", "OOM: progress metadata");
       return -1;
     }
+    const std::string& cache = epub->getCachePath();
     HalFile file;
-    if (!Storage.openFileForRead("HOME", epub->getCachePath() + "/progress.bin", file)) return -1;
+    if (!Storage.openFileForRead("HOME", cache + "/progress.bin", file)) return -1;
     const int size = file.read(data, sizeof(data));
     file.close();
     if (size != 4 && size != 6 && size != 10) return -1;
-    // Metadata only once there is progress to place in it.
-    if (!epub->load(false, true)) return -1;
-    const int spine = data[0] | (data[1] << 8);
+    const uint16_t spine = data[0] | (data[1] << 8);
     const int page = data[2] | (data[3] << 8);
     const int total = size >= 6 ? data[4] | (data[5] << 8) : 0;
+    const float fraction = total > 0 && page != UINT16_MAX ? std::clamp(float(page) / total, 0.0f, 1.0f) : 0;
+    // book.bin's spine sizes are enough; the source book is opened only if they cannot be read.
+    uint32_t before, through, bookSize, first;
+    if (BookMetadataCache::readProgressSizes(cache, spine, before, through, bookSize, first)) {
+      const float progress = (float(before) + fraction * float(through - before)) / float(bookSize);
+      return std::clamp(static_cast<int>(progress * 100 + 0.5f), 0, 100);
+    }
+    if (!epub->load(false, true)) return -1;
     if (epub->getSpineItemsCount() <= 0 || epub->getBookSize() == 0) return -1;
     if (spine == epub->getSpineItemsCount()) return 100;
     if (spine > epub->getSpineItemsCount()) return -1;
-    const float fraction = total > 0 && page != UINT16_MAX ? std::clamp(float(page) / total, 0.0f, 1.0f) : 0;
     return std::clamp(static_cast<int>(epub->calculateProgress(spine, fraction) * 100 + 0.5f), 0, 100);
   }
   if (FsHelpers::hasXtcExtension(path)) {

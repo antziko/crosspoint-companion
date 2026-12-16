@@ -168,6 +168,7 @@ void OpdsParser::clear() {
   currentText.clear();
   inEntry = inTitle = inAuthor = inAuthorName = false;
   truncated = false;
+  entriesSeen = 0;
   loggedGrowthBail = false;
 }
 
@@ -268,6 +269,7 @@ void XMLCALL OpdsParser::endElement(void* userData, const XML_Char* name) {
 
   if (strcmp(name, "entry") == 0 || strstr(name, ":entry") != nullptr) {
     if (!self->currentEntry.title.empty() && !self->currentEntry.href.empty()) {
+      ++self->entriesSeen;
       // Drop entries past the cap. Parsing continues so the HTTP read finishes;
       // dropped => truncated flag.
       if (self->entries.size() >= MAX_ENTRIES) {

@@ -47,6 +47,9 @@ enum class SettingAction {
   About,
   Battery,
   HomeButton,
+#if FREEINK_DEVICE_EEGO_A4
+  CalibrateDisplay,
+#endif
 };
 
 struct SettingInfo {

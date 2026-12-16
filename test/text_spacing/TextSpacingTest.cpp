@@ -122,6 +122,34 @@ TEST(TextSpacing, SerializedBlockRestoresCharacterSpacing) {
   std::filesystem::remove(path);
 }
 
+// Word sizes (small caps, inline font sizes) survive the section cache; plain words cost no array.
+TEST(TextSpacing, SerializedBlockRestoresWordSizes) {
+  BlockStyle style;
+  const std::vector<std::string> words{"one", "two", "three"};
+  const std::vector<int16_t> xpos{0, 30, 60};
+  const std::vector<EpdFontFamily::Style> styles(3, EpdFontFamily::REGULAR);
+  const std::vector<uint8_t> sizes{0, 0x80 | 12, 14};
+  TextBlock original(words, xpos, styles, {}, {}, style, {}, {}, sizes);
+  ASSERT_TRUE(original.hasWordSizes());
+  const auto path = (std::filesystem::temp_directory_path() / "crosspoint-word-sizes.bin").string();
+  {
+    HalFile out;
+    ASSERT_TRUE(out.open(path.c_str(), "wb"));
+    ASSERT_TRUE(original.serialize(out));
+  }
+  HalFile in;
+  ASSERT_TRUE(in.open(path.c_str(), "rb"));
+  const auto cached = TextBlock::deserialize(in);
+  ASSERT_NE(cached, nullptr);
+  for (uint16_t i = 0; i < 3; ++i) EXPECT_EQ(cached->wordSize(i), sizes[i]);
+  EXPECT_EQ(in.position(), in.size());
+  in.close();
+  std::filesystem::remove(path);
+
+  const TextBlock plain(words, xpos, styles, {}, {}, style, {}, {}, {0, 0, 0});
+  EXPECT_FALSE(plain.hasWordSizes());
+}
+
 namespace {
 
 // First word's x on the first line. cssIndent < -999 leaves text-indent undefined.

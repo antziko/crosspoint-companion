@@ -29,6 +29,7 @@
 //   uint16_t focusSuffixX[wordCount]   present only when focusPresent
 //   uint8_t  styles[wordCount]
 //   uint8_t  focusBoundary[wordCount]  present only when focusPresent
+//   uint8_t  wordSize[wordCount]       present only when sizePresent (WordFont.h)
 //   char     text[textBytes]           all words back to back, NUL-terminated
 //
 // Each word is stored NUL-terminated so render() can hand `text + textOff[i]`
@@ -55,6 +56,7 @@ class TextBlock final : public Block {
   uint16_t numWords = 0;
   uint16_t textBytes = 0;  // total size of the text region, including NULs
   bool focusPresent = false;
+  bool sizePresent = false;
   bool isValid = true;
   // The ONLY allocation: makeUniqueNoThrow, so OOM yields an invalid block
   // instead of abort() (bare new is not nothrow with -fno-exceptions).
@@ -66,6 +68,7 @@ class TextBlock final : public Block {
   const uint16_t* focusSuffixXArr = nullptr;  // null when !focusPresent
   const uint8_t* stylesArr = nullptr;
   const uint8_t* focusBoundaryArr = nullptr;  // null when !focusPresent
+  const uint8_t* wordSizeArr = nullptr;       // null when !sizePresent
   const char* textArr = nullptr;
   std::vector<std::string> rubyTexts;
   // Small images set in the line like a word (an icon, a letter drawn as a picture). Null for
@@ -84,7 +87,7 @@ class TextBlock final : public Block {
   std::vector<LinkSpan> linkSpans;
 
   TextBlock() = default;  // deserialize() fills the fields directly
-  static size_t arenaSize(uint16_t wordCount, bool hasFocus, uint16_t textBytes);
+  static size_t arenaSize(uint16_t wordCount, bool hasFocus, bool hasSize, uint16_t textBytes);
   void bindArenaPointers();
 
  public:
@@ -94,7 +97,8 @@ class TextBlock final : public Block {
   explicit TextBlock(const std::vector<std::string>& words, const std::vector<int16_t>& wordXpos,
                      const std::vector<EpdFontFamily::Style>& wordStyles, const std::vector<uint8_t>& focusBoundary,
                      const std::vector<uint16_t>& focusSuffixX, const BlockStyle& blockStyle = BlockStyle(),
-                     std::vector<std::string> rubyTexts = {}, std::vector<LinkSpan> linkSpans = {});
+                     std::vector<std::string> rubyTexts = {}, std::vector<LinkSpan> linkSpans = {},
+                     const std::vector<uint8_t>& wordSizes = {});
   ~TextBlock() override = default;
   TextBlock(const TextBlock&) = delete;
   TextBlock& operator=(const TextBlock&) = delete;
@@ -114,6 +118,9 @@ class TextBlock final : public Block {
   EpdFontFamily::Style wordStyle(const uint16_t i) const { return static_cast<EpdFontFamily::Style>(stylesArr[i]); }
   uint8_t focusBoundary(const uint16_t i) const { return focusPresent ? focusBoundaryArr[i] : 0; }
   uint16_t focusSuffixX(const uint16_t i) const { return focusPresent ? focusSuffixXArr[i] : 0; }
+  // A word's own size and small caps (WordFont.h); 0 = the line's font.
+  uint8_t wordSize(const uint16_t i) const { return sizePresent ? wordSizeArr[i] : 0; }
+  bool hasWordSizes() const { return sizePresent; }
   bool hasRuby() const;
   // Where render() draws each word: its left edge, the top of its line box, and its font
   // (matcha-reader's name; WordSelectionScan::measurePage reads it).
@@ -121,6 +128,7 @@ class TextBlock final : public Block {
     int16_t x;
     int16_t y;
     int fontId;
+    uint8_t size;  // wordSize(i): measure through WordFont with fontId as the line font
   };
   void wordPlacements(const GfxRenderer& renderer, int fontId, int x, int y, bool suppressRuby,
                       std::vector<WordPlacement>& out) const;

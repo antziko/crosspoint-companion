@@ -25,15 +25,22 @@ bool computeVisualWordOrder(const std::vector<std::string>& words, bool, std::ve
 }
 }  // namespace BidiUtils
 
+// Each line's word sizes, in build order (ChapterHtmlSlimParserTest reads them).
+std::vector<std::vector<uint8_t>> g_stubLineWordSizes;
+
 // Keeps only the word count (addLineToPage tracks footnote and anchor positions with it).
 TextBlock::TextBlock(const std::vector<std::string>& words, const std::vector<int16_t>&,
                      const std::vector<EpdFontFamily::Style>&, const std::vector<uint8_t>&,
                      const std::vector<uint16_t>&, const BlockStyle& blockStyle, std::vector<std::string> rubyTexts,
-                     std::vector<LinkSpan> linkSpans)
+                     std::vector<LinkSpan> linkSpans, const std::vector<uint8_t>& wordSizes)
     : blockStyle(blockStyle),
       numWords(static_cast<uint16_t>(words.size())),
       rubyTexts(std::move(rubyTexts)),
-      linkSpans(std::move(linkSpans)) {}
+      linkSpans(std::move(linkSpans)) {
+  std::vector<uint8_t> sizes(wordSizes);
+  sizes.resize(words.size(), 0);
+  g_stubLineWordSizes.push_back(std::move(sizes));
+}
 
 bool TextBlock::hasRuby() const { return false; }
 void TextBlock::setInlineImages(std::vector<InlineImage> images) {

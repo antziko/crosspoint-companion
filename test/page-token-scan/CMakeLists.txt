@@ -13,6 +13,7 @@ target_include_directories(PageTokenScanTest PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/stubs
   ${REPO_ROOT}/src
   ${REPO_ROOT}/lib/EpdFont
+  ${REPO_ROOT}/lib/Epub
   ${REPO_ROOT}/lib/Utf8
 )
 

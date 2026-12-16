@@ -6,8 +6,24 @@
 #include <deque>
 #include <string>
 
+namespace BidiUtils {
+enum class BidiBaseDir : signed char { AUTO = -1, LTR = 0, RTL = 1 };
+}  // namespace BidiUtils
+
 class GfxRenderer {
  public:
+  // Small-caps words (WordFont.h) draw run by run; the fixture keeps the runs it was given.
+  struct DrawnRun {
+    int fontId;
+    int x;
+    int y;
+    std::string text;
+  };
+  void drawText(int fontId, int x, int y, const char* text, bool = true, EpdFontFamily::Style = EpdFontFamily::REGULAR,
+                BidiUtils::BidiBaseDir = BidiUtils::BidiBaseDir::AUTO, int8_t = 0) const {
+    drawnRuns.push_back({fontId, x, y, text ? text : ""});
+  }
+  mutable std::deque<DrawnRun> drawnRuns;
   enum class TextMeasureMode { Layout, Rendered };
   // The fixture has no framebuffer to lend; image probes run as without a loan.
   class FrameBufferLoan {
@@ -19,6 +35,7 @@ class GfxRenderer {
   static int trackingBetween(uint32_t left, uint32_t right, int8_t tracking) {
     return left == 0 || left == ' ' || right == ' ' ? 0 : tracking;
   }
+  bool glyphIntersectsStrip(int, int, int, int) const { return true; }
   int getScreenWidth() const { return 480; }
   int getScreenHeight() const { return 800; }
   int getLineHeight(int, float = 1.0f) const { return 16; }

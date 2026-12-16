@@ -11,10 +11,14 @@
 
 #define class struct
 #define private public
+#include "../../src/fontIds.h"
 #include "Epub/OtherLanguage.h"
+#include "Epub/blocks/WordFont.h"
 #include "Epub/parsers/ChapterHtmlSlimParser.h"
 #undef private
 #undef class
+
+extern std::vector<std::vector<uint8_t>> g_stubLineWordSizes;
 
 namespace {
 
@@ -433,6 +437,87 @@ TEST_F(ChapterHtmlSlimParserTest, FontWeightNormalStillOverridesParentBold) {
   const uint8_t style = styleOfInnerWord(parser, "font-weight: bold", "font-weight: normal");
   ASSERT_NE(style, 0xFF);
   EXPECT_EQ(style & EpdFontFamily::BOLD, 0);
+}
+
+// The size byte (WordFont.h) of each word of `<p><span style=outer>w1 <span style=inner>w2</span> w3</span></p>`.
+std::vector<uint8_t> wordSizes(ChapterHtmlSlimParser& parser, const char* outerStyle, const char* innerStyle,
+                               const char* innerTag = "span") {
+  const XML_Char* outer[] = {"style", outerStyle, nullptr};
+  const XML_Char* inner[] = {"style", innerStyle, nullptr};
+  parser.beginParse();
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  ChapterHtmlSlimParser::startElement(&parser, "span", outer);
+  ChapterHtmlSlimParser::characterData(&parser, "one ", 4);
+  ChapterHtmlSlimParser::startElement(&parser, innerTag, inner);
+  ChapterHtmlSlimParser::characterData(&parser, "two ", 4);
+  ChapterHtmlSlimParser::endElement(&parser, innerTag);
+  ChapterHtmlSlimParser::characterData(&parser, "three ", 6);
+  ChapterHtmlSlimParser::endElement(&parser, "span");
+  std::vector<uint8_t> sizes(parser.currentTextBlock->wordSizes);
+  sizes.resize(parser.currentTextBlock->size(), 0);  // absent bytes are 0
+  return sizes;
+}
+
+TEST_F(ChapterHtmlSlimParserTest, SmallCapsInheritsAndKeepsTheText) {
+  const auto sizes = wordSizes(parser, "font-variant: small-caps", "font-weight: bold");
+  ASSERT_EQ(sizes.size(), 3u);
+  for (const uint8_t size : sizes) EXPECT_NE(size & WordFont::SMALL_CAPS, 0);
+  const auto& block = *parser.currentTextBlock;
+  EXPECT_EQ(block.wordStore.view(block.words.front()), "one");  // never uppercased in the text
+}
+
+TEST_F(ChapterHtmlSlimParserTest, FontVariantNormalEndsSmallCaps) {
+  const auto sizes = wordSizes(parser, "font-variant: small-caps", "font-variant: normal");
+  ASSERT_EQ(sizes.size(), 3u);
+  EXPECT_NE(sizes[0] & WordFont::SMALL_CAPS, 0);
+  EXPECT_EQ(sizes[1], 0);
+  EXPECT_NE(sizes[2] & WordFont::SMALL_CAPS, 0);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, SmallCapsTakesTheSmallerBuiltinSize) {
+  parser.fontId = NOTOSANS_14_FONT_ID;
+  const auto sizes = wordSizes(parser, "font-variant: small-caps", "font-weight: bold");
+  ASSERT_EQ(sizes.size(), 3u);
+  EXPECT_EQ(sizes[0], WordFont::SMALL_CAPS | 12);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, SmallerInlineSizeIsKeptPerWord) {
+  parser.fontId = NOTOSANS_18_FONT_ID;
+  const auto sizes = wordSizes(parser, "font-weight: bold", "font-size: 0.75em");
+  ASSERT_EQ(sizes.size(), 3u);
+  EXPECT_EQ(sizes[0], 0);
+  EXPECT_EQ(sizes[1], 12);  // 13.5 pt rounds down to the next built-in size
+  EXPECT_EQ(sizes[2], 0);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, SmallTagShrinksAndLargerSizeIsIgnored) {
+  parser.fontId = NOTOSANS_18_FONT_ID;
+  EXPECT_EQ(wordSizes(parser, "font-weight: bold", "", "small")[1], 14);  // 0.83 x 18 = 14.9
+  EXPECT_EQ(wordSizes(parser, "font-weight: bold", "font-size: 1.5em")[1], 0);
+}
+
+TEST_F(ChapterHtmlSlimParserTest, FirstLineSmallCapsCoversOnlyTheFirstLine) {
+  parser.fontId = NOTOSANS_14_FONT_ID;
+  g_stubLineWordSizes.clear();
+  parser.beginParse();
+  ChapterHtmlSlimParser::startElement(&parser, "p", nullptr);
+  parser.currentTextBlock->setSectionFontId(parser.fontId);
+  parser.currentTextBlock->setFirstLineSize(WordFont::SMALL_CAPS | 12);
+  std::string text;
+  for (int i = 0; i < 40; ++i) text += "word ";
+  ChapterHtmlSlimParser::characterData(&parser, text.c_str(), static_cast<int>(text.size()));
+  ChapterHtmlSlimParser::endElement(&parser, "p");
+  ASSERT_GE(g_stubLineWordSizes.size(), 2u);
+  for (const uint8_t size : g_stubLineWordSizes[0]) EXPECT_EQ(size, WordFont::SMALL_CAPS | 12);
+  for (size_t line = 1; line < g_stubLineWordSizes.size(); ++line) {
+    for (const uint8_t size : g_stubLineWordSizes[line]) EXPECT_EQ(size, 0);
+  }
+}
+
+TEST_F(ChapterHtmlSlimParserTest, BookStylesOffDropsSmallCapsAndSizes) {
+  parser.fontId = NOTOSANS_18_FONT_ID;
+  parser.embeddedStyle = false;
+  for (const uint8_t size : wordSizes(parser, "font-variant: small-caps", "font-size: 0.75em")) EXPECT_EQ(size, 0);
 }
 
 }  // namespace

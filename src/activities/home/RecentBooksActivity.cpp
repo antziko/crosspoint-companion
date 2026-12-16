@@ -22,6 +22,7 @@
 #include "MappedInputManager.h"
 #include "OpdsServerStore.h"
 #include "RecentBooksStore.h"
+#include "activities/ActivityManager.h"
 #include "activities/reader/ReaderUtils.h"
 #include "activities/util/ChoicePromptActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
@@ -32,6 +33,7 @@
 #include "components/UiAppHelpers.h"
 #include "components/icons/libraryHeaderIcons.h"
 #include "util/BookDelete.h"
+#include "util/BookOpenPopup.h"
 #include "util/LoanExpiry.h"
 #include "util/PageTranslationStore.h"
 #include "util/RecentBooksLine.h"
@@ -696,7 +698,37 @@ void RecentBooksActivity::activateIndex(const int index) {
     return;
   }
   LOG_DBG("RBA", "Selected recent book: %s", book.path.c_str());
+  if (markOpeningCover(index, book.path)) {
+    activityManager.goToReader(book.path);
+    return;
+  }
   onSelectBook(book.path);
+}
+
+// The bookshelf rings the opening cover, under "Loading..." when the book is cached, in one B/W
+// paint (a gray pass would add 2 s), as Home does. False leaves it to onSelectBook.
+bool RecentBooksActivity::markOpeningCover(const int index, const std::string& path) {
+  // A pending promotion is the reader's first-page scrub; a paint now would consume it.
+  if (!isShelf() || renderer.hasPendingPromotion()) return false;
+  const bool popup = bookIsCached(path);
+  RenderLock lock(*this);
+  const auto onPage = [this](const int i) { return i >= shelfCellFirst && i < shelfCellFirst + shelfCellCount; };
+  if (shelfCellFirst < 0 || !onPage(index)) return false;
+  const int shown = (reorderMode || !ListCursor::hidden()) ? nav.selected.load() : -1;
+  nav.selected = index;
+  if (shown == index) {
+    if (popup) GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+    return true;
+  }
+  if (shown >= 0 && shown < listCount() && onPage(shown)) paintShelfCell(shown, false);
+  paintShelfCell(index, true);
+  SdDebugLog::log("RBA", "open cover %d shown=%d popup=%d", index, shown, popup ? 1 : 0);
+  if (popup) {
+    GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));  // refreshes the ring with it
+  } else {
+    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  }
+  return true;
 }
 
 void RecentBooksActivity::onRowLongPress(const int index) {

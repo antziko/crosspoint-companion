@@ -28,6 +28,10 @@
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
 
+namespace freeink {
+uint8_t ucVcomFromHistory(uint8_t fallback);  // SDK UcVcom.h (driver-private header)
+}
+
 namespace {
 
 const char* refreshModeName(const HalDisplay::RefreshMode mode) {
@@ -221,6 +225,17 @@ void SleepActivity::onEnter() {
   } else {
     renderer.clearScreen(entryGround);
     GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
+  }
+  // Under the popup, before the sleep screen replaces it (see above). Quick
+  // Resume keeps its frame, so it never measures.
+  if (gpio.isUsbConnected() && (BoardConfig::isX4Pro() || BoardConfig::isEegoA4())) {
+    const unsigned long vcomStart = millis();
+    display.refreshVcom();
+    // Median of the last three valid readings; 00 = fewer than three, the fixed value is in use.
+    SdDebugLog::log("SLP", "vcom usb-sleep median=0x%02x ms=%lu", static_cast<unsigned>(freeink::ucVcomFromHistory(0)),
+                    millis() - vcomStart);
+  } else if (gpio.isUsbConnected()) {
+    display.refreshVcom();
   }
 
   // Ghost clear before the sleep image goes down. Sleep is the one moment where a clean is

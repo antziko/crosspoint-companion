@@ -59,6 +59,8 @@ class MappedInputManager {
   // (move a highlight only when it changes), and judge "was this already selected?" once per
   // contact, before this contact's own selection move.
   bool wasScreenTouchDown(int& x, int& y) const;
+  // The same, once the contact has rested at least `minHeldMs`.
+  bool wasScreenTouchDownFor(int& x, int& y, unsigned long minHeldMs) const;
   // One-shot long-press from the SDK touch classifier, fired WHILE the finger
   // is still down (stationary contact held past the SDK threshold). Consuming
   // it suppresses the remainder of the contact — its continued hold and its

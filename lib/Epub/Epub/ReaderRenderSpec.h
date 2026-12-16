@@ -1,4 +1,5 @@
 #pragma once
+#include <climits>
 #include <cstdint>
 
 // Paragraph spacing level: 0 = no gap, first lines indented; 1 = no gap and no indent;
@@ -54,6 +55,11 @@ struct ReaderRenderSpec {
   uint16_t bookLanguage = 0;
   // Line spacing multiplier of other-language lines (horizontal only); 0 = the text's.
   float otherLangLineCompression = 0.0f;
+  // Other-language letter spacing in px; OTHER_LANG_SAME keeps the text's. Horizontal only.
+  static constexpr int8_t OTHER_LANG_SAME = INT8_MIN;
+  int8_t otherLangCharSpacing = OTHER_LANG_SAME;
+  // Paragraph spacing level after an other-language paragraph (paragraphGapPx); 0 keeps the text's.
+  uint8_t otherLangParaSpacing = 0;
   // The same setting for vertical columns: 0 = the text's gap, else a LINE_COMPRESSION index + 1.
   uint8_t otherLangLineSpacing = 0;
   // Vertical text only (VerticalSection's cache keys on them; the horizontal Section ignores them).

@@ -226,23 +226,39 @@ void UiListActivity::onBeforeRoute(const fui::InputSnapshot& snap) {
   // STAYS put — it repaints that row with the focused style in the refresh that shows the
   // tap's result, at no extra panel cost — but a row that opens something never gets that
   // repaint, and that is the case this covers.
-  if (!snap.touchReleased || snap.longPress) return;
+  if (!snap.touchReleased || snap.longPress) {
+    if (snap.touchReleased) SdDebugLog::log("LST", "row flash skip: long press");
+    return;
+  }
   // The row comes from the interaction table the dispatch itself hit-tests, never from a
   // uniform grid laid out over the band: rows are variable height (a wrapped label, a
   // subtitle row in an otherwise single-line list), so any grid drifts from the visuals
   // row by row and tints one the finger never touched.
   const auto* hit = app.publishedHitAt(snap.touchX, snap.touchY);
-  if (!hit || hit->action != ACTION_ROW) return;
+  if (!hit || hit->action != ACTION_ROW) {
+    SdDebugLog::log("LST", "row flash skip: hit=%d action=%d at (%d,%d)", hit ? 1 : 0, hit ? (int)hit->action : -1,
+                    snap.touchX, snap.touchY);
+    return;
+  }
   // The table holds hit rects, which ensureMinTouchRect may have grown past the row's
   // visual bounds (a row shorter than the board's minimum touch size, an edge snap).
   // Clamp to the band the list was drawn in so the tint stays inside the list.
-  if (listBand_.width <= 0 || listBand_.height <= 0) return;
+  if (listBand_.width <= 0 || listBand_.height <= 0) {
+    SdDebugLog::log("LST", "row flash skip: no list band");
+    return;
+  }
   const int left = std::max<int>(hit->rect.x, listBand_.x);
   const int top = std::max<int>(hit->rect.y, listBand_.y);
   const int right = std::min<int>(hit->rect.x + hit->rect.width, listBand_.x + listBand_.width);
   const int bottom = std::min<int>(hit->rect.y + hit->rect.height, listBand_.y + listBand_.height);
-  if (right <= left || bottom <= top) return;
+  if (right <= left || bottom <= top) {
+    SdDebugLog::log("LST", "row flash skip: row (%d,%d %dx%d) outside band", hit->rect.x, hit->rect.y, hit->rect.width,
+                    hit->rect.height);
+    return;
+  }
+  const unsigned long t0 = millis();
   flashTouchedRow(renderer, Rect{left, top, right - left, bottom - top});
+  SdDebugLog::log("LST", "row flash (%d,%d %dx%d) ms=%lu", left, top, right - left, bottom - top, millis() - t0);
 }
 
 void UiListActivity::drawChrome() {

@@ -478,6 +478,8 @@ void setDetail(std::string* out, const char* fmt, ...) {
 // HTTP status of the last answer, or 0 when no response arrived. Written by runGet on the
 // fetching task and read by the UI right after a failure.
 int g_lastStatus = 0;
+// Content-Disposition of the last downloadToFile() response whose body arrived ("" when absent).
+std::string g_lastContentDisposition;
 
 bool isRedirect(int status) {
   return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
@@ -735,6 +737,7 @@ HttpDownloader::DownloadError runGet(const std::string& startUrl, const std::str
     // stack: only the prefix is wanted, and only on a path that is about to fail anyway.
     char errorBody[192] = {};
     size_t errorBodyLen = 0;
+    bool dispositionRead = false;
     const int status = http.GET(
         [&](const uint8_t* data, size_t len) {
           // Header parsing is done by the time the first body chunk arrives; skip
@@ -750,6 +753,12 @@ HttpDownloader::DownloadError runGet(const std::string& startUrl, const std::str
               }
             }
             return true;
+          }
+          if (!dispositionRead) {
+            dispositionRead = true;
+            std::string value = http.getHeader("content-disposition");
+            // A resumed 206 may omit it; a 200 restart replaces the discarded response.
+            if (!value.empty() || http.getStatus() != 206) g_lastContentDisposition = std::move(value);
           }
           // A resumed hop that answers 200 ignored our Range header and is restarting the
           // resource from byte 0. Appending it would duplicate what the sink already holds
@@ -1999,6 +2008,8 @@ HttpDownloader::DownloadError runGet(const std::string& url, const std::string& 
 
 int HttpDownloader::lastStatus() { return g_lastStatus; }
 
+const std::string& HttpDownloader::lastContentDisposition() { return g_lastContentDisposition; }
+
 bool HttpDownloader::fetchUrl(const std::string& url, Stream& outContent, const std::string& username,
                               const std::string& password) {
   LOG_DBG("HTTP", "Fetching: %s", url.c_str());
@@ -2034,6 +2045,7 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
                                                              const char* caPemRedirect,
                                                              const std::vector<Header>& headers) {
   LOG_DBG("HTTP", "Downloading: %s -> %s", url.c_str(), destPath.c_str());
+  g_lastContentDisposition.clear();
 
   if (Storage.exists(destPath.c_str())) {
     Storage.remove(destPath.c_str());

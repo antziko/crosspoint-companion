@@ -103,16 +103,30 @@ class Bitmap {
   BmpReaderError parseHeaders();
   BmpReaderError readNextRow(uint8_t* data, uint8_t* rowBuffer) const;
   BmpReaderError rewindToData() const;
+  // Enlarged draws dither at screen size: read a row's luminance (tone not yet applied), resample
+  // it, then dither the resampled row. ditherLumRow counts as one output row, like readNextRow.
+  BmpReaderError readRowLum(uint8_t* lumOut, uint8_t* rowBuffer) const;
+  BmpReaderError ditherLumRow(const uint8_t* lum, int count, uint8_t* data) const;
+  // Widens the error-diffusion row buffers to ditherWidth columns; false on OOM (old ones kept).
+  bool setDitherWidth(int ditherWidth) const;
   int getWidth() const { return width; }
   int getHeight() const { return height; }
   bool isTopDown() const { return topDown; }
   bool hasGreyscale() const { return bpp > 1; }
   int getRowBytes() const { return rowBytes; }
   bool is1Bit() const { return bpp == 1; }
+  bool isNativePalette() const { return nativePalette; }
+  // Already made of dots, in native levels or not: scaling must blur the dots before re-dithering.
+  bool isPreDithered() const { return nativePalette || preDithered; }
   uint16_t getBpp() const { return bpp; }
 
  private:
   static uint16_t readLE16(HalFile& f);
+  BmpReaderError readRawRow(uint8_t* rowBuffer) const;
+  template <typename Sink>
+  BmpReaderError forEachRowLum(const uint8_t* rowBuffer, Sink&& sink) const;
+  uint8_t quantizeLum(uint8_t lum, int x) const;
+  void tallyLum(uint8_t lum) const;
   static uint32_t readLE32(HalFile& f);
 
   HalFile& file;
@@ -128,7 +142,13 @@ class Bitmap {
   X4Tone toneCurve_ = X4Tone::Brighten;         // X4 curve ahead of the 4-level dither
   struct LumTally {
     uint32_t dark = 0, bright = 0, mid = 0, count = 0;
+    uint32_t jumps = 0;  // pixels a quarter of the range or more from their left neighbour
+    uint8_t prev = 0;
   };
+  // Share of pixel-to-pixel jumps (per cent) above which an image counts as already dithered:
+  // its dots alternate levels, while drawn or photographed images change in runs.
+  static constexpr uint32_t PRE_DITHERED_JUMP_PCT = 10;
+  bool preDithered = false;              // set by the tone probe
   mutable LumTally* lumTally = nullptr;  // set only while parseHeaders samples the image
   X4Tone probeToneCurve();
   int width = 0;
@@ -148,6 +168,7 @@ class Bitmap {
 
   mutable AtkinsonDitherer* atkinsonDitherer = nullptr;
   mutable FloydSteinbergDitherer* fsDitherer = nullptr;
+  mutable int ditherWidth_ = 0;  // error-diffusion width once widened past `width` (setDitherWidth)
 
 #ifdef BOARD_HAS_PSRAM
   // Read-ahead window over the raw pixel rows (see RowWindow.h): one file read serves up to

@@ -5,6 +5,7 @@
 #include <HalDisplay.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <SdDebugLog.h>
 #include <WiFi.h>
 
 #include <algorithm>
@@ -36,9 +37,16 @@
 #include "TextSettingsActivity.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/reader/DictNotesActivity.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "activities/util/IntervalSelectionActivity.h"
 #include "components/UITheme.h"
 #include "components/UIThemeTokens.h"
+
+namespace freeink {
+// SDK UcVcom.h (driver-private header).
+uint8_t ucVcomFromHistory(uint8_t fallback);
+uint8_t ucVcomHistoryCount();
+}  // namespace freeink
 #include "components/UiAppHelpers.h"
 #include "fontIds.h"
 #include "util/Dictionary.h"
@@ -189,7 +197,30 @@ void SettingsActivity::rebuildSettings() {
       addShared();
       addAction(StrId::STR_CUSTOMISE_TOP_BAR, SettingAction::CustomiseTopBar);
       addAction(StrId::STR_SCREEN_CALIBRATION, SettingAction::ScreenCalibration);
+#if FREEINK_DEVICE_EEGO_A4
+      if (BoardConfig::isEegoA4()) addAction(StrId::STR_EEGO_A4_CALIBRATE_DISPLAY, SettingAction::CalibrateDisplay);
+#endif
       if (SdCardFontSystem::uiFontSupported()) addAction(StrId::STR_UI_FONT, SettingAction::UiFont);
+      if (BoardConfig::isX4Pro() || BoardConfig::isEegoA4()) {
+        // Read-only: the VCOM_DC the panel drives with and how many of the three
+        // readings it needs are recorded (measured at each sleep on USB power).
+        SettingInfo vcomRow = SettingInfo::Action(StrId::STR_PANEL_VCOM, SettingAction::None);
+        vcomRow.dyn = std::make_shared<SettingInfo::DynamicAccessors>();
+        vcomRow.dyn->stringGetter = [] {
+          const uint8_t fallback = BoardConfig::isEegoA4() ? 0x3c : 0x14;
+          int inUse = freeink::ucVcomFromHistory(fallback);
+          // EEGO: Night Panel Test shifts the calibrated value (Uc8279cA4Driver::selectedVcom).
+          static constexpr int8_t kEegoVcomOffset[4] = {-8, 0, 8, 16};
+          if (BoardConfig::isEegoA4() && SETTINGS.nightHeldDrive < 4) {
+            inUse = std::clamp(inUse + kEegoVcomOffset[SETTINGS.nightHeldDrive], 0x10, 0x7f);
+          }
+          char text[16];
+          snprintf(text, sizeof(text), "0x%02X (%u/3)", static_cast<unsigned>(inUse),
+                   static_cast<unsigned>(freeink::ucVcomHistoryCount()));
+          return std::string(text);
+        };
+        settings.push_back(std::move(vcomRow));
+      }
       // Pictures, sleep-screen/wallpaper and e-ink refresh tuning live one level down; the appearance
       // basics (theme, orientation, battery, top bar) stay flat here.
       settings.push_back(SettingInfo::SubScreen(StrId::STR_DISP_IMAGES, StrId::STR_DISP_IMAGES));
@@ -565,6 +596,40 @@ void SettingsActivity::toggleSelectedSetting() {
             },
             renderer, mappedInput, &sdFontSystem.registry(), TextSettingsActivity::Tab::Family);
         break;
+#if FREEINK_DEVICE_EEGO_A4
+      case SettingAction::CalibrateDisplay: {
+        auto handler = [this](const ActivityResult& res) {
+          if (res.isCancelled) {
+            requestUpdate();
+            return;
+          }
+          uint8_t median = 0;
+          {
+            // Keep other renders off the panel until the measurement finishes (about 35 s).
+            RenderLock lock;
+            renderer.clearScreen();
+            GUI.drawPopup(renderer, tr(STR_EEGO_A4_CALIBRATING_DISPLAY));
+            median = display.calibrateVcom();
+            if (median) {
+              LOG_INF("SET", "Display calibration saved: VCOM 0x%02X", static_cast<unsigned>(median));
+              SdDebugLog::log("SET", "display calibration saved: VCOM 0x%02x", static_cast<unsigned>(median));
+            } else {
+              LOG_ERR("SET", "Display calibration failed; previous setting kept");
+              SdDebugLog::log("SET", "display calibration failed; previous VCOM kept");
+            }
+            renderer.clearScreen();
+            GUI.drawPopup(renderer, median ? tr(STR_DONE) : tr(STR_ERROR_GENERAL_FAILURE));
+          }
+          vTaskDelay(pdMS_TO_TICKS(1500));
+          renderer.forceCleanRefreshNextPaint();
+          requestUpdate(true);
+        };
+        startActivityForResultNoThrow<ConfirmationActivity>(std::move(handler), renderer, mappedInput,
+                                                            tr(STR_EEGO_A4_CALIBRATE_DISPLAY),
+                                                            tr(STR_EEGO_A4_CALIBRATE_DISPLAY_PROMPT));
+        break;
+      }
+#endif
       case SettingAction::UiFont: {
         // Built-in, then every installed vector family; the loader refuses the ones that do not fit.
         std::vector<std::string> names;

@@ -76,6 +76,7 @@
 #include "SyncScopeSelectionActivity.h"
 #include "WordSelectionScan.h"
 #include "activities/TapFeedback.h"
+#include "activities/TouchFeedback.h"
 #include "activities/util/ChoicePromptActivity.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "activities/util/IntervalSelectionActivity.h"
@@ -346,6 +347,47 @@ void recordReadingSession(const std::string& cachePath, BookReadingStats& bookSt
       }
       global->save();
     }
+  }
+  bookStats.save(cachePath);
+}
+
+// Takes a discarded session's `sessionSecs` back out of the same stores recordReadingSession()
+// added it to. The sync baselines are clamped so "time since last sync" cannot wrap.
+void unrecordReadingSession(const std::string& cachePath, BookReadingStats& bookStats, uint32_t sessionSecs, bool dated,
+                            uint16_t year, uint8_t month, uint8_t day, uint8_t dayOfWeek) {
+  if (sessionSecs == 0) return;
+  const auto takeFrom = [sessionSecs](uint32_t& v) { v = v > sessionSecs ? v - sessionSecs : 0; };
+  takeFrom(bookStats.totalReadingSeconds);
+  bookStats.lastSyncReadingSeconds = std::min(bookStats.lastSyncReadingSeconds, bookStats.totalReadingSeconds);
+  bookStats.lastSyncPromptSkipSeconds = std::min(bookStats.lastSyncPromptSkipSeconds, bookStats.totalReadingSeconds);
+  bookStats.lastInlineReviewSeconds = std::min(bookStats.lastInlineReviewSeconds, bookStats.totalReadingSeconds);
+  if (dated) {
+    auto bookHistory = makeUniqueNoThrow<ReadingTimeHistory>();
+    if (bookHistory) {
+      const std::string historyPath = cachePath + "/book_time_history.bin";
+      ReadingTimeHistory::load(historyPath, *bookHistory);
+      bookHistory->removeDay(year, month, day, dayOfWeek, sessionSecs);
+      ReadingTimeHistory::save(historyPath, *bookHistory);
+    }
+    DailyReadingLog::subtract((cachePath + "/book_daily.bin").c_str(), readingHistoryDayIndex(year, month, day),
+                              sessionSecs);
+  } else {
+    takeFrom(bookStats.unattributedSeconds);
+  }
+
+  auto global = makeUniqueNoThrow<GlobalReadingStats>();
+  if (global) {
+    GlobalReadingStats::load(*global);
+    takeFrom(global->totalReadingSeconds);
+    if (dated) {
+      global->history.removeDay(year, month, day, dayOfWeek, sessionSecs);
+      DailyReadingLog::subtract(DailyReadingLog::PATH, readingHistoryDayIndex(year, month, day), sessionSecs);
+    } else {
+      takeFrom(global->unattributedSeconds);
+    }
+    global->save();
+  } else {
+    LOG_ERR("ERS", "OOM: global stats, skip left global time in place");
   }
   bookStats.save(cachePath);
 }
@@ -634,6 +676,7 @@ void EpubReaderActivity::onEnter() {
   currentPageVisibleMs = 0UL;
   sessionIdleExcessSecs = 0;
   sessionCommittedSecs = 0;
+  for (auto& c : sessionChunks_) c = {};
   statsCheckpointPending = false;
   // Start the inline-review clock at this session's zero, with no skips carried in: the first
   // review of a session is always a full interval away, however long the book has been read.
@@ -1026,7 +1069,9 @@ void EpubReaderActivity::refreshBookmarkSpans() const {
     bool runsOff = false;
     // A short quote (one word) would match on any page nearby, so it is looked for only from the
     // page its offset names onward: the text of the page it was made on starts there.
-    const bool shortQuote = b.visibleTextOffset != 0 && std::strlen(b.snippet) < PageMarks::kMinSnippetLen;
+    // Offset 0 is also the chapter's first page: a quote saved there (progress 0) is pinned too.
+    const bool pinned = b.visibleTextOffset != 0 || (b.quote && b.progress <= 0.0f);
+    const bool shortQuote = pinned && std::strlen(b.snippet) < PageMarks::kMinSnippetLen;
     const int reach = scanChapter ? std::max(landed, pageCount - 1 - landed) : kSearchPages;
     for (int i = 0; i <= 2 * reach; i++) {
       const int p = shortQuote ? landed + i : landed + ((i % 2) ? (i + 1) / 2 : -(i / 2));  // landed, +1, -1, ...
@@ -1254,6 +1299,35 @@ void EpubReaderActivity::commitReadingTime(uint32_t minDeltaSecs) {
   const bool dated = halClock.isAvailable() && halClock.getLocalDateTime(dayOfWeek, day, month, year, hour, minute);
   recordReadingSession(epub->getCachePath(), readingStats, deltaSecs, dated, year, month, day, dayOfWeek, hour, minute);
   sessionCommittedSecs += deltaSecs;
+  SessionChunk* chunk = &sessionChunks_[1];
+  for (auto& c : sessionChunks_) {
+    if (!c.used || (c.dated == dated && (!dated || (c.year == year && c.month == month && c.day == day)))) {
+      chunk = &c;
+      break;
+    }
+  }
+  if (!chunk->used) *chunk = {true, dated, year, month, day, dayOfWeek, 0};
+  chunk->seconds += deltaSecs;
+}
+
+void EpubReaderActivity::discardSessionTime() {
+  if (!epub) return;
+  uint32_t removed = 0;
+  for (auto& c : sessionChunks_) {
+    if (!c.used || c.seconds == 0) continue;
+    unrecordReadingSession(epub->getCachePath(), readingStats, c.seconds, c.dated, c.year, c.month, c.day, c.dayOfWeek);
+    removed += c.seconds;
+    c = {};
+  }
+  SdDebugLog::log("ERS", "summary skip: removed %lus committed, total now %lu", static_cast<unsigned long>(removed),
+                  static_cast<unsigned long>(readingStats.totalReadingSeconds));
+  // A fresh session from here: if the reader stays open (sleep prompt cancelled), only time read
+  // after the Skip counts.
+  sessionStartMs = millis();
+  sessionPauseStartMs = 0UL;
+  sessionIdleExcessSecs = 0;
+  sessionCommittedSecs = 0;
+  currentPageVisibleMs = 0UL;
 }
 
 bool EpubReaderActivity::buildAwaitsHeap() {
@@ -2602,6 +2676,9 @@ void EpubReaderActivity::openWordSelect(const bool framebufferContainsPage, cons
       RenderLock lock(*this);
       highlightCount = collectPageHighlights(highlights, DictionaryWordSelectActivity::kMaxPageHighlights);
     }
+    SdDebugLog::log("PGM", "select page highlights n=%d spans=%u first=%d..%d style=%u", highlightCount,
+                    bookmarkSpanCount_, highlightCount > 0 ? highlights[0].lo : -1,
+                    highlightCount > 0 ? highlights[0].hi : -1, SETTINGS.quoteHighlightStyle);
     wordSelect->setPageHighlights(highlights, highlightCount, BOOKMARKS.clock());
   }
   // The status bar stays up under word select; this activity is paused beneath it, so the
@@ -5365,9 +5442,11 @@ bool EpubReaderActivity::wantsManualSleepPrompt() const {
 bool EpubReaderActivity::onManualSleepRequested() {
   // Summary first; its Done goes on to the sync prompt, or to sleep. A session too short for a
   // summary goes straight there.
-  if (showSessionSummary([this] {
-        if (!showSleepSyncPrompt()) APP_STATE.requestManualSleep = true;
-      })) {
+  if (showSessionSummary(
+          [this] {
+            if (!showSleepSyncPrompt()) APP_STATE.requestManualSleep = true;
+          },
+          /*forSleep=*/true)) {
     return true;
   }
   return showSleepSyncPrompt();  // false: the main loop sleeps normally
@@ -5493,8 +5572,7 @@ bool EpubReaderActivity::showReviewPrompt() {
   const uint32_t wakeMin = hours == 0 ? (today + 1) * 1440u : nowMin + static_cast<uint32_t>(hours) * 60u;
   return startActivityForResultNoThrow<ConfirmationActivity>(
       [this, askPath = std::move(askPath), wakeMin, laters](const ActivityResult& res) {
-        // Either answer waits the Ask Again After time before the next offer; Later (or Back)
-        // also counts.
+        // Either answer waits the Ask Again After time before the next offer; Later also counts.
         const auto save = [askPath](const uint32_t wake, const uint32_t count) {
           char line[24];
           snprintf(line, sizeof(line), "%u %u", static_cast<unsigned>(wake), static_cast<unsigned>(count));
@@ -5523,7 +5601,7 @@ bool EpubReaderActivity::showReviewPrompt() {
           requestUpdate();
         });
       },
-      renderer, mappedInput, tr(STR_FC_ASK_TITLE), body, laterLabel, tr(STR_FC_ASK_REVIEW));
+      renderer, mappedInput, tr(STR_FC_ASK_TITLE), body, laterLabel, tr(STR_FC_ASK_REVIEW), /*requireChoice=*/true);
 }
 
 bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageCount) {
@@ -5740,7 +5818,14 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   // Placeholder pre-pass (upstream #1003): show text + image-placeholder boxes with a
   // FAST_REFRESH immediately so the reader isn't blank while images decode. clearScreen()
   // wipes the framebuffer; the normal render/grayscale flow below then repaints for real.
-  if (pageHasImagesNeedingDecode) {
+  // PSRAM boards decode a page's picture in about the time this extra refresh takes, so there
+  // it would only delay the finished page.
+#ifdef BOARD_HAS_PSRAM
+  constexpr bool kPlaceholderPass = false;
+#else
+  constexpr bool kPlaceholderPass = true;
+#endif
+  if (kPlaceholderPass && pageHasImagesNeedingDecode) {
     page->renderWithImagePlaceholders(renderer, SETTINGS.getReaderFontId(), orientedMarginLeft, orientedMarginTop);
     drawPageMarks();
     renderStatusBar();
@@ -6787,6 +6872,13 @@ void EpubReaderActivity::handleOverlayInput() {
       }
       panelIndex = routed.value;
       panelCursorShown = false;
+      // A contents row leaves the sheet: show which one was hit before the jump paints.
+      if (overlay == Overlay::Contents) {
+        const auto& r = routed.rowRect;
+        const int left = std::max<int>(r.x, 0);
+        const int right = std::min<int>(r.x + r.width, renderer.getScreenWidth());
+        if (right > left && r.height > 0) flashTouchedRow(renderer, Rect{left, r.y, right - left, r.height});
+      }
       activateRow();
       return;
     default:
@@ -7346,9 +7438,10 @@ bool EpubReaderActivity::sessionSummaryPending() const {
   return !summaryShown_ && SETTINGS.readingSummary && epub && !pluginDocument && sessionStartMs > 0;
 }
 
-bool EpubReaderActivity::showSessionSummary(std::function<void()> then) {
+bool EpubReaderActivity::showSessionSummary(std::function<void()> then, const bool forSleep) {
   if (!sessionSummaryPending()) return false;
   ReadingSummaryActivity::Summary s;
+  s.choiceOnly = forSleep;
   s.title = bookDisplayTitle(epub->getPath(), epub->getTitle());
   const uint32_t wallSecs = static_cast<uint32_t>((millis() - sessionStartMs) / 1000UL);
   s.seconds = wallSecs > sessionIdleExcessSecs ? wallSecs - sessionIdleExcessSecs : 0;
@@ -7362,9 +7455,9 @@ bool EpubReaderActivity::showSessionSummary(std::function<void()> then) {
   s.bookmarks = t.bookmarks;
   // A glance into the book is not a session worth a screen.
   const bool worthIt = s.seconds >= 60 || s.pages >= 3 || t.lookups || t.cardsAdded || t.highlights || t.bookmarks;
-  SdDebugLog::log("ERS", "summary secs=%lu pages=%u bp=%d..%d look=%u cards=%u hl=%u bm=%u show=%d",
+  SdDebugLog::log("ERS", "summary secs=%lu pages=%u bp=%d..%d look=%u cards=%u hl=%u bm=%u show=%d sleep=%d",
                   static_cast<unsigned long>(s.seconds), s.pages, s.startBp, s.endBp, s.lookups, s.cardsAdded,
-                  s.highlights, s.bookmarks, worthIt ? 1 : 0);
+                  s.highlights, s.bookmarks, worthIt ? 1 : 0, forSleep ? 1 : 0);
   if (!worthIt) return false;
   summaryShown_ = true;  // once: the summary's own dismissal comes back through its caller
   return startActivityForResultNoThrow<ReadingSummaryActivity>(
@@ -7377,6 +7470,8 @@ bool EpubReaderActivity::showSessionSummary(std::function<void()> then) {
           requestUpdate();
           return;
         }
+        const auto* choice = std::get_if<MenuResult>(&res.data);
+        if (choice && choice->action == ReadingSummaryActivity::ACTION_SKIP) discardSessionTime();
         then();
       },
       renderer, mappedInput, std::move(s));

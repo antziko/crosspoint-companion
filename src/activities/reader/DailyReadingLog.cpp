@@ -20,9 +20,8 @@ bool readHeader(HalFile& f, uint32_t& anchorDay) {
 }
 
 bool inWindow(uint32_t day, uint32_t anchorDay) { return day <= anchorDay && anchorDay - day < DAYS; }
-}  // namespace
 
-bool add(const char* path, uint32_t dayIndex, uint32_t seconds) {
+bool adjust(const char* path, uint32_t dayIndex, uint32_t seconds, bool remove) {
   if (seconds == 0) return true;
   // 1.46 KB for the rewrite: the file is small, and a whole-file rewrite keeps the write path
   // the same as ReadingTimeHistory::save. Freed on return.
@@ -45,15 +44,21 @@ bool add(const char* path, uint32_t dayIndex, uint32_t seconds) {
     }
   }
 
-  if (dayIndex > anchorDay) {
+  if (remove) {
+    if (!inWindow(dayIndex, anchorDay)) return true;
+    uint16_t& slot = slots[dayIndex % DAYS];
+    slot = seconds >= slot ? 0 : static_cast<uint16_t>(slot - seconds);
+  } else if (dayIndex > anchorDay) {
     const uint32_t skipped = dayIndex - anchorDay < DAYS ? dayIndex - anchorDay : DAYS;
     for (uint32_t i = 0; i < skipped; i++) slots[(dayIndex - i) % DAYS] = 0;
     anchorDay = dayIndex;
   } else if (!inWindow(dayIndex, anchorDay)) {
     return true;  // older than the window (clock set far back)
   }
-  uint16_t& slot = slots[dayIndex % DAYS];
-  slot = seconds >= static_cast<uint32_t>(MAX_SECONDS - slot) ? MAX_SECONDS : static_cast<uint16_t>(slot + seconds);
+  if (!remove) {
+    uint16_t& slot = slots[dayIndex % DAYS];
+    slot = seconds >= static_cast<uint32_t>(MAX_SECONDS - slot) ? MAX_SECONDS : static_cast<uint16_t>(slot + seconds);
+  }
 
   HalFile f;
   if (!Storage.openFileForWrite("DRL", path, f)) {
@@ -66,6 +71,11 @@ bool add(const char* path, uint32_t dayIndex, uint32_t seconds) {
   f.write(reinterpret_cast<const uint8_t*>(slots.get()), DAYS * sizeof(uint16_t));
   return true;
 }
+}  // namespace
+
+bool add(const char* path, uint32_t dayIndex, uint32_t seconds) { return adjust(path, dayIndex, seconds, false); }
+
+bool subtract(const char* path, uint32_t dayIndex, uint32_t seconds) { return adjust(path, dayIndex, seconds, true); }
 
 bool readWeek(const char* path, uint32_t firstDay, uint16_t out[7]) {
   memset(out, 0, 7 * sizeof(uint16_t));

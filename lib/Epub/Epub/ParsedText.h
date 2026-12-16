@@ -15,6 +15,7 @@
 #include "blocks/BlockStyle.h"
 #include "blocks/ImageBlock.h"
 #include "blocks/TextBlock.h"
+#include "blocks/WordFont.h"
 
 class GfxRenderer;
 
@@ -48,6 +49,13 @@ class ParsedText {
   // 0 = none. An annotation rather than a token split, so the hyphenator and line breaker still
   // see whole words; TextBlock stores emphasis the same way, so extractLine passes it through.
   std::vector<uint8_t> wordFocusBoundary;
+  // A token's own size and small caps (WordFont.h); 0 = the line's font. Copied into the
+  // TextBlock only for lines that carry a non-zero byte.
+  std::vector<uint8_t> wordSizes;
+  // The reader font WordFont sizes resolve against (the layout font may be a heading's size).
+  int sectionFontId_ = 0;
+  // ::first-line small caps: this size byte goes onto every word of the first line. 0 = none.
+  uint8_t firstLineSize_ = 0;
   // Internal-link identity through tokenization, hyphenation and BiDi reorder.
   // Zero means plain text; non-zero indexes linkTargets. Kept at one byte per
   // token and discarded after layout, never added to the page-cache TextBlock.
@@ -102,6 +110,7 @@ class ParsedText {
   std::vector<bool> reorderedContinuesScratch;
   std::vector<bool> reorderedNoSpaceBeforeScratch;
   std::vector<uint8_t> reorderedFocusBoundaryScratch;
+  std::vector<uint8_t> reorderedSizeScratch;
   std::vector<uint16_t> visualOrderScratch;
 
   int calculateRubyExtraStartOffset(size_t wordIdx, size_t maxWordIdx, const GfxRenderer& renderer, int fontId) const;
@@ -131,6 +140,10 @@ class ParsedText {
                    const std::function<void(std::shared_ptr<TextBlock>, uint32_t)>& processLine,
                    const GfxRenderer& renderer, int fontId);
   std::vector<uint16_t> calculateWordWidths(const GfxRenderer& renderer, int fontId);
+  // Advance of a token as its size byte sets it (WordFont): its own size, or small caps.
+  uint16_t measureToken(const GfxRenderer& renderer, int fontId, std::string_view word, EpdFontFamily::Style style,
+                        uint8_t focusBoundary, uint8_t size, bool appendHyphen = false) const;
+
   // Stamps the layout settings and readies SD font metrics; shared by layout and measurement.
   void prepareLayout(const GfxRenderer& renderer, int fontId, int8_t characterSpacing, uint8_t wordSpacingPercent,
                      uint8_t paragraphIndent);
@@ -149,7 +162,15 @@ class ParsedText {
   ~ParsedText() = default;
 
   void addWord(std::string word, EpdFontFamily::Style fontStyle, bool underline = false, bool attachToPrevious = false,
-               uint32_t visibleTextOffset = 0, uint8_t linkId = 0);
+               uint32_t visibleTextOffset = 0, uint8_t linkId = 0, uint8_t wordSize = 0);
+  void setSectionFontId(const int id) { sectionFontId_ = id; }
+  // ::first-line small caps for this paragraph: `size` is WordFont::SMALL_CAPS | the small size.
+  void setFirstLineSize(const uint8_t size) { firstLineSize_ = size; }
+  // Keeps only the small-caps bit of every size: the line draws in a font the sizes do not fit.
+  void stripWordSizePoints() {
+    for (auto& size : wordSizes) size &= WordFont::SMALL_CAPS;
+    firstLineSize_ &= WordFont::SMALL_CAPS;
+  }
   // A small image set in the line like a word, image->getWidth() wide. Its word is U+FFFC and its
   // number; the line it lands on carries the image (TextBlock::InlineImage) with the word blanked.
   void addInlineImage(std::shared_ptr<ImageBlock> image, int16_t yOffset, bool attachToPrevious,

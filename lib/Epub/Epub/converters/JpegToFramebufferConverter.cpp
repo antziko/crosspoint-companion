@@ -17,6 +17,7 @@
 #include "DirectPixelWriter.h"
 #include "DitherUtils.h"
 #include "PixelCache.h"
+#include "PortraitImageRows.h"
 
 namespace {
 
@@ -64,6 +65,9 @@ struct JpegContext {
   // (e.g. code/terminal screenshots) stay crisp. Set by the same probe; defaults
   // false (= bilinear, prior behaviour).
   bool sharpUpscale{false};
+
+  // Batches finished rows into framebuffer bytes on the S3 boards; a no-op elsewhere.
+  portraitImage::LevelBatch levels;
 };
 
 // Accumulator for the measure pass — counts dark, bright, and mid-grey pixels
@@ -281,6 +285,9 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
   // Pre-compute orientation and render-mode state once per callback invocation
   DirectPixelWriter pw;
   pw.init(renderer);
+  // This callback's columns, for the row batch.
+  const int rowX = cfgX + dstXStart;
+  const int rowWidth = dstXEnd - dstXStart;
 
   DirectCacheWriter cw;
   if (caching) {
@@ -299,12 +306,16 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
       const int outY = cfgY + dstY;
       pw.beginRow(outY);
       if (caching) cw.beginRow(outY, ctx->config->y);
+      uint8_t* const levels = ctx->levels.beginRow(pw, rowX, rowWidth, outY);
       const uint8_t* row = &pixels[(dstY - blockY) * stride];
       for (int dstX = dstXStart; dstX < dstXEnd; dstX++) {
         const int outX = cfgX + dstX;
         uint8_t gray = row[dstX - blockX];
         uint8_t dithered = ditherPixel(gray, outX, outY, useDithering, oneBit, blueNoise, tone);
-        pw.writePixel(outX, dithered);
+        if (levels)
+          levels[outX - rowX] = dithered;
+        else
+          pw.writePixel(outX, dithered);
         if (caching) cw.writePixel(outX, dithered);
       }
     }
@@ -321,6 +332,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
       const int outY = cfgY + dstY;
       pw.beginRow(outY);
       if (caching) cw.beginRow(outY, ctx->config->y);
+      uint8_t* const levels = ctx->levels.beginRow(pw, rowX, rowWidth, outY);
       int ly = (int)(((int64_t)dstY * invScaleFPY) >> FP_SHIFT) - blockY;
       if (ly < 0) ly = 0;
       if (ly >= blockH) ly = blockH - 1;
@@ -331,7 +343,10 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
         if (lx < 0) lx = 0;
         if (lx >= validW) lx = validW - 1;
         uint8_t dithered = ditherPixel(row[lx], outX, outY, useDithering, oneBit, blueNoise, tone);
-        pw.writePixel(outX, dithered);
+        if (levels)
+          levels[outX - rowX] = dithered;
+        else
+          pw.writePixel(outX, dithered);
         if (caching) cw.writePixel(outX, dithered);
       }
     }
@@ -354,6 +369,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
       const int outY = cfgY + dstY;
       pw.beginRow(outY);
       if (caching) cw.beginRow(outY, ctx->config->y);
+      uint8_t* const levels = ctx->levels.beginRow(pw, rowX, rowWidth, outY);
       const int32_t srcFyFP = dstY * invScaleFPY;
       const int32_t fy = srcFyFP & FP_MASK;
       const int32_t fyInv = FP_ONE - fy;
@@ -384,7 +400,10 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
 
         uint8_t dithered = ditherPixel(gray, outX, outY, useDithering, oneBit, blueNoise, tone);
-        pw.writePixel(outX, dithered);
+        if (levels)
+          levels[outX - rowX] = dithered;
+        else
+          pw.writePixel(outX, dithered);
         if (caching) cw.writePixel(outX, dithered);
       }
 
@@ -401,7 +420,10 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
 
         uint8_t dithered = ditherPixel(gray, outX, outY, useDithering, oneBit, blueNoise, tone);
-        pw.writePixel(outX, dithered);
+        if (levels)
+          levels[outX - rowX] = dithered;
+        else
+          pw.writePixel(outX, dithered);
         if (caching) cw.writePixel(outX, dithered);
       }
 
@@ -421,7 +443,10 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
         uint8_t gray = (uint8_t)((top * fyInv + bot * fy) >> FP_SHIFT);
 
         uint8_t dithered = ditherPixel(gray, outX, outY, useDithering, oneBit, blueNoise, tone);
-        pw.writePixel(outX, dithered);
+        if (levels)
+          levels[outX - rowX] = dithered;
+        else
+          pw.writePixel(outX, dithered);
         if (caching) cw.writePixel(outX, dithered);
       }
     }
@@ -440,6 +465,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
     const int outY = cfgY + dstY;
     pw.beginRow(outY);
     if (caching) cw.beginRow(outY, ctx->config->y);
+    uint8_t* const levels = ctx->levels.beginRow(pw, rowX, rowWidth, outY);
 
     int ly0 = (int)(((int64_t)dstY * invScaleFPY) >> FP_SHIFT) - blockY;
     int ly1 = (int)(((int64_t)(dstY + 1) * invScaleFPY) >> FP_SHIFT) - blockY;
@@ -470,7 +496,10 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
       const uint8_t gray = static_cast<uint8_t>(sum / count);  // count >= 1 by construction
 
       uint8_t dithered = ditherPixel(gray, outX, outY, useDithering, oneBit, blueNoise, tone);
-      pw.writePixel(outX, dithered);
+      if (levels)
+        levels[outX - rowX] = dithered;
+      else
+        pw.writePixel(outX, dithered);
       if (caching) cw.writePixel(outX, dithered);
     }
   }
@@ -726,7 +755,10 @@ bool JpegToFramebufferConverter::decodeToFramebuffer(const std::string& imagePat
 
   unsigned long decodeStart = millis();
   ctx.lastYieldMs = decodeStart;
+  // After the cache: that allocation comes first, and this one can fail safely.
+  ctx.levels.allocate(std::min(destWidth, ctx.screenWidth - config.x), "JPG");
   rc = jpeg->decode(0, 0, jpegScaleOption);
+  ctx.levels.flush();  // rows still pending when the decode ended, also on failure
   unsigned long decodeTime = millis() - decodeStart;
 
   if (rc != 1) {

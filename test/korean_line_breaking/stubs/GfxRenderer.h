@@ -22,6 +22,7 @@ enum class BidiBaseDir : signed char { AUTO = -1, LTR = 0, RTL = 1 };
 class GfxRenderer {
  public:
   enum class TextMeasureMode { Layout, Rendered };
+  bool glyphIntersectsStrip(int, int, int, int) const { return true; }
   int getScreenWidth() const { return 480; }
   int getScreenHeight() const { return 800; }
   int getLineHeight(int, float = 1.0f) const { return 16; }

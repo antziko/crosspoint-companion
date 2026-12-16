@@ -381,6 +381,16 @@ class EpubReaderActivity final : public Activity {
   // (see commitReadingTime). onExit flushes only the remaining delta, so a crash
   // mid-session loses at most one checkpoint interval, not the whole session.
   uint32_t sessionCommittedSecs = 0;
+  // Where this session's checkpoints went, so the summary's Skip can take them back out. One
+  // entry per (dated, day); a session crossing midnight uses two. A third day folds into the last.
+  struct SessionChunk {
+    bool used = false;
+    bool dated = false;
+    uint16_t year = 0;
+    uint8_t month = 0, day = 0, dayOfWeek = 0;
+    uint32_t seconds = 0;
+  };
+  SessionChunk sessionChunks_[2];
   // --- Inline flashcard review, session-scoped state --------------------------------
   // The review clock counts from the moment this reading session began, not from the book's
   // lifetime odometer: opening a book always buys a full interval of undisturbed reading.
@@ -1004,6 +1014,8 @@ class EpubReaderActivity final : public Activity {
   // stats, dated history) if it crosses the min-session threshold and the
   // uncommitted delta is at least minDeltaSecs. Main-task only.
   void commitReadingTime(uint32_t minDeltaSecs);
+  // Summary Skip: removes this session's committed reading time and restarts the session clock.
+  void discardSessionTime();
   // returnMark=true drops a session "return here" bookmark (distinct icon) used when
   // jumping to another chapter, so the user can get back to where they were.
   // lightRefresh=true performs a status-bar-only windowed panel update instead of a
@@ -1021,7 +1033,7 @@ class EpubReaderActivity final : public Activity {
   void leaveReader(std::function<void()> leave);
   // Shows this session's reading summary when it is worth a screen; Done runs then(), Cancel
   // returns to the book. Returns whether it was shown.
-  bool showSessionSummary(std::function<void()> then);
+  bool showSessionSummary(std::function<void()> then, bool forSleep = false);
   bool sessionSummaryPending() const;
   // The "sync before sleep" prompt; true when it was wanted and shown.
   bool showSleepSyncPrompt();

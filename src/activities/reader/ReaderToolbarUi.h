@@ -69,6 +69,7 @@ class ReaderToolbarUi : public UiAppHost {
     bool routed = false;  // the gate was open and a touch frame was routed
     int x = 0;            // touch position of the routed frame (logical px)
     int y = 0;
+    freeink::ui::Rect rowRect{};  // Row: the tapped row's hit rect, for the tap flash
   };
 
   explicit ReaderToolbarUi(GfxRenderer& renderer);

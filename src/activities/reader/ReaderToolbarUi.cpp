@@ -94,6 +94,9 @@ ReaderToolbarUi::Routed ReaderToolbarUi::route(const MappedInputManager& input) 
   // (dragPermille set), and re-paginating a chapter per frame would be seconds
   // of work per swipe.
   if (pending_.event == Event::Scrub && !touch.snap.touchReleased) pending_.event = Event::None;
+  if (pending_.event == Event::Row) {
+    if (const auto* hit = app.publishedHitAt(touch.snap.touchX, touch.snap.touchY)) pending_.rowRect = hit->rect;
+  }
   return pending_;
 }
 

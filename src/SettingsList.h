@@ -515,10 +515,9 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
                                  StrId::STR_PAGES_10, StrId::STR_PAGES_15},
                                 "nightRefreshFrequency", StrId::STR_DISP_EINK));
   // EEGO A4 diagnostic (temporary): fast-page drive and cleanup variants.
-  v.push_back(SettingInfo::Enum(
-      StrId::STR_NIGHT_HELD_DRIVE, &CrossPointSettings::nightHeldDrive,
-      {StrId::STR_NHD_A, StrId::STR_NHD_B, StrId::STR_NHD_C, StrId::STR_NHD_D, StrId::STR_NHD_E, StrId::STR_NHD_F},
-      "diagNightHeldDrive", StrId::STR_DISP_EINK));
+  v.push_back(SettingInfo::Enum(StrId::STR_NIGHT_HELD_DRIVE, &CrossPointSettings::nightHeldDrive,
+                                {StrId::STR_NHD_A, StrId::STR_NHD_B, StrId::STR_NHD_C, StrId::STR_NHD_D},
+                                "diagNightHeldDrive", StrId::STR_DISP_EINK));
   v.push_back(
       SettingInfo::Enum(StrId::STR_CLEAN_REFRESH_TEST, &CrossPointSettings::cleanRefreshTest,
                         {StrId::STR_CRT_A, StrId::STR_CRT_B, StrId::STR_CRT_C, StrId::STR_CRT_D, StrId::STR_CRT_E},
@@ -526,6 +525,9 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
   v.push_back(SettingInfo::Enum(StrId::STR_FAST_SPEED_TEST, &CrossPointSettings::fastSpeedTest,
                                 {StrId::STR_FST_A, StrId::STR_FST_B, StrId::STR_FST_C, StrId::STR_FST_D},
                                 "diagFastSpeed", StrId::STR_DISP_EINK));
+  v.push_back(SettingInfo::Enum(StrId::STR_GRAY_LUT_TEST, &CrossPointSettings::grayLutTest,
+                                {StrId::STR_GLT_A, StrId::STR_GLT_B, StrId::STR_GLT_C, StrId::STR_GLT_D}, "diagGrayLut",
+                                StrId::STR_DISP_EINK));
   v.push_back(SettingInfo::Enum(StrId::STR_SCREEN_CHANGE_CLEAN, &CrossPointSettings::screenChangeClean,
                                 {StrId::STR_STATE_OFF, StrId::STR_NIGHT_ONLY, StrId::STR_ALWAYS}, "screenChangeClean",
                                 StrId::STR_DISP_EINK));
@@ -894,9 +896,10 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
   // OPDS download filename format: persisted + web-exposed, category-less so it is hidden
   // from the on-device Settings screen (cycled from the OPDS server list). Downloads use
   // this branch's per-server folder model, so no global download-folder setting is added. (#2571)
-  v.push_back(SettingInfo::Enum(StrId::STR_OPDS_FILENAME_FORMAT, &CrossPointSettings::opdsFilenameFormat,
-                                {StrId::STR_FMT_AUTHOR_TITLE, StrId::STR_FMT_TITLE_AUTHOR, StrId::STR_FMT_TITLE},
-                                "opdsFilenameFormat"));
+  v.push_back(SettingInfo::Enum(
+      StrId::STR_OPDS_FILENAME_FORMAT, &CrossPointSettings::opdsFilenameFormat,
+      {StrId::STR_FMT_AUTHOR_TITLE, StrId::STR_FMT_TITLE_AUTHOR, StrId::STR_FMT_TITLE, StrId::STR_FMT_SERVER_FILENAME},
+      "opdsFilenameFormat"));
 
   // --- KOReader Sync (web-only, uses KOReaderCredentialStore) ---
   v.push_back(SettingInfo::DynamicString(

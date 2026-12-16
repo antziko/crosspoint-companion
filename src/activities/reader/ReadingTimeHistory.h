@@ -69,6 +69,11 @@ struct ReadingTimeHistory {
   // HalClock::getDate(): 1=Sunday .. 7=Saturday.
   void recordDay(uint16_t year, uint8_t month, uint8_t day, uint8_t dayOfWeek, uint32_t seconds);
 
+  // Takes back `seconds` that recordDay() added for this date (a discarded session): from the
+  // matching week, month and year buckets, and from the heatmap when the date is still the
+  // anchor day. Buckets that have rolled out of the ring are left alone.
+  void removeDay(uint16_t year, uint8_t month, uint8_t day, uint8_t dayOfWeek, uint32_t seconds);
+
   // Reading-intensity level recorded `daysAgo` days before the most recent
   // recorded day (0 = most recent day itself). None for untracked/out-of-range days.
   HeatmapLevel getHeatmapLevel(size_t daysAgo) const;

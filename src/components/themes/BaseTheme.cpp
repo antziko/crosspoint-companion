@@ -1417,7 +1417,8 @@ void BaseTheme::fillPopupProgress(const GfxRenderer& renderer, const Rect& layou
     }
   }
 
-  renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  // Only the bar changed since the popup's own paint.
+  renderer.displayWindowRegion(barX, barY, barWidth, barHeight);
 }
 
 namespace {

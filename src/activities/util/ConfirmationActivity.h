@@ -31,11 +31,12 @@ class ConfirmationActivity : public Activity {
   std::vector<std::string> bodyLines;
   int startY = 0;
   int lineHeight = 0;
+  bool requireChoice = false;  // Back does not answer: one of the two buttons must be picked
 
  public:
   ConfirmationActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& heading,
                        const std::string& body, const std::string& cancelLabel = "",
-                       const std::string& confirmLabel = "");
+                       const std::string& confirmLabel = "", bool requireChoice = false);
 
   void onEnter() override;
   void loop() override;

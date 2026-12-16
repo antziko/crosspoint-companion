@@ -15,6 +15,7 @@
 #include "DirectPixelWriter.h"
 #include "DitherUtils.h"
 #include "PixelCache.h"
+#include "PortraitImageRows.h"
 
 namespace {
 
@@ -39,6 +40,8 @@ struct GifContext {
   bool caching{false};
   bool success{true};
   uint32_t lastYieldMs{0};
+  // Batches finished rows across callbacks into framebuffer bytes on the S3 boards.
+  portraitImage::LevelBatch levels;
 };
 
 void updateGrayPalette(const GIFDRAW* pDraw, GifContext& ctx) {
@@ -93,13 +96,17 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
     int srcX = 0;
     int error = 0;
     const int outXBase = ctx.config->x;
+    uint8_t* const levels = ctx.levels.beginRow(pw, outXBase, std::min(ctx.dstWidth, ctx.screenWidth - outXBase), outY);
 
     for (int dstX = 0; dstX < ctx.dstWidth; ++dstX) {
       const int outX = outXBase + dstX;
       if (outX < ctx.screenWidth) {
         const uint8_t gray = grayRow[srcX];
         const uint8_t ditheredGray = ditherPixel(gray, outX, outY, useDithering, oneBit, blueNoise);
-        pw.writePixel(outX, ditheredGray);
+        if (levels)
+          levels[outX - outXBase] = ditheredGray;
+        else
+          pw.writePixel(outX, ditheredGray);
         if (caching) cw.writePixel(outX, ditheredGray);
       }
 
@@ -355,6 +362,8 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
 
   int delayMs = 0;
   ctx.lastYieldMs = millis();
+  // After the cache: that allocation comes first, and this one can fail safely.
+  ctx.levels.allocate(std::min(ctx.dstWidth, ctx.screenWidth - config.x), "GIF");
   const int frameState = gif->playFrame(false, &delayMs, &ctx);
   if (!ctx.success || (gif->getLastError() != GIF_SUCCESS && gif->getLastError() != GIF_EMPTY_FRAME)) {
     LOG_ERR("GIF", "GIF decode failed (state=%d, err=%d)", frameState, gif->getLastError());
@@ -363,6 +372,7 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
   }
 
   processGapRowsUpTo(ctx.srcHeight, ctx);
+  ctx.levels.flush();  // rows still pending when the frame ended
   if (!ctx.success) {
     LOG_ERR("GIF", "GIF post-process failed: %s", imagePath.c_str());
     abortCache();

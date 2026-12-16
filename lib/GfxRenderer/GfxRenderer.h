@@ -510,6 +510,7 @@ class GfxRenderer {
   void drawBitmap(const Bitmap& bitmap, int x, int y, int maxWidth, int maxHeight, float cropX = 0,
                   float cropY = 0) const;
   void drawBitmap1Bit(const Bitmap& bitmap, int x, int y, int maxWidth, int maxHeight) const;
+  bool drawBitmapResampled(const Bitmap& bitmap, int x, int y, int cropPixX, int cropPixY, float scale) const;
   // Counter-invert content images in the logical framebuffer so output-level night mode
   // leaves their original polarity unchanged (photos stay photos, not negatives).
   // No-op unless the display is actually inverted.

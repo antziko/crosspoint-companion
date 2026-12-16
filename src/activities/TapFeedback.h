@@ -19,8 +19,9 @@ inline void flashTap(const GfxRenderer& renderer, const int x, const int y, cons
 
 // The standard touch behaviour of an on-screen button: drawn pressed while a finger rests on
 // it, acted on when the finger lifts there, released without acting when it slides off or the
-// contact becomes a swipe. A tap too quick to register a press is still acted on; the caller
-// shows it pressed first (Result::shownPressed is false then).
+// contact becomes a swipe. A tap too quick to register a press is acted on without a fill: the
+// action's own repaint answers it (Result::shownPressed is false then). A fill is a full panel
+// refresh (~0.6 s on the EEGO), so it waits for a rest longer than a tap (median ~110 ms).
 //
 // The caller paints: poll() only says what changed. Call it every loop() frame the buttons are
 // on screen, so a release is seen. reset() when a repaint has drawn every button released.
@@ -52,7 +53,7 @@ class ButtonPress {
       pressed_ = -1;
       return r;
     }
-    if (input.wasScreenTouchDown(x, y)) {
+    if (input.wasScreenTouchDownFor(x, y, kFillDelayMs)) {
       const int i = hit(ctx, x, y);
       if (i >= 0) {
         if (i == pressed_) return r;  // Down repeats every held frame
@@ -85,6 +86,7 @@ class ButtonPress {
   void reset() { pressed_ = -1; }
 
  private:
+  static constexpr unsigned long kFillDelayMs = 220;
   int pressed_ = -1;
 };
 

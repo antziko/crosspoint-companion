@@ -1651,6 +1651,28 @@ uint32_t sourceSizeOf(const std::string& path) {
 }
 
 constexpr char SOURCE_SIZE_FILE[] = "/source.size";
+// Stored after the size: covers and thumbnails made before this format are drawn again.
+// 1: PNG covers take gray as (77 R + 150 G + 29 B) / 256, as book pictures do.
+constexpr uint8_t COVER_FORMAT = 1;
+
+// The cover BMPs (cover*.bmp) and thumbnails (thumb_*); they are made again on demand.
+void removeCoverFiles(const std::string& cachePath) {
+  std::vector<std::string> covers;
+  covers.reserve(8);
+  {
+    HalFile dir = Storage.open(cachePath.c_str());
+    if (dir && dir.isDirectory()) {
+      for (HalFile entry = dir.openNextFile(); entry; entry = dir.openNextFile()) {
+        char name[96];
+        if (entry.isDirectory() || entry.getName(name, sizeof(name)) == 0) continue;
+        const size_t len = strlen(name);
+        const bool coverBmp = strncmp(name, "cover", 5) == 0 && len > 4 && strcmp(name + len - 4, ".bmp") == 0;
+        if (coverBmp || strncmp(name, "thumb_", 6) == 0) covers.emplace_back(name);
+      }
+    }
+  }
+  for (const auto& name : covers) Storage.remove((cachePath + "/" + name).c_str());
+}
 
 // Extracted images (img_*), and with thumbs the cover thumbnails. Names are collected first:
 // removing entries while the directory is being walked is not safe.
@@ -1678,18 +1700,25 @@ void Epub::dropCacheIfSourceChanged() const {
   const std::string stampPath = cachePath + SOURCE_SIZE_FILE;
   bool stamped = false;
   uint32_t stampedSize = 0;
+  uint8_t stampedCovers = 0;  // stamps from before the cover format have none
   if (Storage.exists(stampPath.c_str())) {
     HalFile stamp;
-    uint8_t data[4];
-    if (Storage.openFileForRead("EBP", stampPath, stamp) && stamp.read(data, 4) == 4) {
+    uint8_t data[5] = {};
+    const int got = Storage.openFileForRead("EBP", stampPath, stamp) ? stamp.read(data, sizeof(data)) : 0;
+    if (got >= 4) {
       stampedSize = data[0] | (data[1] << 8) | (data[2] << 16) | (static_cast<uint32_t>(data[3]) << 24);
       stamped = true;
+      if (got == 5) stampedCovers = data[4];
     }
   }
-  if (stamped && stampedSize == size) return;
+  if (stamped && stampedSize == size && stampedCovers == COVER_FORMAT) return;
+  if (stamped && stampedSize == size) {
+    SdDebugLog::log("EBP", "cover format %u -> %u: covers and thumbnails dropped", stampedCovers, COVER_FORMAT);
+    removeCoverFiles(cachePath);
+  }
 
   // No stamp: a cache from before the stamp existed, or a first open. It is taken as current.
-  if (stamped) {
+  if (stamped && stampedSize != size) {
     LOG_INF("EBP", "Book replaced (%u -> %u bytes): dropping its derived caches", static_cast<unsigned>(stampedSize),
             static_cast<unsigned>(size));
     SdDebugLog::log("EBP", "book replaced %u -> %u bytes: derived caches dropped", static_cast<unsigned>(stampedSize),
@@ -1707,13 +1736,14 @@ void Epub::dropCacheIfSourceChanged() const {
       if (Storage.exists(path.c_str())) Storage.removeDir(path.c_str());
     }
     removeExtractedFiles(cachePath, true);
+    removeCoverFiles(cachePath);
   }
 
   setupCacheDir();
   HalFile stamp;
   if (Storage.openFileForWrite("EBP", stampPath, stamp)) {
-    const uint8_t data[4] = {static_cast<uint8_t>(size), static_cast<uint8_t>(size >> 8),
-                             static_cast<uint8_t>(size >> 16), static_cast<uint8_t>(size >> 24)};
+    const uint8_t data[5] = {static_cast<uint8_t>(size), static_cast<uint8_t>(size >> 8),
+                             static_cast<uint8_t>(size >> 16), static_cast<uint8_t>(size >> 24), COVER_FORMAT};
     stamp.write(data, sizeof(data));
   }
 }

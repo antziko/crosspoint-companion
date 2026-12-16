@@ -9,6 +9,9 @@
 // TextBlock (splitting a ruby annotation into the same "characters" for ruby-align: space-around).
 namespace CjkBreaks {
 
+// Closing punctuation (and dashes) that must not start a line.
+bool isNoBreakBeforeCjkPunctuation(uint32_t cp);
+
 // True when a line break is allowed between two adjacent codepoints (UAX#14-like CJK rules).
 bool boundaryAllowsBreak(uint32_t leftCp, uint32_t rightCp);
 

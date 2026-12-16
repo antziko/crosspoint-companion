@@ -2593,7 +2593,6 @@ void DictionaryDefinitionActivity::loop() {
   }
   if (press.event == ButtonPress::Event::Tapped) {
     if (press.previous >= 0) invertFooterControl(press.previous);
-    if (!press.shownPressed) invertFooterControl(press.index);
     // Each action repaints (or opens a screen that does), which puts the control back.
     if (press.index == FOOTER_DEL) {
       promptDeleteCard();

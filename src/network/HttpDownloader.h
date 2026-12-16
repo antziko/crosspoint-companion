@@ -36,6 +36,13 @@ class HttpDownloader {
   static int lastStatus();
 
   /**
+   * Content-Disposition header of the last downloadToFile() response whose body
+   * arrived, or "" when the server sent none (always "" on the esp_http_client
+   * path). Like lastStatus(), valid until the next request.
+   */
+  static const std::string& lastContentDisposition();
+
+  /**
    * Fetch text content from a URL with optional credentials.
    */
   static bool fetchUrl(const std::string& url, std::string& outContent, const std::string& username = "",

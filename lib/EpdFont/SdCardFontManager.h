@@ -38,8 +38,12 @@ class SdCardFontManager {
   // reader's arena, so a dictionary-only size left resident permanently costs contiguous heap.
   // Keeps the reader-size font at index 0 (getFontId() depends on it) and any size currently
   // registered as a UI fallback target (setupUiFallbacks loads CJK UI sizes through the same
-  // path). Returns the count unloaded.
-  int unloadExtraSizes(GfxRenderer& renderer);
+  // path), and the ids in `keep` (a book's own sizes). Returns the count unloaded.
+  int unloadExtraSizes(GfxRenderer& renderer, const int* keep = nullptr, int keepCount = 0);
+
+  // Unload one additively-loaded size by font id. The reader-size font and UI fallback targets
+  // stay. True when it was unloaded.
+  bool unloadExtraSize(GfxRenderer& renderer, int fontId);
 
   // Look up the font ID for the loaded family. Returns 0 if nothing loaded
   // or familyName doesn't match.

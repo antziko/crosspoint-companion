@@ -15,6 +15,7 @@
 
 #include "Epub/FootnoteEntry.h"
 #include "Epub/ParsedText.h"
+#include "Epub/ReaderRenderSpec.h"
 #include "Epub/blocks/ImageBlock.h"
 #include "Epub/blocks/TextBlock.h"
 #include "Epub/css/CssParser.h"
@@ -102,6 +103,16 @@ class ChapterHtmlSlimParser {
   // The book's primary language subtag, packed by OtherLanguage::code(); 0 = unknown.
   uint16_t bookLanguage = 0;
   float otherLangLineCompression = 0.0f;
+  int8_t otherLangCharSpacing = ReaderRenderSpec::OTHER_LANG_SAME;  // see setOtherLanguageSpacing()
+  uint8_t otherLangParaSpacing = 0;
+  // Letter spacing and paragraph level of a block: its own when it is in the other language.
+  int8_t characterSpacingFor(const BlockStyle& style) const {
+    return style.langOther && otherLangCharSpacing != ReaderRenderSpec::OTHER_LANG_SAME ? otherLangCharSpacing
+                                                                                        : characterSpacing;
+  }
+  uint8_t paragraphSpacingFor(const BlockStyle& style) const {
+    return style.langOther && otherLangParaSpacing != 0 ? otherLangParaSpacing : paragraphSpacing;
+  }
   // The line spacing a laid-out line advances by: its own when it is in the other language.
   float lineCompressionFor(const TextBlock& line) const {
     return otherLangLineCompression > 0.0f && line.getBlockStyle().otherLang ? otherLangLineCompression
@@ -152,6 +163,10 @@ class ChapterHtmlSlimParser {
     CssTextAlign textAlign = CssTextAlign::Left;
     bool hasSup = false, sup = false;
     bool hasSub = false, sub = false;
+    bool hasTextTransform = false;
+    CssTextTransform textTransform = CssTextTransform::None;
+    bool hasSmallCaps = false, smallCaps = false;
+    float fontScale = 0.0f;  // the element's font-size against its parent's; 0 = none
   };
   std::vector<StyleStackEntry> inlineStyleStack;
   std::vector<BlockStyle> blockStyleStack;  // accumulated block styles from open ancestor elements
@@ -165,6 +180,10 @@ class ChapterHtmlSlimParser {
   CssTextAlign effectiveTextAlign = CssTextAlign::Left;
   bool effectiveSup = false;
   bool effectiveSub = false;
+  CssTextTransform effectiveTextTransform = CssTextTransform::None;
+  bool effectiveSmallCaps = false;
+  float effectiveInlineScale = 1.0f;  // inline font-size against the block's (book styles only)
+  bool capitalizePending = false;     // text-transform: capitalize has not reached this word's first letter
   static constexpr size_t MAX_GRID_TABLE_COLUMNS = 6;
   static constexpr size_t MAX_GRID_TABLE_CELL_WORDS = 32;
   static constexpr size_t MAX_GRID_TABLE_CELL_BYTES = 512;
@@ -488,6 +507,15 @@ class ChapterHtmlSlimParser {
   void applyBlockFontFamily(BlockStyle& ownStyle, const CssStyle& cssStyle, const char* tagName);
   // Font to lay the current text block out in; records its size on the block.
   int layoutFontFor(ParsedText& block);
+  // Inline small caps and font sizes (WordFont.h). Entries take them from the element's CSS.
+  void applyCaseAndSizeToEntry(StyleStackEntry& entry, const CssStyle& css, const char* tagName) const;
+  // The size byte for the word being flushed, from the effective inline style.
+  uint8_t inlineWordSize();
+  // Small-caps size byte for a block: SMALL_CAPS | the small size (0 when none loads).
+  uint8_t smallCapsSize(const BlockStyle& style);
+  // Records a size the section's lines use in its header (loaded again before the section draws).
+  void noteUsedPt(uint8_t pt);
+  void armFirstLineStyle(const char* tagName, const std::string& classAttr);
   bool insidePre() const { return preDepth != INT_MAX && tableDepth == 0; }
   void breakPreLine();
   void emitPreBox();
@@ -561,6 +589,12 @@ class ChapterHtmlSlimParser {
   }
   // Other-language lines' line spacing multiplier; 0 = the text's.
   void setOtherLanguageLineCompression(const float compression) { otherLangLineCompression = compression; }
+  // Other-language letter spacing (px, ReaderRenderSpec::OTHER_LANG_SAME = the text's) and
+  // paragraph spacing level after its paragraphs (0 = the text's).
+  void setOtherLanguageSpacing(const int8_t character, const uint8_t paragraph) {
+    otherLangCharSpacing = character;
+    otherLangParaSpacing = paragraph;
+  }
   // The reader-font sizes the lines laid out so far use; 0-terminated when fewer than the max.
   const uint8_t* usedFontPts() const { return usedPts; }
   void setPublisherFonts(const uint8_t mode) { publisherFonts = mode; }

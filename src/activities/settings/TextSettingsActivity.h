@@ -90,7 +90,17 @@ class TextSettingsActivity final : public UiTabListActivity {
     Count
   };
   // Settings shows the defaults (Vertical..OtherLines); a book shows Language..OtherDict.
-  enum class LangRow { Language, Vertical, Furigana, OtherSize, OtherLines, OtherDict, Count };
+  enum class LangRow {
+    Language,
+    Vertical,
+    Furigana,
+    OtherSize,
+    OtherLines,
+    OtherLetters,
+    OtherParas,
+    OtherDict,
+    Count
+  };
   // Flashcard face style and review options, all global.
   enum class CardRow {
     FontSize,

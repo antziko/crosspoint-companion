@@ -685,7 +685,6 @@ bool FlashcardListActivity::handleTapBar() {
     case ButtonPress::Event::Tapped:
       break;
   }
-  if (r.event == ButtonPress::Event::Tapped && !r.shownPressed) paintTapBar(r.index);
   runTapAction(actions[r.index], r.event == ButtonPress::Event::Held);
   return true;
 }

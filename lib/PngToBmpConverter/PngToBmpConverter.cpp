@@ -2,6 +2,7 @@
 
 #include <HalDisplay.h>
 #include <HalStorage.h>
+#include <ImageOpsConfig.h>
 #include <InflateStream.h>
 #include <Logging.h>
 #include <Memory.h>
@@ -13,6 +14,9 @@
 #include <new>  // std::nothrow
 
 #include "BitmapHelpers.h"
+#if CROSSPOINT_ACCELERATED_IMAGES
+#include <ImageOps.h>
+#endif
 
 // ============================================================================
 // IMAGE PROCESSING OPTIONS - Same as JpegToBmpConverter for consistency
@@ -324,6 +328,12 @@ static bool decodeScanline(PngDecodeContext& ctx) {
   return true;
 }
 
+// Gray of one pixel, weighted as book pictures are (Png/GifToFramebufferConverter). `stride` is
+// the byte step between channels: 2 for 16-bit samples, whose high byte comes first.
+static inline uint8_t rgbGray(const uint8_t* rgb, const int stride) {
+  return static_cast<uint8_t>((rgb[0] * 77u + rgb[stride] * 150u + rgb[2 * stride] * 29u) >> 8);
+}
+
 // Batch-convert an entire scanline to grayscale.
 // Branches once on colorType/bitDepth, then runs a tight loop for the whole row.
 static void convertScanlineToGray(const PngDecodeContext& ctx, uint8_t* grayRow) {
@@ -337,40 +347,52 @@ static void convertScanlineToGray(const PngDecodeContext& ctx, uint8_t* grayRow)
       } else if (ctx.bitDepth == 16) {
         for (uint32_t x = 0; x < w; x++) grayRow[x] = src[x * 2];
       } else {
+        // 255 / mask is exact for depths 1, 2 and 4.
+        const uint8_t scale = static_cast<uint8_t>(255 / ((1 << ctx.bitDepth) - 1));
+#if CROSSPOINT_ACCELERATED_IMAGES
+        imageops::unpackIndexSpan(src, grayRow, w, static_cast<imageops::IndexDepth>(ctx.bitDepth));
+        for (uint32_t x = 0; x < w; x++) grayRow[x] *= scale;
+#else
         const int ppb = 8 / ctx.bitDepth;
         const uint8_t mask = (1 << ctx.bitDepth) - 1;
         for (uint32_t x = 0; x < w; x++) {
           int shift = (ppb - 1 - (x % ppb)) * ctx.bitDepth;
-          grayRow[x] = (src[x / ppb] >> shift & mask) * 255 / mask;
+          grayRow[x] = (src[x / ppb] >> shift & mask) * scale;
         }
+#endif
       }
       break;
 
     case PNG_COLOR_RGB:
       if (ctx.bitDepth == 8) {
         // Fast path: most common EPUB cover format
-        for (uint32_t x = 0; x < w; x++) {
-          const uint8_t* p = src + x * 3;
-          grayRow[x] = (p[0] * 25 + p[1] * 50 + p[2] * 25) / 100;
-        }
+#if CROSSPOINT_ACCELERATED_IMAGES
+        imageops::rgb24ToGraySpan(src, grayRow, w);
+#else
+        for (uint32_t x = 0; x < w; x++) grayRow[x] = rgbGray(src + x * 3, 1);
+#endif
       } else {
-        for (uint32_t x = 0; x < w; x++) {
-          grayRow[x] = (src[x * 6] * 25 + src[x * 6 + 2] * 50 + src[x * 6 + 4] * 25) / 100;
-        }
+        for (uint32_t x = 0; x < w; x++) grayRow[x] = rgbGray(src + x * 6, 2);
       }
       break;
 
     case PNG_COLOR_PALETTE: {
-      const int ppb = 8 / ctx.bitDepth;
-      const uint8_t mask = (1 << ctx.bitDepth) - 1;
+      // ctx.palette holds one gray byte per entry (compacted after PLTE).
       const uint8_t* pal = ctx.palette;
       const int palSize = ctx.paletteSize;
+#if CROSSPOINT_ACCELERATED_IMAGES
+      imageops::unpackIndexSpan(src, grayRow, w, static_cast<imageops::IndexDepth>(ctx.bitDepth));
+      for (uint32_t x = 0; x < w; x++) grayRow[x] = pal[grayRow[x] < palSize ? grayRow[x] : 0];
+#else
+      const int ppb = 8 / ctx.bitDepth;
+      const uint8_t mask = (1 << ctx.bitDepth) - 1;
       for (uint32_t x = 0; x < w; x++) {
         int shift = (ppb - 1 - (x % ppb)) * ctx.bitDepth;
         uint8_t idx = (src[x / ppb] >> shift) & mask;
         if (idx >= palSize) idx = 0;
-        grayRow[x] = (pal[idx * 3] * 25 + pal[idx * 3 + 1] * 50 + pal[idx * 3 + 2] * 25) / 100;
+        grayRow[x] = pal[idx];
       }
+#endif
       break;
     }
 
@@ -384,14 +406,9 @@ static void convertScanlineToGray(const PngDecodeContext& ctx, uint8_t* grayRow)
 
     case PNG_COLOR_RGBA:
       if (ctx.bitDepth == 8) {
-        for (uint32_t x = 0; x < w; x++) {
-          const uint8_t* p = src + x * 4;
-          grayRow[x] = (p[0] * 25 + p[1] * 50 + p[2] * 25) / 100;
-        }
+        for (uint32_t x = 0; x < w; x++) grayRow[x] = rgbGray(src + x * 4, 1);
       } else {
-        for (uint32_t x = 0; x < w; x++) {
-          grayRow[x] = (src[x * 8] * 25 + src[x * 8 + 2] * 50 + src[x * 8 + 4] * 25) / 100;
-        }
+        for (uint32_t x = 0; x < w; x++) grayRow[x] = rgbGray(src + x * 8, 2);
       }
       break;
 
@@ -464,6 +481,10 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
 
   switch (colorType) {
     case PNG_COLOR_GRAYSCALE:
+      if (bitDepth != 1 && bitDepth != 2 && bitDepth != 4 && bitDepth != 8 && bitDepth != 16) {
+        LOG_ERR("PNG", "Unsupported grayscale PNG bit depth: %u", bitDepth);
+        return false;
+      }
       if (bitDepth == 16) {
         bytesPerPixel = 2;
         rawRowBytes = width * 2;
@@ -481,6 +502,10 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
       rawRowBytes = width * bytesPerPixel;
       break;
     case PNG_COLOR_PALETTE:
+      if (bitDepth != 1 && bitDepth != 2 && bitDepth != 4 && bitDepth != 8) {
+        LOG_ERR("PNG", "Unsupported indexed PNG bit depth: %u", bitDepth);
+        return false;
+      }
       bytesPerPixel = 1;
       rawRowBytes = (width * bitDepth + 7) / 8;
       break;
@@ -560,6 +585,16 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
     }
   }
 
+  if (colorType == PNG_COLOR_PALETTE) {
+    // Gray once per entry instead of once per pixel; compacts in place (entry i reads bytes
+    // 3i..3i+2, all at or after byte i). A missing PLTE keeps the entry-zero fallback.
+    const int entries = ctx.paletteSize > 0 ? ctx.paletteSize : 1;
+    for (int i = 0; i < entries; ++i) {
+      const uint8_t* rgb = ctx.palette + i * 3;
+      ctx.palette[i] = rgbGray(rgb, 1);
+    }
+  }
+
   if (!foundIdat) {
     LOG_ERR("PNG", "No IDAT chunk found");
 
@@ -573,8 +608,8 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
     return false;
   }
   ctx.reader.setFill(pngIdatFillCallback, &ctx);
-  // PNG IDAT data is zlib-wrapped (2-byte header + trailing adler32)
-  ctx.reader.setZlibWrapped();
+  // Keep zlib framing but skip the extra checksum pass over the cover pixels.
+  ctx.reader.setZlibWrapped(InflateStream::Adler32::Skip);
 
   // Calculate output dimensions (same logic as JpegToBmpConverter)
   int outWidth = width;

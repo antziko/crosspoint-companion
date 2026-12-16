@@ -187,6 +187,20 @@ class SdCardFontSystem {
   SdCardFontManager manager_;
   std::atomic<bool> registryDirty_{false};
 
+  // Extra .cpfont sizes of the reader family for a book's own text sizes (BookFontSizes), on every
+  // board. syncCpBookSizes points the size table at the resident reader .cpfont; the ids are kept
+  // through releaseExtraSizes (dictionary exit) and unloaded by releaseBookSizes.
+  void syncCpBookSizes(GfxRenderer& renderer);
+  void unloadCpBookSizes(GfxRenderer& renderer);
+  int loadCpBookSize(uint8_t pt);
+  static int loadCpBookSizeThunk(void* ctx, uint8_t pt);
+  static uint8_t snapCpBookSizeThunk(void* ctx, uint8_t pt);
+  static constexpr int MAX_CP_BOOK_SIZES = 3;
+  int cpBookIds_[MAX_CP_BOOK_SIZES] = {};
+  int cpBookCount_ = 0;
+  int cpBookReaderId_ = 0;  // the reader .cpfont the size table serves; 0 = none
+  GfxRenderer* cpBookRenderer_ = nullptr;
+
 #if CROSSPOINT_VECTOR_FONTS
   struct TtfSource {
     // Resident form: the whole file. Streamed form: a PSRAM prefix cache of the
