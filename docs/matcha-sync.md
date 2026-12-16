@@ -103,7 +103,8 @@ converter (it already strips the `｛furigana｝` matcha appends to reading line
 | `lib/hal/SdSystemDir.cpp` | `/.crosspoint` as the folder (translation sync) |
 | `lib/Epub/Epub/VerticalParsedText.h` | `VerticalGlyph::paragraphIndex` is 19 bits (matcha 20) to keep our `heavy` bit beside the 5-bit `fontSlot` |
 | `lib/Epub/Epub/VerticalSection.cpp` | `VSECTION_FILE_VERSION` is ours (193; matcha 165); our ruby gap kept, with matcha's bezel-inset ruby room; `notePageDrawnBetweenSlices` kept |
-| `lib/Epub/Epub/blocks/VerticalTextBlock.cpp` | Ruby x is our gap beside the base, clamped at matcha's visible edge |
+| `lib/Epub/Epub/blocks/VerticalTextBlock.cpp` | Ruby x is our gap beside the base, clamped at matcha's visible edge; ruby drawn inside a `GfxRenderer::SupScaleScope` (Furigana Size) |
+| `lib/Epub/Epub/VerticalSection.cpp` | Ruby band and first-column room use `ruby::partUp(emPx, spec.rubyScale)`, not a fixed half em |
 | `src/activities/reader/WordSelectionScan.cpp` | Kanji-number + counter units (八歳) left out: matcha's panel splits them, our StarDict lookup finds no entry for the unit |
 | `lib/Dict/WordLookup.cpp` | Honorific-prefix stem check (お帰り) kept from ours |
 
@@ -120,11 +121,11 @@ converter (it already strips the `｛furigana｝` matcha appends to reading line
 | `CssParser::collectVerticalStyles` | Reads OUR cache record format into a `CssStyle`, then `verticalBlockStyleOf` |
 | `CssParser::verticalBlockStyleOf` / `appendChapterVerticalStyles` | Margins, hanging and first-line indent, centre/end alignment, borders; a chapter's own `<style>` blocks. Never sets `fontScale32` or `blockAlign` (no `auto` unit) |
 | `ReaderFontScale.h` | `fontScaleTagForScale` and two helpers only; our horizontal sizing is `applyBlockFontScale` |
-| `GfxRenderer::drawTextScaled` / `drawTextRotated90CCWScaled`, `scale` on the vertical-cell functions | Pass-throughs: no scaled glyph path, and vertical text is always at scale 256 |
+| `GfxRenderer::drawTextScaled` / `drawTextRotated90CCWScaled`, `scale` on the vertical-cell functions | Pass-throughs: no scaled body-glyph path, and vertical text is always at scale 256 |
 | `ReaderRenderSpec::bookFontsSignature` | Always 0 |
-| `ReaderRenderSpec` | `furiganaEnabled`, `lineSpacingLevel`, `rightMarginPx`; `rubyScale` (always half) and `generatedRubyHidden` (always false) with `furiganaCacheByte` |
-| `lib/Epub/Epub/RubyText.h` | Only `ruby::drawsWithSup` (true at half size): no sized ruby faces |
-| `GfxRenderer::rubyScale()` / `drawsSyntheticSolid` | Ruby scale stays half; solid check via `getGlyphMetrics` index |
+| `ReaderRenderSpec` | `furiganaEnabled`, `lineSpacingLevel`, `rightMarginPx`; `rubyScale` (Furigana Size: global `langFuriganaSize`, per book in `cjk.bin` byte 9) and `generatedRubyHidden` (always false) with `furiganaCacheByte`, which the horizontal section header also stores (v125) |
+| `lib/Epub/Epub/RubyText.h` | Only `ruby::drawsWithSup`, always true: ruby of every size is the SUP box downscale (`renderCharScaled` at `supScale()`), not matcha's sized faces |
+| `GfxRenderer::rubyScale()` / `SupScaleScope` / `drawsSyntheticSolid` | The reader sets the scale from its spec; SUP draws at it only inside a scope, so real superscripts stay half size; solid check via `getGlyphMetrics` index |
 | `HalMemory::largestBlockFor` / `freeBytesFor` | Same as matcha (PSRAM counted from `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL`) |
 | `BookMetadataCache` / `ContentOpfParser` / `Epub::pageProgressionRtl()` | Spine direction, book.bin v11 (same number as matcha) |
 | `platformio.ini` | `-Ilib/Epub/Epub`, as matcha builds |
@@ -186,8 +187,10 @@ converter (it already strips the `｛furigana｝` matcha appends to reading line
   Gemini key/model settings page (`7ab3e9e1`; our `GEMINI_MODELS` chain stays), one input model
   for panels (`d209e69b`), and panels following Reversed Page Turn (`4cc8944e`; we have no such
   option).
-- Furigana Size (`fca59438`) and Furigana Book mode (`1b1d8182`): sizes other than half need
-  matcha's scaled glyph drawing; Book mode only hides ruby from matcha's furigana tools.
+- Furigana Book mode (`1b1d8182`): it only hides ruby from matcha's furigana tools. Furigana Size
+  (`fca59438`) is ported as 40/50/60/70 % through our SUP downscale (Text Settings > Lang).
+- Background `.idx.oft`/`.cspt` building (`9ceddb16`) is our own `DictIndexBuilder`, shared with
+  the Prepare screen and run from the reader's idle chain (`stepDictIndexBuild`).
 - Wake on power press, the Chinese headword font in the panel (`e5322da5`, needs
   `drawsInFallback`), and the selection bar's Translate button (we have none).
 - Translate To (`272ae112`) is re-implemented in `src/util/TranslationTarget.{h,cpp}` as a

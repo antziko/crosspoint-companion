@@ -10,6 +10,10 @@
 // run's box spans ascenderPx + descenderPx across its column.
 class GfxRenderer {
  public:
+  // Ruby measures at the ruby scale in the firmware; the stubs measure at one size.
+  struct SupScaleScope {
+    explicit SupScaleScope(const GfxRenderer&) {}
+  };
   static constexpr int EM_PX = 24;
   static constexpr int LATIN_PX = 6;
   static constexpr int SPACE_PX = 3;

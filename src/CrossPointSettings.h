@@ -716,6 +716,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   enum LANG_VERTICAL : uint8_t { LANG_VERTICAL_AUTO = 0, LANG_VERTICAL_ON = 1, LANG_VERTICAL_OFF = 2 };
   uint8_t langVertical = LANG_VERTICAL_AUTO;
   uint8_t langFurigana = 1;
+  uint8_t langFuriganaSize = 1;         // ruby::SIZE_SCALES index: 40/50/60/70 %
   uint8_t otherLangPercent = 0;         // OtherLanguage::PERCENTS; 0 = the book's CSS
   uint8_t otherLangLineSpacingIdx = 0;  // 0 = as the text, else LINE_COMPRESSION index + 1
   uint8_t otherLangCharSpacingIdx = 0;  // 0 = as the text, else characterSpacing value + 1

@@ -2711,7 +2711,7 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
   const int gapQuarterEms =
       furiganaEnabled ? kGapQuarterEmsWithRuby[clampedLineSpacing] : kGapQuarterEmsPlain[clampedLineSpacing];
   const int spacingGapPx = std::max(2, emPx * gapQuarterEms / 4);
-  const int rubyBandPx = (emPx + 1) / 2 + verticalRubyGapPx(emPx);
+  const int rubyBandPx = ruby::partUp(emPx, spec.rubyScale) + verticalRubyGapPx(emPx);
   b.layout.setColumnGapPx(furiganaEnabled ? std::max(spacingGapPx, rubyBandPx) : spacingGapPx);
   // Other Lines: the gap after a column of only other-language text, in eighths of the body em,
   // finer than the three book levels it brackets (+10% = 1/4, +30% = 1/2, +60% = 3/4 em). A
@@ -2734,7 +2734,8 @@ bool VerticalSection::startBuild(const ReaderRenderSpec& spec) {
     int insetTop = 0, insetRight = 0, insetBottom = 0, insetLeft = 0;
     renderer.getOrientedViewableTRBL(&insetTop, &insetRight, &insetBottom, &insetLeft);
     const int visibleMarginPx = std::max(0, static_cast<int>(spec.rightMarginPx) - insetRight);
-    b.layout.setRightPaddingPx(std::max(0, verticalRubyGapPx(emPx) + (emPx + 1) / 2 - visibleMarginPx));
+    b.layout.setRightPaddingPx(
+        std::max(0, verticalRubyGapPx(emPx) + ruby::partUp(emPx, spec.rubyScale) - visibleMarginPx));
   }
 
   b.sink.earlyRenderFn = earlyRenderFn_;

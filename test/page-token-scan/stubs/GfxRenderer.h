@@ -13,6 +13,10 @@ enum class BidiBaseDir : signed char { AUTO = -1, LTR = 0, RTL = 1 };
 
 class GfxRenderer {
  public:
+  // Ruby measures at the ruby scale in the firmware; the stubs measure at one size.
+  struct SupScaleScope {
+    explicit SupScaleScope(const GfxRenderer&) {}
+  };
   // Small-caps words (WordFont.h) also draw and match baselines.
   void drawText(int /*fontId*/, int /*x*/, int /*y*/, const char* /*text*/, bool /*black*/ = true,
                 uint8_t /*style*/ = 0, BidiUtils::BidiBaseDir /*dir*/ = BidiUtils::BidiBaseDir::AUTO,

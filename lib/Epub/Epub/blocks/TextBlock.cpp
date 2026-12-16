@@ -221,6 +221,7 @@ void TextBlock::render(const GfxRenderer& renderer, const int sectionFontId, con
   const bool blockHasRuby = hasRuby();
   std::vector<RubyDrawInfo> rubies;
   if (blockHasRuby && !scanning) {
+    const GfxRenderer::SupScaleScope rubyScope(renderer);
     rubies.resize(numWords);
     for (uint16_t i = 0; i < numWords; i++) {
       if (i < rubyTexts.size() && !rubyTexts[i].empty() && (wordStyle(i) & EpdFontFamily::RUBY_CONTINUE) == 0) {
@@ -370,6 +371,7 @@ void TextBlock::render(const GfxRenderer& renderer, const int sectionFontId, con
     // Horizontal ruby text rendering
     if (blockHasRuby && i < rubyTexts.size() && !rubyTexts[i].empty() &&
         (wordStyle(i) & EpdFontFamily::RUBY_CONTINUE) == 0) {
+      const GfxRenderer::SupScaleScope rubyScope(renderer);
       if (scanning) {
         renderer.drawText(fontId, 0, 0, rubyTexts[i].c_str(), true, EpdFontFamily::SUP);
       } else {

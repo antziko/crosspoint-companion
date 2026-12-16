@@ -509,16 +509,24 @@ enum class TextRotation { None, Rotated90CW, Rotated90CCW };
 
 // Shared glyph rendering logic for normal and rotated text.
 // Coordinate mapping and cursor advance direction are selected at compile time via the template parameter.
-// Render a glyph at 50% scale. Used for SUP/SUB style bits (and so for ruby).
+// v at an 8.8 scale, rounded down and up. At 128 these are v / 2 and (v + 1) / 2 exactly, the
+// halving SUP/SUB used before ruby sizes existed.
+static constexpr int supDown(const int v, const uint16_t scale) { return v * scale / 256; }
+static constexpr int supUp(const int v, const uint16_t scale) { return (v * scale + 255) / 256; }
+static_assert(supDown(-3, 128) == -3 / 2 && supUp(5, 128) == 3 && supUp(4, 128) == 2, "half size unchanged");
+
+// Render a glyph downscaled to scale/256 (128 = half size). Used for SUP/SUB style bits (and so
+// for ruby); the renderer's supScale() is the scale.
 //
-// The advance width is also halved in drawText() so layout reserves exactly the right
+// The advance width is scaled the same way in drawText() so layout reserves exactly the right
 // horizontal space for the scaled glyph.
 // Rotation mirrors renderCharImpl's Rotated90CCW mapping applied to the SCALED destination grid, for
-// vertical-text ruby whose half-size annotation holds a rotated glyph (a chounpu or a bracket).
+// vertical-text ruby whose annotation holds a rotated glyph (a chounpu or a bracket).
 template <TextRotation Rotation = TextRotation::None>
 static void renderCharScaled(const GfxRenderer& renderer, GfxRenderer::RenderMode renderMode,
                              const EpdFontFamily& fontFamily, const uint32_t cp, int cursorX, int cursorY,
                              const bool pixelState, const EpdFontFamily::Style style) {
+  const uint16_t scale = std::clamp<uint16_t>(renderer.supScale(), 32, 255);
   EpdGlyph scratch;
   uint32_t glyphIndex = GLYPH_INDEX_NONE;
   const EpdGlyph* glyph = fontFamily.getGlyphMetrics(cp, scratch, style, &glyphIndex);
@@ -526,12 +534,13 @@ static void renderCharScaled(const GfxRenderer& renderer, GfxRenderer::RenderMod
 
   const EpdFontData* fontData = fontFamily.getData(style);
   if (glyphIndex == GLYPH_INDEX_SOLID) {
+    const int w = supUp(glyph->width, scale);
+    const int h = supUp(glyph->height, scale);
     if constexpr (Rotation == TextRotation::Rotated90CCW) {
-      renderer.fillRect(cursorX + glyph->top / 2 - (glyph->height + 1) / 2 + 1, cursorY + glyph->left / 2,
-                        (glyph->height + 1) / 2, (glyph->width + 1) / 2, pixelState);
+      renderer.fillRect(cursorX + supDown(glyph->top, scale) - h + 1, cursorY + supDown(glyph->left, scale), h, w,
+                        pixelState);
     } else {
-      renderer.fillRect(cursorX + glyph->left / 2, cursorY - glyph->top / 2, (glyph->width + 1) / 2,
-                        (glyph->height + 1) / 2, pixelState);
+      renderer.fillRect(cursorX + supDown(glyph->left, scale), cursorY - supDown(glyph->top, scale), w, h, pixelState);
     }
     return;
   }
@@ -540,15 +549,15 @@ static void renderCharScaled(const GfxRenderer& renderer, GfxRenderer::RenderMod
 
   const int srcW = glyph->width;
   const int srcH = glyph->height;
-  const int dstW = (srcW + 1) / 2;  // ceil so odd-width glyphs aren't clipped
-  const int dstH = (srcH + 1) / 2;
+  const int dstW = supUp(srcW, scale);  // ceil so the last partial column isn't clipped
+  const int dstH = supUp(srcH, scale);
   // Scale the glyph bearing by the same factor so the scaled glyph sits at the correct
   // pixel offset from the (already-shifted) cursor position.
-  const int baseX = cursorX + glyph->left / 2;
-  const int baseY = cursorY - glyph->top / 2;
+  const int baseX = cursorX + supDown(glyph->left, scale);
+  const int baseY = cursorY - supDown(glyph->top, scale);
   // dstX/dstY index the scaled glyph grid; map them to the screen for the requested rotation.
-  const int outerBase = cursorX + glyph->top / 2;
-  const int innerBase = cursorY + glyph->left / 2;
+  const int outerBase = cursorX + supDown(glyph->top, scale);
+  const int innerBase = cursorY + supDown(glyph->left, scale);
   const bool is2Bit = fontData->is2Bit;
 
   // Raw sample: 2-bit fonts 0 (white) .. 3 (black); 1-bit fonts 0 or 3.
@@ -556,24 +565,33 @@ static void renderCharScaled(const GfxRenderer& renderer, GfxRenderer::RenderMod
     if (is2Bit) return (bitmap[pos >> 2] >> ((3 - (pos & 3)) * 2)) & 0x3;
     return ((bitmap[pos >> 3] >> (7 - (pos & 7))) & 1) ? 3 : 0;
   };
+  // The source span [lo, hi) a destination index covers: at least one pixel, so a glyph scaled
+  // above half still samples every row.
+  const auto span = [scale](const int d, int* lo, int* hi) {
+    *lo = d * 256 / scale;
+    *hi = std::max(*lo + 1, (d + 1) * 256 / scale);
+  };
 
-  // Each destination pixel is the rounded mean of its 2x2 source block, kept as a 2bpp level so
-  // the gray passes anti-alias half-size text (furigana, footnote marks) like full-size text. The
-  // BW pass paints every non-white level, i.e. a block summing to 2 or more: the same pixels the
-  // former ink rule drew, so BW output is unchanged. A 1-bit font keeps a 1-bit row (it draws in
-  // every pass, as full-size 1-bit glyphs do). glyph->width is uint8_t, so dstW <= 128.
-  uint8_t row[32];
+  // Each destination pixel is the rounded mean of its source box, kept as a 2bpp level so the
+  // gray passes anti-alias scaled text (furigana, footnote marks) like full-size text. Samples
+  // past the glyph edge count as white, so at half size every box is 2x2 and a block summing to
+  // 2 or more inks in the BW pass, as before sizes existed. A 1-bit font keeps a 1-bit row (it
+  // draws in every pass, as full-size 1-bit glyphs do). glyph->width is uint8_t, so dstW <= 255.
+  uint8_t row[64];
   for (int dstY = 0; dstY < dstH; dstY++) {
     memset(row, 0, is2Bit ? (dstW + 3) / 4 : (dstW + 7) / 8);
-    const int srcY = dstY * 2;
+    int y0, y1;
+    span(dstY, &y0, &y1);
     bool anyInk = false;
     for (int dstX = 0; dstX < dstW; dstX++) {
-      const int srcX = dstX * 2;
+      int x0, x1;
+      span(dstX, &x0, &x1);
       int sum = 0;
-      for (int sy = 0; sy < 2 && srcY + sy < srcH; sy++) {
-        for (int sx = 0; sx < 2 && srcX + sx < srcW; sx++) sum += sample((srcY + sy) * srcW + srcX + sx);
+      for (int sy = y0; sy < y1 && sy < srcH; sy++) {
+        for (int sx = x0; sx < x1 && sx < srcW; sx++) sum += sample(sy * srcW + sx);
       }
-      const int level = (2 * sum + 4) / 8;  // rounded mean of the four samples
+      const int count = (y1 - y0) * (x1 - x0);
+      const int level = (2 * sum + count) / (2 * count);  // rounded mean of the box
       if (level == 0) continue;
       if (is2Bit) {
         row[dstX >> 2] |= static_cast<uint8_t>(level << (6 - (dstX & 3) * 2));
@@ -1049,6 +1067,7 @@ bool GfxRenderer::getSdInkWidth(const int fontId, const char* text, const EpdFon
   if (sdIt == sdCardFonts_.end() || !sdIt->second->hasAdvanceTable()) return false;
   const uint8_t styleIdx = resolveSdCardStyle(*sdIt->second, style);
   const bool isSupSub = (style & (EpdFontFamily::SUP | EpdFontFamily::SUB)) != 0;
+  if (isSupSub && supScale_ != 128) return false;  // the accumulator models half size only
 
   InkExtent::Accumulator acc;
   const uint8_t* cursor = reinterpret_cast<const uint8_t*>(text);
@@ -1201,9 +1220,9 @@ void GfxRenderer::drawText(const int fontId, const int x, const int y, const cha
 
     const bool isSupSub = (style & (EpdFontFamily::SUP | EpdFontFamily::SUB)) != 0;
     if (isSupSub) {
-      // Halve the advance so the cursor advances by the same amount the scaled glyph
+      // Scale the advance so the cursor advances by the same amount the scaled glyph
       // actually occupies, keeping spacing correct without needing a separate smaller font.
-      prevAdvanceFP = (prevAdvanceFP + 1) / 2;
+      prevAdvanceFP = supUp(prevAdvanceFP, supScale_);
     }
 
     if (isSupSub) {
@@ -3316,7 +3335,7 @@ int GfxRenderer::getTextAdvanceX(const int fontId, const char* text, EpdFontFami
       if (prevCp != 0) {
         widthPx += fp4::toPixel(prevAdvanceFP) + trackingBetween(prevCp, cp, tracking);
       }
-      prevAdvanceFP = isSupSub ? (advFP + 1) / 2 : advFP;
+      prevAdvanceFP = isSupSub ? supUp(advFP, supScale_) : advFP;
       prevCp = cp;
     }
     widthPx += fp4::toPixel(prevAdvanceFP);  // final glyph's advance
@@ -3355,7 +3374,7 @@ int GfxRenderer::getTextAdvanceX(const int fontId, const char* text, EpdFontFami
     const EpdGlyph* glyph = font.getGlyphMetrics(cp, glyphScratch, style);
     prevAdvanceFP = glyph ? glyph->advanceX : 0;
     if ((style & (EpdFontFamily::SUP | EpdFontFamily::SUB)) != 0) {
-      prevAdvanceFP = (prevAdvanceFP + 1) / 2;
+      prevAdvanceFP = supUp(prevAdvanceFP, supScale_);
     }
     prevCp = cp;
   }
@@ -3549,7 +3568,7 @@ int GfxRenderer::getRenderAdvanceX(const int fontId, const char* text, const Epd
     const EpdGlyph* glyph = font.getGlyph(cp, glyphScratch, style);
     prevAdvanceFP = glyph ? glyph->advanceX : 0;
     if ((style & (EpdFontFamily::SUP | EpdFontFamily::SUB)) != 0) {
-      prevAdvanceFP = (prevAdvanceFP + 1) / 2;
+      prevAdvanceFP = supUp(prevAdvanceFP, supScale_);
     }
     prevCp = cp;
   }
@@ -3674,11 +3693,11 @@ void GfxRenderer::drawCharVerticalRotatedInCell(const int fontId, const int cell
   const EpdGlyph* glyph = font.getGlyph(cp, glyphScratch, style);
   if (!glyph) return;
 
-  // SUP/SUB render at 50% (renderCharScaled); halve the extents to match.
+  // SUP/SUB render at supScale_ (renderCharScaled); scale the extents to match.
   const bool scaledStyle = (style & (EpdFontFamily::SUP | EpdFontFamily::SUB)) != 0;
   // After CCW rotation, glyph height maps to X extent and glyph width to Y extent.
-  const int rotatedW = scaledStyle ? (glyph->height + 1) / 2 : glyph->height;
-  const int rotatedH = scaledStyle ? (glyph->width + 1) / 2 : glyph->width;
+  const int rotatedW = scaledStyle ? supUp(glyph->height, supScale_) : glyph->height;
+  const int rotatedH = scaledStyle ? supUp(glyph->width, supScale_) : glyph->width;
 
   int drawX = cellLeftX + (cellSize - rotatedW) / 2;
   int drawY = cellTopY + (cellSize - rotatedH) / 2;
@@ -3709,8 +3728,8 @@ void GfxRenderer::drawCharVerticalRotatedInCell(const int fontId, const int cell
   // Solve for the cursor so the rotated bbox starts at (drawX, drawY), with the same bearing
   // halving the chosen renderer applies.
   if (scaledStyle) {
-    const int cursorXs = (drawX + rotatedW - 1) - glyph->top / 2;
-    const int cursorYs = drawY - glyph->left / 2;
+    const int cursorXs = (drawX + rotatedW - 1) - supDown(glyph->top, supScale_);
+    const int cursorYs = drawY - supDown(glyph->left, supScale_);
     renderCharScaled<TextRotation::Rotated90CCW>(*this, renderMode, font, cp, cursorXs, cursorYs, black, style);
     return;
   }

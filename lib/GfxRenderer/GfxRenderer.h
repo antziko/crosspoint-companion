@@ -103,6 +103,8 @@ class GfxRenderer {
   std::vector<uint8_t*> bwBufferChunks;
   std::map<int, EpdFontFamily> fontMap;
   uint16_t rubyScale_ = 128;  // see setRubyScale
+  // The size SUP/SUB glyphs measure and draw at, 8.8 fixed point; 128 (half) outside a SupScaleScope.
+  mutable uint16_t supScale_ = 128;
   // Mutable because ensureSdCardFontReady() is const (called from layout code
   // that holds a const GfxRenderer&) but triggers SD card reads and heap
   // allocation inside the SdCardFont objects. Same pragmatic compromise as
@@ -241,6 +243,20 @@ class GfxRenderer {
   // Ruby size relative to its base, 8.8 fixed point (RubySize.h); vertical ruby is drawn at it.
   void setRubyScale(const uint16_t scale) { rubyScale_ = scale; }
   uint16_t rubyScale() const { return rubyScale_; }
+  // While alive, SUP/SUB text measures and draws at the ruby scale instead of half size. Ruby call
+  // sites open one; real superscripts and subscripts stay at half size outside it.
+  class SupScaleScope {
+   public:
+    explicit SupScaleScope(const GfxRenderer& r) : r_(r), saved_(r.supScale_) { r.supScale_ = r.rubyScale_; }
+    ~SupScaleScope() { r_.supScale_ = saved_; }
+    SupScaleScope(const SupScaleScope&) = delete;
+    SupScaleScope& operator=(const SupScaleScope&) = delete;
+
+   private:
+    const GfxRenderer& r_;
+    uint16_t saved_;
+  };
+  uint16_t supScale() const { return supScale_; }
   // True when `cp` is drawn as a synthetic solid block or square (the font lacks the glyph).
   bool drawsSyntheticSolid(int fontId, uint32_t cp, EpdFontFamily::Style style) const;
   const std::map<int, EpdFontFamily>& getFontMap() const { return fontMap; }
@@ -622,9 +638,9 @@ class GfxRenderer {
   void drawCharVerticalRotatedInCell(int fontId, int cellLeftX, int cellTopY, int cellSize, uint32_t cp, int shiftType,
                                      bool black = true, EpdFontFamily::Style style = EpdFontFamily::REGULAR,
                                      int* inkTopOut = nullptr, int* inkHeightOut = nullptr, uint16_t scale = 256) const;
-  // matcha's scaled draws (8.8 fixed point, 256 = as is). We have no scaled glyph path; the
-  // vertical engine only calls these at 256 since its text keeps the body size, so `scale` is
-  // ignored, as it is by the two vertical-cell functions above.
+  // matcha's scaled draws (8.8 fixed point, 256 = as is). We have no scaled body-glyph path, so
+  // `scale` is ignored, as it is by the two vertical-cell functions above. Ruby at any size draws
+  // through SUP inside a SupScaleScope instead.
   void drawTextScaled(int fontId, int x, int y, const char* text, uint16_t scale, bool black = true,
                       EpdFontFamily::Style style = EpdFontFamily::REGULAR) const {
     (void)scale;

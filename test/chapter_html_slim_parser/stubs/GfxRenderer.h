@@ -12,6 +12,10 @@ enum class BidiBaseDir : signed char { AUTO = -1, LTR = 0, RTL = 1 };
 
 class GfxRenderer {
  public:
+  // Ruby measures at the ruby scale in the firmware; the stubs measure at one size.
+  struct SupScaleScope {
+    explicit SupScaleScope(const GfxRenderer&) {}
+  };
   // Small-caps words (WordFont.h) draw run by run; the fixture keeps the runs it was given.
   struct DrawnRun {
     int fontId;

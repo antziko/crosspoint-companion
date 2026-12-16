@@ -1,5 +1,6 @@
 #include "TextSettingsActivity.h"
 
+#include <Epub/RubySize.h>
 #include <GfxRenderer.h>
 #include <I18n.h>
 #include <Logging.h>
@@ -51,10 +52,10 @@ constexpr StrId CARD_ROW_NAME_IDS[] = {
     StrId::STR_TS_CARDS_EACH, StrId::STR_TS_TODAY_WORDS,  StrId::STR_TS_ASK_ON_OPEN,    StrId::STR_TS_ASK_AGAIN,
     StrId::STR_TS_RECOUNT};
 
-constexpr StrId LANG_ROW_NAME_IDS[] = {StrId::STR_TS_LANGUAGE,           StrId::STR_TS_VERTICAL,
-                                       StrId::STR_TS_FURIGANA,           StrId::STR_TS_OTHER_SIZE,
-                                       StrId::STR_TS_OTHER_LINES,        StrId::STR_TS_OTHER_CHAR_SPACING,
-                                       StrId::STR_TS_OTHER_PARA_SPACING, StrId::STR_TS_OTHER_DICT};
+constexpr StrId LANG_ROW_NAME_IDS[] = {
+    StrId::STR_TS_LANGUAGE,           StrId::STR_TS_VERTICAL,           StrId::STR_TS_FURIGANA,
+    StrId::STR_FURIGANA_SIZE,         StrId::STR_TS_OTHER_SIZE,         StrId::STR_TS_OTHER_LINES,
+    StrId::STR_TS_OTHER_CHAR_SPACING, StrId::STR_TS_OTHER_PARA_SPACING, StrId::STR_TS_OTHER_DICT};
 constexpr StrId LANG_VERTICAL_IDS[] = {StrId::STR_BOOK_LANG_AUTO, StrId::STR_STATE_ON, StrId::STR_STATE_OFF};
 
 // LOCAL(feat): Hold Confirm this long on a Font-tab row to pin/unpin (vs a tap = commit).
@@ -194,9 +195,10 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
   // dictionary are per-book only.
   for (int r = 0; r < static_cast<int>(LangRow::Count); r++) {
     const auto row = static_cast<LangRow>(r);
-    const bool show = bookLangMode() ? row == LangRow::Language || row == LangRow::OtherSize ||
-                                           row == LangRow::OtherLines || row == LangRow::OtherLetters ||
-                                           row == LangRow::OtherParas || (row == LangRow::OtherDict && cjkBook)
+    const bool show = bookLangMode() ? row == LangRow::Language || (row == LangRow::FuriganaSize && cjkBook) ||
+                                           row == LangRow::OtherSize || row == LangRow::OtherLines ||
+                                           row == LangRow::OtherLetters || row == LangRow::OtherParas ||
+                                           (row == LangRow::OtherDict && cjkBook)
                                      : row != LangRow::Language && row != LangRow::OtherDict;
     if (show) langRows_[langRowCount_++] = static_cast<uint8_t>(r);
   }
@@ -1724,6 +1726,8 @@ int TextSettingsActivity::langOptionCount(const LangRow row) const {
       return static_cast<int>(std::size(LANG_VERTICAL_IDS));
     case LangRow::Furigana:
       return 2;
+    case LangRow::FuriganaSize:
+      return prefix + ruby::SIZE_COUNT;
     case LangRow::OtherSize:
       return prefix + OtherLanguage::COUNT;
     case LangRow::OtherLines:
@@ -1746,11 +1750,14 @@ int TextSettingsActivity::langOptionCount(const LangRow row) const {
 
 std::string TextSettingsActivity::langOptionLabel(const LangRow row, int option) const {
   const bool book = bookLangMode();
-  if (book && (row == LangRow::OtherSize || row == LangRow::OtherLines || row == LangRow::OtherLetters ||
-               row == LangRow::OtherParas)) {
+  if (book && (row == LangRow::FuriganaSize || row == LangRow::OtherSize || row == LangRow::OtherLines ||
+               row == LangRow::OtherLetters || row == LangRow::OtherParas)) {
     if (option == 0) {
       int globalOption = 0;
       switch (row) {
+        case LangRow::FuriganaSize:
+          globalOption = SETTINGS.langFuriganaSize;
+          break;
         case LangRow::OtherSize:
           globalOption = otherLangSizeIndex(SETTINGS.otherLangPercent);
           break;
@@ -1777,6 +1784,11 @@ std::string TextSettingsActivity::langOptionLabel(const LangRow row, int option)
       return I18N.get(LANG_VERTICAL_IDS[option % std::size(LANG_VERTICAL_IDS)]);
     case LangRow::Furigana:
       return option ? tr(STR_STATE_ON) : tr(STR_STATE_OFF);
+    case LangRow::FuriganaSize: {
+      char buf[8];
+      snprintf(buf, sizeof(buf), "%d%%", (ruby::scaleForSize(static_cast<uint8_t>(option)) * 100 + 128) / 256);
+      return buf;
+    }
     case LangRow::OtherSize:
       return I18N.get(OTHER_LANG_SIZE_IDS[option % OtherLanguage::COUNT]);
     case LangRow::OtherLines:
@@ -1812,6 +1824,9 @@ int TextSettingsActivity::langCurrent(const LangRow row) const {
       return SETTINGS.langVertical % std::size(LANG_VERTICAL_IDS);
     case LangRow::Furigana:
       return SETTINGS.langFurigana ? 1 : 0;
+    case LangRow::FuriganaSize:
+      if (book) return langPrefs_.furiganaSize == CjkBookPrefs::GLOBAL ? 0 : 1 + langPrefs_.furiganaSize;
+      return SETTINGS.langFuriganaSize % ruby::SIZE_COUNT;
     case LangRow::OtherSize:
       if (book) {
         return langPrefs_.otherLangPercent == CjkBookPrefs::GLOBAL
@@ -1860,6 +1875,13 @@ void TextSettingsActivity::setLangOption(const LangRow row, const int option) {
       break;
     case LangRow::Furigana:
       SETTINGS.langFurigana = option ? 1 : 0;
+      break;
+    case LangRow::FuriganaSize:
+      if (book) {
+        langPrefs_.furiganaSize = option == 0 ? CjkBookPrefs::GLOBAL : static_cast<uint8_t>(option - 1);
+      } else {
+        SETTINGS.langFuriganaSize = static_cast<uint8_t>(option);
+      }
       break;
     case LangRow::OtherSize:
       if (book) {

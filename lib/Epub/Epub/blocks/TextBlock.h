@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "../RubySize.h"
 #include "Block.h"
 #include "BlockStyle.h"
 #include "BookFontSizes.h"
@@ -132,10 +133,11 @@ class TextBlock final : public Block {
   };
   void wordPlacements(const GfxRenderer& renderer, int fontId, int x, int y, bool suppressRuby,
                       std::vector<WordPlacement>& out) const;
-  // Ruby is half size; the extra sixth is the gap between the ruby and its base.
+  // Ruby is ruby::activeScale of the base (half by default); the extra sixth is the gap
+  // between the ruby and its base.
   static int rubyGap(int ascender) { return ascender / 6; }
   int getRubyShift(int ascender) const {
-    return blockStyle.reserveRuby || hasRuby() ? (ascender / 2 + rubyGap(ascender)) : 0;
+    return blockStyle.reserveRuby || hasRuby() ? (ruby::part(ascender, ruby::activeScale) + rubyGap(ascender)) : 0;
   }
   void setReserveRuby(const bool reserve) { blockStyle.reserveRuby = reserve; }
   void setParagraphStart(const bool start) { blockStyle.paragraphStart = start; }

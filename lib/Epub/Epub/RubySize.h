@@ -14,6 +14,10 @@ inline constexpr uint8_t SIZE_COUNT = 4;
 inline constexpr uint8_t DEFAULT_SIZE = 1;                                 // 50 %
 inline constexpr uint16_t SIZE_SCALES[SIZE_COUNT] = {102, 128, 154, 179};  // 40, 50, 60, 70 %
 
+// The ruby scale the horizontal reader lays out and draws at; set with the renderer's
+// (GfxRenderer::setRubyScale) from the reader's spec. TextBlock::getRubyShift reads it.
+inline uint16_t activeScale = HALF;
+
 constexpr uint16_t scaleForSize(const uint8_t sizeIndex) {
   return SIZE_SCALES[sizeIndex < SIZE_COUNT ? sizeIndex : DEFAULT_SIZE];
 }

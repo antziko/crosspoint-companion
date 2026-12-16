@@ -166,6 +166,10 @@ void EpubReaderActivity::sniffLanguageIfNeeded() {
 ReaderRenderSpec EpubReaderActivity::readerSpec(const uint16_t viewportWidth, const uint16_t viewportHeight) const {
   ReaderRenderSpec spec = SETTINGS.readerRenderSpec(viewportWidth, viewportHeight);
   spec.furiganaEnabled = useFurigana();
+  spec.rubyScale = ruby::scaleForSize(cjkPrefs.effectiveFuriganaSize());
+  // Ruby measures and draws read the renderer's scale; every layout and page starts from a spec.
+  renderer.setRubyScale(spec.rubyScale);
+  ruby::activeScale = spec.rubyScale;
   spec.otherLangPercent = cjkPrefs.effectiveOtherLangPercent();
   spec.otherLangLineCompression = cjkPrefs.otherLangLineCompression();
   spec.otherLangLineSpacing = cjkPrefs.effectiveOtherLangLineSpacing();

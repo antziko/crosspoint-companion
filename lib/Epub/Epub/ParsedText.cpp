@@ -1009,6 +1009,14 @@ std::unique_ptr<ParsedText> ParsedText::takePrefix(const size_t count) {
   return head;
 }
 
+namespace {
+// Ruby width: SUP measured at the ruby scale.
+int rubyAdvanceX(const GfxRenderer& renderer, const int fontId, const char* text, const int8_t tracking) {
+  const GfxRenderer::SupScaleScope scope(renderer);
+  return renderer.getTextAdvanceX(fontId, text, EpdFontFamily::SUP, tracking);
+}
+}  // namespace
+
 // The first word of a line may have its ruby characters wider than the word (the base text). In that case, we need to
 // move the base text to the right a bit so that ruby text doesn't overflow the left border, and it is still centered
 // over the base text. This function calculates how much we need to move the base text to the right.
@@ -1029,8 +1037,7 @@ int ParsedText::calculateRubyExtraStartOffset(const size_t wordIdx, const size_t
     groupActualWidth += measureWordWidth(renderer, fontId, wordAt(wordIdx + k), wordStyles[wordIdx + k],
                                          blockStyle.characterSpacing, wordSpacingPercent);
   }
-  const int rubyWidth =
-      renderer.getTextAdvanceX(fontId, rubyTexts[wordIdx].c_str(), EpdFontFamily::SUP, blockStyle.characterSpacing);
+  const int rubyWidth = rubyAdvanceX(renderer, fontId, rubyTexts[wordIdx].c_str(), blockStyle.characterSpacing);
   if (rubyWidth <= groupActualWidth) {
     return 0;
   }
@@ -1069,8 +1076,7 @@ int ParsedText::calculateRubyExtraEndOffset(const size_t lineStartIdx, const siz
     groupActualWidth +=
         measureWordWidth(renderer, fontId, wordAt(k), wordStyles[k], blockStyle.characterSpacing, wordSpacingPercent);
   }
-  const int rubyWidth =
-      renderer.getTextAdvanceX(fontId, rubyTexts[leaderIdx].c_str(), EpdFontFamily::SUP, blockStyle.characterSpacing);
+  const int rubyWidth = rubyAdvanceX(renderer, fontId, rubyTexts[leaderIdx].c_str(), blockStyle.characterSpacing);
   if (rubyWidth <= groupActualWidth) {
     return 0;
   }
@@ -1133,8 +1139,7 @@ std::vector<uint16_t> ParsedText::calculateWordWidths(const GfxRenderer& rendere
           g.baseWidth += wordWidths[i + g.count];
           g.count++;
         }
-        g.rubyWidth =
-            renderer.getTextAdvanceX(fontId, rubyTexts[i].c_str(), EpdFontFamily::SUP, blockStyle.characterSpacing);
+        g.rubyWidth = rubyAdvanceX(renderer, fontId, rubyTexts[i].c_str(), blockStyle.characterSpacing);
 
         const int delta = g.rubyWidth - g.baseWidth;
         if (delta > 0) {
@@ -1151,10 +1156,8 @@ std::vector<uint16_t> ParsedText::calculateWordWidths(const GfxRenderer& rendere
         utf8AppendCodepoint(firstChar, firstCodepoint(rubyTexts[i]));
         utf8AppendCodepoint(lastChar, lastCodepoint(rubyTexts[i]));
 
-        g.firstCharWidth =
-            renderer.getTextAdvanceX(fontId, firstChar.c_str(), EpdFontFamily::SUP, blockStyle.characterSpacing);
-        g.lastCharWidth =
-            renderer.getTextAdvanceX(fontId, lastChar.c_str(), EpdFontFamily::SUP, blockStyle.characterSpacing);
+        g.firstCharWidth = rubyAdvanceX(renderer, fontId, firstChar.c_str(), blockStyle.characterSpacing);
+        g.lastCharWidth = rubyAdvanceX(renderer, fontId, lastChar.c_str(), blockStyle.characterSpacing);
 
         groups.push_back(g);
         i += g.count - 1;

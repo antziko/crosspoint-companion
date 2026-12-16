@@ -13,6 +13,10 @@ enum class BidiBaseDir : signed char { AUTO = -1, LTR = 0, RTL = 1 };
 
 class GfxRenderer {
  public:
+  // Ruby measures at the ruby scale in the firmware; the stubs measure at one size.
+  struct SupScaleScope {
+    explicit SupScaleScope(const GfxRenderer&) {}
+  };
   enum Orientation { Portrait, LandscapeClockwise, PortraitInverted, LandscapeCounterClockwise };
   enum RenderMode { BW, GRAYSCALE_LSB, GRAYSCALE_MSB };
 

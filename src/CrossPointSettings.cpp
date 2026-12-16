@@ -261,6 +261,7 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["swapWordSelectAxes"] = s.swapWordSelectAxes;
   doc["langVertical"] = s.langVertical;
   doc["langFurigana"] = s.langFurigana;
+  doc["langFuriganaSize"] = s.langFuriganaSize;
   doc["otherLangPercent"] = s.otherLangPercent;
   doc["otherLangLineSpacingIdx"] = s.otherLangLineSpacingIdx;
   doc["otherLangCharSpacingIdx"] = s.otherLangCharSpacingIdx;
@@ -511,6 +512,7 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   s.swapWordSelectAxes = clamp(doc["swapWordSelectAxes"] | s.swapWordSelectAxes, 2, 0);
   s.langVertical = clamp(doc["langVertical"] | s.langVertical, S::LANG_VERTICAL_OFF + 1, S::LANG_VERTICAL_AUTO);
   s.langFurigana = clamp(doc["langFurigana"] | s.langFurigana, 2, 1);
+  s.langFuriganaSize = clamp(doc["langFuriganaSize"] | s.langFuriganaSize, 4, 1);
   s.otherLangPercent = doc["otherLangPercent"] | s.otherLangPercent;
   if (!OtherLanguage::isValidPercent(s.otherLangPercent)) s.otherLangPercent = 0;
   s.otherLangLineSpacingIdx =

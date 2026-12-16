@@ -94,6 +94,7 @@ class TextSettingsActivity final : public UiTabListActivity {
     Language,
     Vertical,
     Furigana,
+    FuriganaSize,
     OtherSize,
     OtherLines,
     OtherLetters,

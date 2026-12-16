@@ -195,7 +195,8 @@ namespace {
 // v122: Optional per-word size array (small caps, inline font sizes; TextBlock flags bit 4).
 // v123: Other-language letter spacing and paragraph spacing join the header.
 // v124: Variation selectors and joiners have no advance, and no line breaks before them.
-constexpr uint8_t SECTION_FILE_VERSION = 124;
+// v125: The furigana byte holds furiganaCacheByte (on/off and the Furigana Size).
+constexpr uint8_t SECTION_FILE_VERSION = 125;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects
@@ -298,7 +299,7 @@ void Section::writeSectionFileHeader(const ReaderRenderSpec& spec) {
   serialization::writePod(file, spec.wordSpacingPercent);
   serialization::writePod(file, spec.imageBleed);
   serialization::writePod(file, spec.paragraphIndent);
-  serialization::writePod(file, spec.furiganaEnabled);
+  serialization::writePod(file, furiganaCacheByte(spec));
   serialization::writePod(file, spec.otherLangPercent);
   serialization::writePod(file, spec.bookLanguage);
   serialization::writePod(file, spec.otherLangLineCompression);
@@ -351,7 +352,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     uint8_t fileWordSpacingPercent;
     uint8_t fileImageBleed;
     uint8_t fileParagraphIndent;
-    bool fileFuriganaEnabled;
+    uint8_t fileFurigana;
     uint8_t fileOtherLangPercent;
     uint16_t fileBookLanguage;
     float fileOtherLangLineCompression;
@@ -372,7 +373,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
     serialization::readPod(file, fileWordSpacingPercent);
     serialization::readPod(file, fileImageBleed);
     serialization::readPod(file, fileParagraphIndent);
-    serialization::readPod(file, fileFuriganaEnabled);
+    serialization::readPod(file, fileFurigana);
     serialization::readPod(file, fileOtherLangPercent);
     serialization::readPod(file, fileBookLanguage);
     serialization::readPod(file, fileOtherLangLineCompression);
@@ -392,7 +393,7 @@ bool Section::loadSectionFile(const ReaderRenderSpec& spec) {
         spec.imageRendering != fileImageRendering || spec.focusReadingEnabled != fileFocusReadingEnabled ||
         spec.characterSpacing != fileCharacterSpacing || spec.wordSpacingPercent != fileWordSpacingPercent ||
         spec.imageBleed != fileImageBleed || spec.paragraphIndent != fileParagraphIndent ||
-        spec.furiganaEnabled != fileFuriganaEnabled || spec.otherLangPercent != fileOtherLangPercent ||
+        furiganaCacheByte(spec) != fileFurigana || spec.otherLangPercent != fileOtherLangPercent ||
         spec.bookLanguage != fileBookLanguage || spec.otherLangLineCompression != fileOtherLangLineCompression ||
         spec.otherLangCharSpacing != fileOtherLangCharSpacing ||
         spec.otherLangParaSpacing != fileOtherLangParaSpacing || spec.publisherFonts != filePublisherFonts) {

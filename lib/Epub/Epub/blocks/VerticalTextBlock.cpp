@@ -259,6 +259,8 @@ void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId
   // (half by default; see the Furigana Size setting). The font's line height would add Latin leading.
   const int rubyEmPx = verticalCellPx(renderer, rubyFontId);
   const uint16_t rel = renderer.rubyScale();
+  // companion: SUP ruby draws at rel (RubyText.h).
+  const GfxRenderer::SupScaleScope supScope(renderer);
   const int rubyLineHBody = ruby::partUp(rubyEmPx, rel);
   // Baseline of a ruby character below the top of its body: the base text's measured figure,
   // scaled with the glyph.

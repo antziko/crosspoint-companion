@@ -21,6 +21,10 @@ enum class BidiBaseDir : signed char { AUTO = -1, LTR = 0, RTL = 1 };
 // TextBlock.cpp).
 class GfxRenderer {
  public:
+  // Ruby measures at the ruby scale in the firmware; the stubs measure at one size.
+  struct SupScaleScope {
+    explicit SupScaleScope(const GfxRenderer&) {}
+  };
   enum class TextMeasureMode { Layout, Rendered };
   bool glyphIntersectsStrip(int, int, int, int) const { return true; }
   int getScreenWidth() const { return 480; }
