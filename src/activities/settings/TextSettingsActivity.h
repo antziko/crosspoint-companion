@@ -145,6 +145,7 @@ class TextSettingsActivity final : public UiTabListActivity {
   void confirmDictRow(int row);
   void confirmCardRow(int row);
   void confirmLangRow(int row);
+  void rebuildLangRows();
   int langOptionCount(LangRow row) const;
   std::string langOptionLabel(LangRow row, int option) const;
   int langCurrent(LangRow row) const;

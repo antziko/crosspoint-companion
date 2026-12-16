@@ -191,18 +191,8 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
     if (bookMode() && !cjkBook && r >= static_cast<int>(DictRow::OtherFontSize)) continue;
     dictRows_[dictRowCount_++] = static_cast<uint8_t>(r);
   }
-  // Vertical and Furigana are per-book checkboxes on the Text panel; Language and the
-  // dictionary are per-book only.
-  for (int r = 0; r < static_cast<int>(LangRow::Count); r++) {
-    const auto row = static_cast<LangRow>(r);
-    const bool show = bookLangMode() ? row == LangRow::Language || (row == LangRow::FuriganaSize && cjkBook) ||
-                                           row == LangRow::OtherSize || row == LangRow::OtherLines ||
-                                           row == LangRow::OtherLetters || row == LangRow::OtherParas ||
-                                           (row == LangRow::OtherDict && cjkBook)
-                                     : row != LangRow::Language && row != LangRow::OtherDict;
-    if (show) langRows_[langRowCount_++] = static_cast<uint8_t>(r);
-  }
   if (bookLangMode()) langPrefs_.load(bookCachePath_);
+  rebuildLangRows();
   if (tabIndex(tab_) < 0) tab_ = visibleTabs_[0];
 
   if (bookMode()) {
@@ -331,6 +321,28 @@ void TextSettingsActivity::onExit() {
 // call only when tab_ or its backing data (sizes_) changes, never from
 // buildScreen(), which just refreshes rowValues_/rowItems_[].value in place.
 // The Font tab draws its own list through FontComparePane, so it keeps none.
+void TextSettingsActivity::rebuildLangRows() {
+  const uint8_t lang = Dictionary::bookLang();
+  const bool cjkBook =
+      lang == static_cast<uint8_t>(DictLang::Chinese) || lang == static_cast<uint8_t>(DictLang::Japanese);
+  // Furigana Size only while furigana is on: the book's choice (set on the reader's Text panel),
+  // or the global default.
+  const bool furigana = bookLangMode() ? cjkBook && langPrefs_.furiganaOn() : SETTINGS.langFurigana != 0;
+  langRowCount_ = 0;
+  // Vertical and Furigana are per-book checkboxes on the Text panel; Language and the
+  // dictionary are per-book only.
+  for (int r = 0; r < static_cast<int>(LangRow::Count); r++) {
+    const auto row = static_cast<LangRow>(r);
+    if (row == LangRow::FuriganaSize && !furigana) continue;
+    const bool show = bookLangMode()
+                          ? row == LangRow::Language || row == LangRow::FuriganaSize || row == LangRow::OtherSize ||
+                                row == LangRow::OtherLines || row == LangRow::OtherLetters ||
+                                row == LangRow::OtherParas || (row == LangRow::OtherDict && cjkBook)
+                          : row != LangRow::Language && row != LangRow::OtherDict;
+    if (show) langRows_[langRowCount_++] = static_cast<uint8_t>(r);
+  }
+}
+
 void TextSettingsActivity::rebuildRowItems() {
   // The label tables are indexed by the row enums below, so a row added to either enum without a
   // label (or the reverse) is a compile error rather than a blank row.
@@ -1944,6 +1956,9 @@ void TextSettingsActivity::confirmLangRow(const int r) {
   if (row == LangRow::Furigana) {
     setLangOption(row, langCurrent(row) ? 0 : 1);
     persistLang();
+    // Furigana Size comes and goes with it, below this row, so the cursor stays put.
+    rebuildLangRows();
+    rebuildRowItems();
     requestUpdate();
     return;
   }
