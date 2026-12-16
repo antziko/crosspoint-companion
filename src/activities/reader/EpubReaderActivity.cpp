@@ -3838,6 +3838,11 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       if (!openFlashcardList(-1, {})) openReaderMenu();
       break;
     case EpubReaderMenuActivity::MenuAction::SET_BOOK_DICTIONARY: {
+      // Its Prepare screen writes the same index files (and may re-extract the .idx the build
+      // reads), so the background build stops here; on return it re-checks the chosen dictionary.
+      dictIndexBuilder_.reset();
+      dictIndexQueue_.clear();
+      dictIndexChecked_ = false;
       auto dictSelect = makeUniqueNoThrow<DictionarySelectActivity>(renderer, mappedInput, epub->getCachePath());
       if (!dictSelect) {
         LOG_ERR("EPUB", "OOM: DictionarySelectActivity");
