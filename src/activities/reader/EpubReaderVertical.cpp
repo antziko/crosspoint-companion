@@ -171,8 +171,24 @@ bool EpubReaderActivity::prewarmVerticalPageGlyphs(const VerticalPage& vpage) {
   uint8_t styleMask = 0;
   for (const auto& g : vpage.glyphs) styleMask |= static_cast<uint8_t>(1u << (g.style & 0x03));
   if (styleMask == 0) styleMask = 1u << EpdFontFamily::REGULAR;
-  const std::string pageText = PageTextExtractor::fromVerticalPage(vpage);
-  fcm->prewarmCache(SETTINGS.getReaderFontId(), pageText.c_str(), styleMask);
+  // Each style gets only its own glyphs: a two-glyph bold heading warmed with the whole page text
+  // costs as much as the body. Ruby always draws in the regular style, so the readings over
+  // other-style bases go to the regular text too.
+  std::string otherRuby;
+  for (const auto& g : vpage.glyphs) {
+    if ((g.style & 0x03) == EpdFontFamily::REGULAR || g.codepoint == 0 || g.renderKind == VerticalGlyph::RotatedRun ||
+        g.renderKind == VerticalGlyph::UprightRun) {
+      continue;
+    }
+    otherRuby += vpage.glyphTextStr(g);
+  }
+  if (!otherRuby.empty()) styleMask |= 1u << EpdFontFamily::REGULAR;
+  for (uint8_t style = 0; style < 4; style++) {
+    if (!(styleMask & (1u << style))) continue;
+    std::string styleText = PageTextExtractor::fromVerticalPage(vpage, style);
+    if (style == EpdFontFamily::REGULAR) styleText += otherRuby;
+    fcm->prewarmCache(SETTINGS.getReaderFontId(), styleText.c_str(), static_cast<uint8_t>(1u << style));
+  }
   return true;
 }
 
