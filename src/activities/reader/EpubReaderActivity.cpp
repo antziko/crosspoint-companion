@@ -21,6 +21,7 @@
 #include <MissingGlyphLog.h>
 #include <ResidentFiles.h>
 #include <SdDebugLog.h>
+#include <SdSystemDir.h>
 #include <Serialization.h>
 #include <TrustedTime.h>
 #include <TtfEpdFont.h>
@@ -2409,7 +2410,7 @@ void EpubReaderActivity::openReaderMenu() {
       renderer, mappedInput, bookDisplayTitle(epub->getPath(), epub->getTitle()), currentPage, totalPages,
       bookProgressPercent, APP_STATE.activeOrientation, !currentPageLinks.empty(),
       Dictionary::exists(epub->getCachePath().c_str()), std::move(activeDictName), std::move(loanLine),
-      pageHasViewableImage(), epub->hasPageList());
+      pageHasViewableImage(), epub->hasPageList(), canTranslatePage());
 }
 
 bool EpubReaderActivity::runHoldAction() {
@@ -6981,8 +6982,9 @@ void EpubReaderActivity::buildMoreActions(const bool pageHasImage) {
   using MA = EpubReaderMenuActivity::MenuAction;
   // feat's builder returns the vector and gates on hasDictionary (see its
   // LOCAL(feat) note) rather than upstream's out-param + hasBookmarks.
-  moreItems = EpubReaderMenuActivity::buildMenuItems(
-      !currentPageLinks.empty(), Dictionary::exists(epub->getCachePath().c_str()), pageHasImage, epub->hasPageList());
+  moreItems = EpubReaderMenuActivity::buildMenuItems(!currentPageLinks.empty(),
+                                                     Dictionary::exists(epub->getCachePath().c_str()), pageHasImage,
+                                                     epub->hasPageList(), canTranslatePage());
   // READER_OPTIONS is this fork's equivalent of upstream's TEXT_SETTINGS row:
   // both are what the Text tool already covers.
   moreItems.erase(std::remove_if(moreItems.begin(), moreItems.end(),
@@ -7867,6 +7869,11 @@ uint8_t EpubReaderActivity::translationCoverageForPage() const {
   if (cover == page_translation::Coverage::None) return 0;
   if (xlat_.anyIncomplete(spine, a, b)) return 3;
   return static_cast<uint8_t>(cover);
+}
+
+bool EpubReaderActivity::canTranslatePage() const {
+  std::string keyPath;
+  return !xlat_.empty() || sdsystem::findExistingUserFile("gemini.key", keyPath);
 }
 
 void EpubReaderActivity::openTranslationPanel() {

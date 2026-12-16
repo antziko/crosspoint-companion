@@ -347,6 +347,8 @@ class EpubReaderActivity final : public Activity {
   // The translation panel for this page (names follow matcha-reader). A saved translation of
   // the page opens without the network unless xlatForceNetwork_ (Translate again) is set.
   void openTranslationPanel();
+  // Translate Page has something to do: a Gemini key, or this book's saved translations to show.
+  bool canTranslatePage() const;
   bool bookIsEnglish(const std::string& pageText) const;
   void ensureTranslationCover() const;
   // The images of a picture-only spine item just before this chapter, added in front of `out`.

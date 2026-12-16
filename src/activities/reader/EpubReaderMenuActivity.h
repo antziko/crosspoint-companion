@@ -46,7 +46,8 @@ class EpubReaderMenuActivity final : public UiListActivity {
                                   const int currentPage, const int totalPages, const int bookProgressPercent,
                                   const uint8_t currentOrientation, const bool hasFootnotes,
                                   const bool hasDictionary = false, std::string activeDictName = "",
-                                  std::string loanLine = "", bool hasImage = false, bool hasPageList = false);
+                                  std::string loanLine = "", bool hasImage = false, bool hasPageList = false,
+                                  bool canTranslate = true);
 
   void render(RenderLock&&) override;
   bool handleHomeGesture() override;
@@ -63,10 +64,12 @@ class EpubReaderMenuActivity final : public UiListActivity {
   // present, text settings/rotation live behind READER_OPTIONS, and three
   // dictionary rows (lookup history, flashcard review, flashcard list) have no
   // upstream equivalent. Only upstream's FUI row plumbing is taken here.
+  // canTranslate: a Gemini key, or a saved translation to show (see EpubReaderActivity::canTranslatePage).
   static std::vector<MenuItem> buildMenuItems(bool hasFootnotes, bool hasDictionary, bool hasImage = false,
-                                              bool hasPageList = false);
+                                              bool hasPageList = false, bool canTranslate = true);
   // The list menu's rows: buildMenuItems() with the rare rows folded into one MORE row.
-  static std::vector<MenuItem> buildListRows(bool hasFootnotes, bool hasDictionary, bool hasImage, bool hasPageList);
+  static std::vector<MenuItem> buildListRows(bool hasFootnotes, bool hasDictionary, bool hasImage, bool hasPageList,
+                                             bool canTranslate);
 
  private:
   // Row storage: menuItems is at most MAX_MENU_ITEMS (12 always-present rows +

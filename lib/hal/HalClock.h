@@ -124,7 +124,10 @@ class HalClock {
   //
   // Debouncing (skip if already synced once) is enforced by the caller, not here,
   // so the HAL stays free of any app-layer settings dependency.
-  bool syncFromNTP(uint32_t maxWaitMs = 5000, const volatile bool* abortFlag = nullptr);
+  // `shouldAbort`, when given, is polled with `ctx` while waiting, like `abortFlag`: for a caller
+  // that blocks its own loop and reads the input itself.
+  bool syncFromNTP(uint32_t maxWaitMs = 5000, const volatile bool* abortFlag = nullptr,
+                   bool (*shouldAbort)(void* ctx) = nullptr, void* ctx = nullptr);
 
  private:
   // Returns true if POSIX system clock has a plausible UTC epoch (> Jan 1 2020).

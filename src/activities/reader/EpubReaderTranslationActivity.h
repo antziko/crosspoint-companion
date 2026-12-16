@@ -89,6 +89,12 @@ class EpubReaderTranslationActivity final : public Activity {
   void startWifiSelection();
   void stepPage(int direction);
   void cancel();
+  // Back or a tap in the middle third, read from the input already updated.
+  bool closeInput();
+  // Polled while the clock sync or a request blocks the loop: reads the input and latches a close.
+  bool closeRequestedDuringRequest();
+  bool closeRequested = false;
+  uint32_t lastCloseCheckMs = 0;
 
   ButtonNavigator buttonNavigator;
 

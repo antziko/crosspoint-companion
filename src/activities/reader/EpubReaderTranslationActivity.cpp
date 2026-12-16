@@ -252,8 +252,16 @@ void EpubReaderTranslationActivity::pollQuickConnect() {
   if (status == WL_CONNECTED) {
     // Same clock rule as the Wi-Fi list: any connection is a chance to correct the time, which
     // TLS certificate checks and the reading stats both depend on.
-    if (clockNeedsNtpSync() && halClock.syncFromNTP()) {  // crosspoint: util/ClockSyncPolicy.h
+    // crosspoint: util/ClockSyncPolicy.h. The sync blocks the loop, so it reads the close input itself.
+    const auto abortSync = [](void* self) {
+      return static_cast<EpubReaderTranslationActivity*>(self)->closeRequestedDuringRequest();
+    };
+    if (clockNeedsNtpSync() && halClock.syncFromNTP(5000, nullptr, abortSync, this)) {
       noteClockSynced();
+    }
+    if (closeRequested) {
+      cancel();
+      return;
     }
     LOG_DBG("XLAT", "Saved network joined in %lums", millis() - connectStartMs);  // crosspoint
     onWifiComplete(true);
@@ -374,8 +382,16 @@ int EpubReaderTranslationActivity::postGemini(const std::string& apiKey, const c
     return 0;
   }
   http.addHeader("Content-Type", "application/json");
-  const int httpCode = http.POST(body);
-  response = http.getString();
+  // Through the abort callback, so a close stops the connect, the handshake or the wait for the
+  // answer, not only the reading of it.
+  response.clear();
+  const int httpCode = http.sendRequest(
+      "POST", reinterpret_cast<const uint8_t*>(body.data()), body.size(),
+      [&response](const uint8_t* data, const size_t len) {
+        response.append(reinterpret_cast<const char*>(data), len);
+        return true;
+      },
+      [this] { return closeRequestedDuringRequest(); });
   http.end();
   return httpCode;
 }
@@ -687,9 +703,9 @@ void EpubReaderTranslationActivity::onWifiComplete(bool success) {
   retryAsLines = false;
   bool translated = callGeminiApi(apiKey, GEMINI_MODELS[0].name);
   // Asked again as numbered lines once this call's buffers are freed: the TLS session needs the heap.
-  if (!translated && retryAsLines) translated = callGeminiApi(apiKey, GEMINI_MODELS[0].name);
+  if (!translated && retryAsLines && !closeRequested) translated = callGeminiApi(apiKey, GEMINI_MODELS[0].name);
   bool timeoutRetried = false;  // crosspoint
-  while (!translated && modelIndex + 1 < GEMINI_MODEL_COUNT) {
+  while (!translated && !closeRequested && modelIndex + 1 < GEMINI_MODEL_COUNT) {
     if (lastHttpCode < 0) {
       if (timeoutRetried) break;
       timeoutRetried = true;
@@ -700,17 +716,23 @@ void EpubReaderTranslationActivity::onWifiComplete(bool success) {
             GEMINI_MODELS[modelIndex + 1].name);
     ++modelIndex;
     translated = callGeminiApi(apiKey, GEMINI_MODELS[modelIndex].name);
-    if (!translated && retryAsLines) translated = callGeminiApi(apiKey, GEMINI_MODELS[modelIndex].name);
+    if (!translated && retryAsLines && !closeRequested)
+      translated = callGeminiApi(apiKey, GEMINI_MODELS[modelIndex].name);
   }
   LOG_DBG("XLAT", "Result ok=%d model=%u err='%s' chars=%u", translated ? 1 : 0, static_cast<unsigned>(modelIndex),
           errorMessage.c_str(), static_cast<unsigned>(translatedText.size()));  // crosspoint
   // A reply short of sentences is often the published edition's sentence breaks, not a gap.
-  if (translated && !cutOff) {
+  if (translated && !cutOff && !closeRequested) {
     translatedText = page_translation::normalizeNumbering(translatedText);
     const unsigned total = page_translation::countSourceSentences(page_translation::stripRuby(sourceText));
     if (page_translation::missingNumbers(translatedText, total) > 0) {
       alignSentences(apiKey, GEMINI_MODELS[modelIndex].name, total);
     }
+  }
+  if (closeRequested) {
+    LOG_INF("XLAT", "Translation cancelled");
+    cancel();
+    return;
   }
   if (translated) {
     RenderLock lock(*this);
@@ -795,6 +817,30 @@ void EpubReaderTranslationActivity::cancel() {
   finish();
 }
 
+// The panel's close input: Back, or a tap in the middle third.
+bool EpubReaderTranslationActivity::closeInput() {
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) return true;
+  int tx = 0;
+  int ty = 0;
+  if (!mappedInput.wasScreenTapped(tx, ty)) return false;
+  const int third = renderer.getScreenWidth() / 3;
+  if (tx < third || tx >= renderer.getScreenWidth() - third) return false;
+  haptic_feedback::touchAction();
+  return true;
+}
+
+bool EpubReaderTranslationActivity::closeRequestedDuringRequest() {
+  if (closeRequested) return true;
+  // Called for every byte read: look at the input at most every 30 ms.
+  const uint32_t now = millis();
+  if (now - lastCloseCheckMs < 30) return false;
+  lastCloseCheckMs = now;
+  // The loop is blocked in the request, so read the buttons and the touch panel here.
+  mappedInput.update();
+  closeRequested = closeInput();
+  return closeRequested;
+}
+
 void EpubReaderTranslationActivity::stepPage(const int direction) {
   if (state != SHOWING_RESULT) return;
   const int next = currentPage + direction;
@@ -809,6 +855,10 @@ void EpubReaderTranslationActivity::loop() {
     return;
   }
   if (state == CONNECTING) {
+    if (closeInput()) {
+      cancel();
+      return;
+    }
     pollQuickConnect();
     return;
   }

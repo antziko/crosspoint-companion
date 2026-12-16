@@ -19,9 +19,9 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(GfxRenderer& renderer, MappedInpu
                                                const int bookProgressPercent, const uint8_t currentOrientation,
                                                const bool hasFootnotes, const bool hasDictionary,
                                                std::string activeDictName, std::string loanLine, const bool hasImage,
-                                               const bool hasPageList)
+                                               const bool hasPageList, const bool canTranslate)
     : UiListActivity("EpubReaderMenu", renderer, mappedInput),
-      menuItems(buildListRows(hasFootnotes, hasDictionary, hasImage, hasPageList)),
+      menuItems(buildListRows(hasFootnotes, hasDictionary, hasImage, hasPageList, canTranslate)),
       title(title),
       pendingOrientation(currentOrientation),
       currentPage(currentPage),
@@ -61,7 +61,8 @@ static_assert(RARE_COUNT == static_cast<int>(sizeof(RARE_LABELS) / sizeof(RARE_L
 
 std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildMenuItems(bool hasFootnotes,
                                                                                      bool hasDictionary, bool hasImage,
-                                                                                     bool hasPageList) {
+                                                                                     bool hasPageList,
+                                                                                     bool canTranslate) {
   std::vector<MenuItem> items;
   // 12 always-present rows + GO_TO_PAGE + FOOTNOTES + VIEW_IMAGE + the 4 dictionary rows +
   // FRONTLIGHT on boards that have one = 20 worst case. A fully populated menu that reallocates
@@ -95,15 +96,16 @@ std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildMenuI
     items.push_back({MenuAction::LOOKUP_HISTORY, StrId::STR_LOOKUP_HISTORY});
   }
   items.push_back({MenuAction::SET_BOOK_DICTIONARY, StrId::STR_BOOK_DICTIONARY});
-  items.push_back({MenuAction::TRANSLATE_PAGE, StrId::STR_TRANSLATE_PAGE});
+  if (canTranslate) items.push_back({MenuAction::TRANSLATE_PAGE, StrId::STR_TRANSLATE_PAGE});
   items.push_back({MenuAction::BOOK_STATS, StrId::STR_BOOK_STATS});
   return items;
 }
 
 std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildListRows(bool hasFootnotes,
                                                                                     bool hasDictionary, bool hasImage,
-                                                                                    bool hasPageList) {
-  std::vector<MenuItem> rows = buildMenuItems(hasFootnotes, hasDictionary, hasImage, hasPageList);
+                                                                                    bool hasPageList,
+                                                                                    bool canTranslate) {
+  std::vector<MenuItem> rows = buildMenuItems(hasFootnotes, hasDictionary, hasImage, hasPageList, canTranslate);
   // The rare rows sit together; one "More" row takes their place.
   const auto isRare = [](const MenuItem& item) {
     for (const auto& rare : RARE_ITEMS) {
