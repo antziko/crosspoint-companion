@@ -263,11 +263,46 @@ void EpubReaderActivity::dropLookupPrescan() {
   DictIndex::releaseCaches();
 }
 
+// Ported from matcha's stepSpxBuild: one ~20 ms slice per idle tick, on every board (the sidecar
+// writes stream through small buffers; 20 KB of largest block is the floor).
+bool EpubReaderActivity::stepSpxBuild() {
+  constexpr unsigned long kSpxRestMs = 1500;  // after the page is up: past a run of turns
+  constexpr uint32_t kSpxSliceMs = 20;
+  constexpr uint32_t kSpxMinAlloc = 20 * 1024;
+  if (spxChecked_ && !spxBuilder_) return false;
+  // The next chapter's lookahead build goes first: a sidecar can take many idle ticks.
+  if (lookahead_ || (section && epub && !verticalSection && currentSpineIndex + 1 < epub->getSpineItemsCount() &&
+                     currentSpineIndex + 1 != lookaheadDoneSpine_ &&
+                     section->currentPage + LOOKAHEAD_START_PAGES >= static_cast<int>(section->pageCount))) {
+    return false;
+  }
+  const bool building = (section && section->isBuilding()) || (verticalSection && verticalSection->isBuilding());
+  if (!epub || !isCjkBook() || !DictIndex::isAvailable() || prescan_ || building || overlay != Overlay::None ||
+      lastRenderCompleteMs == 0 || millis() - lastRenderCompleteMs < kSpxRestMs || anyButtonPressed() ||
+      RenderLock::peek() || ESP.getMaxAllocHeap() < kSpxMinAlloc) {
+    return false;
+  }
+  if (!spxBuilder_) {
+    spxChecked_ = true;
+    auto builder = makeUniqueNoThrow<DictIndex::SpxBuilder>();
+    if (!builder || !builder->startNext()) return false;
+    SdDebugLog::log("SPX", "building a missing .spx sidecar");
+    spxBuilder_ = std::move(builder);
+  }
+  const auto result = spxBuilder_->step(kSpxSliceMs);
+  if (result == DictIndex::SpxBuilder::Step::Running) return true;
+  SdDebugLog::log("SPX", "sidecar %s", result == DictIndex::SpxBuilder::Step::Done ? "done" : "failed");
+  // Done or failed: go on with the next dictionary that needs one. A failure is not recorded, so
+  // the next time the book opens tries again.
+  if (!spxBuilder_->startNext()) spxBuilder_.reset();
+  return true;
+}
+
 // Ported from matcha's stepLookupPrescan (horizontal pages only here). The scan is built exactly
 // as word-select builds its own -- same page, next-page tail, glossary and katakana list -- or
 // the cache it saves would not match the fingerprint word-select checks on open.
 bool EpubReaderActivity::stepLookupPrescan() {
-  const ResidentFiles::NoLoads noLoads;           // a slice must not stall on a whole-file read
+  const ResidentFiles::LoadLimit oneLoad(1);      // one index load per slice, not a long stall
   constexpr unsigned long kPrescanRestMs = 1500;  // after the page is up: past a run of turns
   constexpr uint32_t kPrescanSliceMs = 25;
   constexpr uint32_t kPrescanMinAlloc = 40 * 1024;
@@ -275,9 +310,10 @@ bool EpubReaderActivity::stepLookupPrescan() {
   if (prescan_ && (prescanSpine_ != currentSpineIndex || prescanPage_ != page)) dropLookupPrescan();
   // Only where it is cheap to hold: the scan and the dictionary caches need internal heap the
   // X3/X4 cannot spare in the background, and a lookup there still scans on open.
-  if (page < 0 || !epub || verticalSection || HalMemory::getPsramHeap().totalBytes == 0 || !isCjkBook() ||
-      !DictIndex::isAvailable() || section->isBuilding() || overlay != Overlay::None || lastRenderCompleteMs == 0 ||
-      millis() - lastRenderCompleteMs < kPrescanRestMs) {
+  // Without a current .spx a page's scan takes tens of seconds: check for it first.
+  if (page < 0 || !epub || !spxChecked_ || spxBuilder_ || verticalSection ||
+      HalMemory::getPsramHeap().totalBytes == 0 || !isCjkBook() || !DictIndex::isAvailable() || section->isBuilding() ||
+      overlay != Overlay::None || lastRenderCompleteMs == 0 || millis() - lastRenderCompleteMs < kPrescanRestMs) {
     return false;
   }
   const std::string cachePath = wordScanCachePath();

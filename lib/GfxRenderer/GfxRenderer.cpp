@@ -259,6 +259,15 @@ void GfxRenderer::FrameBufferLoan::end() {
 
 bool GfxRenderer::isFontCacheScanning() const { return fontCacheManager_ && fontCacheManager_->isScanning(); }
 
+bool GfxRenderer::drawsSyntheticSolid(const int fontId, const uint32_t cp, const EpdFontFamily::Style style) const {
+  if (!syntheticGlyph::isSolid(cp)) return false;
+  const auto it = fontMap.find(fontId);
+  if (it == fontMap.end()) return false;
+  EpdGlyph scratch;
+  uint32_t index = GLYPH_INDEX_NONE;
+  return it->second.getGlyphMetrics(cp, scratch, style, &index) && index == GLYPH_INDEX_SOLID;
+}
+
 void GfxRenderer::insertFont(const int fontId, EpdFontFamily font) {
   auto result = fontMap.insert({fontId, font});
   if (!result.second) {
@@ -646,7 +655,7 @@ static void renderCharImpl(const GfxRenderer& renderer, GfxRenderer::RenderMode 
   uint32_t glyphIndex = GLYPH_INDEX_NONE;
   const EpdGlyph* glyph = fontFamily.getGlyphMetrics(cp, scratch, style, &glyphIndex);
   if (!glyph) {
-    LOG_ERR("GFX", "No glyph for codepoint %d", cp);
+    if (!syntheticGlyph::isInvisible(cp)) LOG_ERR("GFX", "No glyph for codepoint %d", cp);
     return;
   }
 

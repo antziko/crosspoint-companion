@@ -14,7 +14,7 @@
 # scripts/sync_matcha_translate.sh, and update docs/matcha-sync.md.
 set -euo pipefail
 
-LAST_SYNC=13f08dee
+LAST_SYNC=bbf1fdb8
 MERGE=0
 if [[ "${1:-}" == "--merge" ]]; then
   MERGE=1

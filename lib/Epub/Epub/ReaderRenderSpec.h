@@ -1,6 +1,9 @@
 #pragma once
+#include <algorithm>
 #include <climits>
 #include <cstdint>
+
+#include "RubySize.h"
 
 // Paragraph spacing level: 0 = no gap, first lines indented; 1 = no gap and no indent;
 // n >= 2 = (n - 1) quarter-lines after each paragraph, no indent synthesized.
@@ -49,6 +52,10 @@ struct ReaderRenderSpec {
   // Draw <ruby> annotations (furigana / pinyin). Per-book, so the reader sets it on top of the
   // store's spec. Off drops the annotation at parse time, so lines reserve no ruby leading.
   bool furiganaEnabled = true;
+  // Hide the ruby matcha's furigana tools generated (class "mr-gen"), keeping the book's own.
+  bool generatedRubyHidden = false;
+  // Ruby size relative to its base, 8.8 fixed point (RubySize.h).
+  uint16_t rubyScale = ruby::HALF;
   // Other-language size, per-book (OtherLanguage::PERCENTS; 0 = the book's CSS), and the book's
   // primary language it is judged against (OtherLanguage::code). Set by the reader.
   uint8_t otherLangPercent = 0;
@@ -76,3 +83,12 @@ struct ReaderRenderSpec {
 
   bool operator==(const ReaderRenderSpec&) const = default;
 };
+
+// The furigana byte a section cache records: 0 when ruby is off (the column gap then has no ruby
+// band), else half the ruby scale (64 at half size), with the top bit set when generated ruby is
+// hidden.
+inline uint8_t furiganaCacheByte(const ReaderRenderSpec& spec) {
+  if (!spec.furiganaEnabled) return 0;
+  const auto half = static_cast<uint8_t>(std::max(1, spec.rubyScale >> 1));
+  return spec.generatedRubyHidden ? static_cast<uint8_t>(half | 0x80) : half;
+}

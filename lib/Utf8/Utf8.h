@@ -1,8 +1,48 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #define REPLACEMENT_GLYPH 0xFFFD
+
+// Bytes in the UTF-8 sequence that starts with `lead`. A stray continuation byte or an invalid
+// lead byte counts as 1.
+inline size_t utf8CharLength(const unsigned char lead) {
+  return lead < 0xC0 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : lead < 0xF8 ? 4 : 1;
+}
+
+// Decodes the codepoint at byte `pos` of `s` and moves `pos` past it. A sequence cut off by the
+// end of `s` decodes to 0 and moves `pos` to the end. `pos` must be < s.size().
+inline uint32_t utf8DecodeAt(const std::string_view s, size_t& pos) {
+  const auto lead = static_cast<unsigned char>(s[pos]);
+  const size_t len = utf8CharLength(lead);
+  if (pos + len > s.size()) {
+    pos = s.size();
+    return 0;
+  }
+  uint32_t cp = len == 1 ? lead : lead & (0x7F >> len);
+  for (size_t i = 1; i < len; i++) cp = (cp << 6) | (static_cast<unsigned char>(s[pos + i]) & 0x3F);
+  pos += len;
+  return cp;
+}
+
+// CJK ideographs (kanji, hanzi): the unified blocks, their extensions in every plane, and the
+// compatibility ideographs.
+inline bool utf8IsKanji(const uint32_t cp) {
+  return (cp >= 0x3400 && cp <= 0x4DBF)        // CJK Extension A
+         || (cp >= 0x4E00 && cp <= 0x9FFF)     // CJK Unified Ideographs
+         || (cp >= 0xF900 && cp <= 0xFAFF)     // CJK Compatibility Ideographs
+         || (cp >= 0x20000 && cp <= 0x323AF);  // CJK Extensions B-H, Compatibility Supplement
+}
+
+// The Hiragana block, including the voicing marks and iteration marks.
+inline bool utf8IsHiragana(const uint32_t cp) { return cp >= 0x3040 && cp <= 0x309F; }
+
+// The Katakana block, including ー and ・.
+inline bool utf8IsKatakana(const uint32_t cp) { return cp >= 0x30A0 && cp <= 0x30FF; }
+
+inline bool utf8IsKana(const uint32_t cp) { return utf8IsHiragana(cp) || utf8IsKatakana(cp); }
 
 uint32_t utf8NextCodepoint(const unsigned char** string);
 // Appends a Unicode codepoint to a std::string in UTF-8 encoding.
@@ -61,9 +101,9 @@ inline uint32_t utf8ToUpper(const uint32_t cp) {
   if (cp >= 0x3AD && cp <= 0x3AF) return cp - 0x25;
   if (cp == 0x3CC) return 0x38C;
   if (cp == 0x3CD || cp == 0x3CE) return cp - 0x3F;
-  if (cp == 0x3C2) return 0x3A3;                                         // final sigma
-  if (cp >= 0x3B1 && cp <= 0x3CB) return cp - 0x20;                      // Greek
-  if (cp >= 0x430 && cp <= 0x44F) return cp - 0x20;                      // Cyrillic
+  if (cp == 0x3C2) return 0x3A3;                     // final sigma
+  if (cp >= 0x3B1 && cp <= 0x3CB) return cp - 0x20;  // Greek
+  if (cp >= 0x430 && cp <= 0x44F) return cp - 0x20;  // Cyrillic
   if (cp >= 0x450 && cp <= 0x45F) return cp - 0x50;
   if (cp == 0x491) return 0x490;
   return cp;

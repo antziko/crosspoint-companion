@@ -1,5 +1,6 @@
 #include "CalibreConnectActivity.h"
 
+#include <BlockCache.h>
 #include <ESPmDNS.h>
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
@@ -77,6 +78,7 @@ void CalibreConnectActivity::onWifiSelectionComplete(const bool connected) {
 }
 
 void CalibreConnectActivity::startWebServer() {
+  BlockCache::clear();  // dictionary files may be replaced while this screen is open
   state = CalibreConnectState::SERVER_STARTING;
   requestUpdate();
 

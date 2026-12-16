@@ -1,5 +1,6 @@
 #include "CrossPointWebServerActivity.h"
 
+#include <BlockCache.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <FontCacheManager.h>
@@ -315,6 +316,7 @@ void CrossPointWebServerActivity::startAccessPoint() {
 }
 
 void CrossPointWebServerActivity::startWebServer() {
+  BlockCache::clear();  // dictionary files may be replaced while this screen is open
   LOG_DBG("WEBACT", "Starting web server...");
 
   // Reclaim the boot-reserved 32KB inflate window for the web stack. This activity

@@ -4,7 +4,7 @@ Vertical text (tategaki), the furigana toggle and per-book Book Language are por
 [matcha-reader](https://github.com/eszter007/matcha-reader). This file records what was taken, how
 it was adapted, and where the next sync starts.
 
-**Last synced matcha commit:** `13f08dee` (2026-11-17).
+**Last synced matcha commit:** `bbf1fdb8` (2026-12-16).
 
 ## Syncing
 
@@ -101,6 +101,11 @@ converter (it already strips the `｛furigana｝` matcha appends to reading line
 | `lib/Epub/Epub/blocks/VerticalTextBlock.{h,cpp}` | `rubyBottomY`: a long reading at a column foot ends above the status bar |
 | `lib/Memory/ResidentFiles.{h,cpp}` | `#include <SdFat.h>` so the x4pro build finds SdFat; `shed(wantFree)` evicts LRU entries when fonts run short of PSRAM (reader loop only) |
 | `lib/hal/SdSystemDir.cpp` | `/.crosspoint` as the folder (translation sync) |
+| `lib/Epub/Epub/VerticalParsedText.h` | `VerticalGlyph::paragraphIndex` is 19 bits (matcha 20) to keep our `heavy` bit beside the 5-bit `fontSlot` |
+| `lib/Epub/Epub/VerticalSection.cpp` | `VSECTION_FILE_VERSION` is ours (193; matcha 165); our ruby gap kept, with matcha's bezel-inset ruby room; `notePageDrawnBetweenSlices` kept |
+| `lib/Epub/Epub/blocks/VerticalTextBlock.cpp` | Ruby x is our gap beside the base, clamped at matcha's visible edge |
+| `src/activities/reader/WordSelectionScan.cpp` | Kanji-number + counter units (八歳) left out: matcha's panel splits them, our StarDict lookup finds no entry for the unit |
+| `lib/Dict/WordLookup.cpp` | Honorific-prefix stem check (お帰り) kept from ours |
 
 ## Shims on our side (matcha's names, our implementation)
 
@@ -117,7 +122,10 @@ converter (it already strips the `｛furigana｝` matcha appends to reading line
 | `ReaderFontScale.h` | `fontScaleTagForScale` and two helpers only; our horizontal sizing is `applyBlockFontScale` |
 | `GfxRenderer::drawTextScaled` / `drawTextRotated90CCWScaled`, `scale` on the vertical-cell functions | Pass-throughs: no scaled glyph path, and vertical text is always at scale 256 |
 | `ReaderRenderSpec::bookFontsSignature` | Always 0 |
-| `ReaderRenderSpec` | `furiganaEnabled`, `lineSpacingLevel`, `rightMarginPx` |
+| `ReaderRenderSpec` | `furiganaEnabled`, `lineSpacingLevel`, `rightMarginPx`; `rubyScale` (always half) and `generatedRubyHidden` (always false) with `furiganaCacheByte` |
+| `lib/Epub/Epub/RubyText.h` | Only `ruby::drawsWithSup` (true at half size): no sized ruby faces |
+| `GfxRenderer::rubyScale()` / `drawsSyntheticSolid` | Ruby scale stays half; solid check via `getGlyphMetrics` index |
+| `HalMemory::largestBlockFor` / `freeBytesFor` | Same as matcha (PSRAM counted from `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL`) |
 | `BookMetadataCache` / `ContentOpfParser` / `Epub::pageProgressionRtl()` | Spine direction, book.bin v11 (same number as matcha) |
 | `platformio.ini` | `-Ilib/Epub/Epub`, as matcha builds |
 | `TextBlock::wordPlacements` / `WordPlacement` | For `WordSelectionScan::measurePage`, which we never call (no horizontal geometry: tokens map by line + codepoint) |
@@ -150,6 +158,14 @@ converter (it already strips the `｛furigana｝` matcha appends to reading line
   the reader's `cellPx`.
   `sniffLanguageIfNeeded` detects Cantonese (Hong Kong tags and Cantonese particles) and
   `CjkBookPrefs` carries a sniff version (byte 5 of `cjk.bin`), so books sniffed before re-sniff once.
+- bbf1fdb8 sync: `stepSpxBuild` (builds a missing `.spx` sidecar while the reader rests; the
+  prescan waits for it) runs ahead of `stepLookupPrescan`, which now uses `ResidentFiles::LoadLimit(1)`.
+  `BlockCache::clear()` when the web server or Calibre starts. Translation closes at any step
+  (Back or a middle-third tap, polled inside the clock sync and the request); Translate Page shows
+  only with a Gemini key or saved translations for the book.
+  Not taken from matcha's glue: per-style vertical prewarm (our `prewarmCache` has no
+  `accumulate`), the anchor-preview early page, overlay-aware `tickVerticalBuild`, and the
+  background dictionary indexer (`9ceddb16`, in matcha's `Dictionary.cpp`).
 - Dictionary form: `DictionaryLookupController::runLookup()` probes `WordLookup`'s headword (or the
   `Deinflector`'s first 6 candidates without a converted dictionary) after an exact miss.
 
@@ -170,5 +186,9 @@ converter (it already strips the `｛furigana｝` matcha appends to reading line
   Gemini key/model settings page (`7ab3e9e1`; our `GEMINI_MODELS` chain stays), one input model
   for panels (`d209e69b`), and panels following Reversed Page Turn (`4cc8944e`; we have no such
   option).
+- Furigana Size (`fca59438`) and Furigana Book mode (`1b1d8182`): sizes other than half need
+  matcha's scaled glyph drawing; Book mode only hides ruby from matcha's furigana tools.
+- Wake on power press, the Chinese headword font in the panel (`e5322da5`, needs
+  `drawsInFallback`), and the selection bar's Translate button (we have none).
 - Translate To (`272ae112`) is re-implemented in `src/util/TranslationTarget.{h,cpp}` as a
   Reader > Dictionary setting; Custom reads `gemini.lang` (no on-device typing).

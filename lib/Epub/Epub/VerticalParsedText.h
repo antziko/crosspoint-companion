@@ -86,10 +86,11 @@ struct VerticalGlyph {
   uint32_t style : 7 = 0;       // EpdFontFamily::Style flags (BOLD, ITALIC, etc.)
   uint32_t renderKind : 3 = Upright;
   uint32_t emphasis : 1 = 0;  // text-emphasis (sesame dots beside character)
-  uint32_t paragraphIndex : 22 = 0;
+  // companion: 19 bits (matcha 20) leave one for `heavy`.
+  uint32_t paragraphIndex : 19 = 0;
   uint32_t heavy : 1 = 0;  // EpdFontFamily::HEAVY, which `style` has no bit for
   // CSS font-family as a bookfonts slot: 0 = the layout's font, else a publisher family.
-  uint32_t fontSlot : 2 = 0;
+  uint32_t fontSlot : 5 = 0;
   // CSS font-size in eighths of the body size (8 = as is), snapped as horizontal text snaps it
   // (fontScaleTagForScale). 0 reads as 8.
   uint32_t scale8 : 6 = 8;
@@ -471,6 +472,8 @@ class VerticalParsedText {
   void setRightPaddingPx(int padPx) { rightPaddingPx_ = (padPx < 0) ? 0 : padPx; }
   // Furigana is drawn: a reading longer than its base spaces the base out (JLREQ 3.3.8).
   void setRubyShown(const bool shown) { rubyShown_ = shown; }
+  // Ruby size relative to the base, 8.8 fixed point (see RubySize.h).
+  void setRubyScale(const uint16_t scale) { rubyScale_ = scale; }
 
  private:
   const GfxRenderer& renderer_;
@@ -488,18 +491,19 @@ class VerticalParsedText {
   int characterSpacingPx_ = 0;
   int rightPaddingPx_ = 0;
   bool rubyShown_ = false;
+  uint16_t rubyScale_ = 128;
 
   struct PendingChar {
-    uint32_t codepoint;
-    uint32_t paragraphIndex : 28;
-    uint32_t otherLang : 1;        // RubyRun::otherLang
-    uint32_t fontSlot : 2;         // see VerticalGlyph::fontSlot
-    uint32_t pageBreakBefore : 1;  // CSS break-before: page -- this character starts a page
-    uint32_t byteOffset;
-    uint8_t style;
-    uint8_t emphasis : 1;
+    uint32_t codepoint{};
+    uint32_t paragraphIndex : 25 = 0;
+    uint32_t otherLang : 1 = 0;        // RubyRun::otherLang
+    uint32_t fontSlot : 5 = 0;         // see VerticalGlyph::fontSlot
+    uint32_t pageBreakBefore : 1 = 0;  // CSS break-before: page -- this character starts a page
+    uint32_t byteOffset{};
+    uint8_t style{};
+    uint8_t emphasis : 1 = 0;
     // The book's text-indent for a paragraph starting at this character, in quarter ems.
-    uint8_t indentQuarters : 7;
+    uint8_t indentQuarters : 7 = 0;
     // This character's share of its ruby, as a span of rubyPool_ (0 = none). A span rather than a
     // std::string keeps the entry at 24 bytes instead of 44: stream_ reserves 512 of them for the
     // whole build.
@@ -549,8 +553,8 @@ class VerticalParsedText {
   // with the chapter.
   struct InlineImage {
     std::string info;
-    uint16_t columns;
-    int16_t widthPx;
+    uint16_t columns{};
+    int16_t widthPx{};
   };
   std::vector<InlineImage> inlineImages_;
   std::vector<size_t> paragraphBreaksBeforeIndex_;

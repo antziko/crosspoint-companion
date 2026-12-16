@@ -1,4 +1,5 @@
 #pragma once
+#include <DictIndex.h>
 #include <Epub.h>
 #include <Epub/FootnoteEntry.h>
 #include <Epub/PageLink.h>
@@ -1139,6 +1140,12 @@ class EpubReaderActivity final : public Activity {
   // opens on a cached, already-merged page. PSRAM boards only. True when it did work this tick.
   bool stepLookupPrescan();
   void dropLookupPrescan();
+  // Builds a missing or stale .spx sidecar for the Japanese/Chinese dictionaries while the reader
+  // rests on a page (matcha's stepSpxBuild); the prescan waits for it, since a scan is slow without
+  // one. True when it did work this tick.
+  bool stepSpxBuild();
+  std::unique_ptr<DictIndex::SpxBuilder> spxBuilder_;
+  bool spxChecked_ = false;
   // Deleter defined beside the scan code: this header only forward-declares WordSelectionScan.
   struct PrescanDeleter {
     void operator()(WordSelectionScan* scan) const;

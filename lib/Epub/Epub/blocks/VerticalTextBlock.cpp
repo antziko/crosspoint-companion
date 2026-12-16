@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "../BookFontMap.h"
+#include "../RubyText.h"
 #include "BookFontSizes.h"
 #include "GfxRenderer.h"
 #include "ImageBlock.h"
@@ -97,21 +98,28 @@ int drawGlyphs(GfxRenderer& renderer, const VerticalPage& page, int fontId, int 
   SesameMask sesame = makeSesameMask(cellPx);
   int sesameCell = cellPx;
   // A publisher font (VerticalGlyph::fontSlot) is set in the same cells, on its own baseline.
-  SizedCell slotBodies[4] = {body, body, body, body};
-  bool slotReady[4] = {true, false, false, false};
+  // A page rarely mixes more than a few families: a small cache, not one cell per slot.
+  struct SlotBody {
+    uint8_t slot = 0;
+    SizedCell cell;
+  };
+  SlotBody slotBodies[4];
+  size_t slotBodyCount = 0;
   const auto fontOfSlot = [&](const uint8_t slot) {
     const int id = bookfonts::fontIdForSlot(slot);
     return id != 0 ? id : fontId;
   };
   const auto bodyOfSlot = [&](const uint8_t slot) -> const SizedCell& {
     const int id = bookfonts::fontIdForSlot(slot);
-    if (id == 0 || slot >= 4) return body;
-    if (!slotReady[slot]) {
-      slotBodies[slot] =
-          SizedCell{256, cellPx, renderer.getFontAscenderSize(id), verticalCellBaselineOffset(renderer, id, cellPx)};
-      slotReady[slot] = true;
+    if (id == 0) return body;
+    for (size_t i = 0; i < slotBodyCount && i < 4; ++i) {
+      if (slotBodies[i].slot == slot) return slotBodies[i].cell;
     }
-    return slotBodies[slot];
+    SlotBody& entry = slotBodies[slotBodyCount++ % 4];
+    entry.slot = slot;
+    entry.cell =
+        SizedCell{256, cellPx, renderer.getFontAscenderSize(id), verticalCellBaselineOffset(renderer, id, cellPx)};
+    return entry.cell;
   };
 
   // Styled-block borders (kakomi boxes, .k-solid-top separator rules). Rects share the glyphs'
@@ -187,27 +195,34 @@ int drawGlyphs(GfxRenderer& renderer, const VerticalPage& page, int fontId, int 
       continue;
     }
 
-    std::string utf8Char;
-    utf8AppendCodepoint(g.codepoint, utf8Char);
-    // For thin glyphs like 一 (height << ascender), the uniform nudge
-    // over-shifts them because their ink sits near the em-box center, not
-    // the top. Pull them back by the difference between their top and a
-    // full glyph's top so the ink stays visually centered in the column.
-    int uprightDy = dy;
-    {
-      GlyphInk ink;
-      if (measureGlyphInk(renderer, drawFont, g.codepoint, g.style, &ink) && ink.height > 0 && ink.height < ink.top) {
-        // Thin glyph (一): ink sits near the middle of the em-box, not the top, so centre its
-        // ink in the cell instead of using the common baseline. Same space conversion as
-        // uprightTopFor: derive the cell's top, then hand drawText a TOP (it adds the ascender).
-        // A loaded font's ink is already at the size.
-        const int inkTop = loadedFont != 0 ? ink.top : sized.at(ink.top);
-        const int inkHeight = loadedFont != 0 ? ink.height : sized.at(ink.height);
-        uprightDy = cellTop + sized.cellPx / 2 + inkTop - inkHeight / 2 - sized.ascender;
+    if (renderer.drawsSyntheticSolid(gFont, g.codepoint, static_cast<EpdFontFamily::Style>(g.style))) {
+      // The font's stand-in box is ascender-sized; draw the block or square to fit the cell instead.
+      const int side = g.codepoint == syntheticGlyph::FULL_BLOCK ? sized.cellPx : (sized.cellPx * 2 + 2) / 3;
+      const int inset = (sized.cellPx - side) / 2;
+      renderer.fillRect(dx + inset, cellTop + inset, side, side, black);
+    } else {
+      std::string utf8Char;
+      utf8AppendCodepoint(g.codepoint, utf8Char);
+      // For thin glyphs like 一 (height << ascender), the uniform nudge
+      // over-shifts them because their ink sits near the em-box center, not
+      // the top. Pull them back by the difference between their top and a
+      // full glyph's top so the ink stays visually centered in the column.
+      int uprightDy = dy;
+      {
+        GlyphInk ink;
+        if (measureGlyphInk(renderer, drawFont, g.codepoint, g.style, &ink) && ink.height > 0 && ink.height < ink.top) {
+          // Thin glyph (一): ink sits near the middle of the em-box, not the top, so centre its
+          // ink in the cell instead of using the common baseline. Same space conversion as
+          // uprightTopFor: derive the cell's top, then hand drawText a TOP (it adds the ascender).
+          // companion: a loaded font's ink is already at the size.
+          const int inkTop = loadedFont != 0 ? ink.top : sized.at(ink.top);
+          const int inkHeight = loadedFont != 0 ? ink.height : sized.at(ink.height);
+          uprightDy = cellTop + sized.cellPx / 2 + inkTop - inkHeight / 2 - sized.ascender;
+        }
       }
+      renderer.drawTextScaled(drawFont, dx, uprightDy, utf8Char.c_str(), sized.scale, black,
+                              static_cast<EpdFontFamily::Style>(g.style));
     }
-    renderer.drawTextScaled(drawFont, dx, uprightDy, utf8Char.c_str(), sized.scale, black,
-                            static_cast<EpdFontFamily::Style>(g.style));
 
     if (g.emphasis) {
       // Sesame dot beside the character, in the ruby band (JLREQ: an emphasis mark takes the ruby
@@ -240,17 +255,17 @@ void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId
                                const int rubyBottomY) const {
   const int cellPxLocal = drawGlyphs(renderer, page_, fontId, offsetX, offsetY, black);
 
-  // JLREQ 3.3.2: ruby is half the size of its base and set solid, so one ruby character's body is
-  // half an EM. The font's line height is the wrong yardstick: it carries Latin leading (48px
-  // against a 33px em in Noto Serif JP), which stepped the ruby 45% too far apart and ran every
-  // annotation past the foot of its base.
+  // JLREQ 3.3.2: ruby is set solid, so one ruby character's body is the ruby share of an EM
+  // (half by default; see the Furigana Size setting). The font's line height would add Latin leading.
   const int rubyEmPx = verticalCellPx(renderer, rubyFontId);
-  const int rubyLineHBody = (rubyEmPx + 1) / 2;
+  const uint16_t rel = renderer.rubyScale();
+  const int rubyLineHBody = ruby::partUp(rubyEmPx, rel);
   // Baseline of a ruby character below the top of its body: the base text's measured figure,
-  // halved with the glyph.
-  const int rubyBaselineInBodyBody = verticalCellBaselineOffset(renderer, rubyFontId, rubyEmPx) / 2;
+  // scaled with the glyph.
+  const int rubyBaselineInBodyBody = ruby::part(verticalCellBaselineOffset(renderer, rubyFontId, rubyEmPx), rel);
   const int rubyAscender = renderer.getFontAscenderSize(rubyFontId);
   const auto rubyStyle = static_cast<EpdFontFamily::Style>(EpdFontFamily::SUP);
+  const bool supAtBodySize = ruby::drawsWithSup(renderer, rubyFontId, rel);
 
   int prevRubyBottom = -9999;
   uint16_t prevRubyColumn = UINT16_MAX;
@@ -278,6 +293,9 @@ void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId
   };
 
   size_t segmentEnd = 0;
+  // Ruby beside the first column is clamped to the visible edge, inside the bezel inset.
+  int insetTop = 0, insetRight = 0, insetBottom = 0, insetLeft = 0;
+  renderer.getOrientedViewableTRBL(&insetTop, &insetRight, &insetBottom, &insetLeft);
   for (size_t gi = 0; gi < page_.glyphs.size(); gi++) {
     if (gi < segmentEnd) continue;  // set with the group that starts before it
     const VerticalGlyph& g = page_.glyphs[gi];
@@ -303,12 +321,16 @@ void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId
     const std::string& rubyText = *text;
     if (rubyText.empty()) continue;
 
-    // A base set at a CSS font-size takes ruby half ITS size, beside its own cell.
+    // A base set at a CSS font-size takes ruby scaled from ITS size, beside its own cell.
     const int s8 = g.scale8 == 0 ? 8 : g.scale8;
-    const uint16_t rubyScale = static_cast<uint16_t>(s8 * 32);  // the base's scale; ruby draws at half
+    const uint16_t rubyScale = static_cast<uint16_t>(s8 * 32);  // the base's scale
     const auto atBase = [rubyScale](const int v) {
       return rubyScale == 256 ? v : static_cast<int>(std::lround(v * rubyScale / 256.0));
     };
+    // SUP (the 2x2 reduction) only at half size over a body-size base in a bitmap font; every
+    // other case draws through the scaled path, where a vector font rasterizes at the true size.
+    const bool useSup = rubyScale == 256 && supAtBodySize;
+    const auto drawScale = static_cast<uint16_t>(rubyScale * rel / 256);
     const int cellG = atBase(cellPxLocal);
     const int rubyLineH = atBase(rubyLineHBody);
     const int rubyBaselineInBody = atBase(rubyBaselineInBodyBody);
@@ -329,8 +351,8 @@ void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId
         if (cp == 0) break;
         GlyphInk ink;
         if (measureGlyphInk(renderer, rubyFontId, cp, static_cast<uint8_t>(rubyStyle), &ink) && ink.width > 0) {
-          // SUP draws the glyph at 50%, so its metrics halve too.
-          rubyInkRight = std::max(rubyInkRight, (atBase(ink.left + ink.width) + 1) / 2);
+          // The glyph draws at the ruby scale, so its metrics scale too.
+          rubyInkRight = std::max(rubyInkRight, ruby::partUp(atBase(ink.left + ink.width), rel));
           if (uprightInkTop < 0 && ink.height > 0 && !Kinsoku::needsVerticalRotation(cp)) {
             uprightInkTop = ink.top;
             uprightInkHeight = ink.height;
@@ -341,11 +363,12 @@ void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId
     }
 
     // Ruby's virtual body starts where the base character's cell ENDS, beside it, not over it.
-    // At the text edge that puts it in the margin, per JLREQ Fig 2.37 -- clamped to the panel by
-    // its measured ink reach, since a margin here is only a few px.
+    // At the text edge that puts it in the margin, per JLREQ Fig 2.37 -- clamped by its measured
+    // ink reach to the visible edge, since the bezel hides the panel's outer pixels.
     const int rubyReach = rubyInkRight > 0 ? rubyInkRight : std::max(1, cellG / 2);
-    const int rubyX =
-        std::min(g.x + offsetX + cellG + atBase(verticalRubyGapPx(rubyEmPx)), renderer.getScreenWidth() - rubyReach);
+    // companion: our ruby gap beside the base; matcha's clamp at the visible (bezel-inset) edge.
+    const int rubyX = std::min(g.x + offsetX + cellG + atBase(verticalRubyGapPx(rubyEmPx)),
+                               renderer.getScreenWidth() - insetRight - rubyReach);
 
     // The base the annotation is set against: from the group's first cell to its last.
     const int baseTop = g.y + offsetY;
@@ -397,9 +420,9 @@ void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId
       if (bodyTop + rubyBlockH > rubyBottomY) bodyTop = std::max(baseTop - overhang, rubyBottomY - rubyBlockH);
     }
     // drawText takes a TOP; the scaled path puts the baseline the scaled ascender below it.
-    int rubyY = rubyScale == 256 ? bodyTop + rubyBaselineInBody -
-                                       renderer.textBaselineOffset(rubyFontId, rubyText.c_str(), rubyStyle)
-                                 : bodyTop + rubyBaselineInBody - atBase(rubyAscender) / 2;
+    int rubyY =
+        useSup ? bodyTop + rubyBaselineInBody - renderer.textBaselineOffset(rubyFontId, rubyText.c_str(), rubyStyle)
+               : bodyTop + rubyBaselineInBody - ruby::part(atBase(rubyAscender), rel);
     if (g.column == prevRubyColumn && rubyY < prevRubyBottom + 1) {
       rubyY = prevRubyBottom + 1;
     }
@@ -445,27 +468,27 @@ void VerticalTextBlock::render(GfxRenderer& renderer, int fontId, int rubyFontId
         int cell = std::max(1, rubyLineH);
         GlyphInk rot;
         if (measureGlyphInk(renderer, rubyFontId, cp, static_cast<uint8_t>(rubyStyle), &rot) && rot.width > 0) {
-          cell = std::max({cell, (atBase(rot.width) + 1) / 2, (atBase(rot.height) + 1) / 2});
+          cell = std::max({cell, ruby::partUp(atBase(rot.width), rel), ruby::partUp(atBase(rot.height), rel)});
         }
-        const int baseline = rubyScale == 256
-                                 ? rubyY + renderer.textBaselineOffset(rubyFontId, rubyText.c_str(), rubyStyle)
-                                 : rubyY + atBase(rubyAscender) / 2;
+        const int baseline = useSup ? rubyY + renderer.textBaselineOffset(rubyFontId, rubyText.c_str(), rubyStyle)
+                                    : rubyY + ruby::part(atBase(rubyAscender), rel);
         // No upright neighbour to measure (an all-dash annotation): fall back to the slot centre.
-        const int centre =
-            uprightInkTop >= 0 ? baseline - uprightInkTop / 2 + uprightInkHeight / 4 : rubyY + rubyLineH / 2;
-        if (rubyScale == 256) {
+        const int centre = uprightInkTop >= 0
+                               ? baseline - ruby::part(uprightInkTop, rel) + ruby::part(uprightInkHeight, rel) / 2
+                               : rubyY + rubyLineH / 2;
+        if (useSup) {
           renderer.drawCharVerticalRotatedInCell(rubyFontId, rubyX, centre - cell / 2, cell, cp,
                                                  Kinsoku::verticalShiftType(cp), black, rubyStyle);
         } else {
-          // SUP would override the scale, so its half size is folded into the scale instead.
+          // SUP would override the scale, so the ruby size is folded into the scale instead.
           renderer.drawCharVerticalRotatedInCell(rubyFontId, rubyX, centre - cell / 2, cell, cp,
                                                  Kinsoku::verticalShiftType(cp), black, EpdFontFamily::REGULAR, nullptr,
-                                                 nullptr, static_cast<uint16_t>(rubyScale / 2));
+                                                 nullptr, drawScale);
         }
-      } else if (rubyScale == 256) {
+      } else if (useSup) {
         renderer.drawText(rubyFontId, rubyX, rubyY, buf, black, rubyStyle);
       } else {
-        renderer.drawTextScaled(rubyFontId, rubyX, rubyY, buf, static_cast<uint16_t>(rubyScale / 2), black);
+        renderer.drawTextScaled(rubyFontId, rubyX, rubyY, buf, drawScale, black);
       }
       rubyY += step;
       ri += charLen;

@@ -102,6 +102,7 @@ class GfxRenderer {
   bool textAntiAlias_ = true;
   std::vector<uint8_t*> bwBufferChunks;
   std::map<int, EpdFontFamily> fontMap;
+  uint16_t rubyScale_ = 128;  // see setRubyScale
   // Mutable because ensureSdCardFontReady() is const (called from layout code
   // that holds a const GfxRenderer&) but triggers SD card reads and heap
   // allocation inside the SdCardFont objects. Same pragmatic compromise as
@@ -237,6 +238,11 @@ class GfxRenderer {
                            EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
   void prewarmFallbackText(int fontId, const char* text, EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
   bool isFontCacheScanning() const;
+  // Ruby size relative to its base, 8.8 fixed point (RubySize.h); vertical ruby is drawn at it.
+  void setRubyScale(const uint16_t scale) { rubyScale_ = scale; }
+  uint16_t rubyScale() const { return rubyScale_; }
+  // True when `cp` is drawn as a synthetic solid block or square (the font lacks the glyph).
+  bool drawsSyntheticSolid(int fontId, uint32_t cp, EpdFontFamily::Style style) const;
   const std::map<int, EpdFontFamily>& getFontMap() const { return fontMap; }
   void registerSdCardFont(int fontId, SdCardFont* font) { sdCardFonts_[fontId] = font; }
   void unregisterSdCardFont(int fontId) { removeFont(fontId); }

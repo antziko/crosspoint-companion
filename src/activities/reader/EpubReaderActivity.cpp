@@ -1,5 +1,6 @@
 #include "EpubReaderActivity.h"
 
+#include <BlockCache.h>
 #include <Epub/OtherLanguage.h>
 #include <Epub/Page.h>
 #include <Epub/PageTextExtractor.h>
@@ -467,7 +468,13 @@ bool EpubReaderActivity::deferPageToWordSelect() {
 size_t EpubReaderActivity::shedResidentDictionaries(const size_t wantFree, const char* why) {
   const size_t before = HalMemory::getPsramHeap().freeBytes;
   if (HalMemory::getPsramHeap().totalBytes == 0 || before >= wantFree) return 0;
-  const size_t freed = ResidentFiles::shed(wantFree);
+  size_t freed = ResidentFiles::shed(wantFree);
+  // Still short: the dictionary block cache (about 1 MB) goes too. A paused prescan may hold
+  // pointers into it, so it goes first.
+  if (HalMemory::getPsramHeap().freeBytes < wantFree) {
+    dropLookupPrescan();
+    freed += BlockCache::release();
+  }
   SdDebugLog::log("MEM", "resident dictionaries shed (%s) %u KB psram %u->%u drops=%u", why, (unsigned)(freed / 1024),
                   (unsigned)before, (unsigned)HalMemory::getPsramHeap().freeBytes, (unsigned)fontGlyphDrops());
   return freed;
@@ -2145,7 +2152,7 @@ void EpubReaderActivity::loop() {
     // Nothing to act on in this frame: build more of the chapter, or else of the next one.
     if (backgroundBuildWanted()) {
       backgroundBuildTick();
-    } else if (!stepLookupPrescan()) {
+    } else if (!stepSpxBuild() && !stepLookupPrescan()) {
       lookaheadTick();
     }
     // Glyphs went blank for want of memory: give the fonts the dictionary indexes' PSRAM and

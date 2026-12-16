@@ -11,6 +11,7 @@
 
 #include "GfxRenderer.h"
 #include "Kinsoku.h"
+#include "RubySize.h"
 #include "VerticalLayoutSupport.h"
 #include "VerticalParsedText.h"
 #include "blocks/BookFontSizes.h"
@@ -371,8 +372,11 @@ struct VerticalParsedText::LayoutCursor {
     const int prevHalf = punctEmHalf(prev.codepoint);
     const int thisHalf = punctEmHalf(cp);
     if (prevHalf == 0 || thisHalf == 0) return;
+    // An opening bracket's ink fills the end of its em and 、。，． or a closing bracket fills the
+    // start of theirs: （．）, 「。」, （）, 「」 have no space between them to close up.
+    if (prevHalf == 2 && thisHalf == 1) return;
 
-    // Every pair in the figures closes up by a half em: 、「 and 」「 from a full em to a half
+    // Every other pair in the figures closes up by a half em: 、「 and 」「 from a full em to a half
     // (figures 3, 4); 。」, ）。, 「『, ）」 from a half em to solid (1, 2, 5, 6); 」・「 from three
     // quarters to a quarter each side of the dot (7).
     int reduction = geom.cellPx / 2;
@@ -1714,8 +1718,8 @@ struct VerticalParsedText::LayoutCursor {
     const int n = static_cast<int>(groupEnd - idx);
     const int gapPx = geom.rowPitchPx - geom.cellPx;
     const int basePx = n * geom.cellPx + (n - 1) * gapPx;
-    // Ruby is half the body size and set solid (VerticalTextBlock::render draws it so).
-    const int rubyLineH = (geom.cellPx + 1) / 2;
+    // Ruby is set solid at the ruby size (VerticalTextBlock::render draws it so).
+    const int rubyLineH = ruby::partUp(geom.cellPx, o.rubyScale_);
     int rubyChars = 0;
     for (size_t k = idx; k < groupEnd; k++) {
       const auto& c = o.stream_[k];
@@ -2123,12 +2127,21 @@ std::vector<VerticalPage> VerticalParsedText::layoutPages(void* ctx, PageReadyCa
   const uint16_t rowsPerColumn =
       static_cast<uint16_t>(std::clamp((static_cast<int>(viewportHeight_) + rowPitchPx - cellPx) / rowPitchPx, 1,
                                        static_cast<int>(VerticalGlyph::MAX_GRID_CELLS)));
-  const int usableWidthPx = std::max(cellPx, static_cast<int>(viewportWidth_) - rightPaddingPx_);
   // N columns occupy N*advance - gap, not N*advance: the last one needs no trailing 行間, so
   // dividing the width by the advance drops a column whenever the remainder is a cell or more.
-  const uint16_t columnsPerPage = static_cast<uint16_t>(
-      std::clamp((usableWidthPx + columnGapPx_) / columnAdvancePx, 1, static_cast<int>(VerticalGlyph::MAX_GRID_CELLS)));
-  // The width that does not divide evenly into whole columns is left where it falls: on the LEFT,
+  const int viewportWidthPx = static_cast<int>(viewportWidth_);
+  // Ruby above half size is too wide to draw over its own column at the panel edge, so its room
+  // beside the first column may cost a column.
+  const int columnsWidthPx =
+      rubyShown_ && rubyScale_ > ruby::HALF ? std::max(cellPx, viewportWidthPx - rightPaddingPx_) : viewportWidthPx;
+  const uint16_t columnsPerPage = static_cast<uint16_t>(std::clamp((columnsWidthPx + columnGapPx_) / columnAdvancePx, 1,
+                                                                   static_cast<int>(VerticalGlyph::MAX_GRID_CELLS)));
+  // At half size and below, the right padding (room for first-column ruby) comes out of the
+  // leftover width only, so it never costs a column; where the leftover is smaller, the ruby is
+  // clamped at the visible edge.
+  const int leftoverPx = std::max(0, viewportWidthPx - (columnsPerPage * columnAdvancePx - columnGapPx_));
+  const int usableWidthPx = std::max(cellPx, viewportWidthPx - std::min(rightPaddingPx_, leftoverPx));
+  // The rest of the width that does not divide evenly into whole columns stays on the LEFT,
   // because tategaki starts at the right margin and marches leftwards. It must not be spread into
   // the gaps -- 行間 is set in quarter ems by the line-spacing setting (and by whether furigana
   // needs room in it), so widening it here overrides the rule that chose it; measurably, a 21px
