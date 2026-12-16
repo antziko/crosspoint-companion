@@ -95,7 +95,10 @@ bool boundaryAllowsBreak(const uint32_t leftCp, const uint32_t rightCp) {
   // word select sees the name as one run of cells.
   if (leftCp == 0x00B7 || leftCp == 0x2027 || rightCp == 0x00B7 || rightCp == 0x2027) return false;
   if (isNoBreakAfterCjkPunctuation(leftCp) || isNoBreakBeforeCjkPunctuation(rightCp)) return false;
-  if (utf8IsCombiningMark(rightCp)) return false;
+  // A joiner or variation selector belongs to the character before it.
+  if (utf8IsCombiningMark(rightCp) || rightCp == 0x200C || rightCp == 0x200D ||
+      (rightCp >= 0xFE00 && rightCp <= 0xFE0F) || (rightCp >= 0xE0100 && rightCp <= 0xE01EF))
+    return false;
   return true;
 }
 

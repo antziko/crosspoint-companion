@@ -3427,8 +3427,9 @@ bool ChapterHtmlSlimParser::detectBodyFont() {
       LOG_ERR("EHP", "OOM: body font scan buffer");
       return false;
     }
-    const size_t length = parseFile_.read(buffer, PARSE_BUFFER_SIZE);
-    if (length == 0) break;
+    const int got = parseFile_.read(buffer, PARSE_BUFFER_SIZE);
+    if (got <= 0) break;  // end of file, or a read error the layout pass reports
+    const size_t length = static_cast<size_t>(got);
     consumed += length;
     // Malformed XML is reported by the layout pass.
     if (XML_ParseBuffer(xmlParser_, static_cast<int>(length), parseFile_.available() == 0) == XML_STATUS_ERROR) break;
@@ -3535,14 +3536,15 @@ ChapterHtmlSlimParser::ParseStatus ChapterHtmlSlimParser::parseStep(const size_t
     return ParseStatus::Error;
   }
 
-  const size_t len = parseFile_.read(buf, want);
+  const int got = parseFile_.read(buf, want);
 
-  if (len == 0 && parseFile_.available() > 0) {
+  if (got < 0 || (got == 0 && parseFile_.available() > 0)) {
     LOG_ERR("EHP", "File read error");
     SdDebugLog::log("EHP", "PARSE-FAIL SD read error at=%lu left=%lu", static_cast<unsigned long>(parseBytesConsumed()),
                     static_cast<unsigned long>(parseFile_.available()));
     return ParseStatus::Error;
   }
+  const size_t len = static_cast<size_t>(got);
 
   const int done = parseFile_.available() == 0;
 

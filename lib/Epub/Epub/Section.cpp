@@ -194,7 +194,8 @@ namespace {
 // v121: Breaks after em dashes and ›/‹ follow upstream; CSS text-transform changes the stored text.
 // v122: Optional per-word size array (small caps, inline font sizes; TextBlock flags bit 4).
 // v123: Other-language letter spacing and paragraph spacing join the header.
-constexpr uint8_t SECTION_FILE_VERSION = 123;
+// v124: Variation selectors and joiners have no advance, and no line breaks before them.
+constexpr uint8_t SECTION_FILE_VERSION = 124;
 // Written into the version field while a build is in progress; patched to
 // SECTION_FILE_VERSION only when the build is finalized. An abandoned /
 // crash-interrupted .bin therefore carries version 0, which loadSectionFile rejects
@@ -1244,10 +1245,19 @@ std::unique_ptr<Page> Section::loadPageAt(const int page) const {
   f.seek(HEADER_SIZE - sizeof(uint32_t) * 5);
   uint32_t lutOffset;
   serialization::readPod(f, lutOffset);
-  f.seek(lutOffset + sizeof(uint32_t) * page);
+  // A truncated or damaged file can point anywhere: keep both reads inside the file.
+  const size_t fileSize = f.size();
+  const size_t lutEntry = static_cast<size_t>(lutOffset) + sizeof(uint32_t) * page;
+  if (lutOffset < HEADER_SIZE || lutEntry + sizeof(uint32_t) > fileSize || !f.seek(lutEntry)) {
+    LOG_ERR("SCT", "Page %d: LUT entry outside section file", page);
+    return nullptr;
+  }
   uint32_t pagePos;
   serialization::readPod(f, pagePos);
-  f.seek(pagePos);
+  if (pagePos < HEADER_SIZE || pagePos >= fileSize || !f.seek(pagePos)) {
+    LOG_ERR("SCT", "Page %d: page offset outside section file", page);
+    return nullptr;
+  }
 
   return Page::deserialize(f);
   // No f.close() needed -- DESTRUCTOR_CLOSES_FILE=1 handles it at scope exit

@@ -309,10 +309,11 @@ namespace syntheticGlyph {
 constexpr uint32_t FULL_BLOCK = 0x2588;
 constexpr uint32_t BLACK_SQUARE = 0x25A0;
 constexpr bool isSolid(uint32_t cp) { return cp == FULL_BLOCK || cp == BLACK_SQUARE; }
-// Format characters with no visible form (zero-width space and joiners, word joiner, BOM). A font
-// lacking them draws nothing for them rather than the replacement box.
+// Format characters with no visible form (zero-width space and joiners, word joiner, BOM,
+// variation selectors). They draw nothing, even where a font gives them a shape.
 constexpr bool isInvisible(uint32_t cp) {
-  return (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x2060 && cp <= 0x2064) || cp == 0xFEFF;
+  return (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x2060 && cp <= 0x2064) || cp == 0xFEFF ||
+         (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF);
 }
 // The codepoint whose glyph draws `cp`. Laid-out text keeps a soft hyphen only where a line
 // broke inside a word, so it is always the visible hyphen there.

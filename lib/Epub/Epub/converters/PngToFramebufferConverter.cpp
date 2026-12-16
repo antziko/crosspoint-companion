@@ -2,6 +2,7 @@
 
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
+#include <HalMemory.h>
 #include <HalStorage.h>
 #include <InflateReader.h>
 #include <Logging.h>
@@ -418,7 +419,8 @@ X4Tone pngImageIsDark(const std::string& imagePath) {
 X4Tone PngToFramebufferConverter::probeTone(const std::string& imagePath) { return pngImageIsDark(imagePath); }
 
 bool PngToFramebufferConverter::getDimensionsStatic(const std::string& imagePath, ImageDimensions& out) {
-  size_t freeHeap = ESP.getFreeHeap();
+  // The default heap: with PSRAM, malloc places the decoder there.
+  const size_t freeHeap = HalMemory::getDefaultHeap().freeBytes;
   if (freeHeap < MIN_FREE_HEAP_FOR_PNG) {
     LOG_ERR("PNG", "Not enough heap for PNG decoder (%u free, need %u)", freeHeap, MIN_FREE_HEAP_FOR_PNG);
     logHeapFailureToSd("dims heap-guard fail");
@@ -448,7 +450,8 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
                                                     const RenderConfig& config) {
   LOG_DBG("PNG", "Decoding PNG: %s", imagePath.c_str());
 
-  size_t freeHeap = ESP.getFreeHeap();
+  // The default heap: with PSRAM, malloc places the decoder there.
+  const size_t freeHeap = HalMemory::getDefaultHeap().freeBytes;
   if (freeHeap < MIN_FREE_HEAP_FOR_PNG) {
     LOG_ERR("PNG", "Not enough heap for PNG decoder (%u free, need %u)", freeHeap, MIN_FREE_HEAP_FOR_PNG);
     logHeapFailureToSd("decode heap-guard fail");

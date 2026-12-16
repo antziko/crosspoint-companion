@@ -9,8 +9,8 @@ constexpr uint32_t FNV_OFFSET = 0x811C9DC5u;
 uint32_t mix(uint32_t hash, const uint8_t byte) { return (hash ^ byte) * 0x01000193u; }
 
 bool sameGlyph(const EpdGlyph& a, const EpdGlyph& b) {
-  return a.width == b.width && a.height == b.height && a.advanceX == b.advanceX && a.left == b.left &&
-         a.top == b.top && a.dataLength == b.dataLength && a.dataOffset == b.dataOffset;
+  return a.width == b.width && a.height == b.height && a.advanceX == b.advanceX && a.left == b.left && a.top == b.top &&
+         a.dataLength == b.dataLength && a.dataOffset == b.dataOffset;
 }
 
 bool fail(BuiltinFontCheckResult& result, const BuiltinFontCheckFace& face, const char* check, const uint32_t glyph,
@@ -44,6 +44,8 @@ bool checkIndex(const BuiltinFontCheckFace& face, BuiltinFontCheckResult& result
       if (want >= face.glyphCount) return fail(result, face, "interval", want, face.glyphCount, want);
       // Drawn as another glyph on purpose (U+00AD as '-'): the lookup answers with that one.
       if (syntheticGlyph::drawnAs(cp) != cp) continue;
+      // Drawn as nothing even where the font has a shape (variation selectors): no lookup.
+      if (syntheticGlyph::isInvisible(cp)) continue;
       EpdGlyph scratch;
       EpdGlyph expectScratch;
       uint32_t index = GLYPH_INDEX_NONE;

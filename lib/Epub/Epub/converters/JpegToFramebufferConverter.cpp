@@ -2,6 +2,7 @@
 
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
+#include <HalMemory.h>
 #include <HalStorage.h>
 #include <InflateReader.h>
 #include <JPEGDEC.h>
@@ -560,7 +561,8 @@ X4Tone JpegToFramebufferConverter::probeTone(const std::string& imagePath) {
 }
 
 bool JpegToFramebufferConverter::getDimensionsStatic(const std::string& imagePath, ImageDimensions& out) {
-  const size_t freeHeap = ESP.getFreeHeap();
+  // The default heap: with PSRAM, malloc places the decoder there.
+  const size_t freeHeap = HalMemory::getDefaultHeap().freeBytes;
   const size_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   if (largestBlock < MIN_BLOCK_FOR_JPEG || freeHeap < MIN_FREE_HEAP_FOR_JPEG) {
     LOG_ERR("JPG", "Not enough heap for JPEG decoder (%u free, %u largest; need %u free, %u block)", freeHeap,
@@ -595,7 +597,8 @@ bool JpegToFramebufferConverter::decodeToFramebuffer(const std::string& imagePat
                                                      const RenderConfig& config) {
   LOG_DBG("JPG", "Decoding JPEG: %s", imagePath.c_str());
 
-  const size_t freeHeap = ESP.getFreeHeap();
+  // The default heap: with PSRAM, malloc places the decoder there.
+  const size_t freeHeap = HalMemory::getDefaultHeap().freeBytes;
   const size_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   if (freeHeap < MIN_FREE_HEAP_FOR_JPEG) {
     LOG_ERR("JPG", "Not enough heap for JPEG decoder (%u free, %u largest; need %u free, %u block)", freeHeap,

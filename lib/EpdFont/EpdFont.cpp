@@ -351,10 +351,10 @@ void EpdFont::recordMissing(const uint32_t cp) const {
 
 const EpdGlyph* EpdFont::getGlyph(const uint32_t cpIn, EpdGlyph& scratch, uint32_t* index) const {
   const uint32_t cp = syntheticGlyph::drawnAs(cpIn);
-  if (const EpdGlyph* glyph = findGlyph(cp, scratch, index)) return glyph;
-  if (cp == REPLACEMENT_GLYPH) return nullptr;
   // nullptr draws nothing and advances nothing; a stand-in glyph would have no bitmap to draw.
   if (syntheticGlyph::isInvisible(cp)) return nullptr;
+  if (const EpdGlyph* glyph = findGlyph(cp, scratch, index)) return glyph;
+  if (cp == REPLACEMENT_GLYPH) return nullptr;
   for (uint32_t alike = syntheticGlyph::lookAlike(cp); alike != 0; alike = syntheticGlyph::lookAlike(alike)) {
     if (const EpdGlyph* glyph = findGlyph(alike, scratch, index)) return glyph;
   }
