@@ -29,6 +29,7 @@
 #include "util/DictTabs.h"
 #include "util/Dictionary.h"
 #include "util/DictionaryRegistry.h"
+#include "util/OrientationScope.h"
 
 DictionaryLookupController::DictionaryLookupController(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                                        Activity& owner, std::string cachePath)
@@ -109,6 +110,7 @@ void DictionaryLookupController::startLookup(const std::string& word, bool recor
     // (e.g. from navigation) may still be mid-refresh, and concurrent framebuffer / SPI
     // access from two tasks crashes the e-ink driver.
     RenderLock lock;
+    OrientationScope turned(renderer, drawOrientation_);
     // No displayBuffer() after this: BaseTheme::drawPopup already ends with one
     // (BaseTheme.cpp:803) and no theme overrides it, so a second call here was a second
     // full-panel FAST refresh of pixels the panel had just been given.
@@ -393,6 +395,7 @@ bool DictionaryLookupController::render() {
     return false;
   }
 
+  OrientationScope turned(renderer, drawOrientation_);
   if (state == LookupState::AltFormPrompt) {
     const int pageWidth = renderer.getScreenWidth();
     GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight},
@@ -462,6 +465,7 @@ void DictionaryLookupController::lookupOrPopup(const std::string& rawWord) {
 void DictionaryLookupController::showMemoryErrorAndReset() {
   {
     RenderLock lock;
+    OrientationScope turned(renderer, drawOrientation_);
     GUI.drawPopup(renderer, tr(STR_MEMORY_ERROR));  // refreshes internally — see startLookup()
   }
   vTaskDelay(1000 / portTICK_PERIOD_MS);
@@ -473,6 +477,7 @@ void DictionaryLookupController::showNoWordPopup() {
   {
     // Serialize with render task — see comment in startLookup() for the race this prevents.
     RenderLock lock;
+    OrientationScope turned(renderer, drawOrientation_);
     GUI.drawPopup(renderer, tr(STR_DICT_NO_WORD));  // refreshes internally — see startLookup()
   }
   vTaskDelay(1000 / portTICK_PERIOD_MS);

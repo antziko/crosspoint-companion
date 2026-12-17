@@ -46,9 +46,13 @@ class ActivityManager {
   void armEntryScrub(const Activity& incoming, bool leftTransient) const;
   MappedInputManager& mappedInput;
   std::vector<std::unique_ptr<Activity>> stackActivities;
+  // One per stack entry: the orientation to restore when that entry resumes, or -1. Set when the
+  // entry pushed a screen while drawing turned (swipeOrientation()), which opens in that frame.
+  std::vector<int8_t> stackOrientations;
   std::unique_ptr<Activity> currentActivity;
 
   void exitActivity(const RenderLock& lock);
+  void restoreStackOrientation();
 
   // Pending activity to be launched on next loop iteration
   std::unique_ptr<Activity> pendingActivity;
@@ -88,6 +92,7 @@ class ActivityManager {
       : renderer(renderer), mappedInput(mappedInput), renderingMutex(xSemaphoreCreateMutex()) {
     assert(renderingMutex != nullptr && "Failed to create rendering mutex");
     stackActivities.reserve(10);
+    stackOrientations.reserve(10);
   }
   ~ActivityManager() { assert(false); /* should never be called */ };
 

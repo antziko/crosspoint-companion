@@ -200,9 +200,13 @@ class MappedInputManager {
   // main.cpp's loop, which acts outside any activity and so has no other way to say the
   // gesture was consumed; the touch path calls it internally from wasScreenLongPress().
   void suppressNextRelease(Button button) const;
-  // Swipes read in this orientation (-1: the renderer's), for a screen whose picture is drawn
-  // turned while the renderer keeps the reading orientation. Set each tick by ActivityManager.
+  // Touch (taps, holds, swipes) read in this orientation (-1: the renderer's), for a screen whose
+  // picture is drawn turned while the renderer keeps the reading orientation. Set each tick by
+  // ActivityManager.
   void setSwipeOrientation(const int orientation) { swipeOrientation = static_cast<int8_t>(orientation); }
+  // The screen size in the frame touch is read in.
+  int swipeWidth() const;
+  int swipeHeight() const;
 
  private:
   HalGPIO& gpio;
@@ -216,8 +220,7 @@ class MappedInputManager {
   // Fetch the pending swipe (if any) and map both endpoints to logical screen coords
   bool decodeSwipe(int& sx, int& sy, int& ex, int& ey) const;
   int8_t swipeOrientation = -1;
-  int swipeWidth() const;
-  int swipeHeight() const;
+  void toLogical(float nx, float ny, int& x, int& y) const;
   bool listItemFromPoint(int x, int y, int& index, int itemCount, int selectedIndex, int listTop, int listHeight,
                          bool hasSubtitle) const;
   void rememberTouchHeldTime() const;

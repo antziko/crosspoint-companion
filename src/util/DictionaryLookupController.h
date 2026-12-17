@@ -79,6 +79,9 @@ class DictionaryLookupController {
     preLookupFn_ = fn;
     preLookupCtx_ = ctx;
   }
+  // Orientation the toasts and prompts draw in (-1: the renderer's), for an owner showing a
+  // picture turned while the renderer keeps the reading orientation.
+  void setDrawOrientation(const int orientation) { drawOrientation_ = orientation; }
 
   // Called by the activity after the suggestions path has been exhausted.
   // Transitions to NotFound state.
@@ -150,6 +153,7 @@ class DictionaryLookupController {
   // See setPreLookupHook. Null on every owner but the reader's word select.
   void (*preLookupFn_)(void*, const std::string&) = nullptr;
   void* preLookupCtx_ = nullptr;
+  int drawOrientation_ = -1;
 
   LookupState state = LookupState::Idle;
   FoundStatus foundStatus = FoundStatus::Direct;

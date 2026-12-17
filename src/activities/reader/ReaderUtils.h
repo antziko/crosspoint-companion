@@ -171,7 +171,7 @@ struct TouchPageTurn {
   unsigned long heldMs;
 };
 
-inline TouchPageTurn detectTouchPageTurn(const GfxRenderer& renderer, const MappedInputManager& input,
+inline TouchPageTurn detectTouchPageTurn(const GfxRenderer& /*renderer*/, const MappedInputManager& input,
                                          const bool rtlBook = false) {
   TouchPageTurn result{false, false, 0};
   if (!SETTINGS.touchReaderControls || !input.hasTouch()) {
@@ -237,8 +237,9 @@ inline TouchPageTurn detectTouchPageTurn(const GfxRenderer& renderer, const Mapp
     return result;
   }
 
-  const int16_t width = static_cast<int16_t>(renderer.getScreenWidth());
-  const int16_t height = static_cast<int16_t>(renderer.getScreenHeight());
+  // The touch frame: a turned manga panel reads its zones across the glass as drawn.
+  const int16_t width = static_cast<int16_t>(input.swipeWidth());
+  const int16_t height = static_cast<int16_t>(input.swipeHeight());
   const int16_t zoneWidth = width / 3;
   // Either direction set to Inverted Tap mirrors the shared zones; RTL mirrors them
   // too, so both together cancel out.
@@ -310,14 +311,14 @@ inline int definitionScrollSwipe(const MappedInputManager& input) {
 
 // Touch off disables the tap like other page taps; Confirm, the Home key and the
 // menu swipe still open the menu.
-inline bool isTouchMenuTap(const GfxRenderer& renderer, const MappedInputManager& input) {
+inline bool isTouchMenuTap(const GfxRenderer& /*renderer*/, const MappedInputManager& input) {
   if (!input.hasTouch()) return false;
   if (!SETTINGS.touchReaderControls) return false;
   if (resolveShowReaderMenu(input) != CrossPointSettings::READER_MENU_TAP) return false;
   int x = 0;
   int y = 0;
   if (!input.wasScreenTapped(x, y)) return false;
-  const int width = renderer.getScreenWidth();
+  const int width = input.swipeWidth();
   // Same boundary math as detectTouchPageTurn's outer zones, so the middle
   // band meets them with no dead column when width % 3 != 0.
   const int zoneWidth = width / 3;

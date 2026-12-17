@@ -227,7 +227,7 @@ bool MappedInputManager::wasScreenTapped(int& x, int& y) const {
   float nx = 0.0f;
   float ny = 0.0f;
   if (!gpio.wasTouchTap(nx, ny)) return false;
-  renderer.tapToLogical(nx, ny, x, y);
+  toLogical(nx, ny, x, y);
   rememberTouchHeldTime();
   return true;
 }
@@ -242,7 +242,7 @@ bool MappedInputManager::wasScreenTouchDownFor(int& x, int& y, const unsigned lo
   unsigned long heldMs = 0;
   if (!gpio.isTouchTapCandidate(nx, ny, heldMs)) return false;
   if (heldMs < minHeldMs) return false;
-  renderer.tapToLogical(nx, ny, x, y);
+  toLogical(nx, ny, x, y);
   return true;
 }
 
@@ -251,7 +251,7 @@ bool MappedInputManager::peekScreenLongPress(int& x, int& y) const {
   float nx = 0.0f;
   float ny = 0.0f;
   if (longPressTaken || !gpio.wasTouchLongPress(nx, ny)) return false;
-  renderer.tapToLogical(nx, ny, x, y);
+  toLogical(nx, ny, x, y);
   return true;
 }
 
@@ -268,7 +268,7 @@ bool MappedInputManager::wasScreenLongPress(int& x, int& y) const {
   // Consuming the long-press implies acting on it: suppress the rest of the
   // contact so the finger lift can't also tap whatever the action opened.
   gpio.suppressTouchContact();
-  renderer.tapToLogical(nx, ny, x, y);
+  toLogical(nx, ny, x, y);
   return true;
 }
 
@@ -277,7 +277,7 @@ bool MappedInputManager::isScreenTouchHeld(int& x, int& y) const {
   float nx = 0.0f;
   float ny = 0.0f;
   if (!gpio.isTouchHeldAt(nx, ny)) return false;
-  renderer.tapToLogical(nx, ny, x, y);
+  toLogical(nx, ny, x, y);
   return true;
 }
 
@@ -285,7 +285,7 @@ bool MappedInputManager::isScreenContactAt(int& x, int& y) const {
   float nx = 0.0f;
   float ny = 0.0f;
   if (!gpio.isTouchContactAt(nx, ny)) return false;
-  renderer.tapToLogical(nx, ny, x, y);
+  toLogical(nx, ny, x, y);
   return true;
 }
 
@@ -378,15 +378,17 @@ bool MappedInputManager::decodeSwipe(int& sx, int& sy, int& ex, int& ey) const {
   float nxe = 0.0f;
   float nye = 0.0f;
   if (!gpio.wasSwipe(nxs, nys, nxe, nye)) return false;
-  if (swipeOrientation >= 0) {
-    const auto o = static_cast<GfxRenderer::Orientation>(swipeOrientation);
-    renderer.tapToLogical(nxs, nys, sx, sy, o);
-    renderer.tapToLogical(nxe, nye, ex, ey, o);
-    return true;
-  }
-  renderer.tapToLogical(nxs, nys, sx, sy);
-  renderer.tapToLogical(nxe, nye, ex, ey);
+  toLogical(nxs, nys, sx, sy);
+  toLogical(nxe, nye, ex, ey);
   return true;
+}
+
+void MappedInputManager::toLogical(const float nx, const float ny, int& x, int& y) const {
+  if (swipeOrientation >= 0) {
+    renderer.tapToLogical(nx, ny, x, y, static_cast<GfxRenderer::Orientation>(swipeOrientation));
+  } else {
+    renderer.tapToLogical(nx, ny, x, y);
+  }
 }
 
 int MappedInputManager::swipeWidth() const {
@@ -445,7 +447,7 @@ bool MappedInputManager::wasBackEdgeBrush(const int x) const {
   // reported 17 ms and no travel.
   constexpr unsigned long kBrushMaxMs = 30;
   if (replayActive_) return false;
-  return gpio.lastTouchHeldMs() < kBrushMaxMs && x <= renderer.getScreenWidth() * LEFT_EDGE_BACK_GESTURE_FRAC_X;
+  return gpio.lastTouchHeldMs() < kBrushMaxMs && x <= swipeWidth() * LEFT_EDGE_BACK_GESTURE_FRAC_X;
 }
 
 bool MappedInputManager::wasMenuGesture() const {

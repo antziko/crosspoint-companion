@@ -57,6 +57,7 @@
 #include "util/DictionaryRegistry.h"
 #include "util/FlashcardDeck.h"
 #include "util/ListSwipeScroll.h"
+#include "util/OrientationScope.h"
 #include "util/ReaderStatusBar.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SessionTally.h"
@@ -66,25 +67,6 @@ using GlossLayout::kGlossFrame;
 using GlossLayout::kGlossMinWidth;
 
 namespace {
-
-// Draws or reads touch in another orientation for a scope (-1 = leave it); hold the RenderLock.
-class OrientationScope {
- public:
-  OrientationScope(GfxRenderer& renderer, const int orientation)
-      : renderer(renderer), saved(renderer.getOrientation()), active(orientation >= 0) {
-    if (active) renderer.setOrientation(static_cast<GfxRenderer::Orientation>(orientation));
-  }
-  ~OrientationScope() {
-    if (active) renderer.setOrientation(saved);
-  }
-  OrientationScope(const OrientationScope&) = delete;
-  OrientationScope& operator=(const OrientationScope&) = delete;
-
- private:
-  GfxRenderer& renderer;
-  GfxRenderer::Orientation saved;
-  bool active;
-};
 
 constexpr int PAGE_TURN_RATES[] = {1, 1, 3, 6, 12};
 constexpr uint32_t SKIP_PAGE_COUNT = 10;
@@ -717,10 +699,9 @@ void MangaReaderActivity::loop() {
   bool tapOnGloss = false;
   auto selectSwipe = MappedInputManager::SwipeDir::None;
   {
+    // Touch is read in the frame on screen (swipeOrientation), so a turned panel needs no renderer
+    // turn here. displayedMap is the render task's: hit tests only under the lock.
     RenderLock touchLock(RenderLock::Mode::Try);
-    const bool rotateTouch = touchLock.ownsLock() && displayedRotated;
-    const auto baseOrientation = renderer.getOrientation();
-    if (rotateTouch) renderer.setOrientation(static_cast<GfxRenderer::Orientation>((baseOrientation + 3) % 4));
     // A hold on a speech bubble looks up the word under the finger; read first, so the hold never
     // also reads as a tap. displayedMap is the render task's: only under the lock.
     int holdX = 0;
@@ -745,7 +726,6 @@ void MangaReaderActivity::loop() {
     }
     touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput, SETTINGS.reversePageTurn != 0);
     touchMenu = ReaderUtils::isTouchMenuGesture(renderer, mappedInput);
-    if (rotateTouch) renderer.setOrientation(baseOrientation);
   }
 
   if (holdGlyph >= 0) {
@@ -1047,8 +1027,13 @@ void MangaReaderActivity::render(RenderLock&&) {
     pendingScreenshot = false;
     ScreenshotUtil::takeScreenshot(renderer);
   }
-  if (showBookmarkMessage) GUI.drawPopup(renderer, bookmarkRemoved ? tr(STR_BOOKMARK_REMOVED) : tr(STR_BOOKMARK_ADDED));
-  if (showInlineReviewMessage) GUI.drawPopup(renderer, inlineReviewMessage);
+  if (showBookmarkMessage || showInlineReviewMessage) {
+    // Over a turned panel the popup reads with the panel.
+    OrientationScope turned(renderer, displayedRotated ? turnedSwipeOrientation.load(std::memory_order_relaxed) : -1);
+    if (showBookmarkMessage)
+      GUI.drawPopup(renderer, bookmarkRemoved ? tr(STR_BOOKMARK_REMOVED) : tr(STR_BOOKMARK_ADDED));
+    if (showInlineReviewMessage) GUI.drawPopup(renderer, inlineReviewMessage);
+  }
 
   // Toolbar menu over the page just drawn; the clean page is parked for panel -> toolbar steps.
   if (overlay != Overlay::None && usesToolbarMenu() && toolbarUi) {
@@ -2401,6 +2386,8 @@ void MangaReaderActivity::lookUpSelectedWord() {
   }
   SdDebugLog::log("MANGA", "lookup page=%u panel=%d word=%s", static_cast<unsigned>(currentPage), currentPanel,
                   word.c_str());
+  // Toasts read with a turned panel.
+  lookup->setDrawOrientation(displayedRotated ? turnedSwipeOrientation.load(std::memory_order_relaxed) : -1);
   lookup->startLookup(word);
 }
 

@@ -187,9 +187,8 @@ void ActivityManager::loop() {
     // it works from every screen. Suppressed while the panel itself is up, where
     // the same edge would immediately reopen it.
     if (currentActivity->name != "FrontlightPanel" && (headerTap || mappedInput.wasLightPanelGesture())) {
-      // Over a turned picture (a manga panel) the sheet drops from that picture's top.
-      pushActivity(
-          std::make_unique<FrontlightPanelActivity>(renderer, mappedInput, currentActivity->swipeOrientation()));
+      // Over a turned picture (a manga panel) the push turns the sheet with it.
+      pushActivity(std::make_unique<FrontlightPanelActivity>(renderer, mappedInput));
       return;
     }
 #endif
@@ -229,6 +228,7 @@ void ActivityManager::loop() {
       } else {
         currentActivity = std::move(stackActivities.back());
         stackActivities.pop_back();
+        restoreStackOrientation();
         LOG_DBG("ACT", "Popped from activity stack, new size = %zu", stackActivities.size());
         // Resume before the handler so a handler that immediately pushes again re-pauses cleanly.
         currentActivity->onResume();
@@ -265,6 +265,7 @@ void ActivityManager::loop() {
         while (!stackActivities.empty()) {
           stackActivities.back()->onExit();
           stackActivities.pop_back();
+          restoreStackOrientation();
         }
         pendingAction = PendingAction::None;
         currentActivity = std::move(pendingActivity);
@@ -287,7 +288,11 @@ void ActivityManager::loop() {
           // If this ever fires the race window has reopened.
           LOG_ERR("ACT", "PUSH while renderInProgress=1 task=%p", xTaskGetCurrentTaskHandle());
         }
+        // A screen opened over a turned picture (a manga panel) opens in that picture's frame.
+        const int turned = currentActivity->swipeOrientation();
         currentActivity->onPause();
+        stackOrientations.push_back(turned >= 0 ? static_cast<int8_t>(renderer.getOrientation()) : int8_t{-1});
+        if (turned >= 0) renderer.setOrientation(static_cast<GfxRenderer::Orientation>(turned));
         stackActivities.push_back(std::move(currentActivity));
         LOG_DBG("ACT", "Pushed to activity stack, new size = %zu", stackActivities.size());
         pendingAction = PendingAction::None;
@@ -563,6 +568,14 @@ bool ActivityManager::isInReaderContext() const {
   }
   return std::any_of(stackActivities.begin(), stackActivities.end(),
                      [](const auto& activity) { return activity && activity->isReaderActivity(); });
+}
+
+// Called under RenderLock as an entry leaves the stack: puts back the orientation its push turned.
+void ActivityManager::restoreStackOrientation() {
+  if (stackOrientations.empty()) return;
+  const int8_t saved = stackOrientations.back();
+  stackOrientations.pop_back();
+  if (saved >= 0) renderer.setOrientation(static_cast<GfxRenderer::Orientation>(saved));
 }
 
 bool ActivityManager::belowFollowsDisplayOrientation() const {
