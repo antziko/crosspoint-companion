@@ -580,6 +580,23 @@ bool removeBookCache(const std::string& dirName) {
 
 std::string recordedBookPathForCache(const std::string& dirName) {
   const std::string dirPath = std::string(CACHE_BASE_DIR) + "/" + dirName;
+  if (dirName.rfind("manga_", 0) == 0) {
+    // Manga caches keep no fingerprint: the book is the Recent Books entry hashing to this dir.
+    struct Find {
+      const std::string& dirPath;
+      std::string found;
+    } find{dirPath, {}};
+    RECENT_BOOKS.scan(
+        [](void* ctx, const std::string_view path, uint32_t) {
+          auto& f = *static_cast<Find*>(ctx);
+          const std::string p(path);
+          if (manga::MangaBook::cachePathFor(p) != f.dirPath) return true;
+          f.found = p;
+          return false;
+        },
+        &find);
+    return find.found;
+  }
   std::string id;
   std::string recordedPath;
   if (!readContentId(dirPath, id, recordedPath)) {
