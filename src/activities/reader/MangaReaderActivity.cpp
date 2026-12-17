@@ -89,7 +89,8 @@ void writeU32(uint8_t* p, const uint32_t v) {
 
 // The pixel caches (page_*, p*_*), thumbnails and sleep covers a replaced volume must not reuse.
 bool isDerivedCacheFile(const char* name) {
-  if (strncmp(name, "page_", 5) == 0 || strncmp(name, "thumb_", 6) == 0 || strncmp(name, "cover", 5) == 0) {
+  if (strncmp(name, "page_", 5) == 0 || strncmp(name, "thumb_", 6) == 0 || strncmp(name, "cover", 5) == 0 ||
+      strncmp(name, "pthumb_", 7) == 0) {
     return true;
   }
   return name[0] == 'p' && name[1] >= '0' && name[1] <= '9';
@@ -404,6 +405,16 @@ std::string MangaReaderActivity::panelCropPathExt(const uint32_t page, const int
   }
   path += cropName;
   return path;
+}
+
+// A page's first panel crop, else the whole page.
+std::string MangaReaderActivity::pageThumbImage(void* ctx, const uint32_t page) {
+  const auto* self = static_cast<const MangaReaderActivity*>(ctx);
+  for (const char* ext : {".jpg", ".png", ".bmp"}) {
+    std::string crop = self->panelCropPathExt(page, 0, ext);
+    if (Storage.exists(crop.c_str())) return crop;
+  }
+  return self->book->getPageImagePath(page);
 }
 
 std::string MangaReaderActivity::panelCropPath(const int panelIdx) const {
@@ -1628,6 +1639,21 @@ void MangaReaderActivity::openFlashcardList() {
 }
 
 void MangaReaderActivity::openPageList(const bool toc) {
+  if (toc && !book->hasToc()) {
+    // Saved beside the page caches, so a replaced volume drops them too (isDerivedCacheFile).
+    const std::string thumbDir = SETTINGS.mangaPageThumbs ? book->getCachePath() : std::string();
+    startActivityForResultNoThrow<MangaPageListActivity>(
+        [this](const ActivityResult& result) {
+          if (!result.isCancelled) {
+            if (const auto* page = std::get_if<PageResult>(&result.data)) goToPage(page->page);
+          }
+          requestUpdate();
+        },
+        renderer, mappedInput, StrId::STR_MANGA_PAGES, pageCount(),
+        std::min(currentPage, pageCount() > 0 ? pageCount() - 1 : 0), thumbDir,
+        MangaPageListActivity::ThumbSource{this, &MangaReaderActivity::pageThumbImage});
+    return;
+  }
   std::vector<MangaPageListActivity::Entry> entries;
   int selected = 0;
   if (toc) {
@@ -2680,9 +2706,9 @@ void MangaReaderActivity::discardOverlayPage() {
 void MangaReaderActivity::openOverlay(const Overlay target) {
   mappedInput.resetHomeButtonInput();
   if (target == Overlay::Contents && !book->hasToc()) {
-    // No contents in this volume: Go to % is the way through it.
+    // No contents in this volume: its pages are the list.
     closeOverlay();
-    onMenuAction(static_cast<int>(EpubReaderMenuActivity::MenuAction::GO_TO_PERCENT));
+    openPageList(true);
     return;
   }
   if (target == Overlay::View) buildViewRows();  // reads the view's text: outside the lock

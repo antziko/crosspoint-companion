@@ -689,6 +689,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // (flashes); Soft = a fast B/W page plus the reading gray overlay (no flash, fewer tones).
   enum MANGA_GRAY : uint8_t { MANGA_GRAY_FULL = 0, MANGA_GRAY_SOFT, MANGA_GRAY_COUNT };
   uint8_t mangaGray = MANGA_GRAY_FULL;
+  // Manga reader: the page list of a volume without contents shows each page's first panel.
+  uint8_t mangaPageThumbs = 1;
   // Reader word spacing, a percent of the font's natural space advance.
   static constexpr uint8_t WORD_SPACING_MIN = 50;
   static constexpr uint8_t WORD_SPACING_MAX = 200;

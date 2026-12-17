@@ -385,6 +385,7 @@ class MangaReaderActivity final : public Activity {
   void loadCurrentPagePanels();
   std::string panelCropPathExt(uint32_t page, int panelIdx, const char* ext) const;
   std::string panelCropPath(int panelIdx) const;
+  static std::string pageThumbImage(void* ctx, uint32_t page);
   std::string pageCacheStem(uint32_t page) const;
   std::string panelCacheStem(uint32_t page, int panelIdx) const;
   int findPanelWithCrop(int start, int step) const;

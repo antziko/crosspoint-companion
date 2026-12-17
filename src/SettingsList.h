@@ -651,6 +651,8 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
   v.push_back(SettingInfo::Enum(StrId::STR_MANGA_GRAY, &CrossPointSettings::mangaGray,
                                 {StrId::STR_MANGA_GRAY_FULL, StrId::STR_MANGA_GRAY_SOFT}, "mangaGray",
                                 StrId::STR_CAT_READER));
+  v.push_back(SettingInfo::Toggle(StrId::STR_MANGA_PAGE_THUMBS, &CrossPointSettings::mangaPageThumbs, "mangaPageThumbs",
+                                  StrId::STR_CAT_READER));
   v.push_back(SettingInfo::Enum(StrId::STR_EXTRA_SPACING, &CrossPointSettings::paragraphSpacing,
                                 {StrId::STR_STATE_OFF, StrId::STR_PARA_SPACING_ZERO, StrId::STR_SMALL,
                                  StrId::STR_NORMAL, StrId::STR_LARGE, StrId::STR_X_LARGE},

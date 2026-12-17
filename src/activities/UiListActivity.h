@@ -85,7 +85,9 @@ class UiListActivity : public Activity, protected UiAppHost {
   // hasSubtitle: rows carry a second (subtitle) text line, so the theme's
   // *-with-subtitle row height applies instead of its single-line one (see
   // resolveRowHeight()).
-  void syncListViewport(UiScreen& screen, freeink::ui::ListProps& props, bool hasSubtitle = false);
+  // minRowHeight: a floor for rows taller than the theme's (a list of pictures).
+  void syncListViewport(UiScreen& screen, freeink::ui::ListProps& props, bool hasSubtitle = false,
+                        int16_t minRowHeight = 0);
   // The row height every list in the app is laid out on, and the one place it is
   // decided. Also writes props.rowHeight (screen.list() would otherwise fall
   // back to the FreeInkUI theme token, not this value) and the minimum padding a
