@@ -286,11 +286,30 @@ void MangaReaderActivity::setDisplayedRotated(const bool rotated) {
 void MangaReaderActivity::captureFrames() {
   RenderLock lock(*this);
   computeFrames(baseFrame, turnedFrame);
+  int topBar = 0;
+  int bottomBar = 0;
+  barReserves(topBar, bottomBar);
+  SdDebugLog::log("MANGA", "frame bars top=%d bottom=%d base=%d,%d %dx%d", topBar, bottomBar, baseFrame.left,
+                  baseFrame.top, baseFrame.width, baseFrame.height);
+}
+
+// As EPUB reserves them: the bottom bar's text sits 4 px above its lane and the
+// board's status offset lowers it (BaseTheme::drawReaderStatusBar).
+void MangaReaderActivity::barReserves(int& top, int& bottom) const {
+  const int margin = SETTINGS.getReaderVerticalMargin();
+  const int topBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top);
+  const int bottomBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Bottom);
+  top = topBar > 0 ? topBar + margin : 0;
+  bottom = bottomBar > 0 ? std::max(bottomBar, bottomBar + 4 - UITheme::getStatusBarOffsetY(renderer) +
+                                                   UITheme::getBottomBarTextLift(renderer)) +
+                               margin
+                         : 0;
 }
 
 void MangaReaderActivity::computeFrames(Frame& base, Frame& turned) const {
-  const int topBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top);
-  const int bottomBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Bottom);
+  int topBar = 0;
+  int bottomBar = 0;
+  barReserves(topBar, bottomBar);
   const auto upright = renderer.getOrientation();
   int top = 0, right = 0, bottom = 0, left = 0;
   renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
@@ -325,11 +344,15 @@ void MangaReaderActivity::fillBarSpec(const uint32_t page, const int panel) {
 
 // The reader's bars, as EPUB draws them, on white bands the picture is kept out of.
 void MangaReaderActivity::drawReaderBars() {
-  const int topBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top);
-  const int bottomBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Bottom);
-  if (topBar <= 0 && bottomBar <= 0) return;
   const auto drawn = renderer.getOrientation();
   renderer.setOrientation(drawSpec.barOrientation);
+  int topBar = 0;
+  int bottomBar = 0;
+  barReserves(topBar, bottomBar);
+  if (topBar <= 0 && bottomBar <= 0) {
+    renderer.setOrientation(drawn);
+    return;
+  }
   int top = 0, right = 0, bottom = 0, left = 0;
   renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
   const int w = renderer.getScreenWidth();
@@ -910,6 +933,12 @@ void MangaReaderActivity::render(RenderLock&&) {
       return a.left == b.left && a.top == b.top && a.width == b.width && a.height == b.height;
     };
     if (!same(base, baseFrame) || !same(turned, turnedFrame)) {
+      int topBar = 0;
+      int bottomBar = 0;
+      barReserves(topBar, bottomBar);
+      SdDebugLog::log("MANGA", "frame bars top=%d bottom=%d base=%d,%d %dx%d turned=%d,%d %dx%d", topBar, bottomBar,
+                      base.left, base.top, base.width, base.height, turned.left, turned.top, turned.width,
+                      turned.height);
       baseFrame = base;
       turnedFrame = turned;
       block.reset();  // sized for the old frame

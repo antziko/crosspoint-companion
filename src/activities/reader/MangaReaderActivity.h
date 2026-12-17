@@ -370,6 +370,8 @@ class MangaReaderActivity final : public Activity {
   void captureFrames();
   // The picture frames, upright and turned, inside the viewable area less the reader bars.
   void computeFrames(Frame& base, Frame& turned) const;
+  // The picture's distance from the viewable top and bottom edges: each shown bar plus the screen margin.
+  void barReserves(int& top, int& bottom) const;
   void fillBarSpec(uint32_t page, int panel);
   void drawReaderBars();
   void loadCurrentPagePanels();
