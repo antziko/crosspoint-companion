@@ -15,6 +15,7 @@
 #include "CrossPointState.h"
 #include "Epub.h"
 #include "EpubReaderActivity.h"
+#include "MangaReaderActivity.h"
 #include "ReaderSettingsIO.h"
 #include "SdCardFontSystem.h"
 #include "SilentRestart.h"
@@ -189,6 +190,25 @@ void ReaderActivity::onGoToXtcReader(std::unique_ptr<Xtc> xtc) {
   activityManager.replaceActivity(std::move(xtcReader));
 }
 
+void ReaderActivity::onGoToMangaReader(const std::string& path) {
+  auto book = makeUniqueNoThrow<manga::MangaBook>(path);
+  if (!book || !book->load()) {
+    LOG_ERR("READER", "Failed to load manga: %s", path.c_str());
+    onGoBack();
+    return;
+  }
+  book->loadMeta();
+  currentBookPath = path;
+  auto reader =
+      makeUniqueNoThrow<MangaReaderActivity>(renderer, mappedInput, path, std::move(book), initialRefreshCountdown());
+  if (!reader) {
+    LOG_ERR("READER", "OOM: MangaReaderActivity; returning home");
+    activityManager.goHome();
+    return;
+  }
+  activityManager.replaceActivity(std::move(reader));
+}
+
 void ReaderActivity::onEnter() {
   Activity::onEnter();
 
@@ -216,7 +236,9 @@ void ReaderActivity::onEnter() {
   sdFontSystem.ensureLoaded(renderer);
 
   currentBookPath = initialBookPath;
-  if (isImageFile(initialBookPath)) {
+  if (MangaReaderActivity::isMangaBook(initialBookPath)) {
+    onGoToMangaReader(initialBookPath);
+  } else if (isImageFile(initialBookPath)) {
     onGoToBmpViewer(initialBookPath);
   } else if (isXtcFile(initialBookPath)) {
     auto xtc = loadXtc(initialBookPath);

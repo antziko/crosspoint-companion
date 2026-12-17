@@ -25,6 +25,7 @@ class ReaderActivity final : public Activity {
   void onGoToEpubReader(std::unique_ptr<Epub> epub);
   void onGoToXtcReader(std::unique_ptr<Xtc> xtc);
   void onGoToBmpViewer(const std::string& path);
+  void onGoToMangaReader(const std::string& path);
 
   void onGoBack();
   // A protected book refused to open (loan expired / date unverified): explain it, and for

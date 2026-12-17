@@ -5,6 +5,7 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <MangaPanel.h>
 #include <Memory.h>
 #include <Utf8.h>
 #include <freertos/FreeRTOS.h>
@@ -65,7 +66,8 @@ bool FileBrowserActivity::accepts(const char* name, bool isDir) const {
   }
   if (mode == Mode::PickFirmware) return FsHelpers::checkFileExtension(fn, ".bin");
   return FsHelpers::hasEpubExtension(fn) || FsHelpers::hasXtcExtension(fn) || FsHelpers::hasTxtExtension(fn) ||
-         FsHelpers::hasMarkdownExtension(fn) || FsHelpers::hasBmpExtension(fn) || FsHelpers::hasPngExtension(fn);
+         FsHelpers::hasMarkdownExtension(fn) || FsHelpers::hasBmpExtension(fn) || FsHelpers::hasPngExtension(fn) ||
+         FsHelpers::hasMatchaExtension(fn);
 }
 
 // Rows that fit one screen. Must mirror render()'s content rect exactly so drawList's
@@ -447,6 +449,14 @@ void FileBrowserActivity::openSelectedEntry() {
   const std::string& entry = files[selectorIndex].name;
 
   if (entry.back() == '/') {
+    // A converted manga folder (panels.idx) opens as a book; probed on open, not per listed row.
+    if (mode != Mode::PickFirmware) {
+      std::string folder = basepath + (basepath.back() == '/' ? "" : "/") + entry.substr(0, entry.length() - 1);
+      if (manga::MangaBook::isMangaFolder(folder)) {
+        onSelectBook(folder);
+        return;
+      }
+    }
     {
       RenderLock lock(*this);
       // `entry` is a reference INTO files[], which loadFirstWindow() clears
