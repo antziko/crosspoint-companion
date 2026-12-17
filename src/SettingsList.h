@@ -643,6 +643,10 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
       SettingInfo::Enum(StrId::STR_ORIENTATION, &CrossPointSettings::orientation,
                         {StrId::STR_PORTRAIT, StrId::STR_LANDSCAPE_CW, StrId::STR_INVERTED, StrId::STR_LANDSCAPE_CCW},
                         "orientation", StrId::STR_CAT_READER));
+  v.push_back(SettingInfo::Toggle(StrId::STR_ROTATE_MANGA_PANELS, &CrossPointSettings::rotateMangaPanels,
+                                  "rotateMangaPanels", StrId::STR_CAT_READER));
+  v.push_back(SettingInfo::Toggle(StrId::STR_REVERSE_MANGA_TURN, &CrossPointSettings::reversePageTurn,
+                                  "reversePageTurn", StrId::STR_CAT_READER));
   v.push_back(SettingInfo::Enum(StrId::STR_EXTRA_SPACING, &CrossPointSettings::paragraphSpacing,
                                 {StrId::STR_STATE_OFF, StrId::STR_PARA_SPACING_ZERO, StrId::STR_SMALL,
                                  StrId::STR_NORMAL, StrId::STR_LARGE, StrId::STR_X_LARGE},
@@ -1040,9 +1044,9 @@ inline std::vector<SettingInfo> getSettingsList(const SdCardFontRegistry* regist
   // allocation is what aborted (and rebooted the device) when settings were saved at low heap;
   // see SettingsPersistence.h. Keep headroom above the real count.
   //
-  // Derived, not guessed: 108 push_back sites in forEachSetting. One is the Home-key loop
+  // Derived, not guessed: 110 push_back sites in forEachSetting. One is the Home-key loop
   // (3 rows), one the 6-row Control Center tile loop, and the two shortPwrBtn branches never
-  // both compile, plus the 3-row book-font loop, so at most 117 rows. 124 keeps headroom.
+  // both compile, plus the 3-row book-font loop, so at most 119 rows. 124 keeps headroom.
   constexpr size_t kSettingCount = 124;
   v.reserve(kSettingCount);
   forEachSetting(registry, dictRegistry,

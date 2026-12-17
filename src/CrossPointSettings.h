@@ -674,6 +674,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Manual "Refresh Screen" clear mode (default HALF: the only single pass that scrubs)
   uint8_t refreshScreenMode = RSM_HALF;
   uint8_t hyphenationEnabled = 0;
+  // Manga reader: show a panel turned 90 degrees when that makes it bigger.
+  uint8_t rotateMangaPanels = 1;
+  // Manga reader: the forward key goes back and the back key forward (right-to-left books).
+  uint8_t reversePageTurn = 0;
   // Reader word spacing, a percent of the font's natural space advance.
   static constexpr uint8_t WORD_SPACING_MIN = 50;
   static constexpr uint8_t WORD_SPACING_MAX = 200;
