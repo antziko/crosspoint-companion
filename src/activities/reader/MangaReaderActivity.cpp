@@ -56,6 +56,7 @@
 #include "util/DictionaryRegistry.h"
 #include "util/FlashcardDeck.h"
 #include "util/ListSwipeScroll.h"
+#include "util/ReaderStatusBar.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SessionTally.h"
 
@@ -64,6 +65,25 @@ using GlossLayout::kGlossFrame;
 using GlossLayout::kGlossMinWidth;
 
 namespace {
+
+// Draws or reads touch in another orientation for a scope (-1 = leave it); hold the RenderLock.
+class OrientationScope {
+ public:
+  OrientationScope(GfxRenderer& renderer, const int orientation)
+      : renderer(renderer), saved(renderer.getOrientation()), active(orientation >= 0) {
+    if (active) renderer.setOrientation(static_cast<GfxRenderer::Orientation>(orientation));
+  }
+  ~OrientationScope() {
+    if (active) renderer.setOrientation(saved);
+  }
+  OrientationScope(const OrientationScope&) = delete;
+  OrientationScope& operator=(const OrientationScope&) = delete;
+
+ private:
+  GfxRenderer& renderer;
+  GfxRenderer::Orientation saved;
+  bool active;
+};
 
 constexpr int PAGE_TURN_RATES[] = {1, 1, 3, 6, 12};
 constexpr uint32_t SKIP_PAGE_COUNT = 10;
@@ -128,6 +148,8 @@ void MangaReaderActivity::onEnter() {
   captureFrames();
   loadProgress();
   loadBookmarks();
+  // This volume's own top/bottom bar toggles (Home key), as EPUB keeps them.
+  ReaderStatusBar::load(book->getCachePath());
 
   // The book's own dictionary and card style. Manga has no per-book page settings (its Text
   // Settings shows only Dictionary and Cards), so margins, Text AA and fonts follow the globals.
@@ -215,6 +237,7 @@ void MangaReaderActivity::onExit() {
   discardOverlayPage();
   applyBookDictLang(Dictionary::kNoBookLang);
   SETTINGS.clearReaderOverride();
+  ReaderStatusBar::unload();
   Activity::onExit();
   if (book && sessionStartMs > 0) {
     if (sessionPauseStartMs > 0) onResume();
@@ -1026,7 +1049,10 @@ void MangaReaderActivity::render(RenderLock&&) {
     discardOverlayPage();
     overlayPageStored = renderer.storeBwBuffer();
     renderOverlay();
-    if (overlayPopup.isActive()) overlayPopup.render(renderer);
+    if (overlayPopup.isActive()) {
+      OrientationScope turned(renderer, overlayOrientation);
+      overlayPopup.render(renderer);
+    }
     pageInFramebuffer = false;  // the chrome is over it
     // HALF: the gray page under the sheet would ghost through a FAST differential.
     renderer.displayBuffer(HalDisplay::HALF_REFRESH);
@@ -2753,6 +2779,8 @@ void MangaReaderActivity::openOverlay(const Overlay target) {
     return;
   }
   if (previous == Overlay::None) {
+    overlayOrientation = displayedRotated ? turnedSwipeOrientation.load(std::memory_order_relaxed) : -1;
+    OrientationScope turned(renderer, overlayOrientation);
     toolbarUi->begin();
     automaticPageTurnActive = false;  // a turn would pull the page out from under the sheet
   }
@@ -2806,6 +2834,7 @@ void MangaReaderActivity::closeOverlay() {
 
 void MangaReaderActivity::renderOverlay() {
   if (!book || !toolbarUi) return;
+  OrientationScope turned(renderer, overlayOrientation);
   ReaderToolbarUi::Model model;
   model.activeTool = (overlay == Overlay::Toolbar && !panelCursorShown) ? -1 : focusedTool;
   std::string title;
@@ -2908,7 +2937,10 @@ void MangaReaderActivity::renderOverlay() {
 
 void MangaReaderActivity::paintOverlayPopup() {
   RenderLock lock(*this);
-  overlayPopup.render(renderer);
+  {
+    OrientationScope turned(renderer, overlayOrientation);
+    overlayPopup.render(renderer);
+  }
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
 }
 
@@ -2973,7 +3005,15 @@ void MangaReaderActivity::handleOverlayInput() {
                      : currentPage + SKIP_PAGE_COUNT);
   };
 
-  const auto routed = toolbarUi->route(mappedInput);
+  ReaderToolbarUi::Routed routed;
+  if (overlayOrientation >= 0) {
+    // Touch points map through the renderer's orientation: read them in the toolbar's frame.
+    RenderLock lock(*this);
+    OrientationScope turned(renderer, overlayOrientation);
+    routed = toolbarUi->route(mappedInput);
+  } else {
+    routed = toolbarUi->route(mappedInput);
+  }
 
   if (overlay == Overlay::Toolbar) {
     switch (routed.event) {
@@ -3065,10 +3105,15 @@ void MangaReaderActivity::handleOverlayInput() {
     case ReaderToolbarUi::Event::Tool:
       if (routed.value == kToolBookmarks || toolOverlay(routed.value) != overlay) openTool(routed.value);
       return;
-    case ReaderToolbarUi::Event::Row:
+    case ReaderToolbarUi::Event::Row: {
+      // The sheet's own frame (a turned toolbar's width is the glass's height).
+      const auto frame = static_cast<GfxRenderer::Orientation>(
+          overlayOrientation >= 0 ? overlayOrientation : static_cast<int>(renderer.getOrientation()));
+      const int sheetW = renderer.getScreenWidth(frame);
+      const int sheetH = renderer.getScreenHeight(frame);
       // The right-edge strip pages the sheet (upper half back, lower half on).
-      if (routed.x >= renderer.getScreenWidth() - 44) {
-        pageList(routed.y >= renderer.getScreenHeight() - (renderer.getScreenHeight() * 62) / 200 ? 1 : -1);
+      if (routed.x >= sheetW - 44) {
+        pageList(routed.y >= sheetH - (sheetH * 62) / 200 ? 1 : -1);
         return;
       }
       panelIndex = routed.value;
@@ -3076,9 +3121,15 @@ void MangaReaderActivity::handleOverlayInput() {
       if (overlay == Overlay::Contents) {
         const auto& r = routed.rowRect;
         const int left = std::max<int>(r.x, 0);
-        const int right = std::min<int>(r.x + r.width, renderer.getScreenWidth());
-        if (right > left && r.height > 0) flashTouchedRow(renderer, Rect{left, r.y, right - left, r.height});
+        const int right = std::min<int>(r.x + r.width, sheetW);
+        if (right > left && r.height > 0) {
+          RenderLock lock(*this);
+          OrientationScope turned(renderer, overlayOrientation);
+          renderer.invertRect(left, r.y, right - left, r.height);
+          renderer.displayWindowRegion(left, r.y, right - left, r.height);
+        }
       }
+    }
       activateOverlayRow();
       return;
     default:

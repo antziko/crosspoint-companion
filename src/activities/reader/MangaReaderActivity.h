@@ -42,7 +42,7 @@ class MangaReaderActivity final : public Activity {
   bool preventAutoSleep() override { return automaticPageTurnActive; }
   // A turned panel: edge swipes (light panel, Home, Back) follow the way it is held.
   int swipeOrientation() const override {
-    return overlay == Overlay::None ? turnedSwipeOrientation.load(std::memory_order_relaxed) : -1;
+    return overlay == Overlay::None ? turnedSwipeOrientation.load(std::memory_order_relaxed) : overlayOrientation;
   }
   void onPause() override;
   void onFramebufferInvalidated() override { pageInFramebuffer = false; }
@@ -191,6 +191,9 @@ class MangaReaderActivity final : public Activity {
   };
   static constexpr int kMaxViewRows = 7;
   Overlay overlay = Overlay::None;
+  // Opened over a turned view: the toolbar is drawn and touched in that view's orientation
+  // (-1 = the renderer's). Fixed while it stays open, so a scrub never changes frame mid-drag.
+  int overlayOrientation = -1;
   std::unique_ptr<ReaderToolbarUi> toolbarUi;  // ~1 KB, only while the toolbar is open
   OptionPopup overlayPopup;
   bool overlayPageStored = false;  // the clean page parked by storeBwBuffer, for panel -> toolbar steps
