@@ -6,6 +6,7 @@
 #include <Epub/converters/ImageDecoderFactory.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
+#include <HalFrontlight.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
@@ -38,12 +39,15 @@
 #include "ReadingSummaryActivity.h"
 #include "RecentBooksStore.h"
 #include "WordSelectionScan.h"
+#include "activities/TouchFeedback.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/ButtonNavigator.h"
 #include "util/CjkScript.h"
 #include "util/DictGloss.h"
 #include "util/DictionaryActivityUtils.h"
 #include "util/DictionaryRegistry.h"
+#include "util/ListSwipeScroll.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SessionTally.h"
 
@@ -165,6 +169,9 @@ void MangaReaderActivity::onExit() {
   if (lookup) lookup->onExit();  // stops and joins the lookup task
   lookup.reset();
   gloss.reset();
+  toolbarUi.reset();
+  overlay = Overlay::None;
+  discardOverlayPage();
   applyBookDictLang(Dictionary::kNoBookLang);
   Activity::onExit();
   if (book && sessionStartMs > 0) {
@@ -460,6 +467,7 @@ void MangaReaderActivity::goToPage(const uint32_t page) {
 }
 
 void MangaReaderActivity::toggleAutoPageTurn(const uint8_t option) {
+  autoTurnOption = option < std::size(PAGE_TURN_RATES) ? option : 0;
   if (option == 0 || option >= std::size(PAGE_TURN_RATES)) {
     automaticPageTurnActive = false;
     return;
@@ -510,6 +518,23 @@ void MangaReaderActivity::loop() {
   // draws; on a miss this tick reads in the base orientation.
   if (handleLookupEvents()) return;
 
+  // The toolbar menu owns all input while shown.
+  if (overlay != Overlay::None) {
+    if (usesToolbarMenu()) {
+      handleOverlayInput();
+      return;
+    }
+    // The style was switched off underneath it (Settings, through More).
+    {
+      RenderLock lock(*this);
+      overlay = Overlay::None;
+      toolbarUi.reset();
+    }
+    discardOverlayPage();
+    requestUpdate();
+    return;
+  }
+
   ReaderUtils::TouchPageTurn touch{};
   bool touchMenu = false;
   int holdGlyph = -1;
@@ -532,7 +557,8 @@ void MangaReaderActivity::loop() {
   }
 
   if (holdGlyph >= 0) {
-    if (enterWordSelect(holdGlyph)) lookUpSelectedWord();
+    // With the gloss box the hold only selects: the box shows the entry, Confirm opens it whole.
+    if (enterWordSelect(holdGlyph) && !gloss) lookUpSelectedWord();
     return;
   }
   if (wordSelect && handleWordSelectInput()) return;
@@ -569,7 +595,7 @@ void MangaReaderActivity::loop() {
   if (ignoreNextConfirmRelease) {
     if (!mappedInput.isPressed(MappedInputManager::Button::Confirm)) ignoreNextConfirmRelease = false;
   } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) || touchMenu) {
-    launchMenu();
+    openMenu();
     return;
   }
 
@@ -740,6 +766,7 @@ void MangaReaderActivity::render(RenderLock&&) {
   drawnOutline.clear();
   if (gloss) gloss->drawnY = GlossBox::kNotDrawn;
   displayedMap.valid = false;
+  discardOverlayPage();  // re-parked after the page is drawn; the gray passes may need the buffer
 
   if (atEndOfBook()) {
     displayedRotated = false;
@@ -779,6 +806,17 @@ void MangaReaderActivity::render(RenderLock&&) {
     ScreenshotUtil::takeScreenshot(renderer);
   }
   if (showBookmarkMessage) GUI.drawPopup(renderer, bookmarkRemoved ? tr(STR_BOOKMARK_REMOVED) : tr(STR_BOOKMARK_ADDED));
+
+  // Toolbar menu over the page just drawn; the clean page is parked for panel -> toolbar steps.
+  if (overlay != Overlay::None && usesToolbarMenu() && toolbarUi) {
+    discardOverlayPage();
+    overlayPageStored = renderer.storeBwBuffer();
+    renderOverlay();
+    if (overlayPopup.isActive()) overlayPopup.render(renderer);
+    pageInFramebuffer = false;  // the chrome is over it
+    // HALF: the gray page under the sheet would ghost through a FAST differential.
+    renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+  }
 }
 
 void MangaReaderActivity::ensureBlock(const std::string& key, const std::string& stem, const Geom& g) {
@@ -1197,15 +1235,7 @@ void MangaReaderActivity::launchMenu() {
           requestUpdate();
           return;
         }
-        if (SETTINGS.orientation != menu->orientation) {
-          SETTINGS.orientation = menu->orientation;
-          SETTINGS.saveToFile();
-          ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
-          captureFrames();
-          RenderLock lock(*this);
-          block.reset();
-          blockKey.clear();
-        }
+        applyMenuOrientation(menu->orientation);
         if (!result.isCancelled) {
           if (menu->action == static_cast<int>(EpubReaderMenuActivity::MenuAction::AUTO_PAGE_TURN)) {
             toggleAutoPageTurn(menu->pageTurnOption);
@@ -1873,6 +1903,7 @@ bool MangaReaderActivity::enterWordSelect(const int glyph) {
     LOG_ERR("MANGA", "OOM: WordSelectionScan");
     return false;
   }
+  scan->setBookKatakana(bookPath);  // <book>.katakana / .names: listed words select whole
   scan->initFromUtf8Text(text);
   while (!scan->isDone()) scan->step(50);
   std::vector<SelectWord> words;
@@ -1964,6 +1995,10 @@ bool MangaReaderActivity::handleWordSelectInput() {
   }
   if (step == 0) return false;
   const int count = static_cast<int>(selectWords.size());
+  if (selectCursor + step < 0 || selectCursor + step >= count) {
+    stepWordSelectView(step);
+    return true;
+  }
   const int target = std::clamp(selectCursor + step, 0, count - 1);
   if (target != selectCursor) {
     {
@@ -1974,6 +2009,28 @@ bool MangaReaderActivity::handleWordSelectInput() {
     requestUpdate();
   }
   return true;
+}
+
+void MangaReaderActivity::stepWordSelectView(const int dir) {
+  const uint32_t pageBefore = currentPage;
+  const int panelBefore = currentPanel;
+  const ViewMode modeBefore = viewMode;
+  if (dir > 0) {
+    if (viewMode == ViewMode::PanelZoom) {
+      nextPanel();
+    } else {
+      nextPage();
+    }
+  } else {
+    if (viewMode == ViewMode::PanelZoom) {
+      prevPanel();
+    } else {
+      prevPage();
+    }
+  }
+  if (currentPage == pageBefore && currentPanel == panelBefore && viewMode == modeBefore) return;  // book edge
+  // The new view's first word going on, its last going back; a view with no words ends selection.
+  if (atEndOfBook() || !enterWordSelect(dir > 0 ? -1 : INT_MAX)) exitWordSelect(/*inPlace=*/false);
 }
 
 void MangaReaderActivity::lookUpSelectedWord() {
@@ -2034,6 +2091,8 @@ bool MangaReaderActivity::handleLookupEvents() {
 
 void MangaReaderActivity::drawWordOutline() {
   pageInFramebuffer = true;
+  framebufferPage = currentPage;
+  framebufferPanel = viewMode == ViewMode::PanelZoom ? currentPanel : -1;
   drawnOutline.clear();
   if (!selectionIsCurrent() || selectWords.empty()) return;
   outlineBoxes(std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1), drawnOutline);
@@ -2085,7 +2144,11 @@ void MangaReaderActivity::invertBoxes(const std::vector<OutlineBox>& boxes) cons
 }
 
 bool MangaReaderActivity::updateOutlineInPlace() {
-  if (!pageInFramebuffer) return false;
+  // Only over the view it belongs to: a step to the next view selects before that view is drawn.
+  if (!pageInFramebuffer || framebufferPage != currentPage ||
+      framebufferPanel != (viewMode == ViewMode::PanelZoom ? currentPanel : -1)) {
+    return false;
+  }
   std::vector<OutlineBox> next;
   if (selectionIsCurrent() && !selectWords.empty()) {
     outlineBoxes(std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1), next);
@@ -2247,4 +2310,574 @@ void MangaReaderActivity::drawGlossBox() {
     // The gray planes keep the picture's gray out of the box.
     renderer.fillRect(gloss->x, gloss->y, gloss->width, gloss->height, false);
   }
+}
+
+// ---- Toolbar reader menu ----
+
+bool MangaReaderActivity::usesToolbarMenu() const {
+#if FREEINK_CAP_TOUCH
+  return SETTINGS.readerMenuStyle == CrossPointSettings::READER_MENU_TOOLBAR;
+#else
+  return false;
+#endif
+}
+
+void MangaReaderActivity::openMenu() {
+  if (usesToolbarMenu() && !atEndOfBook()) {
+    openOverlay(Overlay::Toolbar);
+    return;
+  }
+  launchMenu();
+}
+
+void MangaReaderActivity::applyMenuOrientation(const uint8_t orientation) {
+  if (SETTINGS.orientation == orientation) return;
+  SETTINGS.orientation = orientation;
+  SETTINGS.saveToFile();
+  ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+  captureFrames();
+  RenderLock lock(*this);
+  block.reset();
+  blockKey.clear();
+}
+
+int MangaReaderActivity::currentTocIndex() const {
+  const auto& toc = book->getToc();
+  int index = 0;
+  for (size_t i = 0; i < toc.size(); i++) {
+    if (toc[i].pageIndex <= currentPage) index = static_cast<int>(i);
+  }
+  return index;
+}
+
+void MangaReaderActivity::buildViewRows() {
+  viewRowCount = 0;
+  if (bookHasPanelCrops) viewRows[viewRowCount++] = kViewPanelsOnly;
+  viewRows[viewRowCount++] = kViewRotatePanels;
+  viewRows[viewRowCount++] = kViewReverse;
+  if (!viewText(true).empty()) viewRows[viewRowCount++] = kViewTranslation;
+  viewRows[viewRowCount++] = kViewNight;
+  if (Frontlight.present()) viewRows[viewRowCount++] = kViewLight;
+}
+
+void MangaReaderActivity::discardOverlayPage() {
+  if (!overlayPageStored) return;
+  renderer.discardStoredBwBuffer();
+  overlayPageStored = false;
+}
+
+void MangaReaderActivity::openOverlay(const Overlay target) {
+  mappedInput.resetHomeButtonInput();
+  if (target == Overlay::Contents && !book->hasToc()) {
+    // No contents in this volume: Go to % is the way through it.
+    closeOverlay();
+    onMenuAction(static_cast<int>(EpubReaderMenuActivity::MenuAction::GO_TO_PERCENT));
+    return;
+  }
+  if (target == Overlay::View) buildViewRows();  // reads the view's text: outside the lock
+  if (target == Overlay::More) {
+    using MA = EpubReaderMenuActivity::MenuAction;
+    moreItems = EpubReaderMenuActivity::buildMangaItems(book->hasToc(), bookHasPanelCrops, !viewText(true).empty(),
+                                                        !viewText(false).empty());
+    // What the other tools already hold.
+    moreItems.erase(std::remove_if(moreItems.begin(), moreItems.end(),
+                                   [](const auto& item) {
+                                     return item.action == MA::SELECT_CHAPTER || item.action == MA::VIEW_BOOKMARKS ||
+                                            item.action == MA::TOGGLE_PANELS_ONLY ||
+                                            item.action == MA::TRANSLATE_PAGE || item.action == MA::FRONTLIGHT;
+                                   }),
+                    moreItems.end());
+  }
+  RenderLock lock(*this);
+  const Overlay previous = overlay;
+  overlay = target;
+  if (!toolbarUi) toolbarUi = makeUniqueNoThrow<ReaderToolbarUi>(renderer);
+  if (!toolbarUi) {
+    LOG_ERR("MANGA", "OOM: ReaderToolbarUi");
+    overlay = Overlay::None;
+    return;
+  }
+  if (previous == Overlay::None) {
+    toolbarUi->begin();
+    automaticPageTurnActive = false;  // a turn would pull the page out from under the sheet
+  }
+  // Buttons show a cursor from the start; touch boards only once a button moves it.
+  panelCursorShown = !mappedInput.hasTouch();
+  panelHoldJumped = false;
+  switch (target) {
+    case Overlay::Toolbar:
+      focusedTool = 0;
+      break;
+    case Overlay::Contents:
+      panelIndex = currentTocIndex();
+      toolbarUi->nav().reset(panelIndex);
+      toolbarUi->nav().top = panelIndex;
+      break;
+    default:
+      panelIndex = 0;
+      toolbarUi->nav().reset();
+      break;
+  }
+
+  // The page is on screen and in the framebuffer: paint the chrome straight over it.
+  if (pageInFramebuffer || overlayPageStored) {
+    if (previous == Overlay::None) {
+      overlayPageStored = renderer.storeBwBuffer();
+    } else if (overlayPageStored) {
+      // Wipe the previous sheet back to the clean page; no baseline resync, so the
+      // differential still erases the old chrome on the glass.
+      renderer.restoreBwBuffer(/*resyncPanelBaseline=*/false);
+      overlayPageStored = renderer.storeBwBuffer();
+    }
+    pageInFramebuffer = false;
+    renderOverlay();
+    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  } else {
+    requestUpdate();  // render() draws the page, then the sheet over it
+  }
+}
+
+void MangaReaderActivity::closeOverlay() {
+  mappedInput.resetHomeButtonInput();
+  {
+    RenderLock lock(*this);
+    overlay = Overlay::None;
+    overlayPopup.dismiss();
+    toolbarUi.reset();
+  }
+  discardOverlayPage();
+  requestUpdate();  // the page again, grays and all
+}
+
+void MangaReaderActivity::renderOverlay() {
+  if (!book || !toolbarUi) return;
+  ReaderToolbarUi::Model model;
+  model.activeTool = (overlay == Overlay::Toolbar && !panelCursorShown) ? -1 : focusedTool;
+  std::string title;
+  std::string pageInfo;
+  if (overlay == Overlay::Toolbar) {
+    const uint32_t count = pageCount();
+    const uint32_t page = std::min(currentPage + 1, count);
+    title = book->hasToc() ? book->getToc()[static_cast<size_t>(currentTocIndex())].title : book->getTitle();
+    const int percent = count > 0 ? static_cast<int>(page * 100ULL / count) : 0;
+    pageInfo = std::to_string(page) + "/" + std::to_string(count) + "   " + std::to_string(percent) + "%";
+    model.chapterTitle = title.c_str();
+    model.pageInfo = pageInfo.c_str();
+    model.progressPermille = count > 1 ? static_cast<int>((page - 1) * 1000ULL / (count - 1)) : 0;
+    toolbarUi->setModel(model);
+    toolbarUi->render();
+    return;
+  }
+
+  model.panel = true;
+  if (!mappedInput.hasTouch()) model.bottomReserve = UITheme::getInstance().getMetrics().buttonHintsHeight;
+  model.selectedIndex = panelCursorShown ? panelIndex : -1;
+  if (overlay == Overlay::Contents) {
+    model.panelTitle = tr(STR_TOOL_CONTENTS);
+    model.itemCount = static_cast<int>(book->getToc().size());
+    model.rowText = [this](int i) {
+      const auto& title = book->getToc()[static_cast<size_t>(i)].title;
+      return title.empty() ? std::string(tr(STR_UNNAMED)) : title;
+    };
+    model.rowValue = [this](int i) { return std::to_string(book->getToc()[static_cast<size_t>(i)].pageIndex + 1); };
+  } else if (overlay == Overlay::View) {
+    model.panelTitle = tr(STR_TOOL_VIEW);
+    model.itemCount = viewRowCount;
+    model.rowText = [this](int i) -> std::string {
+      switch (viewRows[i]) {
+        case kViewPanelsOnly:
+          return tr(STR_PANELS_ONLY);
+        case kViewRotatePanels:
+          return tr(STR_ROTATE_MANGA_PANELS);
+        case kViewReverse:
+          return tr(STR_REVERSE_MANGA_TURN);
+        case kViewTranslation:
+          return tr(STR_MANGA_TRANSLATION);
+        case kViewNight:
+          return tr(STR_NIGHT_MODE);
+        default:
+          return tr(STR_FRONTLIGHT);
+      }
+    };
+    model.rowCheckboxContext = this;
+    model.rowCheckbox = [](void* ctx, int i, freeink::ui::ListItem& item) {
+      const auto* self = static_cast<MangaReaderActivity*>(ctx);
+      switch (self->viewRows[i]) {
+        case kViewPanelsOnly:
+          GUI.setCheckboxRow(item, self->panelsOnlyMode);
+          break;
+        case kViewRotatePanels:
+          GUI.setCheckboxRow(item, SETTINGS.rotateMangaPanels != 0);
+          break;
+        case kViewReverse:
+          GUI.setCheckboxRow(item, SETTINGS.reversePageTurn != 0);
+          break;
+        case kViewNight:
+          GUI.setCheckboxRow(item, SETTINGS.screenInverted != 0);
+          break;
+        case kViewLight:
+          GUI.setCheckboxRow(item, Frontlight.isOn());
+          break;
+        default:
+          break;
+      }
+    };
+  } else {
+    model.panelTitle = tr(STR_TOOL_MORE);
+    model.itemCount = static_cast<int>(moreItems.size());
+    model.rowText = [this](int i) { return std::string(I18N.get(moreItems[static_cast<size_t>(i)].labelId)); };
+    model.rowValue = [this](int i) -> std::string {
+      using MA = EpubReaderMenuActivity::MenuAction;
+      static constexpr StrId kOrient[] = {StrId::STR_PORTRAIT, StrId::STR_LANDSCAPE_CW, StrId::STR_ORIENTATION_INVERTED,
+                                          StrId::STR_LANDSCAPE_CCW};
+      switch (moreItems[static_cast<size_t>(i)].action) {
+        case MA::ROTATE_SCREEN:
+          return I18N.get(kOrient[SETTINGS.orientation % std::size(kOrient)]);
+        case MA::AUTO_PAGE_TURN:
+          return automaticPageTurnActive && autoTurnOption > 0 ? std::to_string(PAGE_TURN_RATES[autoTurnOption])
+                                                               : std::string(tr(STR_STATE_OFF));
+        default:
+          return {};
+      }
+    };
+  }
+  toolbarUi->setModel(model);
+  toolbarUi->render();
+  if (!mappedInput.hasTouch()) {
+    const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_SELECT), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+  }
+}
+
+void MangaReaderActivity::paintOverlayPopup() {
+  RenderLock lock(*this);
+  overlayPopup.render(renderer);
+  renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+}
+
+void MangaReaderActivity::handleOverlayInput() {
+  if (!toolbarUi) return;
+  if (overlayPopup.isActive()) {
+    overlayPopup.handleInput(mappedInput, [this] {
+      if (overlayPopup.isActive()) {
+        paintOverlayPopup();
+        return;
+      }
+      // Dismissed or chosen: the clean page back, then the panel over it.
+      RenderLock lock(*this);
+      if (overlayPageStored && overlay != Overlay::None && toolbarUi) {
+        renderer.restoreBwBuffer(/*resyncPanelBaseline=*/false);
+        overlayPageStored = renderer.storeBwBuffer();
+        renderOverlay();
+        renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+      } else {
+        requestUpdate();
+      }
+    });
+    return;
+  }
+  const auto fastRedraw = [this] {
+    RenderLock lock(*this);
+    renderOverlay();
+    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  };
+  const auto toolOverlay = [](int tool) {
+    return tool == 0 ? Overlay::Contents : (tool == 1 ? Overlay::View : Overlay::More);
+  };
+  constexpr int kToolBookmarks = 2;
+  constexpr int kToolCount = 4;
+  const auto openTool = [this, &toolOverlay](int tool) {
+    focusedTool = tool;
+    if (tool == kToolBookmarks) {
+      {
+        RenderLock lock(*this);
+        overlay = Overlay::None;
+        toolbarUi.reset();
+      }
+      discardOverlayPage();
+      openPageList(false);
+      return;
+    }
+    openOverlay(toolOverlay(tool));
+  };
+  // Prev/next: a contents entry at a time, or SKIP_PAGE_COUNT pages without contents.
+  const auto stepSection = [this](const int dir) {
+    if (book->hasToc()) {
+      const auto& toc = book->getToc();
+      const int index = currentTocIndex();
+      // Back from inside an entry goes to its own start first.
+      int target = index + dir;
+      if (dir < 0 && toc[static_cast<size_t>(index)].pageIndex < currentPage) target = index;
+      if (target < 0 || target >= static_cast<int>(toc.size())) return;
+      goToPage(toc[static_cast<size_t>(target)].pageIndex);
+      return;
+    }
+    goToPage(dir < 0 ? (currentPage >= SKIP_PAGE_COUNT ? currentPage - SKIP_PAGE_COUNT : 0)
+                     : currentPage + SKIP_PAGE_COUNT);
+  };
+
+  const auto routed = toolbarUi->route(mappedInput);
+
+  if (overlay == Overlay::Toolbar) {
+    switch (routed.event) {
+      case ReaderToolbarUi::Event::Dismiss:
+        closeOverlay();
+        return;
+      case ReaderToolbarUi::Event::Tool:
+        openTool(routed.value);
+        return;
+      case ReaderToolbarUi::Event::PrevChapter:
+        stepSection(-1);
+        return;
+      case ReaderToolbarUi::Event::NextChapter:
+        stepSection(1);
+        return;
+      case ReaderToolbarUi::Event::Scrub: {
+        const uint32_t count = pageCount();
+        if (count > 0)
+          goToPage(static_cast<uint32_t>((static_cast<uint64_t>(routed.permille) * (count - 1) + 500) / 1000));
+        return;
+      }
+      default:
+        break;
+    }
+    if (routed.routed) return;
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      closeOverlay();
+      return;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Left) ||
+        mappedInput.wasReleased(MappedInputManager::Button::Right)) {
+      const int step = mappedInput.wasReleased(MappedInputManager::Button::Left) ? kToolCount - 1 : 1;
+      focusedTool = (focusedTool + step) % kToolCount;
+      panelCursorShown = true;
+      fastRedraw();
+      return;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      openTool(focusedTool);
+      return;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Up)) {
+      stepSection(-1);
+    } else if (mappedInput.wasReleased(MappedInputManager::Button::Down)) {
+      stepSection(1);
+    }
+    return;
+  }
+
+  // --- Panels ---
+  const int count = overlay == Overlay::Contents ? static_cast<int>(book->getToc().size())
+                    : overlay == Overlay::View   ? viewRowCount
+                                                 : static_cast<int>(moreItems.size());
+  const int pageRows = std::max(1, toolbarUi->visibleRows());
+  const auto dismissPanel = [this, &fastRedraw] {
+    overlay = Overlay::Toolbar;
+    if (overlayPageStored) {
+      {
+        RenderLock lock(*this);
+        renderer.restoreBwBuffer(/*resyncPanelBaseline=*/false);
+        overlayPageStored = renderer.storeBwBuffer();
+      }
+      fastRedraw();
+      return;
+    }
+    requestUpdate();
+  };
+  const auto pageList = [this, count, pageRows, &fastRedraw](const int direction) {
+    if (count <= 0) return;
+    if (panelCursorShown) {
+      if (direction > 0) {
+        panelIndex = panelIndex >= count - 1 ? 0 : std::min(panelIndex + pageRows, count - 1);
+      } else {
+        panelIndex = panelIndex <= 0 ? count - 1 : std::max(panelIndex - pageRows, 0);
+      }
+      fastRedraw();
+      return;
+    }
+    int pinEnd = -1;
+    if (!listSwipeScroll(toolbarUi->nav(), direction > 0, count, &pinEnd)) return;
+    toolbarUi->setPinEnd(pinEnd);
+    fastRedraw();
+  };
+
+  switch (routed.event) {
+    case ReaderToolbarUi::Event::Dismiss:
+      closeOverlay();
+      return;
+    case ReaderToolbarUi::Event::Tool:
+      if (routed.value == kToolBookmarks || toolOverlay(routed.value) != overlay) openTool(routed.value);
+      return;
+    case ReaderToolbarUi::Event::Row:
+      // The right-edge strip pages the sheet (upper half back, lower half on).
+      if (routed.x >= renderer.getScreenWidth() - 44) {
+        pageList(routed.y >= renderer.getScreenHeight() - (renderer.getScreenHeight() * 62) / 200 ? 1 : -1);
+        return;
+      }
+      panelIndex = routed.value;
+      panelCursorShown = false;
+      if (overlay == Overlay::Contents) {
+        const auto& r = routed.rowRect;
+        const int left = std::max<int>(r.x, 0);
+        const int right = std::min<int>(r.x + r.width, renderer.getScreenWidth());
+        if (right > left && r.height > 0) flashTouchedRow(renderer, Rect{left, r.y, right - left, r.height});
+      }
+      activateOverlayRow();
+      return;
+    default:
+      break;
+  }
+  const auto swipe = mappedInput.wasSwipe();
+  if (swipe == MappedInputManager::SwipeDir::Up || swipe == MappedInputManager::SwipeDir::Down) {
+    pageList(swipe == MappedInputManager::SwipeDir::Up ? 1 : -1);
+    return;
+  }
+  if (routed.routed) return;
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    dismissPanel();
+    return;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    activateOverlayRow();
+    return;
+  }
+  if (count <= 0) return;
+  constexpr unsigned long kHoldMs = 1000;
+  constexpr int kHoldStep = 10;
+  const bool up =
+      mappedInput.isPressed(MappedInputManager::Button::Up) || mappedInput.isPressed(MappedInputManager::Button::Left);
+  const bool down = mappedInput.isPressed(MappedInputManager::Button::Down) ||
+                    mappedInput.isPressed(MappedInputManager::Button::Right);
+  if (!panelHoldJumped && (up || down) && mappedInput.getHeldTime() >= kHoldMs) {
+    panelIndex = std::clamp(panelIndex + (down ? kHoldStep : -kHoldStep), 0, count - 1);
+    panelHoldJumped = true;
+    panelCursorShown = true;
+    fastRedraw();
+    return;
+  }
+  const bool releasedUp = mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+                          mappedInput.wasReleased(MappedInputManager::Button::Left);
+  const bool releasedDown = mappedInput.wasReleased(MappedInputManager::Button::Down) ||
+                            mappedInput.wasReleased(MappedInputManager::Button::Right);
+  if (releasedUp || releasedDown) {
+    if (!panelHoldJumped) {
+      panelIndex = releasedUp ? ButtonNavigator::previousIndex(panelIndex, count)
+                              : ButtonNavigator::nextIndex(panelIndex, count);
+      panelCursorShown = true;
+      fastRedraw();
+    }
+    panelHoldJumped = false;
+  }
+}
+
+void MangaReaderActivity::activateOverlayRow() {
+  if (overlay == Overlay::Contents) {
+    const auto& toc = book->getToc();
+    if (panelIndex < 0 || panelIndex >= static_cast<int>(toc.size())) return;
+    const uint32_t page = toc[static_cast<size_t>(panelIndex)].pageIndex;
+    {
+      RenderLock lock(*this);
+      overlay = Overlay::None;
+      toolbarUi.reset();
+    }
+    discardOverlayPage();
+    goToPage(page);
+    return;
+  }
+  if (overlay == Overlay::More) {
+    activateMoreRow(panelIndex);
+    return;
+  }
+  if (panelIndex < 0 || panelIndex >= viewRowCount) return;
+  using MA = EpubReaderMenuActivity::MenuAction;
+  switch (viewRows[panelIndex]) {
+    case kViewPanelsOnly:
+      onMenuAction(static_cast<int>(MA::TOGGLE_PANELS_ONLY));  // re-renders, the panel stays over it
+      return;
+    case kViewRotatePanels:
+      SETTINGS.rotateMangaPanels = SETTINGS.rotateMangaPanels ? 0 : 1;
+      SETTINGS.saveToFile();
+      requestUpdate();
+      return;
+    case kViewReverse:
+      SETTINGS.reversePageTurn = SETTINGS.reversePageTurn ? 0 : 1;
+      SETTINGS.saveToFile();
+      break;
+    case kViewTranslation: {
+      {
+        RenderLock lock(*this);
+        overlay = Overlay::None;
+        toolbarUi.reset();
+      }
+      discardOverlayPage();
+      onMenuAction(static_cast<int>(MA::TRANSLATE_PAGE));
+      return;
+    }
+    case kViewNight:
+      // Every pixel changes polarity: the repaint drives each from scratch.
+      SETTINGS.screenInverted = SETTINGS.screenInverted ? 0 : 1;
+      SETTINGS.saveToFile();
+      renderer.promoteNextRefresh(HalDisplay::SCRUB_REFRESH, "polarity");
+      requestUpdate();
+      return;
+    case kViewLight: {
+      const bool lightOn = !Frontlight.isOn();
+      Frontlight.setOn(lightOn);
+      SETTINGS.frontlightOn = lightOn ? 1 : 0;
+      SETTINGS.saveToFile();
+      break;
+    }
+    default:
+      return;
+  }
+  RenderLock lock(*this);
+  renderOverlay();
+  renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+}
+
+void MangaReaderActivity::activateMoreRow(const int row) {
+  using MA = EpubReaderMenuActivity::MenuAction;
+  if (row < 0 || row >= static_cast<int>(moreItems.size())) return;
+  const auto action = moreItems[static_cast<size_t>(row)].action;
+  if (action == MA::ROTATE_SCREEN) {
+    static constexpr StrId kOrientIds[] = {StrId::STR_PORTRAIT, StrId::STR_LANDSCAPE_CW,
+                                           StrId::STR_ORIENTATION_INVERTED, StrId::STR_LANDSCAPE_CCW};
+    overlayPopup.show(StrId::STR_ORIENTATION, kOrientIds, static_cast<int>(std::size(kOrientIds)),
+                      SETTINGS.orientation % std::size(kOrientIds), [this](int idx) {
+                        if (idx == SETTINGS.orientation) return;
+                        applyMenuOrientation(static_cast<uint8_t>(idx));
+                        discardOverlayPage();  // laid out for the old orientation
+                        requestUpdate();
+                      });
+    paintOverlayPopup();
+    return;
+  }
+  if (action == MA::AUTO_PAGE_TURN) {
+    std::vector<std::string> labels;
+    labels.reserve(std::size(PAGE_TURN_RATES));
+    labels.emplace_back(tr(STR_STATE_OFF));
+    for (size_t i = 1; i < std::size(PAGE_TURN_RATES); ++i) labels.push_back(std::to_string(PAGE_TURN_RATES[i]));
+    overlayPopup.show(StrId::STR_AUTO_TURN_PAGES_PER_MIN, labels, automaticPageTurnActive ? autoTurnOption : 0,
+                      [this](int idx) {
+                        // Turns start once the sheet is closed. Not closeOverlay(): that
+                        // dismisses the popup, freeing this callback while it runs.
+                        toggleAutoPageTurn(static_cast<uint8_t>(idx));
+                        {
+                          RenderLock lock(*this);
+                          overlay = Overlay::None;
+                          toolbarUi.reset();
+                        }
+                        discardOverlayPage();  // the popup's close hook then repaints the page
+                      });
+    paintOverlayPopup();
+    return;
+  }
+  // Leaf actions: close the sheet, then run the action as the list menu does.
+  {
+    RenderLock lock(*this);
+    overlay = Overlay::None;
+    toolbarUi.reset();
+  }
+  discardOverlayPage();
+  onMenuAction(static_cast<int>(action));
 }

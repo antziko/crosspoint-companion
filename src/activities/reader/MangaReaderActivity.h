@@ -13,10 +13,13 @@
 
 #include "BookReadingStats.h"
 #include "EndOfBookOptions.h"
+#include "EpubReaderMenuActivity.h"
 #include "GlossBox.h"
 #include "OpenBookRecord.h"
+#include "ReaderToolbarUi.h"
 #include "ReadingSessionLedger.h"
 #include "activities/Activity.h"
+#include "components/OptionPopup.h"
 #include "util/DictionaryLookupController.h"
 
 // Reads a converted manga volume: a .matcha file or a folder holding panels.idx. Each page shows
@@ -158,6 +161,36 @@ class MangaReaderActivity final : public Activity {
   CacheMode cacheMode;
 
   bool automaticPageTurnActive = false;
+  uint8_t autoTurnOption = 0;  // PAGE_TURN_RATES index; 0 = off
+
+  // Toolbar reader menu (Reader Menu Style: Toolbar, touch boards), over the page on screen:
+  // scrub by page, and Contents / View / Bookmarks / More, as in EPUB.
+  enum class Overlay : uint8_t { None, Toolbar, Contents, View, More };
+  enum ViewRow : uint8_t { kViewPanelsOnly, kViewRotatePanels, kViewReverse, kViewTranslation, kViewNight, kViewLight };
+  static constexpr int kMaxViewRows = 6;
+  Overlay overlay = Overlay::None;
+  std::unique_ptr<ReaderToolbarUi> toolbarUi;  // ~1 KB, only while the toolbar is open
+  OptionPopup overlayPopup;
+  bool overlayPageStored = false;  // the clean page parked by storeBwBuffer, for panel -> toolbar steps
+  int focusedTool = 0;
+  int panelIndex = 0;
+  bool panelCursorShown = false;
+  bool panelHoldJumped = false;
+  uint8_t viewRows[kMaxViewRows] = {};
+  int viewRowCount = 0;
+  std::vector<EpubReaderMenuActivity::MenuItem> moreItems;
+  bool usesToolbarMenu() const;
+  void openOverlay(Overlay target);
+  void closeOverlay();
+  void discardOverlayPage();
+  void renderOverlay();
+  void paintOverlayPopup();
+  void handleOverlayInput();
+  void activateOverlayRow();
+  void activateMoreRow(int row);
+  void buildViewRows();
+  int currentTocIndex() const;
+  void applyMenuOrientation(uint8_t orientation);
   unsigned long lastPageTurnTime = 0;
   unsigned long pageTurnDuration = 0;
 
@@ -238,6 +271,9 @@ class MangaReaderActivity final : public Activity {
   // The boxes inverted into the framebuffer now, and whether it holds the page render under them.
   std::vector<OutlineBox> drawnOutline;
   bool pageInFramebuffer = false;
+  // The view the framebuffer's page render shows (panel -1 = the whole page).
+  uint32_t framebufferPage = UINT32_MAX;
+  int framebufferPanel = -1;
   bool outlineOnlyUpdate = false;
   std::unique_ptr<DictionaryLookupController> lookup;
   // The outlined word's dictionary entry in a box (Inline Gloss), open while selecting. Placed at
@@ -253,6 +289,8 @@ class MangaReaderActivity final : public Activity {
   bool enterWordSelect(int glyph);
   void exitWordSelect(bool inPlace);
   bool handleWordSelectInput();
+  // Past the view's first or last word: the previous or next view, on its last or first word.
+  void stepWordSelectView(int dir);
   void lookUpSelectedWord();
   bool handleLookupEvents();
   void applyBookDictLanguage() const;
@@ -316,6 +354,8 @@ class MangaReaderActivity final : public Activity {
 
   // Menu and its screens
   void launchMenu();
+  // Confirm / a middle tap: the toolbar on touch boards set to it, else the list menu.
+  void openMenu();
   void onMenuAction(int action);
   std::string viewText(bool translation) const;
   void openPageList(bool toc);
