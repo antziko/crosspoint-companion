@@ -263,6 +263,7 @@ class MangaReaderActivity final : public Activity {
   struct SelectWord {
     uint16_t glyph;
     uint8_t len;
+    bool grammar = false;  // a grammar stop: its entry comes from the grammar dictionary
   };
   // The page cell a character is set in; block -1 = no geometry (a v2 volume).
   struct GlyphCell {
@@ -281,6 +282,16 @@ class MangaReaderActivity final : public Activity {
   std::vector<GlyphCell> selectCells;
   std::vector<std::string> selectBlockText;  // each bubble's text, for the card excerpt
   int selectCursor = 0;
+  // A phrase: the words from selectAnchor to selectCursor (-1 = one word). A button hold on
+  // Confirm or a screen hold anchors it; steps grow it.
+  int selectAnchor = -1;
+  bool phraseTapRanging = false;  // no gloss box: the next tapped word ends the phrase and looks it up
+  bool confirmRangeHeld = false;  // the Confirm hold that anchored: its release does nothing
+  // A grammar stop's lookup runs on the grammar dictionary; the session's is put back after.
+  bool lookupGrammar = false;
+  bool grammarDictApplied = false;
+  std::string lookupSessionDict;
+  bool lookupSessionPromo = false;
   uint32_t selectPage = 0;
   int selectPanel = -1;
   bool selectionIsCurrent() const { return wordSelect && selectPage == currentPage && selectPanel == currentPanel; }
@@ -296,6 +307,8 @@ class MangaReaderActivity final : public Activity {
   // the bottom or top of the frame, clear of the word; a move repaints the page.
   std::unique_ptr<GlossBox> gloss;
   int glossGeomKey = 0;
+  static constexpr unsigned long kPhraseHoldMs = 600;  // EPUB's Confirm hold into a phrase
+  static constexpr int kMaxGlossRangeChars = 8;        // the gloss box's CJK phrase cap, as in EPUB
 
   std::vector<const manga::TextBlock*> viewTextBlocks() const;
   // A hold at (x, y) in the drawn frame: the view character under it. False away from any line.
@@ -311,7 +324,17 @@ class MangaReaderActivity final : public Activity {
   bool handleLookupEvents();
   void applyBookDictLanguage() const;
   void drawWordOutline();
-  void outlineBoxes(int cursor, std::vector<OutlineBox>& out) const;
+  void outlineBoxes(int lo, int hi, std::vector<OutlineBox>& out) const;
+  void selectionSpan(int& lo, int& hi) const;
+  int wordAtGlyph(int glyph) const;
+  // Characters in the words [lo, hi]; cjk when every letter is CJK.
+  int spanChars(int lo, int hi, bool& cjk) const;
+  void anchorRangeAt(int glyph);
+  void handleWordSelectTap(int glyph);
+  int glossFrame() const;
+  static void preLookupTrampoline(void* ctx, const std::string& cleanedWord);
+  void applyLookupDict();
+  void restoreLookupDict();
   void invertBoxes(const std::vector<OutlineBox>& boxes) const;
   bool updateOutlineInPlace();
   std::string selectedWordText() const;

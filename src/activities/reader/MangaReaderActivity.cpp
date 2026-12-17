@@ -48,6 +48,7 @@
 #include "util/ButtonNavigator.h"
 #include "util/CjkScript.h"
 #include "util/DictGloss.h"
+#include "util/DictTabs.h"
 #include "util/DictionaryActivityUtils.h"
 #include "util/DictionaryRegistry.h"
 #include "util/FlashcardDeck.h"
@@ -175,6 +176,7 @@ void MangaReaderActivity::onExit() {
   setPixelToneGamma(100);
   if (lookup) lookup->onExit();  // stops and joins the lookup task
   lookup.reset();
+  restoreLookupDict();
   gloss.reset();
   toolbarUi.reset();
   overlay = Overlay::None;
@@ -545,6 +547,7 @@ void MangaReaderActivity::loop() {
   ReaderUtils::TouchPageTurn touch{};
   bool touchMenu = false;
   int holdGlyph = -1;
+  int tapGlyph = -1;
   {
     RenderLock touchLock(RenderLock::Mode::Try);
     const bool rotateTouch = touchLock.ownsLock() && displayedRotated;
@@ -558,14 +561,30 @@ void MangaReaderActivity::loop() {
         !holdTarget(holdX, holdY, holdGlyph)) {
       holdGlyph = -1;
     }
+    // In word select a tap on a bubble picks a word (or ends a phrase); read before the page turn.
+    int tapX = 0;
+    int tapY = 0;
+    if (touchLock.ownsLock() && wordSelect && mappedInput.hasTouch() && mappedInput.wasScreenTapped(tapX, tapY) &&
+        !holdTarget(tapX, tapY, tapGlyph)) {
+      tapGlyph = -1;
+    }
     touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput, SETTINGS.reversePageTurn != 0);
     touchMenu = ReaderUtils::isTouchMenuGesture(renderer, mappedInput);
     if (rotateTouch) renderer.setOrientation(baseOrientation);
   }
 
   if (holdGlyph >= 0) {
+    // Selecting already: the hold anchors a phrase there, as in EPUB.
+    if (selectionIsCurrent()) {
+      anchorRangeAt(holdGlyph);
+      return;
+    }
     // With the gloss box the hold only selects: the box shows the entry, Confirm opens it whole.
     if (enterWordSelect(holdGlyph) && !gloss) lookUpSelectedWord();
+    return;
+  }
+  if (tapGlyph >= 0 && selectionIsCurrent()) {
+    handleWordSelectTap(tapGlyph);
     return;
   }
   if (wordSelect && handleWordSelectInput()) return;
@@ -1943,7 +1962,8 @@ bool MangaReaderActivity::enterWordSelect(const int glyph) {
     if (glyph >= static_cast<int>(start) && glyph < static_cast<int>(start + len)) {
       cursor = static_cast<int>(words.size());
     }
-    words.push_back(SelectWord{static_cast<uint16_t>(start), static_cast<uint8_t>(std::min<size_t>(len, 255))});
+    words.push_back(SelectWord{static_cast<uint16_t>(start), static_cast<uint8_t>(std::min<size_t>(len, 255)),
+                               scan->grammarStopsEnabled() && scan->isGrammarCell(start)});
   }
   scan.reset();
   if (words.empty()) return false;
@@ -1962,7 +1982,13 @@ bool MangaReaderActivity::enterWordSelect(const int glyph) {
   {
     RenderLock lock(*this);
     if (box) gloss = std::move(box);
-    if (gloss) gloss->forFlatIdx = -1;  // new word list: indices mean other words
+    if (gloss) {
+      gloss->forFlatIdx = -1;  // new word list: indices mean other words
+      gloss->probeLo = -1;
+    }
+    selectAnchor = -1;
+    phraseTapRanging = false;
+    confirmRangeHeld = false;
     selectCps = std::move(cps);
     selectCells = std::move(cells);
     selectWords = std::move(words);
@@ -1984,11 +2010,15 @@ void MangaReaderActivity::exitWordSelect(const bool inPlace) {
     wordSelect = false;
     outlineOnlyUpdate = inPlace && !(gloss && gloss->drawnY != GlossBox::kNotDrawn);
     gloss.reset();
+    selectAnchor = -1;
+    phraseTapRanging = false;
+    confirmRangeHeld = false;
     selectWords.clear();
     selectCells.clear();
     selectCps.clear();
     selectBlockText.clear();
   }
+  if (!lookup || !lookup->isActive()) restoreLookupDict();
   requestUpdate();
 }
 
@@ -1999,10 +2029,35 @@ bool MangaReaderActivity::handleWordSelectInput() {
     return false;
   }
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    if (selectAnchor >= 0) {
+      // Back drops the phrase first, as in EPUB.
+      {
+        RenderLock lock(*this);
+        selectAnchor = -1;
+        phraseTapRanging = false;
+        outlineOnlyUpdate = true;
+      }
+      requestUpdate();
+      return true;
+    }
     exitWordSelect(/*inPlace=*/true);
     return true;
   }
-  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+  if (confirmRangeHeld) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) confirmRangeHeld = false;
+  } else if (selectAnchor < 0 && mappedInput.isPressed(MappedInputManager::Button::Confirm) &&
+             mappedInput.getHeldTime() >= kPhraseHoldMs) {
+    // Held Confirm anchors a phrase on this word; steps grow it, Confirm looks it up.
+    {
+      RenderLock lock(*this);
+      selectAnchor = std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1);
+      phraseTapRanging = false;
+      outlineOnlyUpdate = true;
+    }
+    confirmRangeHeld = true;
+    requestUpdate();
+    return true;
+  } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
     lookUpSelectedWord();
     return true;
   }
@@ -2028,10 +2083,17 @@ bool MangaReaderActivity::handleWordSelectInput() {
   if (step == 0) return false;
   const int count = static_cast<int>(selectWords.size());
   if (selectCursor + step < 0 || selectCursor + step >= count) {
-    stepWordSelectView(step);
+    if (selectAnchor < 0) stepWordSelectView(step);  // a phrase stays in its view
     return true;
   }
   const int target = std::clamp(selectCursor + step, 0, count - 1);
+  if (selectAnchor >= 0 && gloss && target != selectAnchor &&
+      std::abs(target - selectAnchor) > std::abs(selectCursor - selectAnchor)) {
+    // With the gloss box a CJK phrase stops growing at the box's cap, as in EPUB.
+    bool cjk = false;
+    const int chars = spanChars(std::min(selectAnchor, target), std::max(selectAnchor, target), cjk);
+    if (cjk && chars > kMaxGlossRangeChars) return true;
+  }
   if (target != selectCursor) {
     {
       RenderLock lock(*this);
@@ -2075,6 +2137,18 @@ void MangaReaderActivity::lookUpSelectedWord() {
       LOG_ERR("MANGA", "OOM: DictionaryLookupController");
       return;
     }
+    lookup->setPreLookupHook(&preLookupTrampoline, this);
+  }
+  int lo = 0;
+  int hi = 0;
+  selectionSpan(lo, hi);
+  lookupGrammar = lo == hi && selectWords[static_cast<size_t>(lo)].grammar;
+  if (selectAnchor >= 0) {
+    // The phrase is looked up; the selection goes back to one word, its last.
+    RenderLock lock(*this);
+    selectCursor = hi;
+    selectAnchor = -1;
+    phraseTapRanging = false;
   }
   SdDebugLog::log("MANGA", "lookup page=%u panel=%d word=%s", static_cast<unsigned>(currentPage), currentPanel,
                   word.c_str());
@@ -2127,20 +2201,24 @@ void MangaReaderActivity::drawWordOutline() {
   framebufferPanel = viewMode == ViewMode::PanelZoom ? currentPanel : -1;
   drawnOutline.clear();
   if (!selectionIsCurrent() || selectWords.empty()) return;
-  outlineBoxes(std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1), drawnOutline);
+  int lo = 0;
+  int hi = 0;
+  selectionSpan(lo, hi);
+  outlineBoxes(lo, hi, drawnOutline);
   invertBoxes(drawnOutline);
 }
 
-void MangaReaderActivity::outlineBoxes(const int cursor, std::vector<OutlineBox>& out) const {
+void MangaReaderActivity::outlineBoxes(const int lo, const int hi, std::vector<OutlineBox>& out) const {
   const HoldMap& m = displayedMap;
-  if (!m.valid || m.sw <= 0 || m.sh <= 0 || cursor < 0 || cursor >= static_cast<int>(selectWords.size())) return;
-  const auto& word = selectWords[static_cast<size_t>(cursor)];
-  // One box per line the word is set on, each the union of its characters' cells.
+  if (!m.valid || m.sw <= 0 || m.sh <= 0 || lo < 0 || hi < lo || hi >= static_cast<int>(selectWords.size())) return;
+  const auto& first = selectWords[static_cast<size_t>(lo)];
+  const auto& last = selectWords[static_cast<size_t>(hi)];
+  // One box per line the words are set on, each the union of its characters' cells.
   auto toX = [&](int px) { return m.dx + static_cast<int>(static_cast<int64_t>(px - m.sx) * m.dw / m.sw); };
   auto toY = [&](int py) { return m.dy + static_cast<int>(static_cast<int64_t>(py - m.sy) * m.dh / m.sh); };
   constexpr int kPad = 3;
-  size_t g = word.glyph;
-  const size_t end = std::min(selectCells.size(), static_cast<size_t>(word.glyph) + word.len);
+  size_t g = first.glyph;
+  const size_t end = std::min(selectCells.size(), static_cast<size_t>(last.glyph) + last.len);
   while (g < end) {
     const GlyphCell& first = selectCells[g];
     if (first.block < 0) {
@@ -2183,7 +2261,10 @@ bool MangaReaderActivity::updateOutlineInPlace() {
   }
   std::vector<OutlineBox> next;
   if (selectionIsCurrent() && !selectWords.empty()) {
-    outlineBoxes(std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1), next);
+    int lo = 0;
+    int hi = 0;
+    selectionSpan(lo, hi);
+    outlineBoxes(lo, hi, next);
   }
   // The boxes are in the frame the page was drawn in.
   const auto saved = renderer.getOrientation();
@@ -2209,7 +2290,7 @@ bool MangaReaderActivity::updateOutlineInPlace() {
   drawnOutline = std::move(next);
   // The box never covers either outline: it is placed clear of the word it shows, and it stays put
   // only while it is clear of the next one too.
-  if (glossShown) gloss->draw(kGlossFrame, nullptr);
+  if (glossShown) gloss->draw(glossFrame(), nullptr);
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
   if (displayedRotated) renderer.setOrientation(saved);
   return true;
@@ -2217,10 +2298,19 @@ bool MangaReaderActivity::updateOutlineInPlace() {
 
 std::string MangaReaderActivity::selectedWordText() const {
   if (selectWords.empty()) return {};
-  const auto& w =
-      selectWords[static_cast<size_t>(std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1))];
+  int lo = 0;
+  int hi = 0;
+  selectionSpan(lo, hi);
+  const auto& first = selectWords[static_cast<size_t>(lo)];
+  const auto& last = selectWords[static_cast<size_t>(hi)];
   std::string word;
-  for (size_t g = w.glyph; g < std::min(selectCps.size(), static_cast<size_t>(w.glyph) + w.len); g++) {
+  const size_t end = std::min(selectCps.size(), static_cast<size_t>(last.glyph) + last.len);
+  for (size_t g = first.glyph; g < end; g++) {
+    // A phrase across two bubbles: Latin words keep a space between them.
+    if (g > first.glyph && g < selectCells.size() && selectCells[g].block != selectCells[g - 1].block &&
+        selectCps[g - 1] < 0x2E80 && selectCps[g] < 0x2E80) {
+      word += ' ';
+    }
     appendUtf8(word, selectCps[g]);
   }
   return Dictionary::cleanWord(word);
@@ -2261,8 +2351,12 @@ void MangaReaderActivity::peekGloss() {
   gloss->place = false;
   if (!selectionIsCurrent() || selectWords.empty() || (lookup && lookup->isActive())) return;
   const int cursor = std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1);
+  int lo = 0;
+  int hi = 0;
+  selectionSpan(lo, hi);
+  const bool ranged = lo != hi;
   std::vector<OutlineBox> boxes;
-  outlineBoxes(cursor, boxes);
+  outlineBoxes(lo, hi, boxes);
   if (boxes.empty()) return;
   int selTop = INT_MAX;
   int selBottom = INT_MIN;
@@ -2307,22 +2401,32 @@ void MangaReaderActivity::peekGloss() {
   }
   if (gloss->height == gloss->bandHeight && !gloss->bandPlaceable) gloss->forFlatIdx = -1;
 
-  if (cursor != gloss->forFlatIdx) {
+  const int keyAnchor = ranged ? selectAnchor : -1;
+  if (cursor != gloss->forFlatIdx || keyAnchor != gloss->forAnchorIdx) {
     gloss->forFlatIdx = cursor;
-    gloss->forAnchorIdx = -1;
+    gloss->forAnchorIdx = keyAnchor;
     const unsigned long t0 = millis();
     const std::string token = selectedWordText();
-    gloss->missPhrase[0] = '\0';
+    // A phrase that misses is reported by name.
+    snprintf(gloss->missPhrase, sizeof(gloss->missPhrase), "%s", ranged ? token.c_str() : "");
     gloss->selectDict(token);
-    gloss->grammarStop = false;
-    const char* via = "exact";
+    // A grammar stop (前に after 食べる) reads the grammar dictionary, unless a card chose one.
+    gloss->grammarStop =
+        !ranged && !gloss->useAlt && selectWords[static_cast<size_t>(cursor)].grammar && gloss->useGrammarDict();
+    const char* via = ranged ? "phrase" : "exact";
     std::string viaForm;
     char formNote[80] = "";
     size_t n = 0;
-    if (!token.empty() && !DictGloss::isLoneSmallKana(token.c_str())) {
-      n = gloss->readWord(token, via, viaForm, formNote, sizeof(formNote));
+    if (ranged) {
+      bool cjk = false;
+      spanChars(lo, hi, cjk);
+      if (!token.empty()) n = gloss->readPhrase(lo, hi, token, cjk);
+    } else {
+      if (!token.empty() && !DictGloss::isLoneSmallKana(token.c_str())) {
+        n = gloss->readWord(token, via, viaForm, formNote, sizeof(formNote));
+      }
+      n = gloss->addNote(n, via, formNote, token);
     }
-    n = gloss->addNote(n, via, formNote, token);
     gloss->fill(token, token, /*warmCell=*/false, n);
     const unsigned long ms = millis() - t0;
     if (ms > 1000) SdDebugLog::log("MANGA", "slow gloss '%s' %lums", token.c_str(), ms);
@@ -2337,7 +2441,7 @@ void MangaReaderActivity::drawGlossBox() {
   if (!gloss) return;
   if (renderer.getRenderMode() == GfxRenderer::BW) {
     peekGloss();
-    if (gloss->place) gloss->draw(kGlossFrame, nullptr);
+    if (gloss->place) gloss->draw(glossFrame(), nullptr);
   } else if (gloss->place) {
     // The gray planes keep the picture's gray out of the box.
     renderer.fillRect(gloss->x, gloss->y, gloss->width, gloss->height, false);
@@ -3048,4 +3152,125 @@ bool MangaReaderActivity::showReviewPrompt() {
         });
       },
       renderer, mappedInput, tr(STR_FC_ASK_TITLE), body, laterLabel, tr(STR_FC_ASK_REVIEW), /*requireChoice=*/true);
+}
+
+// ---- Phrase selection and grammar stops ----
+
+void MangaReaderActivity::selectionSpan(int& lo, int& hi) const {
+  const int n = static_cast<int>(selectWords.size());
+  const int cursor = std::clamp(selectCursor, 0, std::max(0, n - 1));
+  const int anchor = selectAnchor >= 0 && selectAnchor < n ? selectAnchor : cursor;
+  lo = std::min(anchor, cursor);
+  hi = std::max(anchor, cursor);
+}
+
+int MangaReaderActivity::wordAtGlyph(const int glyph) const {
+  int best = -1;
+  for (size_t i = 0; i < selectWords.size(); i++) {
+    if (selectWords[i].glyph > glyph) break;
+    best = static_cast<int>(i);  // the word holding it, or the nearest before
+  }
+  return best;
+}
+
+int MangaReaderActivity::spanChars(const int lo, const int hi, bool& cjk) const {
+  cjk = true;
+  int chars = 0;
+  const size_t end = std::min(selectCps.size(), static_cast<size_t>(selectWords[static_cast<size_t>(hi)].glyph) +
+                                                    selectWords[static_cast<size_t>(hi)].len);
+  for (size_t g = selectWords[static_cast<size_t>(lo)].glyph; g < end; g++) {
+    const uint32_t cp = selectCps[g];
+    if (cp == ' ' || cp == 0x3000) continue;
+    chars++;
+    if (cp < 0x2E80) cjk = false;
+  }
+  return chars;
+}
+
+void MangaReaderActivity::anchorRangeAt(const int glyph) {
+  const int hit = wordAtGlyph(glyph);
+  if (hit < 0) return;
+  {
+    RenderLock lock(*this);
+    selectCursor = hit;
+    selectAnchor = hit;
+    // Without the box nothing shows the phrase growing: the next tapped word ends it.
+    phraseTapRanging = !gloss;
+    outlineOnlyUpdate = true;
+  }
+  requestUpdate();
+}
+
+void MangaReaderActivity::handleWordSelectTap(const int glyph) {
+  const int hit = wordAtGlyph(glyph);
+  if (hit < 0) return;
+  if (selectAnchor >= 0) {
+    int lo = 0;
+    int hi = 0;
+    selectionSpan(lo, hi);
+    if (phraseTapRanging || (hit >= lo && hit <= hi)) {
+      // The phrase ends on the tapped word, or a tap inside it looks it up.
+      if (phraseTapRanging) {
+        RenderLock lock(*this);
+        selectCursor = hit;
+      }
+      lookUpSelectedWord();
+      return;
+    }
+    // Outside the phrase: drop it and select the word tapped.
+    {
+      RenderLock lock(*this);
+      selectAnchor = -1;
+      selectCursor = hit;
+      outlineOnlyUpdate = true;
+    }
+    requestUpdate();
+    return;
+  }
+  // Without the box a tap looks the word up; with it, the first tap selects and the second opens.
+  if (!gloss || hit == selectCursor) {
+    {
+      RenderLock lock(*this);
+      selectCursor = hit;
+    }
+    lookUpSelectedWord();
+    return;
+  }
+  {
+    RenderLock lock(*this);
+    selectCursor = hit;
+    outlineOnlyUpdate = true;
+  }
+  requestUpdate();
+}
+
+// A 4 px frame says a phrase is open.
+int MangaReaderActivity::glossFrame() const { return selectAnchor >= 0 ? 4 : kGlossFrame; }
+
+void MangaReaderActivity::preLookupTrampoline(void* ctx, const std::string&) {
+  static_cast<MangaReaderActivity*>(ctx)->applyLookupDict();
+}
+
+void MangaReaderActivity::applyLookupDict() {
+  if (!lookupGrammar) {
+    restoreLookupDict();
+    return;
+  }
+  // A grammar stop opens on the grammar dictionary's full entry, as in EPUB.
+  const int idx = DictTabs::grammarDictIndex();
+  if (idx < 0) return;
+  if (!grammarDictApplied) {
+    lookupSessionDict = Dictionary::sessionDictPath();
+    lookupSessionPromo = Dictionary::sessionPathIsFallbackPromotion();
+  }
+  grammarDictApplied =
+      DictUtils::applyCardDict(DictionaryRegistry::nameHash(dictionaryRegistry.getEntries()[idx].name.c_str()));
+  if (!grammarDictApplied) DictUtils::restoreSessionDict(lookupSessionDict, lookupSessionPromo);
+  SdDebugLog::log("MANGA", "grammar stop lookup applied=%d", grammarDictApplied ? 1 : 0);
+}
+
+void MangaReaderActivity::restoreLookupDict() {
+  if (!grammarDictApplied) return;
+  DictUtils::restoreSessionDict(lookupSessionDict, lookupSessionPromo);
+  grammarDictApplied = false;
 }
