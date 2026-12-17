@@ -147,3 +147,13 @@ uint32_t globalMinSessionSeconds() {
   const uint8_t idx = SETTINGS.minSessionMinutes;
   return idx < kMinSessCount ? CrossPointSettings::MIN_SESSION_SECONDS[idx] : 0;
 }
+
+uint32_t pageIdleExcessSecs(const unsigned long dwellMs) {
+  constexpr size_t kCount = sizeof(CrossPointSettings::PAGE_IDLE_CAP_SECONDS) / sizeof(uint16_t);
+  const uint8_t idx = SETTINGS.pageIdleCapSeconds;
+  if (idx == 0 || idx >= kCount) return 0;
+  const uint32_t dwellSecs = static_cast<uint32_t>(dwellMs / 1000UL);
+  // The cap is below the threshold, so this cannot underflow.
+  if (dwellSecs <= CrossPointSettings::PAGE_IDLE_THRESHOLD_SECONDS) return 0;
+  return dwellSecs - CrossPointSettings::PAGE_IDLE_CAP_SECONDS[idx];
+}

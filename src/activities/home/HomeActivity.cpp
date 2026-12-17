@@ -300,7 +300,11 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
           popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
         }
         GUI.fillPopupProgress(renderer, popupRect, 10 + progress * (90 / recentBooks.size()));
-        const bool ok = manga::MangaBook(book.path).generateThumbBmp(coverHeight);
+        bool ok;
+        {
+          GfxRenderer::FrameBufferLoan loan(renderer);  // see the epub branch above
+          ok = manga::MangaBook(book.path).generateThumbBmp(coverHeight);
+        }
         SdDebugLog::log("COVER", "manga thumb %s: free=%u largest=%u path=%s", ok ? "ok" : "FAILED",
                         (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
                         book.path.c_str());

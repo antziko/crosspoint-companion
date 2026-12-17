@@ -1504,6 +1504,7 @@ void RecentBooksActivity::loadShelfCovers() {
         ok = xtc.generateThumbBmp(coverHeight);
       }
     } else if (manga::MangaBook::isMangaBook(book.path)) {
+      GfxRenderer::FrameBufferLoan loan(renderer);
       ok = manga::MangaBook(book.path).generateThumbBmp(coverHeight);
     }
     if (ok) generated++;

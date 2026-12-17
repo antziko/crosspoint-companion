@@ -178,9 +178,16 @@ class MangaReaderActivity final : public Activity {
   unsigned long sessionStartMs = 0UL;
   unsigned long sessionPauseStartMs = 0UL;
   uint32_t sessionCommittedSecs = 0;
+  // Page Idle Cap: seconds left out for views held past the idle threshold, and the view being timed.
+  uint32_t sessionIdleExcessSecs = 0;
+  unsigned long viewShownMs = 0UL;
+  uint32_t dwellPage = UINT32_MAX;
+  int dwellPanel = -1;
   int summaryStartBp = -1;
   uint16_t summaryPages = 0;
   bool summaryShown = false;
+  void trackViewDwell();
+  uint32_t readingSecs() const;
   void commitReadingTime(uint32_t minDeltaSecs);
   void discardSessionTime();
   int progressBasisPoints() const;

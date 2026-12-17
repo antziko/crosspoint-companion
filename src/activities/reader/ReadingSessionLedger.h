@@ -31,3 +31,7 @@ class ReadingSessionLedger {
 
 // The global Minimum Session setting in seconds; nothing is committed below it.
 uint32_t globalMinSessionSeconds();
+
+// Seconds of a `dwellMs` page view that the Page Idle Cap leaves out of reading time: a page held
+// past the idle threshold counts only the cap. 0 with the cap Off.
+uint32_t pageIdleExcessSecs(unsigned long dwellMs);

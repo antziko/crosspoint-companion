@@ -106,6 +106,10 @@ void MangaReaderActivity::onEnter() {
   sessionStartMs = millis();
   sessionPauseStartMs = 0UL;
   sessionCommittedSecs = 0;
+  sessionIdleExcessSecs = 0;
+  viewShownMs = sessionStartMs;
+  dwellPage = currentPage;
+  dwellPanel = currentPanel;
   sessionLedger.reset();
   SessionTally::get().reset();
   summaryStartBp = progressBasisPoints();
@@ -462,6 +466,7 @@ void MangaReaderActivity::loop() {
   commitOpenBook();
   if (!book) return;
   applyPrefetchResult();
+  trackViewDwell();
 
   // Touch resolves in the frame actually on screen: a page drawn turned 90 degrees has its outer
   // thirds on other edges. Under a Try lock, since the render task turns the renderer while it
@@ -1246,6 +1251,12 @@ void MangaReaderActivity::onMenuAction(const int action) {
           while (!prefetchTaskExited) vTaskDelay(1);
           prefetchTaskHandle = nullptr;
         }
+        // Reading time reaches the global stats before the book's own go with the folder.
+        if (sessionStartMs > 0) {
+          if (sessionPauseStartMs > 0) onResume();
+          commitReadingTime(0);
+          sessionStartMs = 0UL;
+        }
         Storage.removeDir(cachePath.c_str());
         book.reset();
       }
@@ -1406,13 +1417,34 @@ void MangaReaderActivity::onPause() {
 
 void MangaReaderActivity::onResume() {
   if (sessionStartMs == 0 || sessionPauseStartMs == 0) return;
-  sessionStartMs += millis() - sessionPauseStartMs;
+  const unsigned long paused = millis() - sessionPauseStartMs;
+  sessionStartMs += paused;
+  viewShownMs += paused;
   sessionPauseStartMs = 0UL;
+}
+
+// A view change closes the last view's dwell: past the idle threshold only the cap counts.
+void MangaReaderActivity::trackViewDwell() {
+  if (currentPage == dwellPage && currentPanel == dwellPanel) return;
+  if (sessionPauseStartMs == 0) {
+    sessionIdleExcessSecs += pageIdleExcessSecs(millis() - viewShownMs);
+    viewShownMs = millis();
+  }
+  dwellPage = currentPage;
+  dwellPanel = currentPanel;
+}
+
+// Session time so far, less the idle cap's share (the view still on screen included).
+uint32_t MangaReaderActivity::readingSecs() const {
+  const uint32_t wall = static_cast<uint32_t>((millis() - sessionStartMs) / 1000UL);
+  const uint32_t excess = sessionIdleExcessSecs + pageIdleExcessSecs(millis() - viewShownMs);
+  return wall > excess ? wall - excess : 0;
 }
 
 void MangaReaderActivity::commitReadingTime(const uint32_t minDeltaSecs) {
   if (!book || sessionStartMs == 0 || sessionPauseStartMs != 0) return;
-  const uint32_t sessionSecs = static_cast<uint32_t>((millis() - sessionStartMs) / 1000UL);
+  trackViewDwell();
+  const uint32_t sessionSecs = readingSecs();
   if (sessionSecs < globalMinSessionSeconds()) return;
   if (sessionSecs <= sessionCommittedSecs) return;
   const uint32_t deltaSecs = sessionSecs - sessionCommittedSecs;
@@ -1428,6 +1460,8 @@ void MangaReaderActivity::discardSessionTime() {
   sessionStartMs = millis();
   sessionPauseStartMs = 0UL;
   sessionCommittedSecs = 0;
+  sessionIdleExcessSecs = 0;
+  viewShownMs = sessionStartMs;
 }
 
 int MangaReaderActivity::progressBasisPoints() const {
@@ -1441,7 +1475,8 @@ bool MangaReaderActivity::showSessionSummary(void (*then)(MangaReaderActivity*))
   if (summaryShown || !SETTINGS.readingSummary || !book || sessionStartMs == 0) return false;
   ReadingSummaryActivity::Summary s;
   s.title = book->getTitle();
-  s.seconds = static_cast<uint32_t>((millis() - sessionStartMs) / 1000UL);
+  trackViewDwell();
+  s.seconds = readingSecs();
   s.pages = summaryPages;
   s.startBp = summaryStartBp;
   s.endBp = summaryStartBp >= 0 ? progressBasisPoints() : -1;
@@ -1491,7 +1526,8 @@ bool MangaReaderActivity::handleBackKey() {
   const bool tapped = mappedInput.wasReleased(MappedInputManager::Button::Back) &&
                       mappedInput.getHeldTime() < ReaderUtils::GO_BACK_OR_HOME_MS;
   if (!held && !tapped) return false;
-  const bool home = held != static_cast<bool>(SETTINGS.backShortToFileBrowser);
+  // Short Back goes to the file browser when the setting is on, and a hold to the other one.
+  const bool home = held == static_cast<bool>(SETTINGS.backShortToFileBrowser);
   leaveReader(home ? +toHome : +toBrowser);
   return true;
 }
@@ -1746,6 +1782,7 @@ bool MangaReaderActivity::enterWordSelect(const int glyph) {
     selectPage = currentPage;
     selectPanel = currentPanel;
     wordSelect = true;
+    automaticPageTurnActive = false;  // a turn would take the selection away
     outlineOnlyUpdate = true;
   }
   requestUpdate();
