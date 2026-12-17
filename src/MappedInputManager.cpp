@@ -378,9 +378,25 @@ bool MappedInputManager::decodeSwipe(int& sx, int& sy, int& ex, int& ey) const {
   float nxe = 0.0f;
   float nye = 0.0f;
   if (!gpio.wasSwipe(nxs, nys, nxe, nye)) return false;
+  if (swipeOrientation >= 0) {
+    const auto o = static_cast<GfxRenderer::Orientation>(swipeOrientation);
+    renderer.tapToLogical(nxs, nys, sx, sy, o);
+    renderer.tapToLogical(nxe, nye, ex, ey, o);
+    return true;
+  }
   renderer.tapToLogical(nxs, nys, sx, sy);
   renderer.tapToLogical(nxe, nye, ex, ey);
   return true;
+}
+
+int MappedInputManager::swipeWidth() const {
+  return swipeOrientation >= 0 ? renderer.getScreenWidth(static_cast<GfxRenderer::Orientation>(swipeOrientation))
+                               : renderer.getScreenWidth();
+}
+
+int MappedInputManager::swipeHeight() const {
+  return swipeOrientation >= 0 ? renderer.getScreenHeight(static_cast<GfxRenderer::Orientation>(swipeOrientation))
+                               : renderer.getScreenHeight();
 }
 
 MappedInputManager::SwipeDir MappedInputManager::wasSwipe(int* startX, int* startY) const {
@@ -418,8 +434,8 @@ bool MappedInputManager::wasBackGesture() const {
   int ex = 0;
   int ey = 0;
   if (!decodeSwipe(sx, sy, ex, ey)) return false;
-  const bool hit = sx <= renderer.getScreenWidth() * LEFT_EDGE_BACK_GESTURE_FRAC_X && ex > sx &&
-                   std::abs(ex - sx) > std::abs(ey - sy);
+  const bool hit =
+      sx <= swipeWidth() * LEFT_EDGE_BACK_GESTURE_FRAC_X && ex > sx && std::abs(ex - sx) > std::abs(ey - sy);
   if (hit) rememberTouchHeldTime();
   return hit;
 }
@@ -439,7 +455,7 @@ bool MappedInputManager::wasMenuGesture() const {
   int ex = 0;
   int ey = 0;
   if (!decodeSwipe(sx, sy, ex, ey)) return false;
-  const int topEdgeBottom = static_cast<int>(renderer.getScreenHeight() * TOP_EDGE_MENU_GESTURE_FRAC_Y);
+  const int topEdgeBottom = static_cast<int>(swipeHeight() * TOP_EDGE_MENU_GESTURE_FRAC_Y);
   const bool hit = sy <= topEdgeBottom && ey > sy && std::abs(ey - sy) > std::abs(ex - sx);
   if (hit) rememberTouchHeldTime();
   return hit;
@@ -451,8 +467,7 @@ bool MappedInputManager::wasBottomEdgeUpSwipe() const {
   int ex = 0;
   int ey = 0;
   if (!decodeSwipe(sx, sy, ex, ey)) return false;
-  const int bottomEdgeTop =
-      renderer.getScreenHeight() - static_cast<int>(renderer.getScreenHeight() * BOTTOM_EDGE_BACK_GESTURE_FRAC_Y);
+  const int bottomEdgeTop = swipeHeight() - static_cast<int>(swipeHeight() * BOTTOM_EDGE_BACK_GESTURE_FRAC_Y);
   const bool hit = sy >= bottomEdgeTop && ey < sy && std::abs(ey - sy) > std::abs(ex - sx);
   if (hit) rememberTouchHeldTime();
   return hit;

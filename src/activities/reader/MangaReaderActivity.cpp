@@ -276,6 +276,13 @@ void MangaReaderActivity::writeCacheLabel() const {
   Storage.openFileForWrite("MANGA", labelPath, label);  // empty: the name carries it
 }
 
+// Called with the renderer already turned for a turned view.
+void MangaReaderActivity::setDisplayedRotated(const bool rotated) {
+  displayedRotated = rotated;
+  turnedSwipeOrientation.store(rotated ? static_cast<int8_t>(renderer.getOrientation()) : int8_t{-1},
+                               std::memory_order_relaxed);
+}
+
 void MangaReaderActivity::captureFrames() {
   RenderLock lock(*this);
   computeFrames(baseFrame, turnedFrame);
@@ -877,7 +884,7 @@ void MangaReaderActivity::render(RenderLock&&) {
   discardOverlayPage();  // re-parked after the page is drawn; the gray passes may need the buffer
 
   if (atEndOfBook()) {
-    displayedRotated = false;
+    setDisplayedRotated(false);
     if (!endOfBookOptions) {
       endOfBookOptions = makeUniqueNoThrow<EndOfBookOptions>(renderer);
       if (!endOfBookOptions) LOG_ERR("MANGA", "OOM: EndOfBookOptions");
@@ -960,7 +967,7 @@ void MangaReaderActivity::ensureBlock(const std::string& key, const std::string&
 
 void MangaReaderActivity::renderFullPage() {
   const uint32_t page = currentPage;
-  displayedRotated = false;
+  setDisplayedRotated(false);
   const std::string imgPath = book->getPageImagePath(page);
   ImageDimensions dims{static_cast<int16_t>(book->getPageImgWidth(page)),
                        static_cast<int16_t>(book->getPageImgHeight(page))};
@@ -995,7 +1002,7 @@ void MangaReaderActivity::renderFullPage() {
   if (g.rotated) {
     renderer.setOrientation(static_cast<GfxRenderer::Orientation>((renderer.getOrientation() + 3) % 4));
   }
-  displayedRotated = g.rotated;
+  setDisplayedRotated(g.rotated);
   drawSpec.bmp = bmp;
   drawSpec.path = imgPath;
   drawSpec.g = g;
@@ -1011,7 +1018,7 @@ void MangaReaderActivity::renderFullPage() {
 void MangaReaderActivity::renderPanelZoom() {
   const bool grayUpgrade = panelGrayUpgrade.exchange(false);
   panelGrayPending = false;
-  displayedRotated = false;
+  setDisplayedRotated(false);
   const int panel = currentPanel;
   if (panel < 0 || panel >= static_cast<int>(panels.size()) || panelDims[panel].w < 0) {
     renderFullPage();
@@ -1044,7 +1051,7 @@ void MangaReaderActivity::renderPanelZoom() {
   if (g.rotated) {
     renderer.setOrientation(static_cast<GfxRenderer::Orientation>((renderer.getOrientation() + 3) % 4));
   }
-  displayedRotated = g.rotated;
+  setDisplayedRotated(g.rotated);
   drawSpec.bmp = panelCropIsBmp;
   drawSpec.path = cropPath;
   drawSpec.g = g;

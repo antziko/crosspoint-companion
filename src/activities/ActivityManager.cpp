@@ -151,6 +151,7 @@ void ActivityManager::loop() {
         return;
       }
     }
+    mappedInput.setSwipeOrientation(currentActivity->swipeOrientation());
     if (!currentActivity->isHomeActivity() && mappedInput.wasHomeGesture()) {
       if (currentActivity->handleHomeGesture()) {
         return;

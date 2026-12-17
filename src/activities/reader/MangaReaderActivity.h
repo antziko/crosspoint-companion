@@ -40,6 +40,10 @@ class MangaReaderActivity final : public Activity {
   bool isReaderActivity() const override { return true; }
   bool homeKeyLeavesBook() const override { return true; }
   bool preventAutoSleep() override { return automaticPageTurnActive; }
+  // A turned panel: edge swipes (light panel, Home, Back) follow the way it is held.
+  int swipeOrientation() const override {
+    return overlay == Overlay::None ? turnedSwipeOrientation.load(std::memory_order_relaxed) : -1;
+  }
   void onPause() override;
   void onFramebufferInvalidated() override { pageInFramebuffer = false; }
   void onResume() override;
@@ -126,6 +130,9 @@ class MangaReaderActivity final : public Activity {
 
   // Render task: whether the frame on screen is turned 90 degrees (touch reads it under a Try lock).
   bool displayedRotated = false;
+  // The turned frame's orientation while displayedRotated, else -1; read by the main loop unlocked.
+  std::atomic<int8_t> turnedSwipeOrientation{-1};
+  void setDisplayedRotated(bool rotated);
   std::unique_ptr<ImageBlock> block;
   std::string blockKey;
   // What drawThunk paints: set by the render task before each draw.

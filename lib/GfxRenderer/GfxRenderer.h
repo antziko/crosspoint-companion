@@ -326,7 +326,11 @@ class GfxRenderer {
   // Screen ops
   int getScreenWidth() const;
   int getScreenHeight() const;
+  int getScreenWidth(Orientation o) const;
+  int getScreenHeight(Orientation o) const;
   void tapToLogical(float nx, float ny, int& outX, int& outY) const;
+  // As read in orientation `o`, whatever the renderer is drawing in.
+  void tapToLogical(float nx, float ny, int& outX, int& outY, Orientation o) const;
   void displayBuffer(HalDisplay::RefreshMode refreshMode = HalDisplay::FAST_REFRESH) const;
   // One-shot: the next displayBuffer()/displayBufferAsync() call uses `mode`
   // instead of what its caller asked for, then the override clears itself.

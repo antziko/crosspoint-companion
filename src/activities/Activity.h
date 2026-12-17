@@ -92,6 +92,8 @@ class Activity {
   // header carries content rather than chrome, as the dictionary definition's headword does.
   virtual bool keepsTopBar() const { return isHomeActivity(); }
   virtual bool handleHomeGesture() { return false; }
+  // The orientation swipes are read in (-1: the renderer's), for a picture drawn turned.
+  virtual int swipeOrientation() const { return -1; }
   // Optional work for the render task, under RenderLock, once a render has been followed by a
   // short quiet spell. Work done here instead of in loop() leaves the main loop free to keep
   // reading input. Must not paint. Returns true to be called again after a short wait, which
