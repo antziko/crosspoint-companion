@@ -16,6 +16,7 @@
 #include "OpenBookRecord.h"
 #include "ReadingSessionLedger.h"
 #include "activities/Activity.h"
+#include "util/DictionaryLookupController.h"
 
 // Reads a converted manga volume: a .matcha file or a folder holding panels.idx. Each page shows
 // whole, then (Next) its panels one by one, zoomed to fill the screen; Panels Only skips the whole
@@ -36,6 +37,7 @@ class MangaReaderActivity final : public Activity {
   bool homeKeyLeavesBook() const override { return true; }
   bool preventAutoSleep() override { return automaticPageTurnActive; }
   void onPause() override;
+  void onFramebufferInvalidated() override { pageInFramebuffer = false; }
   void onResume() override;
   bool handleHomeGesture() override;
   ScreenshotInfo getScreenshotInfo() const override;
@@ -186,6 +188,62 @@ class MangaReaderActivity final : public Activity {
   void leaveReader(void (*leave)(MangaReaderActivity*));
   bool showSessionSummary(void (*then)(MangaReaderActivity*));
   bool handleBackKey();
+
+  // --- Word lookup in speech bubbles --------------------------------------------------------
+  // The page-image region the frame on screen shows, so a point on the glass maps back onto the
+  // text boxes panels.idx measures in page pixels. Render task writes; read under the lock.
+  struct HoldMap {
+    bool valid = false;
+    int dx = 0, dy = 0, dw = 0, dh = 0;  // drawn rect
+    int sx = 0, sy = 0, sw = 0, sh = 0;  // page-image region it shows
+  };
+  HoldMap displayedMap;
+  // One word the scan found: its first character (line breaks not counted) and length.
+  struct SelectWord {
+    uint16_t glyph;
+    uint8_t len;
+  };
+  // The page cell a character is set in; block -1 = no geometry (a v2 volume).
+  struct GlyphCell {
+    int16_t block = -1;
+    int16_t line = -1;
+    uint16_t x = 0, y = 0, w = 0, h = 0;
+  };
+  struct OutlineBox {
+    int16_t x, y, w, h;
+  };
+  // Word selection on the page: an XOR outline around one word, stepped with the page keys;
+  // Confirm looks it up. Main task writes under RenderLock; render() reads.
+  bool wordSelect = false;
+  std::vector<uint32_t> selectCps;  // the view's characters, one per cell
+  std::vector<SelectWord> selectWords;
+  std::vector<GlyphCell> selectCells;
+  std::vector<std::string> selectBlockText;  // each bubble's text, for the card excerpt
+  int selectCursor = 0;
+  uint32_t selectPage = 0;
+  int selectPanel = -1;
+  bool selectionIsCurrent() const { return wordSelect && selectPage == currentPage && selectPanel == currentPanel; }
+  // The boxes inverted into the framebuffer now, and whether it holds the page render under them.
+  std::vector<OutlineBox> drawnOutline;
+  bool pageInFramebuffer = false;
+  bool outlineOnlyUpdate = false;
+  std::unique_ptr<DictionaryLookupController> lookup;
+
+  std::vector<const manga::TextBlock*> viewTextBlocks() const;
+  // A hold at (x, y) in the drawn frame: the view character under it. False away from any line.
+  bool holdTarget(int x, int y, int& glyph) const;
+  // Builds the view's words and cells and enters selection on the word holding `glyph` (or the
+  // first word); false when the view has no line geometry or no dictionary words.
+  bool enterWordSelect(int glyph);
+  void exitWordSelect(bool inPlace);
+  bool handleWordSelectInput();
+  void lookUpSelectedWord();
+  bool handleLookupEvents();
+  void applyBookDictLanguage() const;
+  void drawWordOutline();
+  void outlineBoxes(int cursor, std::vector<OutlineBox>& out) const;
+  void invertBoxes(const std::vector<OutlineBox>& boxes) const;
+  bool updateOutlineInPlace();
 
   uint32_t pageCount() const { return book ? book->getPageCount() : 0; }
   bool atEndOfBook() const { return currentPage >= pageCount(); }

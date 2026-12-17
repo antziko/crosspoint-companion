@@ -49,9 +49,11 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(GfxRenderer& renderer, MappedInpu
 
 std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildMangaItems(const bool hasToc,
                                                                                       const bool hasPanelCrops,
-                                                                                      const bool hasTranslation) {
+                                                                                      const bool hasTranslation,
+                                                                                      const bool hasText) {
   std::vector<MenuItem> items;
-  items.reserve(12);  // every row below; keep in step with MAX_MENU_ITEMS
+  items.reserve(13);  // every row below; keep in step with MAX_MENU_ITEMS
+  if (hasText) items.push_back({MenuAction::LOOKUP, StrId::STR_LOOKUP});
   if (hasToc) items.push_back({MenuAction::SELECT_CHAPTER, StrId::STR_SELECT_CHAPTER});
   items.push_back({MenuAction::VIEW_BOOKMARKS, StrId::STR_BOOKMARKS});
   items.push_back({MenuAction::BOOKMARK_TOGGLE, StrId::STR_BOOKMARK_OPTION});

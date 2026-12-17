@@ -77,7 +77,7 @@ class EpubReaderMenuActivity final : public UiListActivity {
   // The list menu's rows: buildMenuItems() with the rare rows folded into one MORE row.
   static std::vector<MenuItem> buildListRows(bool hasFootnotes, bool hasDictionary, bool hasImage, bool hasPageList,
                                              bool canTranslate);
-  static std::vector<MenuItem> buildMangaItems(bool hasToc, bool hasPanelCrops, bool hasTranslation);
+  static std::vector<MenuItem> buildMangaItems(bool hasToc, bool hasPanelCrops, bool hasTranslation, bool hasText);
 
  private:
   // Row storage: menuItems is at most MAX_MENU_ITEMS (12 always-present rows +

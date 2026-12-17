@@ -1,6 +1,7 @@
 #include "MangaReaderActivity.h"
 
 #include <BitmapHelpers.h>
+#include <DictIndex.h>
 #include <Epub/converters/BmpToFramebufferConverter.h>
 #include <Epub/converters/ImageDecoderFactory.h>
 #include <FsHelpers.h>
@@ -10,14 +11,17 @@
 #include <Logging.h>
 #include <Memory.h>
 #include <SdDebugLog.h>
+#include <Utf8.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <iterator>
 #include <utility>
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
+#include "DictionaryDefinitionActivity.h"
 #include "EpubReaderMenuActivity.h"
 #include "EpubReaderPercentSelectionActivity.h"
 #include "EpubReaderTranslationActivity.h"
@@ -27,8 +31,11 @@
 #include "ReaderUtils.h"
 #include "ReadingSummaryActivity.h"
 #include "RecentBooksStore.h"
+#include "WordSelectionScan.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "util/CjkScript.h"
+#include "util/DictionaryRegistry.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SessionTally.h"
 
@@ -94,6 +101,7 @@ void MangaReaderActivity::onEnter() {
   loadProgress();
   loadBookmarks();
 
+  applyBookDictLanguage();
   readingStats = BookReadingStats::load(book->getCachePath());
   sessionStartMs = millis();
   sessionPauseStartMs = 0UL;
@@ -135,6 +143,9 @@ void MangaReaderActivity::onExit() {
     prefetchTaskHandle = nullptr;
   }
   setPixelToneGamma(100);
+  if (lookup) lookup->onExit();  // stops and joins the lookup task
+  lookup.reset();
+  applyBookDictLang(Dictionary::kNoBookLang);
   Activity::onExit();
   if (book && sessionStartMs > 0) {
     if (sessionPauseStartMs > 0) onResume();
@@ -455,17 +466,34 @@ void MangaReaderActivity::loop() {
   // Touch resolves in the frame actually on screen: a page drawn turned 90 degrees has its outer
   // thirds on other edges. Under a Try lock, since the render task turns the renderer while it
   // draws; on a miss this tick reads in the base orientation.
+  if (handleLookupEvents()) return;
+
   ReaderUtils::TouchPageTurn touch{};
   bool touchMenu = false;
+  int holdGlyph = -1;
   {
     RenderLock touchLock(RenderLock::Mode::Try);
     const bool rotateTouch = touchLock.ownsLock() && displayedRotated;
     const auto baseOrientation = renderer.getOrientation();
     if (rotateTouch) renderer.setOrientation(static_cast<GfxRenderer::Orientation>((baseOrientation + 3) % 4));
+    // A hold on a speech bubble looks up the word under the finger; read first, so the hold never
+    // also reads as a tap. displayedMap is the render task's: only under the lock.
+    int holdX = 0;
+    int holdY = 0;
+    if (touchLock.ownsLock() && mappedInput.hasTouch() && mappedInput.wasScreenLongPress(holdX, holdY) &&
+        !holdTarget(holdX, holdY, holdGlyph)) {
+      holdGlyph = -1;
+    }
     touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput, SETTINGS.reversePageTurn != 0);
     touchMenu = ReaderUtils::isTouchMenuGesture(renderer, mappedInput);
     if (rotateTouch) renderer.setOrientation(baseOrientation);
   }
+
+  if (holdGlyph >= 0) {
+    if (enterWordSelect(holdGlyph)) lookUpSelectedWord();
+    return;
+  }
+  if (wordSelect && handleWordSelectInput()) return;
 
   if (handleEndOfBookInput()) return;
 
@@ -657,6 +685,19 @@ void MangaReaderActivity::render(RenderLock&&) {
     ~RenderActiveReset() { flag = false; }
   } renderActiveReset{renderActive};
 
+  if (lookup && lookup->render()) {
+    pageInFramebuffer = false;  // the popup is drawn over the page
+    return;
+  }
+  if (outlineOnlyUpdate) {
+    outlineOnlyUpdate = false;
+    if (updateOutlineInPlace()) return;
+  }
+  // Any other render repaints the screen; a page render re-arms both in drawWordOutline().
+  pageInFramebuffer = false;
+  drawnOutline.clear();
+  displayedMap.valid = false;
+
   if (atEndOfBook()) {
     displayedRotated = false;
     if (!endOfBookOptions) {
@@ -736,6 +777,16 @@ void MangaReaderActivity::renderFullPage() {
   }
 
   const Geom g = fitFullPage(dims.width, dims.height, baseFrame, turnedFrame);
+  displayedMap = HoldMap{true,
+                         g.x,
+                         g.y,
+                         g.w,
+                         g.h,
+                         0,
+                         0,
+                         static_cast<int>(book->getPageImgWidth(page)),
+                         static_cast<int>(book->getPageImgHeight(page))};
+  displayedMap.valid = displayedMap.sw > 0 && displayedMap.sh > 0;
   if (g.rotated) {
     renderer.setOrientation(static_cast<GfxRenderer::Orientation>((renderer.getOrientation() + 3) % 4));
   }
@@ -783,6 +834,10 @@ void MangaReaderActivity::renderPanelZoom() {
 
   const Geom g =
       fitPanel(panelDims[panel].w, panelDims[panel].h, baseFrame, turnedFrame, SETTINGS.rotateMangaPanels != 0);
+  {
+    const auto& p = panels[panel];
+    displayedMap = HoldMap{p.cropW > 0 && p.cropH > 0, g.x, g.y, g.w, g.h, p.cropX, p.cropY, p.cropW, p.cropH};
+  }
   if (g.rotated) {
     renderer.setOrientation(static_cast<GfxRenderer::Orientation>((renderer.getOrientation() + 3) % 4));
   }
@@ -823,6 +878,9 @@ void MangaReaderActivity::drawView() {
   } else if (block) {
     block->render(renderer, g.x, g.y);
   }
+  // Only into the B/W frame: the gray planes never carry the outline, so inverting it again
+  // restores the page exactly.
+  if (renderer.getRenderMode() == GfxRenderer::BW) drawWordOutline();
 
   // Page (and panel) number in the frame's bottom-right corner, on a white plate.
   const Frame& f = drawSpec.frame;
@@ -1086,7 +1144,8 @@ void MangaReaderActivity::launchMenu() {
   const int total = static_cast<int>(pageCount());
   const int page = static_cast<int>(std::min(currentPage, pageCount() > 0 ? pageCount() - 1 : 0)) + 1;
   const int percent = total > 0 ? page * 100 / total : 0;
-  auto items = EpubReaderMenuActivity::buildMangaItems(book->hasToc(), bookHasPanelCrops, !viewText(true).empty());
+  auto items = EpubReaderMenuActivity::buildMangaItems(book->hasToc(), bookHasPanelCrops, !viewText(true).empty(),
+                                                       !viewText(false).empty());
   startActivityForResultNoThrow<EpubReaderMenuActivity>(
       [this](const ActivityResult& result) {
         const auto* menu = std::get_if<MenuResult>(&result.data);
@@ -1156,6 +1215,11 @@ void MangaReaderActivity::onMenuAction(const int action) {
       }
       saveProgress();
       break;
+    case MenuAction::LOOKUP:
+      // Selection on the page; the menu's own render repaints first, so this is not in place.
+      if (enterWordSelect(-1)) outlineOnlyUpdate = false;
+      requestUpdate();
+      return;
     case MenuAction::TRANSLATE_PAGE: {
       std::string source = viewText(false);
       std::string translated = viewText(true);
@@ -1335,6 +1399,7 @@ ScreenshotInfo MangaReaderActivity::getScreenshotInfo() const {
 // --- Reading time --------------------------------------------------------------------------
 
 void MangaReaderActivity::onPause() {
+  pageInFramebuffer = false;  // a sub-screen draws over the page
   if (sessionStartMs == 0) return;
   sessionPauseStartMs = millis();
 }
@@ -1428,5 +1493,447 @@ bool MangaReaderActivity::handleBackKey() {
   if (!held && !tapped) return false;
   const bool home = held != static_cast<bool>(SETTINGS.backShortToFileBrowser);
   leaveReader(home ? +toHome : +toBrowser);
+  return true;
+}
+
+// --- Word lookup in speech bubbles ---------------------------------------------------------
+
+namespace {
+// Codepoints of a UTF-8 string, line breaks included.
+std::vector<uint32_t> decodeUtf8(const std::string& s) {
+  std::vector<uint32_t> out;
+  out.reserve(s.size() / 2);
+  for (size_t b = 0; b < s.size();) {
+    const uint32_t cp = utf8DecodeAt(s, b);
+    if (cp == 0) break;  // cut-off trailing sequence (or NUL)
+    out.push_back(cp);
+  }
+  return out;
+}
+
+bool isUprightAlnum(const uint32_t cp) {
+  return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+}
+bool isBang(const uint32_t cp) { return cp == '!' || cp == '?' || cp == 0xFF01 || cp == 0xFF1F; }
+
+// Start offsets (within `line`) of the cells manga lettering sets the line in: one per character,
+// except that a short run of Latin letters/digits ("360") or a doubled !/? is set upright in one cell.
+std::vector<size_t> lineCells(const std::vector<uint32_t>& line) {
+  std::vector<size_t> cells;
+  cells.reserve(line.size());
+  for (size_t i = 0; i < line.size();) {
+    cells.push_back(i);
+    if (isUprightAlnum(line[i])) {
+      size_t j = i;
+      while (j < line.size() && j - i < 4 && isUprightAlnum(line[j])) j++;
+      i = j;
+    } else if (isBang(line[i]) && i + 1 < line.size() && isBang(line[i + 1])) {
+      i += 2;
+    } else {
+      i++;
+    }
+  }
+  return cells;
+}
+
+void appendUtf8(std::string& out, const uint32_t cp) {
+  if (cp < 0x80) {
+    out += static_cast<char>(cp);
+  } else if (cp < 0x800) {
+    out += static_cast<char>(0xC0 | (cp >> 6));
+    out += static_cast<char>(0x80 | (cp & 0x3F));
+  } else if (cp < 0x10000) {
+    out += static_cast<char>(0xE0 | (cp >> 12));
+    out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    out += static_cast<char>(0x80 | (cp & 0x3F));
+  } else {
+    out += static_cast<char>(0xF0 | (cp >> 18));
+    out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+    out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    out += static_cast<char>(0x80 | (cp & 0x3F));
+  }
+}
+}  // namespace
+
+void MangaReaderActivity::applyBookDictLanguage() const {
+  // Manga without a language tag is read as Japanese.
+  const std::string& tag = book->getLanguage();
+  const CjkScript script = tag.empty() ? CjkScript::Japanese : cjk::scriptForLanguage(tag);
+  DictIndex::setLanguageFolder(DictIndex::installedFolderFor(cjk::dictFolderFor(tag, script)));
+  const DictLang lang = script == CjkScript::Japanese ? DictLang::Japanese
+                        : script == CjkScript::None   ? DictLang::Other
+                                                      : DictLang::Chinese;
+  applyBookDictLang(static_cast<uint8_t>(lang));
+}
+
+std::vector<const manga::TextBlock*> MangaReaderActivity::viewTextBlocks() const {
+  std::vector<const manga::TextBlock*> blocks;
+  const bool onPanel =
+      viewMode == ViewMode::PanelZoom && currentPanel >= 0 && currentPanel < static_cast<int>(panels.size());
+  for (int i = 0; i < static_cast<int>(panels.size()); i++) {
+    if (onPanel && i != currentPanel) continue;
+    for (const auto& tb : panels[i].textBlocks) blocks.push_back(&tb);
+  }
+  return blocks;
+}
+
+bool MangaReaderActivity::holdTarget(const int x, const int y, int& glyph) const {
+  const HoldMap& m = displayedMap;
+  if (!m.valid || m.dw <= 0 || m.dh <= 0) return false;
+  if (x < m.dx || y < m.dy || x >= m.dx + m.dw || y >= m.dy + m.dh) return false;
+  const int px = m.sx + static_cast<int>(static_cast<int64_t>(x - m.dx) * m.sw / m.dw);
+  const int py = m.sy + static_cast<int>(static_cast<int64_t>(y - m.dy) * m.sh / m.dh);
+
+  const auto blocks = viewTextBlocks();
+  int bestBlock = -1;
+  int bestLine = -1;
+  int bestDistance = INT_MAX;
+  for (size_t b = 0; b < blocks.size(); b++) {
+    const auto& lines = blocks[b]->lines;
+    for (size_t l = 0; l < lines.size(); l++) {
+      const auto& lb = lines[l];
+      const int ddx = px < lb.x ? lb.x - px : (px >= lb.x + lb.w ? px - (lb.x + lb.w - 1) : 0);
+      const int ddy = py < lb.y ? lb.y - py : (py >= lb.y + lb.h ? py - (lb.y + lb.h - 1) : 0);
+      const int distance = std::max(ddx, ddy);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestBlock = static_cast<int>(b);
+        bestLine = static_cast<int>(l);
+      }
+    }
+  }
+  if (bestBlock < 0) return false;
+  const auto& block = *blocks[bestBlock];
+  const auto& lb = block.lines[bestLine];
+  // Within about a character of a line the intent is clear; further out is artwork.
+  const int cellSize = block.vertical ? lb.w : lb.h;
+  if (bestDistance > std::max(8, cellSize)) return false;
+
+  // Where this line starts among the view's characters (line breaks not counted).
+  int base = 0;
+  for (int b = 0; b < bestBlock; b++) {
+    const auto cps = decodeUtf8(blocks[b]->text);
+    base += static_cast<int>(std::count_if(cps.begin(), cps.end(), [](const uint32_t cp) { return cp != '\n'; }));
+  }
+  std::vector<uint32_t> line;
+  int lineIndex = 0;
+  for (const uint32_t cp : decodeUtf8(block.text)) {
+    if (cp == '\n') {
+      if (lineIndex == bestLine) break;
+      lineIndex++;
+      continue;
+    }
+    if (lineIndex == bestLine) {
+      line.push_back(cp);
+    } else {
+      base++;
+    }
+  }
+  if (line.empty()) return false;
+
+  const auto cells = lineCells(line);
+  const int along = block.vertical ? py - lb.y : px - lb.x;
+  const int length = std::max(1, block.vertical ? static_cast<int>(lb.h) : static_cast<int>(lb.w));
+  const int cell =
+      std::clamp(static_cast<int>(static_cast<int64_t>(along) * static_cast<int64_t>(cells.size()) / length), 0,
+                 static_cast<int>(cells.size()) - 1);
+  glyph = base + static_cast<int>(cells[cell]);
+  return true;
+}
+
+bool MangaReaderActivity::enterWordSelect(const int glyph) {
+  if (!displayedMap.valid) return false;
+  const auto blocks = viewTextBlocks();
+
+  // Every character gets the cell it is set in: a line's length split evenly into its cells.
+  std::string text;
+  std::vector<uint32_t> cps;
+  std::vector<GlyphCell> cells;
+  std::vector<std::string> blockText;
+  blockText.reserve(blocks.size());
+  bool anyGeometry = false;
+  for (size_t b = 0; b < blocks.size(); b++) {
+    const auto& block = *blocks[b];
+    if (!text.empty()) text += WordSelectionScan::kBlockSeparator;
+    text += block.text;
+    std::string flat;
+    std::vector<uint32_t> line;
+    int lineIndex = 0;
+    auto flushLine = [&] {
+      if (line.empty()) return;
+      const bool hasBox = lineIndex < static_cast<int>(block.lines.size());
+      const auto starts = lineCells(line);
+      const int n = static_cast<int>(starts.size());
+      for (int k = 0; k < n; k++) {
+        const size_t end = k + 1 < n ? starts[k + 1] : line.size();
+        GlyphCell cell;
+        if (hasBox) {
+          const auto& lb = block.lines[lineIndex];
+          cell.block = static_cast<int16_t>(b);
+          cell.line = static_cast<int16_t>(lineIndex);
+          if (block.vertical) {
+            cell.x = lb.x;
+            cell.w = lb.w;
+            cell.y = static_cast<uint16_t>(lb.y + k * lb.h / n);
+            cell.h = static_cast<uint16_t>(std::max(1, (k + 1) * lb.h / n - k * lb.h / n));
+          } else {
+            cell.y = lb.y;
+            cell.h = lb.h;
+            cell.x = static_cast<uint16_t>(lb.x + k * lb.w / n);
+            cell.w = static_cast<uint16_t>(std::max(1, (k + 1) * lb.w / n - k * lb.w / n));
+          }
+          anyGeometry = true;
+        }
+        for (size_t g = starts[k]; g < end; g++) cells.push_back(cell);
+      }
+      cps.insert(cps.end(), line.begin(), line.end());
+      line.clear();
+    };
+    for (const uint32_t cp : decodeUtf8(block.text)) {
+      if (cp == '\n') {
+        flushLine();
+        lineIndex++;
+      } else {
+        line.push_back(cp);
+        appendUtf8(flat, cp);
+      }
+    }
+    flushLine();
+    blockText.push_back(std::move(flat));
+  }
+  if (!anyGeometry) return false;
+
+  // The words come from the same segmentation EPUB word select uses, so what is outlined is what
+  // Confirm looks up. A view is a few bubbles: scanning it all is quick.
+  auto scan = makeUniqueNoThrow<WordSelectionScan>();
+  if (!scan) {
+    LOG_ERR("MANGA", "OOM: WordSelectionScan");
+    return false;
+  }
+  scan->initFromUtf8Text(text);
+  while (!scan->isDone()) scan->step(50);
+  std::vector<SelectWord> words;
+  words.reserve(scan->selectToAllIdx.size());
+  int cursor = 0;
+  for (size_t i = 0; i < scan->selectToAllIdx.size(); i++) {
+    const size_t start = scan->selectToAllIdx[i];
+    const size_t len = std::max<size_t>(scan->selectableGlyphs[i].matchLen, 1);
+    if (start >= cells.size() || cells[start].block < 0) continue;  // nothing to outline
+    if (glyph >= static_cast<int>(start) && glyph < static_cast<int>(start + len)) {
+      cursor = static_cast<int>(words.size());
+    }
+    words.push_back(SelectWord{static_cast<uint16_t>(start), static_cast<uint8_t>(std::min<size_t>(len, 255))});
+  }
+  scan.reset();
+  if (words.empty()) return false;
+  if (glyph >= 0 && (glyph < words[cursor].glyph || glyph >= words[cursor].glyph + words[cursor].len)) {
+    // No word starts over the held character: the nearest one before it.
+    for (int i = static_cast<int>(words.size()) - 1; i >= 0; i--) {
+      if (words[i].glyph <= glyph) {
+        cursor = i;
+        break;
+      }
+    }
+  }
+
+  {
+    RenderLock lock(*this);
+    selectCps = std::move(cps);
+    selectCells = std::move(cells);
+    selectWords = std::move(words);
+    selectBlockText = std::move(blockText);
+    selectCursor = cursor;
+    selectPage = currentPage;
+    selectPanel = currentPanel;
+    wordSelect = true;
+    outlineOnlyUpdate = true;
+  }
+  requestUpdate();
+  return true;
+}
+
+void MangaReaderActivity::exitWordSelect(const bool inPlace) {
+  {
+    RenderLock lock(*this);
+    wordSelect = false;
+    outlineOnlyUpdate = inPlace;
+    selectWords.clear();
+    selectCells.clear();
+    selectCps.clear();
+    selectBlockText.clear();
+  }
+  requestUpdate();
+}
+
+bool MangaReaderActivity::handleWordSelectInput() {
+  if (!selectionIsCurrent()) {
+    // The view changed under it: drop it quietly; that change already asked for a full render.
+    exitWordSelect(/*inPlace=*/false);
+    return false;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    exitWordSelect(/*inPlace=*/true);
+    return true;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    lookUpSelectedWord();
+    return true;
+  }
+  // The page keys step the outline, in the direction they turn pages (Reverse included).
+  auto [prev, next, fromTilt, fromSide] = ReaderUtils::detectPageTurn(mappedInput);
+  (void)fromTilt;
+  (void)fromSide;
+  if (SETTINGS.reversePageTurn) std::swap(prev, next);
+  int step = next ? 1 : (prev ? -1 : 0);
+  if (step == 0) {
+    using B = MappedInputManager::Button;
+    if (mappedInput.wasPressed(B::Right)) {
+      step = 1;
+    } else if (mappedInput.wasPressed(B::Left)) {
+      step = -1;
+    }
+  }
+  if (step == 0) return false;
+  const int count = static_cast<int>(selectWords.size());
+  const int target = std::clamp(selectCursor + step, 0, count - 1);
+  if (target != selectCursor) {
+    {
+      RenderLock lock(*this);
+      selectCursor = target;
+      outlineOnlyUpdate = true;
+    }
+    requestUpdate();
+  }
+  return true;
+}
+
+void MangaReaderActivity::lookUpSelectedWord() {
+  if (!book || selectWords.empty()) return;
+  const auto& w =
+      selectWords[static_cast<size_t>(std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1))];
+  std::string word;
+  for (size_t g = w.glyph; g < std::min(selectCps.size(), static_cast<size_t>(w.glyph) + w.len); g++) {
+    appendUtf8(word, selectCps[g]);
+  }
+  word = Dictionary::cleanWord(word);
+  if (word.empty()) return;
+  if (!lookup) {
+    lookup = makeUniqueNoThrow<DictionaryLookupController>(renderer, mappedInput, *this, book->getCachePath());
+    if (!lookup) {
+      LOG_ERR("MANGA", "OOM: DictionaryLookupController");
+      return;
+    }
+  }
+  SdDebugLog::log("MANGA", "lookup page=%u panel=%d word=%s", static_cast<unsigned>(currentPage), currentPanel,
+                  word.c_str());
+  lookup->startLookup(word);
+}
+
+bool MangaReaderActivity::handleLookupEvents() {
+  if (!lookup || !lookup->isActive()) return false;
+  switch (lookup->handleInput()) {
+    case DictionaryLookupController::LookupEvent::FoundDefinition: {
+      auto definition = makeUniqueNoThrow<DictionaryDefinitionActivity>(
+          renderer, mappedInput, lookup->getFoundWord(), lookup->getFoundLocation(), true, book->getCachePath(),
+          lookup->getRecordHistory(), lookup->getLookupWord(),
+          DictionaryLookupController::toHistStatus(lookup->getFoundStatus()));
+      if (!definition) {
+        LOG_ERR("MANGA", "OOM: DictionaryDefinitionActivity");
+        requestUpdate();
+        break;
+      }
+      definition->setDictTabHits(lookup->foundSlots());
+      // A card made here keeps the bubble as its excerpt and the page as its place.
+      std::string excerpt;
+      if (selectionIsCurrent() && !selectWords.empty()) {
+        const auto& w = selectWords[static_cast<size_t>(selectCursor)];
+        const int b = w.glyph < selectCells.size() ? selectCells[w.glyph].block : -1;
+        if (b >= 0 && b < static_cast<int>(selectBlockText.size())) excerpt = selectBlockText[b];
+      }
+      char place[48];
+      snprintf(place, sizeof(place), tr(STR_PAGE_NUMBER_FORMAT), static_cast<unsigned>(currentPage + 1));
+      definition->setPageCardContext(lookup->getLookupWord(), std::move(excerpt), place);
+      startActivityForResult(std::move(definition), [this](const ActivityResult&) {
+        // Back on the page, still selecting: the next word is one press away.
+        requestUpdate();
+      });
+      break;
+    }
+    case DictionaryLookupController::LookupEvent::None:
+      break;
+    default:
+      requestUpdate();
+      break;
+  }
+  return true;
+}
+
+void MangaReaderActivity::drawWordOutline() {
+  pageInFramebuffer = true;
+  drawnOutline.clear();
+  if (!selectionIsCurrent() || selectWords.empty()) return;
+  outlineBoxes(std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1), drawnOutline);
+  invertBoxes(drawnOutline);
+}
+
+void MangaReaderActivity::outlineBoxes(const int cursor, std::vector<OutlineBox>& out) const {
+  const HoldMap& m = displayedMap;
+  if (!m.valid || m.sw <= 0 || m.sh <= 0 || cursor < 0 || cursor >= static_cast<int>(selectWords.size())) return;
+  const auto& word = selectWords[static_cast<size_t>(cursor)];
+  // One box per line the word is set on, each the union of its characters' cells.
+  auto toX = [&](int px) { return m.dx + static_cast<int>(static_cast<int64_t>(px - m.sx) * m.dw / m.sw); };
+  auto toY = [&](int py) { return m.dy + static_cast<int>(static_cast<int64_t>(py - m.sy) * m.dh / m.sh); };
+  constexpr int kPad = 3;
+  size_t g = word.glyph;
+  const size_t end = std::min(selectCells.size(), static_cast<size_t>(word.glyph) + word.len);
+  while (g < end) {
+    const GlyphCell& first = selectCells[g];
+    if (first.block < 0) {
+      g++;
+      continue;
+    }
+    int x1 = first.x, y1 = first.y, x2 = first.x + first.w, y2 = first.y + first.h;
+    size_t h = g + 1;
+    while (h < end && selectCells[h].block == first.block && selectCells[h].line == first.line) {
+      const GlyphCell& c = selectCells[h];
+      x1 = std::min<int>(x1, c.x);
+      y1 = std::min<int>(y1, c.y);
+      x2 = std::max<int>(x2, c.x + c.w);
+      y2 = std::max<int>(y2, c.y + c.h);
+      h++;
+    }
+    const int sx1 = toX(x1) - kPad, sy1 = toY(y1) - kPad;
+    out.push_back({static_cast<int16_t>(sx1), static_cast<int16_t>(sy1), static_cast<int16_t>(toX(x2) + kPad - sx1),
+                   static_cast<int16_t>(toY(y2) + kPad - sy1)});
+    g = h;
+  }
+}
+
+void MangaReaderActivity::invertBoxes(const std::vector<OutlineBox>& boxes) const {
+  constexpr int kLine = 2;
+  for (const auto& b : boxes) {
+    // Four strips that never overlap: a corner inverted twice would cancel out.
+    renderer.invertRect(b.x, b.y, b.w, kLine);
+    renderer.invertRect(b.x, b.y + b.h - kLine, b.w, kLine);
+    renderer.invertRect(b.x, b.y + kLine, kLine, b.h - 2 * kLine);
+    renderer.invertRect(b.x + b.w - kLine, b.y + kLine, kLine, b.h - 2 * kLine);
+  }
+}
+
+bool MangaReaderActivity::updateOutlineInPlace() {
+  if (!pageInFramebuffer) return false;
+  std::vector<OutlineBox> next;
+  if (selectionIsCurrent() && !selectWords.empty()) {
+    outlineBoxes(std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1), next);
+  }
+  if (drawnOutline.empty() && next.empty()) return true;
+  // The boxes are in the frame the page was drawn in.
+  const auto saved = renderer.getOrientation();
+  if (displayedRotated) renderer.setOrientation(static_cast<GfxRenderer::Orientation>((saved + 3) % 4));
+  invertBoxes(drawnOutline);  // XOR: restores the page under the old outline exactly
+  invertBoxes(next);
+  drawnOutline = std::move(next);
+  renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  if (displayedRotated) renderer.setOrientation(saved);
   return true;
 }
