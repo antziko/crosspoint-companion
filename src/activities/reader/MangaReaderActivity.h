@@ -13,6 +13,7 @@
 
 #include "BookReadingStats.h"
 #include "EndOfBookOptions.h"
+#include "GlossBox.h"
 #include "OpenBookRecord.h"
 #include "ReadingSessionLedger.h"
 #include "activities/Activity.h"
@@ -235,6 +236,10 @@ class MangaReaderActivity final : public Activity {
   bool pageInFramebuffer = false;
   bool outlineOnlyUpdate = false;
   std::unique_ptr<DictionaryLookupController> lookup;
+  // The outlined word's dictionary entry in a box (Inline Gloss), open while selecting. Placed at
+  // the bottom or top of the frame, clear of the word; a move repaints the page.
+  std::unique_ptr<GlossBox> gloss;
+  int glossGeomKey = 0;
 
   std::vector<const manga::TextBlock*> viewTextBlocks() const;
   // A hold at (x, y) in the drawn frame: the view character under it. False away from any line.
@@ -251,6 +256,13 @@ class MangaReaderActivity final : public Activity {
   void outlineBoxes(int cursor, std::vector<OutlineBox>& out) const;
   void invertBoxes(const std::vector<OutlineBox>& boxes) const;
   bool updateOutlineInPlace();
+  std::string selectedWordText() const;
+  void openGlossInto(std::unique_ptr<GlossBox>& out) const;
+  // Reads the entry for the outlined word (once per word) and places the box, in the frame the
+  // renderer is drawing now.
+  void peekGloss();
+  int placeGloss(int h, int selTop, int selBottom) const;
+  void drawGlossBox();
 
   uint32_t pageCount() const { return book ? book->getPageCount() : 0; }
   bool atEndOfBook() const { return currentPage >= pageCount(); }

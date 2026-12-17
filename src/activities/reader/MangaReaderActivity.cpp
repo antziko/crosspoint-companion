@@ -41,10 +41,15 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/CjkScript.h"
+#include "util/DictGloss.h"
 #include "util/DictionaryActivityUtils.h"
 #include "util/DictionaryRegistry.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SessionTally.h"
+
+using GlossLayout::kGlossClearance;
+using GlossLayout::kGlossFrame;
+using GlossLayout::kGlossMinWidth;
 
 namespace {
 
@@ -159,6 +164,7 @@ void MangaReaderActivity::onExit() {
   setPixelToneGamma(100);
   if (lookup) lookup->onExit();  // stops and joins the lookup task
   lookup.reset();
+  gloss.reset();
   applyBookDictLang(Dictionary::kNoBookLang);
   Activity::onExit();
   if (book && sessionStartMs > 0) {
@@ -732,6 +738,7 @@ void MangaReaderActivity::render(RenderLock&&) {
   // Any other render repaints the screen; a page render re-arms both in drawWordOutline().
   pageInFramebuffer = false;
   drawnOutline.clear();
+  if (gloss) gloss->drawnY = GlossBox::kNotDrawn;
   displayedMap.valid = false;
 
   if (atEndOfBook()) {
@@ -931,6 +938,7 @@ void MangaReaderActivity::drawView() {
     renderer.fillRect(f.left + 2, statusY - 1, renderer.getTextWidth(SMALL_FONT_ID, hint) + 4, lineH + 2, false);
     renderer.drawText(SMALL_FONT_ID, f.left + 4, statusY, hint, true);
   }
+  drawGlossBox();
 }
 
 void MangaReaderActivity::presentView(const bool monochrome, const bool deferGray, const bool grayOnly) {
@@ -1882,8 +1890,12 @@ bool MangaReaderActivity::enterWordSelect(const int glyph) {
     }
   }
 
+  std::unique_ptr<GlossBox> box;
+  if (!gloss) openGlossInto(box);
   {
     RenderLock lock(*this);
+    if (box) gloss = std::move(box);
+    if (gloss) gloss->forFlatIdx = -1;  // new word list: indices mean other words
     selectCps = std::move(cps);
     selectCells = std::move(cells);
     selectWords = std::move(words);
@@ -1903,7 +1915,8 @@ void MangaReaderActivity::exitWordSelect(const bool inPlace) {
   {
     RenderLock lock(*this);
     wordSelect = false;
-    outlineOnlyUpdate = inPlace;
+    outlineOnlyUpdate = inPlace && !(gloss && gloss->drawnY != GlossBox::kNotDrawn);
+    gloss.reset();
     selectWords.clear();
     selectCells.clear();
     selectCps.clear();
@@ -1956,13 +1969,7 @@ bool MangaReaderActivity::handleWordSelectInput() {
 
 void MangaReaderActivity::lookUpSelectedWord() {
   if (!book || selectWords.empty()) return;
-  const auto& w =
-      selectWords[static_cast<size_t>(std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1))];
-  std::string word;
-  for (size_t g = w.glyph; g < std::min(selectCps.size(), static_cast<size_t>(w.glyph) + w.len); g++) {
-    appendUtf8(word, selectCps[g]);
-  }
-  word = Dictionary::cleanWord(word);
+  const std::string word = selectedWordText();
   if (word.empty()) return;
   if (!lookup) {
     lookup = makeUniqueNoThrow<DictionaryLookupController>(renderer, mappedInput, *this, book->getCachePath());
@@ -2074,14 +2081,161 @@ bool MangaReaderActivity::updateOutlineInPlace() {
   if (selectionIsCurrent() && !selectWords.empty()) {
     outlineBoxes(std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1), next);
   }
-  if (drawnOutline.empty() && next.empty()) return true;
   // The boxes are in the frame the page was drawn in.
   const auto saved = renderer.getOrientation();
   if (displayedRotated) renderer.setOrientation(static_cast<GfxRenderer::Orientation>((saved + 3) % 4));
+  bool glossShown = false;
+  if (gloss) {
+    const int heldY = gloss->drawnY;
+    const int heldH = gloss->drawnHeight;
+    peekGloss();
+    if (heldY != GlossBox::kNotDrawn && (!gloss->place || gloss->y != heldY || gloss->height != heldH)) {
+      // Only a page repaint gives back what the box covered.
+      if (displayedRotated) renderer.setOrientation(saved);
+      return false;
+    }
+    glossShown = gloss->place;
+  }
+  if (drawnOutline.empty() && next.empty() && !glossShown) {
+    if (displayedRotated) renderer.setOrientation(saved);
+    return true;
+  }
   invertBoxes(drawnOutline);  // XOR: restores the page under the old outline exactly
   invertBoxes(next);
   drawnOutline = std::move(next);
+  // The box never covers either outline: it is placed clear of the word it shows, and it stays put
+  // only while it is clear of the next one too.
+  if (glossShown) gloss->draw(kGlossFrame, nullptr);
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
   if (displayedRotated) renderer.setOrientation(saved);
   return true;
+}
+
+std::string MangaReaderActivity::selectedWordText() const {
+  if (selectWords.empty()) return {};
+  const auto& w =
+      selectWords[static_cast<size_t>(std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1))];
+  std::string word;
+  for (size_t g = w.glyph; g < std::min(selectCps.size(), static_cast<size_t>(w.glyph) + w.len); g++) {
+    appendUtf8(word, selectCps[g]);
+  }
+  return Dictionary::cleanWord(word);
+}
+
+void MangaReaderActivity::openGlossInto(std::unique_ptr<GlossBox>& out) const {
+  if (!book || !SETTINGS.getReaderInlineGloss()) return;
+  // The book's own dictionary, as EPUB word select picks it.
+  const std::string& cachePath = book->getCachePath();
+  std::string dictPath = Dictionary::activeDictPath(cachePath.c_str());
+  const uint8_t lang = Dictionary::bookLang();
+  const bool cjkBook =
+      lang == static_cast<uint8_t>(DictLang::Chinese) || lang == static_cast<uint8_t>(DictLang::Japanese);
+  if (Dictionary::sessionPathIsFallbackPromotion() ||
+      (cjkBook && DictionaryRegistry::langForBasePath(dictPath) == DictLang::Other)) {
+    std::string own = Dictionary::readDictPath(cachePath.c_str());
+    if (!own.empty()) dictPath = std::move(own);
+  }
+  if (dictPath.empty()) return;
+  out = GlossBox::open(renderer, dictPath);
+  SdDebugLog::log("MANGA", "gloss dict=%s open=%d", dictPath.c_str(), out ? 1 : 0);
+}
+
+int MangaReaderActivity::placeGloss(const int h, const int selTop, const int selBottom) const {
+  const auto clear = [&](const int y) {
+    return y >= gloss->topY && y + h <= gloss->bottomLimit &&
+           (y + h + kGlossClearance <= selTop || y >= selBottom + kGlossClearance);
+  };
+  // Where it is, while that still clears the word: a box that stays put costs no page repaint.
+  if (gloss->drawnY != GlossBox::kNotDrawn && gloss->drawnHeight == h && clear(gloss->drawnY)) return gloss->drawnY;
+  if (clear(gloss->bottomLimit - h)) return gloss->bottomLimit - h;
+  if (clear(gloss->topY)) return gloss->topY;
+  return -1;
+}
+
+void MangaReaderActivity::peekGloss() {
+  if (!gloss) return;
+  gloss->place = false;
+  if (!selectionIsCurrent() || selectWords.empty() || (lookup && lookup->isActive())) return;
+  const int cursor = std::clamp(selectCursor, 0, static_cast<int>(selectWords.size()) - 1);
+  std::vector<OutlineBox> boxes;
+  outlineBoxes(cursor, boxes);
+  if (boxes.empty()) return;
+  int selTop = INT_MAX;
+  int selBottom = INT_MIN;
+  for (const auto& b : boxes) {
+    selTop = std::min<int>(selTop, b.y);
+    selBottom = std::max<int>(selBottom, b.y + b.h);
+  }
+
+  // The frame being drawn: the whole viewable screen, page or turned panel alike.
+  constexpr int kInset = 4;
+  int bezelTop, bezelRight, bezelBottom, bezelLeft;
+  renderer.getOrientedViewableTRBL(&bezelTop, &bezelRight, &bezelBottom, &bezelLeft);
+  const int x = bezelLeft + kInset;
+  const int width = renderer.getScreenWidth() - bezelLeft - bezelRight - 2 * kInset;
+  const int topY = bezelTop + kInset;
+  const int bottomLimit = renderer.getScreenHeight() - bezelBottom - kInset;
+  if (width < kGlossMinWidth) return;
+  const int key = width * 4099 + (bottomLimit - topY);
+  if (key != glossGeomKey) {
+    glossGeomKey = key;
+    gloss->forFlatIdx = -1;  // rows wrap to the width
+  }
+  gloss->x = x;
+  gloss->width = width;
+  gloss->topY = topY;
+  gloss->bottomLimit = bottomLimit;
+  gloss->minTextRoom = 0;  // the box covers picture, which stays visible around it
+  gloss->resolveFont();
+  gloss->fits = bottomLimit - topY >= gloss->baseHeight + kGlossClearance;
+  if (!gloss->fits) return;
+
+  const uint8_t lang = Dictionary::bookLang();
+  const bool cjkBook =
+      lang == static_cast<uint8_t>(DictLang::Japanese) || lang == static_cast<uint8_t>(DictLang::Chinese);
+  gloss->bandPlaceable = false;
+  if (cjkBook && gloss->measureHanInk()) {
+    if (gloss->baseHeight < gloss->cellHeight && bottomLimit - topY >= gloss->cellHeight + kGlossClearance) {
+      if (gloss->height == gloss->baseHeight) gloss->height = gloss->cellHeight;
+      gloss->baseHeight = gloss->cellHeight;
+    }
+    gloss->bandPlaceable = placeGloss(gloss->bandHeight, selTop, selBottom) >= 0;
+  }
+  if (gloss->height == gloss->bandHeight && !gloss->bandPlaceable) gloss->forFlatIdx = -1;
+
+  if (cursor != gloss->forFlatIdx) {
+    gloss->forFlatIdx = cursor;
+    gloss->forAnchorIdx = -1;
+    const unsigned long t0 = millis();
+    const std::string token = selectedWordText();
+    gloss->missPhrase[0] = '\0';
+    gloss->selectDict(token);
+    gloss->grammarStop = false;
+    const char* via = "exact";
+    std::string viaForm;
+    char formNote[80] = "";
+    size_t n = 0;
+    if (!token.empty() && !DictGloss::isLoneSmallKana(token.c_str())) {
+      n = gloss->readWord(token, via, viaForm, formNote, sizeof(formNote));
+    }
+    n = gloss->addNote(n, via, formNote, token);
+    gloss->fill(token, token, /*warmCell=*/false, n);
+    const unsigned long ms = millis() - t0;
+    if (ms > 1000) SdDebugLog::log("MANGA", "slow gloss '%s' %lums", token.c_str(), ms);
+    LOG_DBG("MANGA", "gloss '%s' %s via=%s %lums", token.c_str(), gloss->result.found ? "hit" : "miss", via, ms);
+  }
+  const int y = placeGloss(gloss->height, selTop, selBottom);
+  gloss->place = y >= 0;
+  if (gloss->place) gloss->y = y;
+}
+
+void MangaReaderActivity::drawGlossBox() {
+  if (!gloss) return;
+  if (renderer.getRenderMode() == GfxRenderer::BW) {
+    peekGloss();
+    if (gloss->place) gloss->draw(kGlossFrame, nullptr);
+  } else if (gloss->place) {
+    // The gray planes keep the picture's gray out of the box.
+    renderer.fillRect(gloss->x, gloss->y, gloss->width, gloss->height, false);
+  }
 }
