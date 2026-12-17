@@ -579,7 +579,7 @@ bool otherLanguage(const char* text, const int len) {
 // (SdCardFontSystem::ensureCardOtherSize). Both are the book's family, like the card font.
 int otherLanguageFontId(const int cardFont, const uint8_t cardPt) {
   const auto& settings = CrossPointSettings::getInstance();
-  const uint8_t v = settings.cardOtherFontPointSize;
+  const uint8_t v = settings.effectiveCardOtherFontPointSize();
   if (v == CrossPointSettings::CARD_OTHER_SAME_AS_CARD) return cardFont;
   const int readerId = settings.getReaderFontId();
   if (!BookFontSizes::vectorActive(readerId)) return cardFont;

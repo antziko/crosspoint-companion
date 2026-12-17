@@ -775,22 +775,47 @@ int CrossPointSettings::getCardFontId() const {
   return computeBuiltinFontId(readerOverride.active ? readerOverride.fontFamily : fontFamily, pointSize);
 }
 
+namespace {
+uint8_t bookCardValue(const CrossPointSettings::ReaderOverride& ov, const uint8_t bookValue, const uint8_t global) {
+  return ov.active && bookValue != CrossPointSettings::ReaderOverride::CARD_STYLE_GLOBAL ? bookValue : global;
+}
+}  // namespace
+
+uint8_t CrossPointSettings::effectiveCardFontPointSize() const {
+  return bookCardValue(readerOverride, readerOverride.cardFontPointSize, cardFontPointSize);
+}
+
+uint8_t CrossPointSettings::effectiveCardLineSpacingIdx() const {
+  return bookCardValue(readerOverride, readerOverride.cardLineSpacingIdx, cardLineSpacingIdx);
+}
+
+uint8_t CrossPointSettings::effectiveCardCharSpacingIdx() const {
+  return bookCardValue(readerOverride, readerOverride.cardCharSpacingIdx, cardCharSpacingIdx);
+}
+
+uint8_t CrossPointSettings::effectiveCardOtherFontPointSize() const {
+  return bookCardValue(readerOverride, readerOverride.cardOtherFontPointSize, cardOtherFontPointSize);
+}
+
+uint8_t CrossPointSettings::getCardStyle() const {
+  return bookCardValue(readerOverride, readerOverride.cardStyle, flashcardCardStyle);
+}
+
 uint8_t CrossPointSettings::getCardPointSize() const {
-  if (cardFontPointSize >= DICT_FONT_POINT_MIN && cardFontPointSize <= DICT_FONT_POINT_MAX) return cardFontPointSize;
+  const uint8_t pt = effectiveCardFontPointSize();
+  if (pt >= DICT_FONT_POINT_MIN && pt <= DICT_FONT_POINT_MAX) return pt;
   return getDefinitionPointSize();
 }
 
 float CrossPointSettings::getCardLineCompression() const {
-  if (cardLineSpacingIdx > 0 && cardLineSpacingIdx <= LINE_COMPRESSION_COUNT) {
-    return lineSpacingMultiplier(cardLineSpacingIdx - 1);
-  }
+  const uint8_t idx = effectiveCardLineSpacingIdx();
+  if (idx > 0 && idx <= LINE_COMPRESSION_COUNT) return lineSpacingMultiplier(idx - 1);
   return getDefinitionLineCompression();
 }
 
 int8_t CrossPointSettings::getCardCharacterSpacing() const {
-  if (cardCharSpacingIdx > 0 && cardCharSpacingIdx <= CHARACTER_SPACING_MAX + 1) {
-    return static_cast<int8_t>(cardCharSpacingIdx - 1 - CHARACTER_SPACING_OFFSET);
-  }
+  const uint8_t idx = effectiveCardCharSpacingIdx();
+  if (idx > 0 && idx <= CHARACTER_SPACING_MAX + 1) return static_cast<int8_t>(idx - 1 - CHARACTER_SPACING_OFFSET);
   return getDefinitionCharacterSpacing();
 }
 

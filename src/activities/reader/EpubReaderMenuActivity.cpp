@@ -52,7 +52,7 @@ std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildManga
                                                                                       const bool hasTranslation,
                                                                                       const bool hasText) {
   std::vector<MenuItem> items;
-  items.reserve(19);  // every row below; keep in step with MAX_MENU_ITEMS
+  items.reserve(20);  // every row below; keep in step with MAX_MENU_ITEMS
   if (hasText) items.push_back({MenuAction::LOOKUP, StrId::STR_LOOKUP});
   // Cards saved from any page, so not tied to this view having text.
   items.push_back({MenuAction::FLASHCARDS_LIST, StrId::STR_FLASHCARDS_LIST});
@@ -60,6 +60,7 @@ std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildManga
   items.push_back({MenuAction::DICT_NOTES, StrId::STR_DICT_NOTES});
   items.push_back({MenuAction::LOOKUP_HISTORY, StrId::STR_LOOKUP_HISTORY});
   items.push_back({MenuAction::SET_BOOK_DICTIONARY, StrId::STR_BOOK_DICTIONARY});
+  items.push_back({MenuAction::DICT_CARD_STYLE, StrId::STR_DICT_CARD_STYLE});
   if (hasToc) items.push_back({MenuAction::SELECT_CHAPTER, StrId::STR_SELECT_CHAPTER});
   items.push_back({MenuAction::VIEW_BOOKMARKS, StrId::STR_BOOKMARKS});
   items.push_back({MenuAction::BOOKMARK_TOGGLE, StrId::STR_BOOKMARK_OPTION});

@@ -157,6 +157,11 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
       addTab(Tab::Style);
       addTab(Tab::Language);
       addTab(Tab::Dictionary);
+      addTab(Tab::Cards);
+      break;
+    case Mode::Picture:
+      addTab(Tab::Dictionary);
+      addTab(Tab::Cards);
       break;
     default:
       for (int t = 0; t < static_cast<int>(Tab::Count); t++) {
@@ -751,6 +756,7 @@ void TextSettingsActivity::drawChrome() {
                  : mode_ == Mode::BookLang  ? tr(STR_TS_LANGUAGE)
                  : mode_ == Mode::Cards     ? tr(STR_SYNC_SCOPE_FLASHCARDS)
                  : mode_ == Mode::BookFonts ? tr(STR_DEFAULT_BOOK_FONT)
+                 : mode_ == Mode::Picture   ? tr(STR_DICT_CARD_STYLE)
                                             : tr(STR_TEXT_SETTINGS));
 
   if (onFamilyTab()) {
@@ -1469,7 +1475,91 @@ static_assert(std::size(kInlineCardIds) == std::size(CrossPointSettings::FC_INLI
 }  // namespace
 
 // Option 0 of the three style rows is Same as Dict; the rest follow the dictionary rows' lists.
+// The card face rows (font size through card type) a book can set for itself.
+bool TextSettingsActivity::cardStyleRow(const CardRow row) { return row <= CardRow::CardType; }
+
+uint8_t* TextSettingsActivity::cardField(const CardRow row) {
+  const bool book = bookMode();
+  switch (row) {
+    case CardRow::FontSize:
+      return book ? &book_.cardFontPointSize : &SETTINGS.cardFontPointSize;
+    case CardRow::LineSpacing:
+      return book ? &book_.cardLineSpacingIdx : &SETTINGS.cardLineSpacingIdx;
+    case CardRow::CharSpacing:
+      return book ? &book_.cardCharSpacingIdx : &SETTINGS.cardCharSpacingIdx;
+    case CardRow::OtherFontSize:
+      return book ? &book_.cardOtherFontPointSize : &SETTINGS.cardOtherFontPointSize;
+    case CardRow::CardType:
+      return book ? &book_.cardStyle : &SETTINGS.flashcardCardStyle;
+    default:
+      return nullptr;
+  }
+}
+
+uint8_t TextSettingsActivity::globalCardValue(const CardRow row) {
+  switch (row) {
+    case CardRow::FontSize:
+      return SETTINGS.cardFontPointSize;
+    case CardRow::LineSpacing:
+      return SETTINGS.cardLineSpacingIdx;
+    case CardRow::CharSpacing:
+      return SETTINGS.cardCharSpacingIdx;
+    case CardRow::OtherFontSize:
+      return SETTINGS.cardOtherFontPointSize;
+    case CardRow::CardType:
+      return SETTINGS.flashcardCardStyle;
+    default:
+      return 0;
+  }
+}
+
+// A card face value's option in the global list (no "Global" entry).
+int TextSettingsActivity::cardStyleOption(const CardRow row, const uint8_t v) const {
+  switch (row) {
+    case CardRow::FontSize:
+      return v < CrossPointSettings::DICT_FONT_POINT_MIN ? 0 : 1 + dictSizeIndex(v);
+    case CardRow::LineSpacing:
+      return std::min<int>(v, kLineCount);
+    case CardRow::CharSpacing:
+      return std::min<int>(v, kCharCount);
+    case CardRow::OtherFontSize:
+      if (v < CrossPointSettings::DICT_FONT_POINT_MIN) return v == CrossPointSettings::CARD_OTHER_SAME_AS_CARD ? 1 : 0;
+      return 2 + dictSizeIndex(v);
+    case CardRow::CardType:
+      return v == CrossPointSettings::FLASHCARD_STYLE_CLOZE ? 0 : 1;
+    default:
+      return 0;
+  }
+}
+
+uint8_t TextSettingsActivity::cardStyleValue(const CardRow row, const int option) const {
+  size_t count = 0;
+  const uint8_t* sizes = dictSizes(count);
+  const auto sizeAt = [&](const int i) { return sizes[std::clamp<int>(i, 0, static_cast<int>(count) - 1)]; };
+  switch (row) {
+    case CardRow::FontSize:
+      return option <= 0 ? 0 : sizeAt(option - 1);
+    case CardRow::LineSpacing:
+    case CardRow::CharSpacing:
+      return static_cast<uint8_t>(std::max(option, 0));
+    case CardRow::OtherFontSize:
+      if (option <= 1) {
+        return option == 1 ? CrossPointSettings::CARD_OTHER_SAME_AS_CARD : CrossPointSettings::CARD_OTHER_SAME_AS_BOOK;
+      }
+      return sizeAt(option - 2);
+    case CardRow::CardType:
+      return option == 0 ? CrossPointSettings::FLASHCARD_STYLE_CLOZE : CrossPointSettings::FLASHCARD_STYLE_WORD_CONTEXT;
+    default:
+      return 0;
+  }
+}
+
 int TextSettingsActivity::cardOptionCount(const CardRow row) const {
+  if (bookMode() && cardStyleRow(row)) return 1 + globalCardOptionCount(row);
+  return globalCardOptionCount(row);
+}
+
+int TextSettingsActivity::globalCardOptionCount(const CardRow row) const {
   switch (row) {
     case CardRow::FontSize:
       return 1 + dictValueCount(DictKind::Size);
@@ -1503,6 +1593,17 @@ int TextSettingsActivity::cardOptionCount(const CardRow row) const {
 }
 
 std::string TextSettingsActivity::cardOptionLabel(const CardRow row, const int option) const {
+  if (bookMode() && cardStyleRow(row)) {
+    if (option > 0) return globalCardOptionLabel(row, option - 1);
+    char buf[64];
+    snprintf(buf, sizeof(buf), tr(STR_GLOBAL_VALUE_FMT),
+             globalCardOptionLabel(row, cardStyleOption(row, globalCardValue(row))).c_str());
+    return buf;
+  }
+  return globalCardOptionLabel(row, option);
+}
+
+std::string TextSettingsActivity::globalCardOptionLabel(const CardRow row, const int option) const {
   switch (row) {
     case CardRow::FontSize:
     case CardRow::LineSpacing:
@@ -1566,22 +1667,16 @@ std::string TextSettingsActivity::cardOptionLabel(const CardRow row, const int o
 }
 
 int TextSettingsActivity::cardCurrent(const CardRow row) const {
+  if (cardStyleRow(row)) {
+    if (!bookMode()) return cardStyleOption(row, globalCardValue(row));
+    const uint8_t v = row == CardRow::FontSize        ? book_.cardFontPointSize
+                      : row == CardRow::LineSpacing   ? book_.cardLineSpacingIdx
+                      : row == CardRow::CharSpacing   ? book_.cardCharSpacingIdx
+                      : row == CardRow::OtherFontSize ? book_.cardOtherFontPointSize
+                                                      : book_.cardStyle;
+    return v == RO::CARD_STYLE_GLOBAL ? 0 : 1 + cardStyleOption(row, v);
+  }
   switch (row) {
-    case CardRow::FontSize:
-      return SETTINGS.cardFontPointSize < CrossPointSettings::DICT_FONT_POINT_MIN
-                 ? 0
-                 : 1 + dictSizeIndex(SETTINGS.cardFontPointSize);
-    case CardRow::LineSpacing:
-      return std::min<int>(SETTINGS.cardLineSpacingIdx, kLineCount);
-    case CardRow::CharSpacing:
-      return std::min<int>(SETTINGS.cardCharSpacingIdx, kCharCount);
-    case CardRow::OtherFontSize:
-      if (SETTINGS.cardOtherFontPointSize < CrossPointSettings::DICT_FONT_POINT_MIN) {
-        return SETTINGS.cardOtherFontPointSize == CrossPointSettings::CARD_OTHER_SAME_AS_CARD ? 1 : 0;
-      }
-      return 2 + dictSizeIndex(SETTINGS.cardOtherFontPointSize);
-    case CardRow::CardType:
-      return SETTINGS.flashcardCardStyle == CrossPointSettings::FLASHCARD_STYLE_CLOZE ? 0 : 1;
     case CardRow::SessionSize:
       return std::min<int>(SETTINGS.flashcardSessionSizeIdx, std::size(CrossPointSettings::FC_SESSION_SIZES) - 1);
     case CardRow::LearningLimit:
@@ -1605,38 +1700,16 @@ int TextSettingsActivity::cardCurrent(const CardRow row) const {
 
 void TextSettingsActivity::setCardOption(const CardRow row, const int option) {
   const auto u8 = [](const int v) { return static_cast<uint8_t>(std::max(v, 0)); };
+  if (cardStyleRow(row)) {
+    uint8_t* field = cardField(row);
+    if (!bookMode()) {
+      *field = cardStyleValue(row, option);
+    } else {
+      *field = option <= 0 ? RO::CARD_STYLE_GLOBAL : cardStyleValue(row, option - 1);
+    }
+    return;
+  }
   switch (row) {
-    case CardRow::FontSize: {
-      if (option <= 0) {
-        SETTINGS.cardFontPointSize = 0;
-        break;
-      }
-      size_t count = 0;
-      const uint8_t* sizes = dictSizes(count);
-      SETTINGS.cardFontPointSize = sizes[std::clamp<int>(option - 1, 0, static_cast<int>(count) - 1)];
-      break;
-    }
-    case CardRow::LineSpacing:
-      SETTINGS.cardLineSpacingIdx = u8(option);
-      break;
-    case CardRow::CharSpacing:
-      SETTINGS.cardCharSpacingIdx = u8(option);
-      break;
-    case CardRow::OtherFontSize: {
-      if (option <= 1) {
-        SETTINGS.cardOtherFontPointSize =
-            option == 1 ? CrossPointSettings::CARD_OTHER_SAME_AS_CARD : CrossPointSettings::CARD_OTHER_SAME_AS_BOOK;
-        break;
-      }
-      size_t count = 0;
-      const uint8_t* sizes = dictSizes(count);
-      SETTINGS.cardOtherFontPointSize = sizes[std::clamp<int>(option - 2, 0, static_cast<int>(count) - 1)];
-      break;
-    }
-    case CardRow::CardType:
-      SETTINGS.flashcardCardStyle =
-          option == 0 ? CrossPointSettings::FLASHCARD_STYLE_CLOZE : CrossPointSettings::FLASHCARD_STYLE_WORD_CONTEXT;
-      break;
     case CardRow::SessionSize:
       SETTINGS.flashcardSessionSizeIdx = u8(option);
       break;
@@ -1716,7 +1789,8 @@ int TextSettingsActivity::listCount() const {
     case Tab::Dictionary:
       return dictRowCount_;
     case Tab::Cards:
-      return static_cast<int>(CardRow::Count);
+      // A book sets only how its cards look; how much to review stays global.
+      return bookMode() ? static_cast<int>(CardRow::CardType) + 1 : static_cast<int>(CardRow::Count);
     case Tab::Language:
       return langRowCount_;
 

@@ -36,12 +36,15 @@
 #include "MangaPageListActivity.h"
 #include "MappedInputManager.h"
 #include "ProgressFile.h"
+#include "ReaderSettingsIO.h"
 #include "ReaderUtils.h"
 #include "ReadingSummaryActivity.h"
 #include "ReadingTimeHistory.h"
 #include "RecentBooksStore.h"
+#include "SdCardFontSystem.h"
 #include "WordSelectionScan.h"
 #include "activities/TouchFeedback.h"
+#include "activities/settings/TextSettingsActivity.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -125,6 +128,17 @@ void MangaReaderActivity::onEnter() {
   loadProgress();
   loadBookmarks();
 
+  // The book's own settings: its dictionary and card style (a first open follows the globals).
+  {
+    CrossPointSettings::ReaderOverride bookOverride;
+    if (!ReaderSettingsIO::load(book->getCachePath(), bookOverride)) {
+      bookOverride = ReaderSettingsIO::seedFromGlobals();
+      if (!ReaderSettingsIO::write(book->getCachePath(), bookOverride)) {
+        LOG_ERR("MANGA", "Failed to seed per-book settings");
+      }
+    }
+    SETTINGS.setReaderOverride(bookOverride);
+  }
   applyBookDictLanguage();
   readingStats = BookReadingStats::load(book->getCachePath());
   sessionStartMs = millis();
@@ -182,6 +196,7 @@ void MangaReaderActivity::onExit() {
   overlay = Overlay::None;
   discardOverlayPage();
   applyBookDictLang(Dictionary::kNoBookLang);
+  SETTINGS.clearReaderOverride();
   Activity::onExit();
   if (book && sessionStartMs > 0) {
     if (sessionPauseStartMs > 0) onResume();
@@ -1476,6 +1491,12 @@ void MangaReaderActivity::onMenuAction(const int action) {
         break;
       }
       startActivityForResult(std::move(history), [this](const ActivityResult&) { requestUpdate(); });
+      return;
+    }
+    case MenuAction::DICT_CARD_STYLE: {
+      startActivityForResultNoThrow<TextSettingsActivity>(
+          [this](const ActivityResult&) { requestUpdate(); }, renderer, mappedInput, &sdFontSystem.registry(),
+          TextSettingsActivity::Tab::Dictionary, TextSettingsActivity::Mode::Picture, book->getCachePath());
       return;
     }
     case MenuAction::SET_BOOK_DICTIONARY: {

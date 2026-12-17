@@ -46,7 +46,8 @@ class TextSettingsActivity final : public UiTabListActivity {
   // kept in the book's cjk.bin. Book is the reader's own Text Settings: the global screen's
   // Font, Page, Style, Lang and Dict tabs, every edit landing on this book.
   // BookFonts is Settings > Reader > Default Book Font.
-  enum class Mode : uint8_t { Settings, BookFont, BookMore, BookLang, Cards, Book, BookFonts };
+  // Picture is a manga's: only the Dict and Cards tabs, every edit landing on that book.
+  enum class Mode : uint8_t { Settings, BookFont, BookMore, BookLang, Cards, Book, BookFonts, Picture };
 
   TextSettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const SdCardFontRegistry* registry,
                        Tab initialTab = Tab::Family, Mode mode = Mode::Settings, std::string bookCachePath = "");
@@ -170,6 +171,13 @@ class TextSettingsActivity final : public UiTabListActivity {
   std::string globalDictValueText(DictRow row) const;
   // Cards rows: every row is a picker over these options.
   int cardOptionCount(CardRow row) const;
+  int globalCardOptionCount(CardRow row) const;
+  std::string globalCardOptionLabel(CardRow row, int option) const;
+  static bool cardStyleRow(CardRow row);
+  uint8_t* cardField(CardRow row);
+  static uint8_t globalCardValue(CardRow row);
+  int cardStyleOption(CardRow row, uint8_t v) const;
+  uint8_t cardStyleValue(CardRow row, int option) const;
   std::string cardOptionLabel(CardRow row, int option) const;
   int cardCurrent(CardRow row) const;
   void setCardOption(CardRow row, int option);

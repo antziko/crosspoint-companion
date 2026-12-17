@@ -475,6 +475,13 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     static constexpr uint8_t DICT_PARA_SPACING_GLOBAL = 0xFF;
     uint8_t dictParaSpacing = DICT_PARA_SPACING_GLOBAL;
     uint8_t otherDictParaSpacing = OTHER_DICT_GLOBAL;
+    // Flashcard face style for this book: the global field's value, or CARD_STYLE_GLOBAL.
+    static constexpr uint8_t CARD_STYLE_GLOBAL = 0xFF;
+    uint8_t cardFontPointSize = CARD_STYLE_GLOBAL;
+    uint8_t cardLineSpacingIdx = CARD_STYLE_GLOBAL;
+    uint8_t cardCharSpacingIdx = CARD_STYLE_GLOBAL;
+    uint8_t cardOtherFontPointSize = CARD_STYLE_GLOBAL;
+    uint8_t cardStyle = CARD_STYLE_GLOBAL;  // FLASHCARD_STYLE
   };
 
   // Night mode: inverted output polarity for the whole UI, resolved once per render
@@ -703,8 +710,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   static constexpr uint8_t DICT_PARA_SPACING_MAX = 4;
   uint8_t dictParaSpacing = 0;
   uint8_t otherDictParaSpacingIdx = 0;
-  // Flashcard face style (Text Settings > Cards), global only. 0 = same as the main dictionary
-  // style; otherwise a point size, and line/character spacing index+1 like dictLineSpacingIdx.
+  // Flashcard face style (Text Settings > Cards); a book may override each (ReaderOverride). 0 = same as the main
+  // dictionary style; otherwise a point size, and line/character spacing index+1 like dictLineSpacingIdx.
   uint8_t cardFontPointSize = 0;
   uint8_t cardLineSpacingIdx = 0;
   uint8_t cardCharSpacingIdx = 0;
@@ -1001,6 +1008,12 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // Gap before a definition paragraph, in quarter lines.
   uint8_t getDefinitionParagraphQuarters(bool otherDict = false) const;
   // Flashcard face style: the Cards values, falling back to the main dictionary style.
+  // The card style fields as the open book resolves them (its override, else the global).
+  uint8_t effectiveCardFontPointSize() const;
+  uint8_t effectiveCardLineSpacingIdx() const;
+  uint8_t effectiveCardCharSpacingIdx() const;
+  uint8_t effectiveCardOtherFontPointSize() const;
+  uint8_t getCardStyle() const;
   uint8_t getCardPointSize() const;
   float getCardLineCompression() const;
   int8_t getCardCharacterSpacing() const;

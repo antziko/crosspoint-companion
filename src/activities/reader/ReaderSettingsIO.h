@@ -16,6 +16,10 @@ namespace ReaderSettingsIO {
 // version does not match the current layout.
 bool load(const std::string& cachePath, CrossPointSettings::ReaderOverride& out);
 
+// A book's first override: the current global render defaults, the dictionary and card
+// style following the globals.
+CrossPointSettings::ReaderOverride seedFromGlobals();
+
 // Writes `ov` to reader_settings.bin in `cachePath`. Returns true on success.
 bool write(const std::string& cachePath, const CrossPointSettings::ReaderOverride& ov);
 

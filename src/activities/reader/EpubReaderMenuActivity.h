@@ -39,8 +39,9 @@ class EpubReaderMenuActivity final : public UiListActivity {
     BOOK_STATS,
     ADD_HIGHLIGHT,
     FRONTLIGHT,
-    MORE,               // list menu only: opens the rarely used rows in a popup
-    TOGGLE_PANELS_ONLY  // manga: zoomed panels only, no full-page overview
+    MORE,                // list menu only: opens the rarely used rows in a popup
+    TOGGLE_PANELS_ONLY,  // manga: zoomed panels only, no full-page overview
+    DICT_CARD_STYLE      // manga: the book's dictionary and card style (Text Settings, two tabs)
   };
 
   explicit EpubReaderMenuActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& title,

@@ -46,7 +46,9 @@ namespace {
 // v21: appended dictParaSpacing, otherDictParaSpacing; older files use the globals.
 // v22: appended publisherFonts; older files take the global.
 // v23: appended screenMarginVertical; older files follow the side margin.
-constexpr uint8_t READER_SETTINGS_FILE_VERSION = 23;
+// v24: appended the flashcard style (card font size, line and character spacing, other-language
+//      size, card type); older files use the globals.
+constexpr uint8_t READER_SETTINGS_FILE_VERSION = 24;
 constexpr size_t LEGACY_SD_FONT_FAMILY_NAME_SIZE = 32;
 // Oldest layout load() still understands; everything from here up is read field by field.
 constexpr uint8_t READER_SETTINGS_MIN_READABLE_VERSION = 5;
@@ -215,6 +217,27 @@ bool load(const std::string& cachePath, CrossPointSettings::ReaderOverride& out)
       out.screenMarginVertical = CrossPointSettings::SCREEN_MARGIN_SAME_AS_SIDES;
     }
   }
+  out.cardFontPointSize = RO::CARD_STYLE_GLOBAL;
+  out.cardLineSpacingIdx = RO::CARD_STYLE_GLOBAL;
+  out.cardCharSpacingIdx = RO::CARD_STYLE_GLOBAL;
+  out.cardOtherFontPointSize = RO::CARD_STYLE_GLOBAL;
+  out.cardStyle = RO::CARD_STYLE_GLOBAL;
+  if (version >= 24) {
+    serialization::readPod(f, out.cardFontPointSize);
+    serialization::readPod(f, out.cardLineSpacingIdx);
+    serialization::readPod(f, out.cardCharSpacingIdx);
+    serialization::readPod(f, out.cardOtherFontPointSize);
+    serialization::readPod(f, out.cardStyle);
+    const auto keep = [](uint8_t& v, const bool valid) {
+      if (v != RO::CARD_STYLE_GLOBAL && !valid) v = RO::CARD_STYLE_GLOBAL;
+    };
+    keep(out.cardFontPointSize, out.cardFontPointSize <= CrossPointSettings::DICT_FONT_POINT_MAX);
+    keep(out.cardLineSpacingIdx, out.cardLineSpacingIdx <= CrossPointSettings::LINE_COMPRESSION_COUNT);
+    keep(out.cardCharSpacingIdx, out.cardCharSpacingIdx <= CrossPointSettings::CHARACTER_SPACING_MAX + 1);
+    keep(out.cardOtherFontPointSize, out.cardOtherFontPointSize <= CrossPointSettings::DICT_FONT_POINT_MAX);
+    keep(out.cardStyle, out.cardStyle == CrossPointSettings::FLASHCARD_STYLE_CLOZE ||
+                            out.cardStyle == CrossPointSettings::FLASHCARD_STYLE_WORD_CONTEXT);
+  }
   if (version < 16) {
     if (out.fontFamily == 0 && out.sdFontFamilyName[0] == '\0') {
       strncpy(out.sdFontFamilyName, "NotoSerif", sizeof(out.sdFontFamilyName) - 1);
@@ -225,6 +248,42 @@ bool load(const std::string& cachePath, CrossPointSettings::ReaderOverride& out)
   }
   out.active = true;
   return true;
+}
+
+CrossPointSettings::ReaderOverride seedFromGlobals() {
+  CrossPointSettings::ReaderOverride bookOverride;
+  bookOverride.active = true;
+  bookOverride.fontFamily = SETTINGS.fontFamily;
+  bookOverride.fontPointSize = SETTINGS.fontPointSize;
+  bookOverride.lineSpacing = SETTINGS.lineSpacing;
+  bookOverride.paragraphAlignment = SETTINGS.paragraphAlignment;
+  bookOverride.hyphenationEnabled = SETTINGS.hyphenationEnabled;
+  bookOverride.paragraphSpacing = SETTINGS.paragraphSpacing;
+  bookOverride.paragraphIndent = SETTINGS.paragraphIndent;
+  bookOverride.screenMargin = SETTINGS.screenMargin;
+  bookOverride.screenMarginVertical = SETTINGS.screenMarginVertical;
+  bookOverride.wordSpacing = SETTINGS.wordSpacing;
+  bookOverride.characterSpacing = SETTINGS.characterSpacing;
+  bookOverride.textWeight = SETTINGS.textWeight;
+  bookOverride.embeddedStyle = SETTINGS.embeddedStyle;
+  bookOverride.publisherFonts = SETTINGS.publisherFonts;
+  bookOverride.textAntiAliasing = SETTINGS.textAntiAliasing;
+  bookOverride.focusReadingEnabled = SETTINGS.focusReadingEnabled;
+  bookOverride.inlineGlossEnabled = SETTINGS.dictInlineGlossEnabled;
+  bookOverride.swapWordSelectAxes = SETTINGS.swapWordSelectAxes;
+  bookOverride.dictLineSpacing = CrossPointSettings::ReaderOverride::DICT_LINE_SPACING_GLOBAL;
+  bookOverride.dictFontPointSize = CrossPointSettings::ReaderOverride::DICT_FONT_SIZE_GLOBAL;
+  bookOverride.dictCharacterSpacing = CrossPointSettings::ReaderOverride::DICT_CHAR_SPACING_GLOBAL;
+  bookOverride.otherDictFontPointSize = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
+  bookOverride.otherDictLineSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
+  bookOverride.otherDictCharSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
+  bookOverride.dictParaSpacing = CrossPointSettings::ReaderOverride::DICT_PARA_SPACING_GLOBAL;
+  bookOverride.otherDictParaSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
+  static_assert(sizeof(bookOverride.sdFontFamilyName) == sizeof(SETTINGS.sdFontFamilyName),
+                "sdFontFamilyName size mismatch");
+  strncpy(bookOverride.sdFontFamilyName, SETTINGS.sdFontFamilyName, sizeof(bookOverride.sdFontFamilyName) - 1);
+  bookOverride.sdFontFamilyName[sizeof(bookOverride.sdFontFamilyName) - 1] = '\0';
+  return bookOverride;
 }
 
 bool write(const std::string& cachePath, const CrossPointSettings::ReaderOverride& ov) {
@@ -262,6 +321,11 @@ bool write(const std::string& cachePath, const CrossPointSettings::ReaderOverrid
   serialization::writePod(f, ov.otherDictParaSpacing);
   serialization::writePod(f, ov.publisherFonts);
   serialization::writePod(f, ov.screenMarginVertical);
+  serialization::writePod(f, ov.cardFontPointSize);
+  serialization::writePod(f, ov.cardLineSpacingIdx);
+  serialization::writePod(f, ov.cardCharSpacingIdx);
+  serialization::writePod(f, ov.cardOtherFontPointSize);
+  serialization::writePod(f, ov.cardStyle);
   return true;
 }
 

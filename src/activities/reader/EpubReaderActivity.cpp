@@ -457,37 +457,7 @@ void EpubReaderActivity::onEnter() {
     if (!ReaderSettingsIO::load(epub->getCachePath(), bookOverride)) {
       freshBookSettings = true;
       // First open — snapshot the current global render defaults for this book.
-      bookOverride.active = true;
-      bookOverride.fontFamily = SETTINGS.fontFamily;
-      bookOverride.fontPointSize = SETTINGS.fontPointSize;
-      bookOverride.lineSpacing = SETTINGS.lineSpacing;
-      bookOverride.paragraphAlignment = SETTINGS.paragraphAlignment;
-      bookOverride.hyphenationEnabled = SETTINGS.hyphenationEnabled;
-      bookOverride.paragraphSpacing = SETTINGS.paragraphSpacing;
-      bookOverride.paragraphIndent = SETTINGS.paragraphIndent;
-      bookOverride.screenMargin = SETTINGS.screenMargin;
-      bookOverride.screenMarginVertical = SETTINGS.screenMarginVertical;
-      bookOverride.wordSpacing = SETTINGS.wordSpacing;
-      bookOverride.characterSpacing = SETTINGS.characterSpacing;
-      bookOverride.textWeight = SETTINGS.textWeight;
-      bookOverride.embeddedStyle = SETTINGS.embeddedStyle;
-      bookOverride.publisherFonts = SETTINGS.publisherFonts;
-      bookOverride.textAntiAliasing = SETTINGS.textAntiAliasing;
-      bookOverride.focusReadingEnabled = SETTINGS.focusReadingEnabled;
-      bookOverride.inlineGlossEnabled = SETTINGS.dictInlineGlossEnabled;
-      bookOverride.swapWordSelectAxes = SETTINGS.swapWordSelectAxes;
-      bookOverride.dictLineSpacing = CrossPointSettings::ReaderOverride::DICT_LINE_SPACING_GLOBAL;
-      bookOverride.dictFontPointSize = CrossPointSettings::ReaderOverride::DICT_FONT_SIZE_GLOBAL;
-      bookOverride.dictCharacterSpacing = CrossPointSettings::ReaderOverride::DICT_CHAR_SPACING_GLOBAL;
-      bookOverride.otherDictFontPointSize = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
-      bookOverride.otherDictLineSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
-      bookOverride.otherDictCharSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
-      bookOverride.dictParaSpacing = CrossPointSettings::ReaderOverride::DICT_PARA_SPACING_GLOBAL;
-      bookOverride.otherDictParaSpacing = CrossPointSettings::ReaderOverride::OTHER_DICT_GLOBAL;
-      static_assert(sizeof(bookOverride.sdFontFamilyName) == sizeof(SETTINGS.sdFontFamilyName),
-                    "sdFontFamilyName size mismatch");
-      strncpy(bookOverride.sdFontFamilyName, SETTINGS.sdFontFamilyName, sizeof(bookOverride.sdFontFamilyName) - 1);
-      bookOverride.sdFontFamilyName[sizeof(bookOverride.sdFontFamilyName) - 1] = '\0';
+      bookOverride = ReaderSettingsIO::seedFromGlobals();
       if (!ReaderSettingsIO::write(epub->getCachePath(), bookOverride)) {
         LOG_ERR("ERS", "Failed to seed per-book reader settings");
       }

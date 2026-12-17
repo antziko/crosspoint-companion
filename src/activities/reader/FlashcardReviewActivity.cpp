@@ -15,6 +15,7 @@
 #include "DictionaryDefinitionActivity.h"
 #include "FlashcardListActivity.h"
 #include "MappedInputManager.h"
+#include "ReaderSettingsIO.h"
 #include "ReadingTimeHistory.h"  // readingHistoryDayIndex
 #include "activities/TouchActionBar.h"
 #include "activities/util/ConfirmationActivity.h"
@@ -113,7 +114,7 @@ void FlashcardReviewActivity::onEnter() {
   // Touch boards draw no button-hint strip (BaseTheme::drawButtonHints returns early), so
   // the card's actions get on-screen buttons of their own.
   tapBar = mappedInput.hasTouch();
-  cardStyle = SETTINGS.flashcardCardStyle;  // start from the remembered defaults
+  cardStyle = SETTINGS.getCardStyle();  // start from the remembered defaults (the book's, if it has one)
   sizeIdx = SETTINGS.flashcardSessionSizeIdx < std::size(CrossPointSettings::FC_SESSION_SIZES)
                 ? SETTINGS.flashcardSessionSizeIdx
                 : 1;
@@ -148,11 +149,19 @@ void FlashcardReviewActivity::finishInline(bool skipped) {
 void FlashcardReviewActivity::startSession(const bool aside) {
   // A set-aside pass is a transient mode, never the remembered default.
   suspendedMode = aside;
+  // A book with its own card type keeps the pick in its settings file (the open book is this deck's).
+  auto ov = SETTINGS.getReaderOverride();
+  const bool bookStyle = ov.active && ov.cardStyle != CrossPointSettings::ReaderOverride::CARD_STYLE_GLOBAL;
+  if (!aside && !isInline() && bookStyle && ov.cardStyle != cardStyle) {
+    ov.cardStyle = cardStyle;
+    SETTINGS.setReaderOverride(ov);
+    if (!ReaderSettingsIO::write(cachePath, ov)) LOG_ERR("FCR", "Failed to save the book's card type");
+  }
   if (!aside && !isInline() &&
-      (SETTINGS.flashcardSessionSizeIdx != sizeIdx || SETTINGS.flashcardCardStyle != cardStyle)) {
+      (SETTINGS.flashcardSessionSizeIdx != sizeIdx || (!bookStyle && SETTINGS.flashcardCardStyle != cardStyle))) {
     // One SD write, only when a pick changed (rule 8).
     SETTINGS.flashcardSessionSizeIdx = sizeIdx;
-    SETTINGS.flashcardCardStyle = cardStyle;
+    if (!bookStyle) SETTINGS.flashcardCardStyle = cardStyle;
     SETTINGS.saveToFile();
   }
   buildAndShuffleSession(aside);

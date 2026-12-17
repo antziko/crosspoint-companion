@@ -47,8 +47,9 @@ inline void ensureCardFontResident(GfxRenderer& renderer) {
   if (SETTINGS.getReaderSdFontFamilyName()[0] == '\0') return;
   sdFontSystem.ensureFontSize(SETTINGS.getReaderSdFontFamilyName(), SETTINGS.getCardPointSize(), renderer);
   // A fixed Other Font Size (X4 Pro TTF only; 0 elsewhere and the card falls back to its size).
-  if (SETTINGS.cardOtherFontPointSize >= CrossPointSettings::DICT_FONT_POINT_MIN) {
-    sdFontSystem.ensureCardOtherSize(SETTINGS.getReaderSdFontFamilyName(), SETTINGS.cardOtherFontPointSize, renderer);
+  const uint8_t otherPt = SETTINGS.effectiveCardOtherFontPointSize();
+  if (otherPt >= CrossPointSettings::DICT_FONT_POINT_MIN) {
+    sdFontSystem.ensureCardOtherSize(SETTINGS.getReaderSdFontFamilyName(), otherPt, renderer);
   }
 }
 
