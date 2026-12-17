@@ -303,6 +303,7 @@ class MangaReaderActivity final : public Activity {
   void onMenuAction(int action);
   std::string viewText(bool translation) const;
   void openPageList(bool toc);
+  void openFlashcardList();
   void toggleBookmark();
   void loadBookmarks();
   void saveBookmarks() const;

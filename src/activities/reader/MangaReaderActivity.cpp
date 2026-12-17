@@ -25,6 +25,8 @@
 #include "EpubReaderMenuActivity.h"
 #include "EpubReaderPercentSelectionActivity.h"
 #include "EpubReaderTranslationActivity.h"
+#include "FlashcardListActivity.h"
+#include "FlashcardReviewActivity.h"
 #include "MangaPageListActivity.h"
 #include "MappedInputManager.h"
 #include "ProgressFile.h"
@@ -1249,6 +1251,18 @@ void MangaReaderActivity::onMenuAction(const int action) {
       if (enterWordSelect(-1)) outlineOnlyUpdate = false;
       requestUpdate();
       return;
+    case MenuAction::FLASHCARDS_LIST:
+      openFlashcardList();
+      return;
+    case MenuAction::REVIEW_FLASHCARDS: {
+      auto review = makeUniqueNoThrow<FlashcardReviewActivity>(renderer, mappedInput, book->getCachePath());
+      if (!review) {
+        LOG_ERR("MANGA", "OOM: FlashcardReviewActivity");
+        break;
+      }
+      startActivityForResult(std::move(review), [this](const ActivityResult&) { requestUpdate(); });
+      return;
+    }
     case MenuAction::TRANSLATE_PAGE: {
       std::string source = viewText(false);
       std::string translated = viewText(true);
@@ -1293,6 +1307,26 @@ void MangaReaderActivity::onMenuAction(const int action) {
       break;
   }
   requestUpdate();
+}
+
+// This volume's cards; Go to page on one opens the page it was saved on.
+void MangaReaderActivity::openFlashcardList() {
+  auto cards = makeUniqueNoThrow<FlashcardListActivity>(renderer, mappedInput, book->getCachePath());
+  if (!cards) {
+    LOG_ERR("MANGA", "OOM: FlashcardListActivity");
+    requestUpdate();
+    return;
+  }
+  cards->setPageBook();
+  startActivityForResult(std::move(cards), [this](const ActivityResult& result) {
+    if (const auto* jump = result.isCancelled ? nullptr : std::get_if<FlashcardJumpResult>(&result.data)) {
+      SdDebugLog::log("MANGA", "card go to page %u (%s)", static_cast<unsigned>(jump->spineIndex) + 1,
+                      jump->word.c_str());
+      goToPage(jump->spineIndex);
+      return;
+    }
+    requestUpdate();
+  });
 }
 
 void MangaReaderActivity::openPageList(const bool toc) {
@@ -1894,6 +1928,7 @@ bool MangaReaderActivity::handleLookupEvents() {
   if (!lookup || !lookup->isActive()) return false;
   switch (lookup->handleInput()) {
     case DictionaryLookupController::LookupEvent::FoundDefinition: {
+      DictIndex::releaseCaches();  // the definition screen needs the heap more; they rebuild
       auto definition = makeUniqueNoThrow<DictionaryDefinitionActivity>(
           renderer, mappedInput, lookup->getFoundWord(), lookup->getFoundLocation(), true, book->getCachePath(),
           lookup->getRecordHistory(), lookup->getLookupWord(),

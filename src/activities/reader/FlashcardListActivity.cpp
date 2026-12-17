@@ -7,6 +7,7 @@
 #include <Memory.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <string_view>
 
 #include "CrossPointSettings.h"
@@ -195,6 +196,20 @@ void FlashcardListActivity::deleteSelected() {
 // the page before the word.
 void FlashcardListActivity::resolveDetailPosition() {
   detailSpine = -1;
+  if (pageBook_) {
+    // The place's last number is its 1-based page, whatever words the translation sets round it.
+    const std::string& field = detail.chapter;
+    size_t end = field.size();
+    while (end > 0 && (field[end - 1] < '0' || field[end - 1] > '9')) end--;
+    size_t start = end;
+    while (start > 0 && field[start - 1] >= '0' && field[start - 1] <= '9' && end - start < 6) start--;
+    const int page = start < end ? atoi(field.substr(start, end - start).c_str()) : 0;
+    if (page >= 1) {
+      detailSpine = page - 1;
+      detailProgress = 0.0f;
+    }
+    return;
+  }
   if (!book) return;
   int titleLen = static_cast<int>(detail.chapter.size());
   int page = 0;

@@ -43,6 +43,10 @@ class FlashcardListActivity final : public Activity {
         openPlace_(openPlace),
         controller(renderer, mappedInput, *this, cachePath) {}
 
+  // A picture book (manga): a card's place is "Page N", and Go to page returns that page
+  // (FlashcardJumpResult::spineIndex is then the 0-based page).
+  void setPageBook() { pageBook_ = true; }
+
   void onEnter() override;
   void onExit() override;
   void onResume() override;
@@ -59,6 +63,7 @@ class FlashcardListActivity final : public Activity {
   Dictionary::SessionOverrideScope dictOverrideScope_;
 
   const Epub* book;
+  bool pageBook_ = false;
   std::string cachePath;
   // Same windowed-paging discipline as LookedUpWordsActivity: only the on-screen
   // page lives in RAM. WINDOW_CAP is the real max rows/page (not over-sized), and
