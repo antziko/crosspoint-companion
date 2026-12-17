@@ -1644,7 +1644,12 @@ void BaseTheme::drawReaderStatusBar(GfxRenderer& renderer, const ReaderStatusBar
         if (c.pageCount <= 0) return nullptr;
         // "~" qualifies the total, not the current page: "~4/27" reads as a negative page in the
         // pixel status-bar font.
-        snprintf(scratch, len, "%d/%s%d", c.currentPage, c.pageCountEstimated ? "~" : "", c.pageCount);
+        if (c.pagePrefix && *c.pagePrefix) {
+          snprintf(scratch, len, "%s \xC2\xB7 %d/%s%d", c.pagePrefix, c.currentPage, c.pageCountEstimated ? "~" : "",
+                   c.pageCount);
+        } else {
+          snprintf(scratch, len, "%d/%s%d", c.currentPage, c.pageCountEstimated ? "~" : "", c.pageCount);
+        }
         return scratch;
       case ReaderStatusBarItem::BookProgress:
         snprintf(scratch, len, "%.0f%%", c.bookProgress);

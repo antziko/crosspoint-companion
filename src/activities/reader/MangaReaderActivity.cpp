@@ -278,16 +278,71 @@ void MangaReaderActivity::writeCacheLabel() const {
 
 void MangaReaderActivity::captureFrames() {
   RenderLock lock(*this);
-  const auto base = renderer.getOrientation();
-  const auto frameFor = [this](const GfxRenderer::Orientation o) {
-    renderer.setOrientation(o);
-    int top = 0, right = 0, bottom = 0, left = 0;
-    renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
-    return Frame{left, top, std::max(1, renderer.getScreenWidth() - left - right),
+  computeFrames(baseFrame, turnedFrame);
+}
+
+void MangaReaderActivity::computeFrames(Frame& base, Frame& turned) const {
+  const int topBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top);
+  const int bottomBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Bottom);
+  const auto upright = renderer.getOrientation();
+  int top = 0, right = 0, bottom = 0, left = 0;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  base = Frame{left, top + topBar, std::max(1, renderer.getScreenWidth() - left - right),
+               std::max(1, renderer.getScreenHeight() - top - bottom - topBar - bottomBar)};
+  // Turned a quarter back, the upright top edge is the left one and its bottom the right.
+  renderer.setOrientation(static_cast<GfxRenderer::Orientation>((upright + 3) % 4));
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  turned = Frame{left + topBar, top, std::max(1, renderer.getScreenWidth() - left - right - topBar - bottomBar),
                  std::max(1, renderer.getScreenHeight() - top - bottom)};
-  };
-  turnedFrame = frameFor(static_cast<GfxRenderer::Orientation>((base + 3) % 4));
-  baseFrame = frameFor(base);
+  renderer.setOrientation(upright);
+}
+
+void MangaReaderActivity::fillBarSpec(const uint32_t page, const int panel) {
+  // Called after a turned view has turned the renderer: the bars keep the reading orientation.
+  const auto o = renderer.getOrientation();
+  drawSpec.barOrientation = displayedRotated ? static_cast<GfxRenderer::Orientation>((o + 1) % 4) : o;
+  drawSpec.page = page + 1;
+  drawSpec.pageCount = book->getPageCount();
+  drawSpec.panelInfo[0] = '\0';
+  if (panel >= 0) {
+    snprintf(drawSpec.panelInfo, sizeof(drawSpec.panelInfo), "%d/%d", panel + 1, static_cast<int>(panels.size()));
+  }
+  drawSpec.bookmarked = std::binary_search(bookmarks.begin(), bookmarks.end(), page);
+  drawSpec.bookTitle = book->getTitle();
+  drawSpec.chapterTitle = book->hasToc() ? book->getToc()[static_cast<size_t>(currentTocIndex())].title : std::string();
+  drawSpec.autoTurn.clear();
+  if (automaticPageTurnActive && pageTurnDuration > 0) {
+    drawSpec.autoTurn = tr(STR_AUTO_TURN_ENABLED) + std::to_string(60 * 1000 / pageTurnDuration);
+  }
+}
+
+// The reader's bars, as EPUB draws them, on white bands the picture is kept out of.
+void MangaReaderActivity::drawReaderBars() {
+  const int topBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top);
+  const int bottomBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Bottom);
+  if (topBar <= 0 && bottomBar <= 0) return;
+  const auto drawn = renderer.getOrientation();
+  renderer.setOrientation(drawSpec.barOrientation);
+  int top = 0, right = 0, bottom = 0, left = 0;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  const int w = renderer.getScreenWidth();
+  const int h = renderer.getScreenHeight();
+  if (topBar > 0) renderer.fillRect(0, 0, w, top + topBar, false);
+  if (bottomBar > 0) renderer.fillRect(0, h - bottom - bottomBar, w, bottom + bottomBar, false);
+
+  ReaderStatusBarContent content;
+  content.currentPage = static_cast<int>(drawSpec.page);
+  content.pageCount = static_cast<int>(drawSpec.pageCount);
+  content.bookProgress =
+      drawSpec.pageCount > 0 ? static_cast<float>(drawSpec.page) * 100.0f / static_cast<float>(drawSpec.pageCount) : 0;
+  content.pagePrefix = drawSpec.panelInfo;
+  content.bookTitle = drawSpec.bookTitle.c_str();
+  content.chapterTitle = drawSpec.chapterTitle.c_str();
+  if (!drawSpec.autoTurn.empty()) content.autoTurnLabel = drawSpec.autoTurn.c_str();
+  GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Top, content);
+  content.bookmarked = drawSpec.bookmarked;
+  GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Bottom, content);
+  renderer.setOrientation(drawn);
 }
 
 std::string MangaReaderActivity::panelCropPathExt(const uint32_t page, const int panelIdx, const char* ext) const {
@@ -834,6 +889,21 @@ void MangaReaderActivity::render(RenderLock&&) {
   }
 
   {
+    // The bars' settings (or the Home key's bar toggle) may have changed the picture's room.
+    Frame base;
+    Frame turned;
+    computeFrames(base, turned);
+    const auto same = [](const Frame& a, const Frame& b) {
+      return a.left == b.left && a.top == b.top && a.width == b.width && a.height == b.height;
+    };
+    if (!same(base, baseFrame) || !same(turned, turnedFrame)) {
+      baseFrame = base;
+      turnedFrame = turned;
+      block.reset();  // sized for the old frame
+      blockKey.clear();
+    }
+  }
+  {
     const ReaderUtils::ReaderRefreshScope readerRefresh;
     const auto baseOrientation = renderer.getOrientation();
     if (viewMode == ViewMode::PanelZoom) {
@@ -924,9 +994,7 @@ void MangaReaderActivity::renderFullPage() {
   drawSpec.path = imgPath;
   drawSpec.g = g;
   drawSpec.frame = g.rotated ? turnedFrame : baseFrame;
-  drawSpec.panelHint = false;
-  snprintf(drawSpec.status, sizeof(drawSpec.status), "%u/%u", static_cast<unsigned>(page + 1),
-           static_cast<unsigned>(book->getPageCount()));
+  fillBarSpec(page, -1);
   if (!bmp) ensureBlock("page" + std::to_string(page), pageCacheStem(page), g);
 
   presentView(currentPageBwOnly, /*deferGray=*/false, /*grayOnly=*/false);
@@ -975,9 +1043,7 @@ void MangaReaderActivity::renderPanelZoom() {
   drawSpec.path = cropPath;
   drawSpec.g = g;
   drawSpec.frame = g.rotated ? turnedFrame : baseFrame;
-  drawSpec.panelHint = true;
-  snprintf(drawSpec.status, sizeof(drawSpec.status), "%d/%d  %u/%u", panel + 1, static_cast<int>(panels.size()),
-           static_cast<unsigned>(currentPage + 1), static_cast<unsigned>(book->getPageCount()));
+  fillBarSpec(currentPage, panel);
   if (!panelCropIsBmp) {
     ensureBlock("p" + std::to_string(currentPage) + "_" + std::to_string(panel) + "@" + std::to_string(g.w) + "x" +
                     std::to_string(g.h),
@@ -1001,7 +1067,7 @@ void MangaReaderActivity::drawView() {
     config.y = g.y;
     config.maxWidth = g.w;
     config.maxHeight = g.h;
-    config.allowUpscale = drawSpec.panelHint;
+    config.allowUpscale = drawSpec.panelInfo[0] != '\0';
     BmpToFramebufferConverter converter;
     converter.decodeToFramebuffer(drawSpec.path, renderer, config);
   } else if (block) {
@@ -1011,19 +1077,7 @@ void MangaReaderActivity::drawView() {
   // restores the page exactly.
   if (renderer.getRenderMode() == GfxRenderer::BW) drawWordOutline();
 
-  // Page (and panel) number in the frame's bottom-right corner, on a white plate.
-  const Frame& f = drawSpec.frame;
-  const int lineH = renderer.getLineHeight(SMALL_FONT_ID);
-  const int statusW = renderer.getTextWidth(SMALL_FONT_ID, drawSpec.status);
-  const int statusX = f.left + f.width - statusW - 4;
-  const int statusY = f.top + f.height - lineH - 2;
-  renderer.fillRect(statusX - 2, statusY - 1, statusW + 4, lineH + 2, false);
-  renderer.drawText(SMALL_FONT_ID, statusX, statusY, drawSpec.status, true);
-  if (drawSpec.panelHint) {
-    const char* hint = tr(STR_PANELS_MODE_HINT);
-    renderer.fillRect(f.left + 2, statusY - 1, renderer.getTextWidth(SMALL_FONT_ID, hint) + 4, lineH + 2, false);
-    renderer.drawText(SMALL_FONT_ID, f.left + 4, statusY, hint, true);
-  }
+  drawReaderBars();
   drawGlossBox();
 }
 

@@ -134,8 +134,15 @@ class MangaReaderActivity final : public Activity {
     std::string path;
     Geom g;
     Frame frame;
-    char status[48] = {};
-    bool panelHint = false;
+    // The reader's top and bottom bars, drawn upright whatever the picture's turn.
+    GfxRenderer::Orientation barOrientation = GfxRenderer::Portrait;
+    char panelInfo[16] = {};  // "3/5" in panel zoom, empty on a whole page
+    uint32_t page = 0;        // 1-based
+    uint32_t pageCount = 0;
+    bool bookmarked = false;
+    std::string chapterTitle;
+    std::string bookTitle;
+    std::string autoTurn;
   } drawSpec;
 
   // Deferred gray in panel zoom: B/W first, the gray planes after a dwell.
@@ -354,6 +361,10 @@ class MangaReaderActivity final : public Activity {
   void dropCachesIfSourceChanged() const;
   void writeCacheLabel() const;
   void captureFrames();
+  // The picture frames, upright and turned, inside the viewable area less the reader bars.
+  void computeFrames(Frame& base, Frame& turned) const;
+  void fillBarSpec(uint32_t page, int panel);
+  void drawReaderBars();
   void loadCurrentPagePanels();
   std::string panelCropPathExt(uint32_t page, int panelIdx, const char* ext) const;
   std::string panelCropPath(int panelIdx) const;
