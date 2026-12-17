@@ -1122,6 +1122,44 @@ bool Epub::generateThumbBmpFromSource(int height) {
                                   metadata->coverItemHref);
 }
 
+bool Epub::convertCoverFileToThumb(const std::string& srcPath, const std::string& thumbPath, const int targetWidth,
+                                   const int targetHeight, const bool crop) {
+  const bool isJpg = FsHelpers::hasJpgExtension(srcPath);
+  if (!isJpg && !FsHelpers::hasPngExtension(srcPath)) return false;
+  const char* kind = isJpg ? "jpg" : "png";
+  HalFile src;
+  if (!Storage.openFileForRead("EBP", srcPath, src)) return false;
+  HalFile thumbBmp;
+  if (!Storage.openFileForWrite("EBP", thumbPath, thumbBmp)) return false;
+  // 1-bit BMP for fast home screen rendering (no gray passes needed); 2-bit for gray covers.
+  const uint32_t convertStartMs = millis();
+  const ScopedPixelTone tone(s_grayThumbs ? s_grayThumbGammaX100 : 100);
+  // The cover's own curve, as a book picture of it would get (classifyImageTone).
+  const X4Tone curve = !s_grayThumbs ? X4Tone::Brighten
+                       : isJpg       ? JpegToFramebufferConverter::probeTone(srcPath)
+                                     : PngToFramebufferConverter::probeTone(srcPath);
+  if (s_grayThumbs) SdDebugLog::log("EBP", "thumb %s curve=%d", kind, static_cast<int>(curve));
+  const ScopedWallpaperGray wallpaper(s_grayThumbs ? s_grayThumbDither : -1, curve);
+  bool success;
+  if (isJpg) {
+    success = s_grayThumbs
+                  ? JpegToBmpConverter::jpegFileToBmpStreamWithSize(src, thumbBmp, targetWidth, targetHeight, crop)
+                  : JpegToBmpConverter::jpegFileTo1BitBmpStreamWithSize(src, thumbBmp, targetWidth, targetHeight, crop);
+  } else {
+    success = s_grayThumbs
+                  ? PngToBmpConverter::pngFileToBmpStreamWithSize(src, thumbBmp, targetWidth, targetHeight, crop)
+                  : PngToBmpConverter::pngFileTo1BitBmpStreamWithSize(src, thumbBmp, targetWidth, targetHeight, crop);
+  }
+  SdDebugLog::log("EBP", "thumb %s convert %s %ux%u ms=%lu free=%u largest=%u", kind, success ? "ok" : "FAIL",
+                  targetWidth, targetHeight, static_cast<unsigned long>(millis() - convertStartMs),
+                  (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  // Explicitly close() before Storage.remove() on the same path.
+  src.close();
+  thumbBmp.close();
+  if (!success) Storage.remove(thumbPath.c_str());
+  return success;
+}
+
 bool Epub::generateThumbBmpForCover(const std::string& thumbPath, const int targetWidth, const int targetHeight,
                                     const bool crop, const std::string& coverImageHref) const {
   if (coverImageHref.empty()) {
@@ -1148,31 +1186,7 @@ bool Epub::generateThumbBmpForCover(const std::string& thumbPath, const int targ
     // Explicitly close() file before reopening for reading
     coverJpg.close();
 
-    if (!Storage.openFileForRead("EBP", coverJpgTempPath, coverJpg)) {
-      return false;
-    }
-
-    HalFile thumbBmp;
-    if (!Storage.openFileForWrite("EBP", thumbPath, thumbBmp)) {
-      return false;
-    }
-    // 1-bit BMP for fast home screen rendering (no gray passes needed); 2-bit for gray covers.
-    const uint32_t convertStartMs = millis();
-    const ScopedPixelTone tone(s_grayThumbs ? s_grayThumbGammaX100 : 100);
-    // The cover's own curve, as a book picture of it would get (classifyImageTone).
-    const X4Tone curve = s_grayThumbs ? JpegToFramebufferConverter::probeTone(coverJpgTempPath) : X4Tone::Brighten;
-    if (s_grayThumbs) SdDebugLog::log("EBP", "thumb jpg curve=%d", static_cast<int>(curve));
-    const ScopedWallpaperGray wallpaper(s_grayThumbs ? s_grayThumbDither : -1, curve);
-    const bool success =
-        s_grayThumbs
-            ? JpegToBmpConverter::jpegFileToBmpStreamWithSize(coverJpg, thumbBmp, targetWidth, targetHeight, crop)
-            : JpegToBmpConverter::jpegFileTo1BitBmpStreamWithSize(coverJpg, thumbBmp, targetWidth, targetHeight, crop);
-    SdDebugLog::log("EBP", "thumb jpg convert %s %ux%u ms=%lu free=%u largest=%u", success ? "ok" : "FAIL", targetWidth,
-                    targetHeight, static_cast<unsigned long>(millis() - convertStartMs), (unsigned)ESP.getFreeHeap(),
-                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-    // Explicitly close() files before calling Storage.remove()
-    coverJpg.close();
-    thumbBmp.close();
+    const bool success = convertCoverFileToThumb(coverJpgTempPath, thumbPath, targetWidth, targetHeight, crop);
     Storage.remove(coverJpgTempPath.c_str());
 
     if (!success) {
@@ -1200,30 +1214,7 @@ bool Epub::generateThumbBmpForCover(const std::string& thumbPath, const int targ
     // Explicitly close() file before reopening for reading
     coverPng.close();
 
-    if (!Storage.openFileForRead("EBP", coverPngTempPath, coverPng)) {
-      return false;
-    }
-
-    HalFile thumbBmp;
-    if (!Storage.openFileForWrite("EBP", thumbPath, thumbBmp)) {
-      return false;
-    }
-    const uint32_t convertStartMs = millis();
-    const ScopedPixelTone tone(s_grayThumbs ? s_grayThumbGammaX100 : 100);
-    // The cover's own curve, as a book picture of it would get (classifyImageTone).
-    const X4Tone curve = s_grayThumbs ? PngToFramebufferConverter::probeTone(coverPngTempPath) : X4Tone::Brighten;
-    if (s_grayThumbs) SdDebugLog::log("EBP", "thumb png curve=%d", static_cast<int>(curve));
-    const ScopedWallpaperGray wallpaper(s_grayThumbs ? s_grayThumbDither : -1, curve);
-    const bool success =
-        s_grayThumbs
-            ? PngToBmpConverter::pngFileToBmpStreamWithSize(coverPng, thumbBmp, targetWidth, targetHeight, crop)
-            : PngToBmpConverter::pngFileTo1BitBmpStreamWithSize(coverPng, thumbBmp, targetWidth, targetHeight, crop);
-    SdDebugLog::log("EBP", "thumb png convert %s %ux%u ms=%lu free=%u largest=%u", success ? "ok" : "FAIL", targetWidth,
-                    targetHeight, static_cast<unsigned long>(millis() - convertStartMs), (unsigned)ESP.getFreeHeap(),
-                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-    // Explicitly close() files before calling Storage.remove()
-    coverPng.close();
-    thumbBmp.close();
+    const bool success = convertCoverFileToThumb(coverPngTempPath, thumbPath, targetWidth, targetHeight, crop);
     Storage.remove(coverPngTempPath.c_str());
 
     if (!success) {

@@ -117,6 +117,10 @@ class Epub {
   // new thumbnails; toneGammaX100 is its curve.
   static void setGrayThumbs(bool gray, int toneStep = 2, int toneGammaX100 = 100, int ditherMode = 0);
   static bool grayThumbs() { return s_grayThumbs; }
+  // Converts a JPEG or PNG on the card into a cover thumbnail with the current gray-cover
+  // settings. Removes the thumbnail on failure. Shared with manga covers.
+  static bool convertCoverFileToThumb(const std::string& srcPath, const std::string& thumbPath, int targetWidth,
+                                      int targetHeight, bool crop);
   // "" (1-bit) or "v<tone step><dither>" (gray, made the way the wallpaper is drawn).
   static const char* grayThumbSuffix() { return s_grayThumbSuffix; }
   bool generateThumbBmp(int height) const;
