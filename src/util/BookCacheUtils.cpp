@@ -59,6 +59,12 @@ std::string cacheDirForPath(const char* prefix, const std::string& path) {
   return std::string(CACHE_BASE_DIR) + "/" + prefix + std::to_string(std::hash<std::string>{}(path));
 }
 
+// A manga volume (.matcha, or a folder holding panels.idx) keys its cache differently.
+// `whereNow` is where the book is on the card now (after a move, the destination).
+bool isMangaPath(const std::string& path, const std::string& whereNow) {
+  return FsHelpers::hasMatchaExtension(path) || manga::MangaBook::isMangaFolder(whereNow);
+}
+
 // Renames the "<hash-dir>--<title>-by-<author>.txt" label file that sits next to an
 // EPUB cache dir (see BookMetadataCache) so it keeps sorting adjacent to its renamed
 // folder. Scans the listing first and renames after, so the directory handle is
@@ -269,13 +275,14 @@ void relocateBookSidecars(const std::string& srcPath, const std::string& dstPath
     }
   }
 
-  const char* prefix = cacheDirPrefixForPath(srcPath);
+  const bool manga = isMangaPath(srcPath, dstPath);
+  const char* prefix = manga ? "manga_" : cacheDirPrefixForPath(srcPath);
   if (!prefix) {
     return;
   }
 
-  const std::string oldDir = cacheDirForPath(prefix, srcPath);
-  const std::string newDir = cacheDirForPath(prefix, dstPath);
+  const std::string oldDir = manga ? manga::MangaBook::cachePathFor(srcPath) : cacheDirForPath(prefix, srcPath);
+  const std::string newDir = manga ? manga::MangaBook::cachePathFor(dstPath) : cacheDirForPath(prefix, dstPath);
   if (Storage.exists(oldDir.c_str())) {
     // A dir already at the new key can only be a stale orphan from a previous file at
     // dstPath (callers verify no file exists there before renaming) — replace it.
@@ -285,7 +292,7 @@ void relocateBookSidecars(const std::string& srcPath, const std::string& dstPath
     if (Storage.rename(oldDir.c_str(), newDir.c_str())) {
       LOG_DBG("BookCache", "Relocated cache dir %s -> %s", oldDir.c_str(), newDir.c_str());
       sdLogReloc("cache dir %s -> %s", oldDir.c_str(), newDir.c_str());
-      if (strcmp(prefix, "epub_") == 0) {
+      if (strcmp(prefix, "epub_") == 0 || manga) {
         relocateCacheLabel(oldDir.substr(oldDir.rfind('/') + 1), newDir.substr(newDir.rfind('/') + 1));
       }
     } else {
@@ -456,6 +463,9 @@ bool tryRecoverBookCache(const std::string& bookPath) {
 }
 
 bool bookHasProgress(const std::string& bookPath) {
+  if (isMangaPath(bookPath, bookPath)) {
+    return Storage.exists((manga::MangaBook::cachePathFor(bookPath) + "/progress.bin").c_str());
+  }
   const char* prefix = cacheDirPrefixForPath(bookPath);
   if (!prefix) return false;
   return Storage.exists((cacheDirForPath(prefix, bookPath) + "/progress.bin").c_str());
@@ -589,8 +599,10 @@ void forgetBookSidecars(const std::string& bookPath) {
     BookmarkStore::deleteForFilePath(bookPath, "epub");
   } else if (FsHelpers::hasXtcExtension(bookPath)) {
     BookmarkStore::deleteForFilePath(bookPath, "xtc");
-  } else {
-    return;  // not a book file: nothing keyed on this path
+  } else if (!FsHelpers::hasMatchaExtension(bookPath) &&
+             !Storage.exists(manga::MangaBook::cachePathFor(bookPath).c_str()) &&
+             !manga::MangaBook::isMangaFolder(bookPath)) {
+    return;  // not a book: nothing keyed on this path (manga keeps no BookmarkStore entries)
   }
 
   if (RECENT_BOOKS.removeByPath(bookPath)) {

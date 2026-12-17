@@ -10,6 +10,7 @@
 #include <HalGPIO.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <MangaPanel.h>
 #include <SdDebugLog.h>
 #include <Xtc.h>
 #include <esp_random.h>
@@ -692,6 +693,13 @@ void SleepActivity::renderCoverSleepScreen() const {
         return (this->*renderNoCoverSleepScreen)();
       }
     }
+  } else if (manga::MangaBook::isMangaBook(APP_STATE.openEpubPath)) {
+    const manga::MangaBook lastManga(APP_STATE.openEpubPath);
+    if (!lastManga.generateCoverBmp(cropped)) {
+      LOG_ERR("SLP", "Failed to generate manga cover bmp");
+      return (this->*renderNoCoverSleepScreen)();
+    }
+    coverBmpPath = lastManga.getCoverBmpPath(cropped);
   } else {
     return (this->*renderNoCoverSleepScreen)();
   }

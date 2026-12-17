@@ -554,6 +554,7 @@ bool FileBrowserActivity::removeDirFile(const std::string& fullPath) {
     return Storage.remove(fullPath.c_str());
   }
   file.close();
+  clearBookCache(fullPath);  // a manga folder is a book: its cache goes too
 
   if (!fileNameBuffer) {
     LOG_ERR("FileBrowser", "fileNameBuffer not allocated");
@@ -606,6 +607,7 @@ bool FileBrowserActivity::removeDirFile(const std::string& fullPath) {
       entry.close();
 
       if (isDir) {
+        clearBookCache(entryPath);  // a manga folder inside
         stack.push_back({std::move(entryPath), false});
       } else {
         clearBookCache(entryPath);

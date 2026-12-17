@@ -63,9 +63,11 @@ void writeU32(uint8_t* p, const uint32_t v) {
   p[3] = (v >> 24) & 0xFF;
 }
 
-// The pixel caches (page_*, p*_*) and thumbnails a replaced volume must not reuse.
+// The pixel caches (page_*, p*_*), thumbnails and sleep covers a replaced volume must not reuse.
 bool isDerivedCacheFile(const char* name) {
-  if (strncmp(name, "page_", 5) == 0 || strncmp(name, "thumb_", 6) == 0) return true;
+  if (strncmp(name, "page_", 5) == 0 || strncmp(name, "thumb_", 6) == 0 || strncmp(name, "cover", 5) == 0) {
+    return true;
+  }
   return name[0] == 'p' && name[1] >= '0' && name[1] <= '9';
 }
 

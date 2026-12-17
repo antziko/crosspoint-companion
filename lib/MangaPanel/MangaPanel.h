@@ -106,6 +106,9 @@ class MangaBook {
   bool generateThumbBmp(int height) const;
   // Contain-fit variant for views that letterbox the cover (Epub::generateThumbFitBmp).
   bool generateThumbFitBmp(int width, int height) const;
+  // Sleep-screen cover at screen size (Epub::generateCoverBmp); a 1-bit BMP first page is used as is.
+  std::string getCoverBmpPath(bool cropped) const;
+  bool generateCoverBmp(bool cropped) const;
 
   // The folder's cover page: first page_NNNN, else the first non-panel-crop image. Empty when
   // the folder holds no usable image.

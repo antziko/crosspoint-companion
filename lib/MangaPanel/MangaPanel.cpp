@@ -5,8 +5,10 @@
 #include <Epub.h>
 #include <FsHelpers.h>
 #include <HalStorage.h>
+#include <JpegToBmpConverter.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <PngToBmpConverter.h>
 
 #include <algorithm>
 #include <cmath>
@@ -191,6 +193,37 @@ bool MangaBook::generateThumbBmp(const int height) const {
 
 bool MangaBook::generateThumbFitBmp(const int width, const int height) const {
   return makeThumb(folderPath, getCachePath(), getThumbFitBmpPath(width, height), width, height, /*crop=*/false);
+}
+
+std::string MangaBook::getCoverBmpPath(const bool cropped) const {
+  const std::string cover = findCoverImage(folderPath);
+  if (FsHelpers::hasBmpExtension(cover)) return cover;
+  return getCachePath() + (cropped ? "/cover_crop.bmp" : "/cover.bmp");
+}
+
+bool MangaBook::generateCoverBmp(const bool cropped) const {
+  const std::string cover = findCoverImage(folderPath);
+  if (cover.empty()) return false;
+  if (FsHelpers::hasBmpExtension(cover)) return true;
+  const std::string out = getCachePath() + (cropped ? "/cover_crop.bmp" : "/cover.bmp");
+  if (HalFile f; Storage.openFileForRead("MNG", out, f) && f.size() > 0) return true;
+  const bool jpg = FsHelpers::hasJpgExtension(cover);
+  if (!jpg && !FsHelpers::hasPngExtension(cover)) return false;
+  Storage.mkdir(getCachePath().c_str());
+  bool ok = false;
+  {
+    HalFile src;
+    HalFile dst;
+    if (Storage.openFileForRead("MNG", cover, src) && Storage.openFileForWrite("MNG", out, dst)) {
+      ok = jpg ? JpegToBmpConverter::jpegFileToBmpStream(src, dst, cropped)
+               : PngToBmpConverter::pngFileToBmpStream(src, dst, cropped);
+    }
+  }
+  if (!ok) {
+    LOG_ERR("MNG", "Cover generation failed for %s", cover.c_str());
+    Storage.remove(out.c_str());
+  }
+  return ok;
 }
 
 std::string MangaBook::getCachePath() const { return cachePathFor(folderPath); }
