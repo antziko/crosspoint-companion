@@ -4,6 +4,7 @@
 #include <BmpToBmpConverter.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
+#include <HalDisplay.h>
 #include <HalStorage.h>
 #include <JpegToBmpConverter.h>
 #include <Logging.h>
@@ -26,7 +27,8 @@ namespace fui = freeink::ui;
 namespace {
 // Holds a thumbnail's square in a row whose picture is not made yet.
 constexpr uint8_t kBlankBit[1] = {0};
-// The inverted copy for a selected row drawn in white on black; one row is drawn at a time.
+// The inverted copy of a row's picture (night mode, or a selected row drawn in white on black);
+// one row is drawn at a time, so one buffer serves them all.
 constexpr int kThumbBoxMax = 128;
 uint8_t invertedScratch[(kThumbBoxMax + 7) / 8 * kThumbBoxMax];
 }  // namespace
@@ -95,7 +97,10 @@ void MangaPageListActivity::pageRow(void* ctx, const uint16_t index, fui::ListIt
   const Thumb* thumb = self->thumbFor(index);
   if (!thumb || !thumb->bits) return;
   item.icon = fui::BitmapRef{thumb->bits.get(), thumb->width, thumb->height, fui::BitmapFormat::BW1, false};
-  if (self->invertSelected && static_cast<int>(index) == self->drawnSelected) {
+  // Night mode inverts the whole frame on the way out: a picture is drawn inverted to land upright,
+  // as book images are (GfxRenderer::preserveImagePolarity). A white-on-black selected row flips it again.
+  const bool selectedFlip = self->invertSelected && static_cast<int>(index) == self->drawnSelected;
+  if (selectedFlip != display.isInverted()) {
     const size_t bytes = static_cast<size_t>((thumb->width + 7) / 8) * thumb->height;
     for (size_t i = 0; i < bytes; i++) invertedScratch[i] = static_cast<uint8_t>(~thumb->bits[i]);
     item.icon.data = invertedScratch;
