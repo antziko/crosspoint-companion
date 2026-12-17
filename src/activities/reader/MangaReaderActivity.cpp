@@ -548,6 +548,7 @@ void MangaReaderActivity::loop() {
   bool touchMenu = false;
   int holdGlyph = -1;
   int tapGlyph = -1;
+  auto selectSwipe = MappedInputManager::SwipeDir::None;
   {
     RenderLock touchLock(RenderLock::Mode::Try);
     const bool rotateTouch = touchLock.ownsLock() && displayedRotated;
@@ -568,6 +569,11 @@ void MangaReaderActivity::loop() {
         !holdTarget(tapX, tapY, tapGlyph)) {
       tapGlyph = -1;
     }
+    // The gloss box's word swipe, read in the frame on screen: a turned panel's vertical is the
+    // glass's horizontal.
+    if (wordSelect && gloss && mappedInput.hasTouch() && !mappedInput.wasHomeGesture()) {
+      selectSwipe = mappedInput.wasSwipe();
+    }
     touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput, SETTINGS.reversePageTurn != 0);
     touchMenu = ReaderUtils::isTouchMenuGesture(renderer, mappedInput);
     if (rotateTouch) renderer.setOrientation(baseOrientation);
@@ -587,7 +593,7 @@ void MangaReaderActivity::loop() {
     handleWordSelectTap(tapGlyph);
     return;
   }
-  if (wordSelect && handleWordSelectInput()) return;
+  if (wordSelect && handleWordSelectInput(selectSwipe)) return;
 
   if (handleEndOfBookInput()) return;
 
@@ -2022,13 +2028,17 @@ void MangaReaderActivity::exitWordSelect(const bool inPlace) {
   requestUpdate();
 }
 
-bool MangaReaderActivity::handleWordSelectInput() {
+bool MangaReaderActivity::handleWordSelectInput(const MappedInputManager::SwipeDir swipe) {
   if (!selectionIsCurrent()) {
     // The view changed under it: drop it quietly; that change already asked for a full render.
     exitWordSelect(/*inPlace=*/false);
     return false;
   }
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+  // A vertical swipe steps a word before anything else reads it: in the glass's frame the same
+  // swipe can look like the Back edge swipe or a page turn.
+  const int swipeStep =
+      swipe == MappedInputManager::SwipeDir::Down ? 1 : (swipe == MappedInputManager::SwipeDir::Up ? -1 : 0);
+  if (swipeStep == 0 && mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     if (selectAnchor >= 0) {
       // Back drops the phrase first, as in EPUB.
       {
@@ -2066,12 +2076,7 @@ bool MangaReaderActivity::handleWordSelectInput() {
   (void)fromTilt;
   (void)fromSide;
   if (SETTINGS.reversePageTurn) std::swap(prev, next);
-  int step = next ? 1 : (prev ? -1 : 0);
-  // With the gloss box up a vertical swipe steps a word, as in EPUB: down on, up back.
-  if (step == 0 && gloss && mappedInput.hasTouch() && !mappedInput.wasHomeGesture()) {
-    const auto dir = mappedInput.wasSwipe();
-    step = dir == MappedInputManager::SwipeDir::Down ? 1 : (dir == MappedInputManager::SwipeDir::Up ? -1 : 0);
-  }
+  int step = swipeStep != 0 ? swipeStep : (next ? 1 : (prev ? -1 : 0));
   if (step == 0) {
     using B = MappedInputManager::Button;
     if (mappedInput.wasPressed(B::Right)) {

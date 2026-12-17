@@ -317,7 +317,8 @@ class MangaReaderActivity final : public Activity {
   // first word); false when the view has no line geometry or no dictionary words.
   bool enterWordSelect(int glyph);
   void exitWordSelect(bool inPlace);
-  bool handleWordSelectInput();
+  // swipe: the touch swipe read in the frame on screen (None without the gloss box).
+  bool handleWordSelectInput(MappedInputManager::SwipeDir swipe);
   // Past the view's first or last word: the previous or next view, on its last or first word.
   void stepWordSelectView(int dir);
   void lookUpSelectedWord();
