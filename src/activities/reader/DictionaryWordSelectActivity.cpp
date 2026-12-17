@@ -2511,45 +2511,12 @@ bool DictionaryWordSelectActivity::glossRangeAllowed(const int anchor, const int
 
 const Dictionary::PrefixProbe& DictionaryWordSelectActivity::probeGlossRange(const int lo, const int hi,
                                                                              const std::string& phrase) {
-  if (lo != gloss_->probeLo || hi != gloss_->probeHi || gloss_->useAlt != gloss_->probeAlt) {
-    gloss_->probe = Dictionary::probePrefixIn(glossCtx(), phrase.c_str());
-    gloss_->probeLo = lo;
-    gloss_->probeHi = hi;
-    gloss_->probeAlt = gloss_->useAlt;
-  }
-  return gloss_->probe;
+  return gloss_->probeRange(lo, hi, phrase);
 }
 
 size_t DictionaryWordSelectActivity::readGlossPhraseEntry(const int lo, const int hi, const std::string& phrase,
                                                           const bool cjk) {
-  // A partial match is marked by this prefix on the entry text itself, so fit() wraps it with the
-  // rest and no layout changes. ASCII: the definition fonts draw a missing glyph as a bare '?'.
-  static constexpr char kPartialMark[] = "~ ";
-  static constexpr size_t kPartialMarkLen = sizeof(kPartialMark) - 1;
-  // SSO-sized for up to five CJK characters; a longer range costs one short allocation per step.
-  std::string probe = phrase;
-  bool partial = false;
-  while (!probe.empty()) {
-    // The whole range was just probed by the step check; only the shorter fallbacks read SD.
-    const auto hit = partial ? Dictionary::probePrefixIn(glossCtx(), probe.c_str()) : probeGlossRange(lo, hi, probe);
-    // Nothing starts with the whole phrase: that is a miss, not a partial of a shorter word.
-    if (!partial && !hit.isPrefix) return 0;
-    if (hit.exact) {
-      const size_t lead = partial ? kPartialMarkLen : 0;
-      if (partial) memcpy(gloss_->raw, kPartialMark, kPartialMarkLen);
-      const size_t n =
-          DictGloss::readEntryAt(glossDictFile(), hit.offset, hit.size, gloss_->raw + lead, sizeof(gloss_->raw) - lead);
-      return n > 0 ? n + lead : 0;
-    }
-    // A Latin phrase that misses is simply a miss: trimming "ice cream" a letter at a time
-    // would only find unrelated words.
-    if (!cjk) return 0;
-    size_t cut = probe.size() - 1;
-    while (cut > 0 && (static_cast<unsigned char>(probe[cut]) & 0xC0) == 0x80) cut--;
-    probe.resize(cut);
-    partial = true;
-  }
-  return 0;
+  return gloss_->readPhrase(lo, hi, phrase, cjk);
 }
 
 void DictionaryWordSelectActivity::loadGlossCards() {

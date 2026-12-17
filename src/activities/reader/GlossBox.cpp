@@ -462,17 +462,14 @@ bool GlossBox::measureHanInk() {
   this->hanInkTop = top;
   this->hanInkHeight = height;
   this->ttfInk = renderer.isTtfGlyph(this->fontId, 0x4E2D);
-  this->cellInkMax =
-      this->ttfInk ? kGlossCellInk : std::clamp(kGlossCellInk / height, 2, kGlossMaxCellScale) * height;
-  this->bandHeight = bandStripHeight(this->ascender, this->cellInkMax) +
-                       GlossBox::kBandRows * this->lineHeight + 2 * (kGlossPad + kGlossFrame);
+  this->cellInkMax = this->ttfInk ? kGlossCellInk : std::clamp(kGlossCellInk / height, 2, kGlossMaxCellScale) * height;
+  this->bandHeight = bandStripHeight(this->ascender, this->cellInkMax) + GlossBox::kBandRows * this->lineHeight +
+                     2 * (kGlossPad + kGlossFrame);
   // The cell's ink sits on the box's bottom with the reading above it (see planCells).
-  this->cellHeight =
-      std::max(this->rowsHeight, this->cellInkMax + readingLineHeight(this->ascender) + kCellBottomGap) +
-      2 * (kGlossPad + kGlossFrame);
-  SdDebugLog::log("DGL", "han ink=%d+%d ttf=%d px=%d cell h=%d band h=%d rows h=%d", top, height,
-                  this->ttfInk ? 1 : 0, this->cellInkMax, this->cellHeight, this->bandHeight,
-                  this->baseHeight);
+  this->cellHeight = std::max(this->rowsHeight, this->cellInkMax + readingLineHeight(this->ascender) + kCellBottomGap) +
+                     2 * (kGlossPad + kGlossFrame);
+  SdDebugLog::log("DGL", "han ink=%d+%d ttf=%d px=%d cell h=%d band h=%d rows h=%d", top, height, this->ttfInk ? 1 : 0,
+                  this->cellInkMax, this->cellHeight, this->bandHeight, this->baseHeight);
   return true;
 }
 
@@ -500,8 +497,7 @@ int GlossBox::prepareCellReading(const char* entry, const int maxSyllables) {
   }
   // As the pinyin JMdict and st-zh-cedict write it, whatever the dictionary: "zhōng1", not "Zhōng1" or "zhōng".
   DictGloss::normalizeCellPinyin(this->cellReading, sizeof(this->cellReading));
-  const int width =
-      renderer.getTextAdvanceX(this->fontId, this->cellReading, EpdFontFamily::REGULAR, this->tracking);
+  const int width = renderer.getTextAdvanceX(this->fontId, this->cellReading, EpdFontFamily::REGULAR, this->tracking);
   if (width > 0) return width;
   this->cellReading[0] = '\0';
   return 0;
@@ -524,8 +520,7 @@ void GlossBox::selectDict(const std::string& token) {
   if (const char* other = Dictionary::otherDictFor(token.c_str())) {
     const int idx = dictionaryRegistry.indexOf(other);
     if (idx >= 0) {
-      this->useAlt =
-          openAltDict(DictionaryRegistry::nameHash(dictionaryRegistry.getEntries()[idx].name.c_str()));
+      this->useAlt = openAltDict(DictionaryRegistry::nameHash(dictionaryRegistry.getEntries()[idx].name.c_str()));
     }
   }
 }
@@ -649,224 +644,222 @@ size_t GlossBox::readFallback(const std::string& token) {
 size_t GlossBox::readWord(const std::string& token, const char*& via, std::string& viaForm, char* formNote,
                           const size_t formNoteSize) {
   size_t n = 0;
+  n = DictGloss::readEntry(lookupCtx(), dictFile(), token.c_str(), this->raw, sizeof(this->raw));
+  // A conjugated Japanese word (認めない): its dictionary form, as the full lookup tries it.
+  // Deinflector only -- DictIndex belongs to the page scan here. Also when the exact hit is a
+  // weak one -- a kana token on a kanji word (はいた -> 排他), or a kanji token on a bare
+  // interjection (来た "all right!") -- its form (履く, 来る) wins if there is one.
+  const bool kanjiWordHit = n > 0 && (DictGloss::kanaTokenHitKanjiWord(token.c_str(), this->raw) ||
+                                      DictGloss::kanjiWordHitIsInterjection(token.c_str(), this->raw, n));
+  const uint32_t lastCp = n == 0 || kanjiWordHit ? utf8LastCodepoint(token) : 0;
+  if (lastCp >= 0x3041 && lastCp <= 0x309F) {
+    constexpr size_t kMaxFormProbes = 6;
+    size_t probes = 0;
+    n = 0;
+    // A kana guess that lands on a 【kanji】-labelled entry (とした -> とす -> 賭す) is held back
+    // while a kana-written one (とする) may still turn up.
+    std::string heldForm;
+    // One probe. mustFit: the entry has to carry the class the guess was made as.
+    const auto tryForm = [&](const std::string& form, const WordCondition cond, const bool mustFit) {
+      size_t got = DictGloss::readEntry(lookupCtx(), dictFile(), form.c_str(), this->raw, sizeof(this->raw));
+      if (got > 0 && mustFit && !DictGloss::entryFitsCondition(this->raw, got, cond)) got = 0;
+      if (got > 0 && DictGloss::kanaTokenHitKanjiWord(form.c_str(), this->raw)) {
+        if (heldForm.empty()) heldForm = form;
+        got = 0;
+      }
+      return got;
+    };
+    static constexpr char kSuru[] = "\xE3\x81\x99\xE3\x82\x8B";  // する
+    // Already a する verb (咳払いする): the deinflector hands back the token itself, which the
+    // loop skips, so its noun (咳払い, tagged +する) is tried here.
+    if (token.size() > 6 && token.compare(token.size() - 6, 6, kSuru) == 0) {
+      const std::string noun = token.substr(0, token.size() - 6);
+      n = tryForm(noun, WordCondition::VS, /*mustFit=*/true);
+      probes++;
+      if (n > 0) {
+        via = "form";
+        viaForm = noun;
+      }
+    }
+    const auto cands = Deinflector::deinflect(token);
+    for (size_t ci = 0; ci < cands.size(); ci++) {
+      const auto& c = cands[ci];
+      if (n > 0) break;
+      if (c.text == token) continue;
+      // On the label path a guess must be the class it was guessed as (はいる is godan).
+      n = tryForm(c.text, c.condition, kanjiWordHit);
+      if (n == 0 && c.condition == WordCondition::VS && c.text.size() > 6 &&
+          c.text.compare(c.text.size() - 6, 6, kSuru) == 0 && ++probes < kMaxFormProbes) {
+        // A する noun (キスして -> キスする -> キス): JMdict lists the noun, tagged +する.
+        const std::string noun = c.text.substr(0, c.text.size() - 6);
+        n = tryForm(noun, WordCondition::VS, /*mustFit=*/true);
+        if (n > 0) {
+          via = "form";
+          viaForm = noun;
+          break;
+        }
+      }
+      if (n > 0) {
+        via = "form";
+        viaForm = c.text;
+        Deinflector::describe(cands, ci, formNote, formNoteSize);
+        break;
+      }
+      if (++probes >= kMaxFormProbes) break;
+    }
+    // Honorific お/ご + stem + になる and humble お/ご + stem + する are the verb itself
+    // (お帰りになる -> 帰る, お待ちしております -> 待つ).
+    static constexpr char kNiNaru[] = "\xE3\x81\xAB\xE3\x81\xAA\xE3\x82\x8B";  // になる
+    const bool honorificPrefix =
+        token.size() > 3 && (token.compare(0, 3, "\xE3\x81\x8A") == 0 || token.compare(0, 3, "\xE3\x81\x94") == 0);
+    size_t verbProbes = 0;
+    for (size_t ci = 0; n == 0 && honorificPrefix && !kanjiWordHit && ci < cands.size() && verbProbes < 8; ci++) {
+      const std::string& text = cands[ci].text;
+      const bool naru = text.size() > 9 && text.compare(text.size() - 9, 9, kNiNaru) == 0;
+      const bool suru = !naru && text.size() > 6 && text.compare(text.size() - 6, 6, kSuru) == 0;
+      if (!naru && !suru) continue;
+      const std::string stem = text.substr(3, text.size() - 3 - (naru ? 9 : 6));
+      if (stem.empty()) continue;
+      const auto verbs = Deinflector::deinflect(stem + "\xE3\x81\xBE\xE3\x81\x99");  // ます
+      for (size_t vi = 1; n == 0 && vi < verbs.size() && verbProbes < 8; vi++) {
+        const WordCondition vc = verbs[vi].condition;
+        if (vc != WordCondition::V1 && vc != WordCondition::V5 && vc != WordCondition::VK) continue;
+        verbProbes++;
+        n = tryForm(verbs[vi].text, vc, /*mustFit=*/true);
+        if (n == 0) continue;
+        via = "form";
+        viaForm = verbs[vi].text;
+        char inner[64];
+        Deinflector::describe(cands, ci, inner, sizeof(inner));
+        const char* kind = naru ? "honorific" : "humble";
+        if (std::strncmp(inner, kind, std::strlen(kind)) == 0) {
+          snprintf(formNote, formNoteSize, "%s", inner);
+        } else {
+          snprintf(formNote, formNoteSize, "%s%s%s", kind, inner[0] ? " \xC2\xB7 " : "", inner);
+        }
+      }
+    }
+    if (n == 0 && !heldForm.empty()) {
+      n = DictGloss::readEntry(lookupCtx(), dictFile(), heldForm.c_str(), this->raw, sizeof(this->raw));
+      via = "form-label";
+      viaForm = heldForm;
+    }
+    // A rejected guess may have overwritten the buffer: read the exact hit back.
+    if (n == 0 && kanjiWordHit) {
       n = DictGloss::readEntry(lookupCtx(), dictFile(), token.c_str(), this->raw, sizeof(this->raw));
-      // A conjugated Japanese word (認めない): its dictionary form, as the full lookup tries it.
-      // Deinflector only -- DictIndex belongs to the page scan here. Also when the exact hit is a
-      // weak one -- a kana token on a kanji word (はいた -> 排他), or a kanji token on a bare
-      // interjection (来た "all right!") -- its form (履く, 来る) wins if there is one.
-      const bool kanjiWordHit = n > 0 && (DictGloss::kanaTokenHitKanjiWord(token.c_str(), this->raw) ||
-                                          DictGloss::kanjiWordHitIsInterjection(token.c_str(), this->raw, n));
-      const uint32_t lastCp = n == 0 || kanjiWordHit ? utf8LastCodepoint(token) : 0;
-      if (lastCp >= 0x3041 && lastCp <= 0x309F) {
-        constexpr size_t kMaxFormProbes = 6;
-        size_t probes = 0;
-        n = 0;
-        // A kana guess that lands on a 【kanji】-labelled entry (とした -> とす -> 賭す) is held back
-        // while a kana-written one (とする) may still turn up.
-        std::string heldForm;
-        // One probe. mustFit: the entry has to carry the class the guess was made as.
-        const auto tryForm = [&](const std::string& form, const WordCondition cond, const bool mustFit) {
-          size_t got =
-              DictGloss::readEntry(lookupCtx(), dictFile(), form.c_str(), this->raw, sizeof(this->raw));
-          if (got > 0 && mustFit && !DictGloss::entryFitsCondition(this->raw, got, cond)) got = 0;
-          if (got > 0 && DictGloss::kanaTokenHitKanjiWord(form.c_str(), this->raw)) {
-            if (heldForm.empty()) heldForm = form;
-            got = 0;
-          }
-          return got;
-        };
-        static constexpr char kSuru[] = "\xE3\x81\x99\xE3\x82\x8B";  // する
-        // Already a する verb (咳払いする): the deinflector hands back the token itself, which the
-        // loop skips, so its noun (咳払い, tagged +する) is tried here.
-        if (token.size() > 6 && token.compare(token.size() - 6, 6, kSuru) == 0) {
-          const std::string noun = token.substr(0, token.size() - 6);
-          n = tryForm(noun, WordCondition::VS, /*mustFit=*/true);
-          probes++;
-          if (n > 0) {
-            via = "form";
-            viaForm = noun;
-          }
-        }
-        const auto cands = Deinflector::deinflect(token);
-        for (size_t ci = 0; ci < cands.size(); ci++) {
-          const auto& c = cands[ci];
-          if (n > 0) break;
-          if (c.text == token) continue;
-          // On the label path a guess must be the class it was guessed as (はいる is godan).
-          n = tryForm(c.text, c.condition, kanjiWordHit);
-          if (n == 0 && c.condition == WordCondition::VS && c.text.size() > 6 &&
-              c.text.compare(c.text.size() - 6, 6, kSuru) == 0 && ++probes < kMaxFormProbes) {
-            // A する noun (キスして -> キスする -> キス): JMdict lists the noun, tagged +する.
-            const std::string noun = c.text.substr(0, c.text.size() - 6);
-            n = tryForm(noun, WordCondition::VS, /*mustFit=*/true);
-            if (n > 0) {
-              via = "form";
-              viaForm = noun;
-              break;
-            }
-          }
-          if (n > 0) {
-            via = "form";
-            viaForm = c.text;
-            Deinflector::describe(cands, ci, formNote, formNoteSize);
-            break;
-          }
-          if (++probes >= kMaxFormProbes) break;
-        }
-        // Honorific お/ご + stem + になる and humble お/ご + stem + する are the verb itself
-        // (お帰りになる -> 帰る, お待ちしております -> 待つ).
-        static constexpr char kNiNaru[] = "\xE3\x81\xAB\xE3\x81\xAA\xE3\x82\x8B";  // になる
-        const bool honorificPrefix =
-            token.size() > 3 && (token.compare(0, 3, "\xE3\x81\x8A") == 0 || token.compare(0, 3, "\xE3\x81\x94") == 0);
-        size_t verbProbes = 0;
-        for (size_t ci = 0; n == 0 && honorificPrefix && !kanjiWordHit && ci < cands.size() && verbProbes < 8; ci++) {
-          const std::string& text = cands[ci].text;
-          const bool naru = text.size() > 9 && text.compare(text.size() - 9, 9, kNiNaru) == 0;
-          const bool suru = !naru && text.size() > 6 && text.compare(text.size() - 6, 6, kSuru) == 0;
-          if (!naru && !suru) continue;
-          const std::string stem = text.substr(3, text.size() - 3 - (naru ? 9 : 6));
-          if (stem.empty()) continue;
-          const auto verbs = Deinflector::deinflect(stem + "\xE3\x81\xBE\xE3\x81\x99");  // ます
-          for (size_t vi = 1; n == 0 && vi < verbs.size() && verbProbes < 8; vi++) {
-            const WordCondition vc = verbs[vi].condition;
-            if (vc != WordCondition::V1 && vc != WordCondition::V5 && vc != WordCondition::VK) continue;
-            verbProbes++;
-            n = tryForm(verbs[vi].text, vc, /*mustFit=*/true);
-            if (n == 0) continue;
-            via = "form";
-            viaForm = verbs[vi].text;
-            char inner[64];
-            Deinflector::describe(cands, ci, inner, sizeof(inner));
-            const char* kind = naru ? "honorific" : "humble";
-            if (std::strncmp(inner, kind, std::strlen(kind)) == 0) {
-              snprintf(formNote, formNoteSize, "%s", inner);
-            } else {
-              snprintf(formNote, formNoteSize, "%s%s%s", kind, inner[0] ? " \xC2\xB7 " : "", inner);
-            }
-          }
-        }
-        if (n == 0 && !heldForm.empty()) {
-          n = DictGloss::readEntry(lookupCtx(), dictFile(), heldForm.c_str(), this->raw, sizeof(this->raw));
-          via = "form-label";
-          viaForm = heldForm;
-        }
-        // A rejected guess may have overwritten the buffer: read the exact hit back.
-        if (n == 0 && kanjiWordHit) {
-          n = DictGloss::readEntry(lookupCtx(), dictFile(), token.c_str(), this->raw, sizeof(this->raw));
-          via = "weak-kept";
-        }
-      }
-      if (n == 0 && !this->useAlt && SETTINGS.dictFallbackGroup) {
-        HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossFallback);
-        n = readFallback(token);
-      }
-      // A joined name no dictionary holds whole (ハリー・ポッター, 弗农·德思礼): its first part with an
-      // entry, as the full lookup falls back to its parts -- after the group, where book notes may
-      // hold the name.
-      const char* joiner = n == 0 ? DictionaryLookupController::nameSeparator(token) : nullptr;
-      const size_t joinerLen = joiner ? strlen(joiner) : 0;
-      for (size_t from = 0; n == 0 && joiner && from < token.size();) {
-        const size_t sep = token.find(joiner, from);
-        const size_t end = sep == std::string::npos ? token.size() : sep;
-        const std::string part = token.substr(from, end - from);
-        from = sep == std::string::npos ? token.size() : sep + joinerLen;
-        if (part.size() < 6) continue;  // a CJK part is 3 bytes a character: two at least
-        n = DictGloss::readEntry(lookupCtx(), dictFile(), part.c_str(), this->raw, sizeof(this->raw));
-      }
+      via = "weak-kept";
+    }
+  }
+  if (n == 0 && !this->useAlt && SETTINGS.dictFallbackGroup) {
+    HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossFallback);
+    n = readFallback(token);
+  }
+  // A joined name no dictionary holds whole (ハリー・ポッター, 弗农·德思礼): its first part with an
+  // entry, as the full lookup falls back to its parts -- after the group, where book notes may
+  // hold the name.
+  const char* joiner = n == 0 ? DictionaryLookupController::nameSeparator(token) : nullptr;
+  const size_t joinerLen = joiner ? strlen(joiner) : 0;
+  for (size_t from = 0; n == 0 && joiner && from < token.size();) {
+    const size_t sep = token.find(joiner, from);
+    const size_t end = sep == std::string::npos ? token.size() : sep;
+    const std::string part = token.substr(from, end - from);
+    from = sep == std::string::npos ? token.size() : sep + joinerLen;
+    if (part.size() < 6) continue;  // a CJK part is 3 bytes a character: two at least
+    n = DictGloss::readEntry(lookupCtx(), dictFile(), part.c_str(), this->raw, sizeof(this->raw));
+  }
   return n;
 }
 
 size_t GlossBox::addNote(size_t n, const char* via, const char* formNote, const std::string& token) {
-    if (n > 0) {
-      const bool viaForms = std::strcmp(via, "form") == 0 && formNote[0];
-      char note[112] = "";
-      if (this->grammarStop) {
-        snprintf(note, sizeof(note), viaForms ? "%s (%s)" : "%s", tr(STR_GLOSS_GRAMMAR), formNote);
-      } else if (viaForms) {
-        snprintf(note, sizeof(note), "(%s)", formNote);
-      }
-      if (note[0]) n = DictGloss::insertNote(this->raw, n, sizeof(this->raw), note);
-      if (this->grammarStop) SdDebugLog::log("DGL", "grammar stop '%s' note='%s'", token.c_str(), note);
-    } else if (this->grammarStop) {
-      SdDebugLog::log("DGL", "grammar stop '%s' not in the grammar dictionary", token.c_str());
+  if (n > 0) {
+    const bool viaForms = std::strcmp(via, "form") == 0 && formNote[0];
+    char note[112] = "";
+    if (this->grammarStop) {
+      snprintf(note, sizeof(note), viaForms ? "%s (%s)" : "%s", tr(STR_GLOSS_GRAMMAR), formNote);
+    } else if (viaForms) {
+      snprintf(note, sizeof(note), "(%s)", formNote);
     }
+    if (note[0]) n = DictGloss::insertNote(this->raw, n, sizeof(this->raw), note);
+    if (this->grammarStop) SdDebugLog::log("DGL", "grammar stop '%s' note='%s'", token.c_str(), note);
+  } else if (this->grammarStop) {
+    SdDebugLog::log("DGL", "grammar stop '%s' not in the grammar dictionary", token.c_str());
+  }
   return n;
 }
 
 unsigned long GlossBox::fill(const std::string& token, const std::string& cellWord, const bool warmCell,
                              const size_t n) {
   unsigned long tWarm = 0;
-    constexpr uint8_t kRegularOnly = styleToBitMask(EpdFontFamily::REGULAR);
-    HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossWarmToken);
-    if (!token.empty()) {
-      renderer.ensureSdCardFontReady(this->fontId, token.c_str(), kRegularOnly);
-      if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(this->fontId, token.c_str(), kRegularOnly);
+  constexpr uint8_t kRegularOnly = styleToBitMask(EpdFontFamily::REGULAR);
+  HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossWarmToken);
+  if (!token.empty()) {
+    renderer.ensureSdCardFontReady(this->fontId, token.c_str(), kRegularOnly);
+    if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(this->fontId, token.c_str(), kRegularOnly);
+  }
+  // A word joined across the page edge (业 -> 商业区) shows the whole word's characters in the cell,
+  // so the cell and the reading above it describe the same word.
+  if (warmCell) {
+    renderer.ensureSdCardFontReady(this->fontId, cellWord.c_str(), kRegularOnly);
+    if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(this->fontId, cellWord.c_str(), kRegularOnly);
+  }
+
+  if (n == 0) {
+    this->result.reset();
+    // nullptr, not this->raw: readEntry leaves the buffer holding the PREVIOUS word's entry.
+    planCells(token.c_str(), nullptr);
+    tWarm = millis();
+  } else {
+    // Before any measuring, never after: a codepoint that misses here falls through to
+    // SdCardFont's per-glyph path at ~50 ms each, and one CJK gloss is 30-60 glyphs. Same
+    // ordering, and the same two calls, as prebuildAdvanceTable + prewarmHighlightGlyphs
+    // above — advance table first (measurement), bitmaps second (drawing). Against the gloss
+    // font, which is a different size from the page's, so none of the page's warm glyphs count.
+    // This also covers the variant character, which is part of the entry by definition.
+    HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossWarmEntry);
+    renderer.ensureSdCardFontReady(this->fontId, this->raw, kRegularOnly);
+    if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(this->fontId, this->raw, kRegularOnly);
+
+    // The reading renders bold, which is a separate glyph set. Warmed over the bracketed run
+    // ALONE, never the whole entry: bold Han would double the glyph work on the one path that
+    // runs per keypress, for characters that are never drawn bold. The run is ASCII and its
+    // alphabet is tiny, so after the first few words it is permanently warm. Found on the raw
+    // bytes, which is also where fit() decides whether the run is on the first line.
+    const DictGloss::ReadingSpan reading = DictGloss::findReading(this->raw);
+    if (reading.found) {
+      HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossWarmBold);
+      constexpr uint8_t kBoldOnly = styleToBitMask(EpdFontFamily::BOLD);
+      // JMdict's 【furigana】 after the pinyin is bold too: a few kana, warmed with it.
+      const DictGloss::ReadingSpan furigana = DictGloss::findFurigana(this->raw, reading);
+      const size_t runLen = furigana.found ? furigana.start + furigana.len - reading.start : reading.len;
+      char* const run = this->raw + reading.start;
+      const char saved = run[runLen];
+      run[runLen] = '\0';
+      renderer.ensureSdCardFontReady(this->fontId, run, kBoldOnly);
+      if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(this->fontId, run, kBoldOnly);
+      run[runLen] = saved;
     }
-    // A word joined across the page edge (业 -> 商业区) shows the whole word's characters in the cell,
-    // so the cell and the reading above it describe the same word.
-    if (warmCell) {
-      renderer.ensureSdCardFontReady(this->fontId, cellWord.c_str(), kRegularOnly);
-      if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(this->fontId, cellWord.c_str(), kRegularOnly);
-    }
+    tWarm = millis();
 
-    if (n == 0) {
-      this->result.reset();
-      // nullptr, not this->raw: readEntry leaves the buffer holding the PREVIOUS word's entry.
-      planCells(token.c_str(), nullptr);
-      tWarm = millis();
-    } else {
-      // Before any measuring, never after: a codepoint that misses here falls through to
-      // SdCardFont's per-glyph path at ~50 ms each, and one CJK gloss is 30-60 glyphs. Same
-      // ordering, and the same two calls, as prebuildAdvanceTable + prewarmHighlightGlyphs
-      // above — advance table first (measurement), bitmaps second (drawing). Against the gloss
-      // font, which is a different size from the page's, so none of the page's warm glyphs count.
-      // This also covers the variant character, which is part of the entry by definition.
-      HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossWarmEntry);
-      renderer.ensureSdCardFontReady(this->fontId, this->raw, kRegularOnly);
-      if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(this->fontId, this->raw, kRegularOnly);
+    // Before fit(), which compacts the buffer in place and moves every offset in it. The wrap
+    // width it settles is what the entry is then wrapped to.
+    HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossCells);
+    planCells(cellWord.c_str(), this->raw);
 
-      // The reading renders bold, which is a separate glyph set. Warmed over the bracketed run
-      // ALONE, never the whole entry: bold Han would double the glyph work on the one path that
-      // runs per keypress, for characters that are never drawn bold. The run is ASCII and its
-      // alphabet is tiny, so after the first few words it is permanently warm. Found on the raw
-      // bytes, which is also where fit() decides whether the run is on the first line.
-      const DictGloss::ReadingSpan reading = DictGloss::findReading(this->raw);
-      if (reading.found) {
-        HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossWarmBold);
-        constexpr uint8_t kBoldOnly = styleToBitMask(EpdFontFamily::BOLD);
-        // JMdict's 【furigana】 after the pinyin is bold too: a few kana, warmed with it.
-        const DictGloss::ReadingSpan furigana = DictGloss::findFurigana(this->raw, reading);
-        const size_t runLen = furigana.found ? furigana.start + furigana.len - reading.start : reading.len;
-        char* const run = this->raw + reading.start;
-        const char saved = run[runLen];
-        run[runLen] = '\0';
-        renderer.ensureSdCardFontReady(this->fontId, run, kBoldOnly);
-        if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(this->fontId, run, kBoldOnly);
-        run[runLen] = saved;
-      }
-      tWarm = millis();
-
-      // Before fit(), which compacts the buffer in place and moves every offset in it. The wrap
-      // width it settles is what the entry is then wrapped to.
-      HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossCells);
-      planCells(cellWord.c_str(), this->raw);
-
-      const DictLayout::Measurer measure{this, &GlossBox::measureWidth};
-      const DictLayout::WrapMetrics wrapMetrics{this->wrapWidth, 0, 0, this->tracking};
-      // The reading leaves the rows when it is drawn above the cell, and flows inline otherwise. The
-      // variant is dropped from the text exactly when it is being drawn as a cell instead.
-      DictGloss::FitOptions opts;
-      opts.dropLeadingField = this->dropField;
-      opts.omitReading = this->readingInCell && !this->readingPartial;
-      // The box may be taller than the default rows (grown for a cell): fill what fits.
-      opts.maxRows = this->bandCount > 0
-                         ? GlossBox::kBandRows
-                         : std::clamp((this->baseHeight - 2 * kGlossFrame - kGlossPadTop - kGlossPad) /
-                                          std::max(1, this->lineHeight),
-                                      1, static_cast<int>(DictGloss::GlossResult::kMaxRows));
-      HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossFit);
-      DictGloss::fit(this->raw, wrapMetrics, measure, this->result, opts);
-    }
+    const DictLayout::Measurer measure{this, &GlossBox::measureWidth};
+    const DictLayout::WrapMetrics wrapMetrics{this->wrapWidth, 0, 0, this->tracking};
+    // The reading leaves the rows when it is drawn above the cell, and flows inline otherwise. The
+    // variant is dropped from the text exactly when it is being drawn as a cell instead.
+    DictGloss::FitOptions opts;
+    opts.dropLeadingField = this->dropField;
+    opts.omitReading = this->readingInCell && !this->readingPartial;
+    // The box may be taller than the default rows (grown for a cell): fill what fits.
+    opts.maxRows = this->bandCount > 0 ? GlossBox::kBandRows
+                                       : std::clamp((this->baseHeight - 2 * kGlossFrame - kGlossPadTop - kGlossPad) /
+                                                        std::max(1, this->lineHeight),
+                                                    1, static_cast<int>(DictGloss::GlossResult::kMaxRows));
+    HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossFit);
+    DictGloss::fit(this->raw, wrapMetrics, measure, this->result, opts);
+  }
   return tWarm;
 }
 
@@ -905,8 +898,7 @@ void GlossBox::draw(const int frame, const char* tag) {
     int bandW = 0;
     for (int i = 0; i < this->bandCount; i++) bandW += this->bandColW[i] + (i > 0 ? kBandColGap : 0);
     if (this->bandWholeReading) {
-      const int w =
-          renderer.getTextAdvanceX(this->fontId, this->cellReading, EpdFontFamily::REGULAR, this->tracking);
+      const int w = renderer.getTextAdvanceX(this->fontId, this->cellReading, EpdFontFamily::REGULAR, this->tracking);
       renderer.drawText(this->fontId, x0 + std::max(0, (bandW - w) / 2), textY, this->cellReading, true,
                         EpdFontFamily::REGULAR, BidiUtils::BidiBaseDir::AUTO, this->tracking);
     }
@@ -951,16 +943,15 @@ void GlossBox::draw(const int frame, const char* tag) {
     const int px = this->cellInk;
     const int hanInk = this->hanInkHeight;
     const int glyphTop = this->readingInCell ? cellTop + areaHeight - kCellBottomGap - px -
-                                                     (this->ascender - this->hanInkTop) * px / hanInk
-                                               : cellTop + (areaHeight - this->ascender * px / hanInk) / 2;
+                                                   (this->ascender - this->hanInkTop) * px / hanInk
+                                             : cellTop + (areaHeight - this->ascender * px / hanInk) / 2;
     const unsigned long tCells = millis();
     int ttfCells = 0;
     int cellX = this->x + kGlossFrame + kGlossPad;
     if (this->readingInCell) {
-      const int w =
-          renderer.getTextAdvanceX(this->fontId, this->cellReading, EpdFontFamily::REGULAR, this->tracking);
-      renderer.drawText(this->fontId, cellX + std::max(0, (this->tokenCellW - w) / 2), textY, this->cellReading,
-                        true, EpdFontFamily::REGULAR, BidiUtils::BidiBaseDir::AUTO, this->tracking);
+      const int w = renderer.getTextAdvanceX(this->fontId, this->cellReading, EpdFontFamily::REGULAR, this->tracking);
+      renderer.drawText(this->fontId, cellX + std::max(0, (this->tokenCellW - w) / 2), textY, this->cellReading, true,
+                        EpdFontFamily::REGULAR, BidiUtils::BidiBaseDir::AUTO, this->tracking);
     }
 
     const uint32_t cells[2] = {this->tokenCp, this->variantCp};
@@ -1072,3 +1063,43 @@ void GlossBox::draw(const int frame, const char* tag) {
   this->drawnHeight = this->height;
 }
 
+const Dictionary::PrefixProbe& GlossBox::probeRange(const int lo, const int hi, const std::string& phrase) {
+  if (lo != this->probeLo || hi != this->probeHi || this->useAlt != this->probeAlt) {
+    this->probe = Dictionary::probePrefixIn(lookupCtx(), phrase.c_str());
+    this->probeLo = lo;
+    this->probeHi = hi;
+    this->probeAlt = this->useAlt;
+  }
+  return this->probe;
+}
+
+size_t GlossBox::readPhrase(const int lo, const int hi, const std::string& phrase, const bool cjk) {
+  // A partial match is marked by this prefix on the entry text itself, so fit() wraps it with the
+  // rest and no layout changes. ASCII: the definition fonts draw a missing glyph as a bare '?'.
+  static constexpr char kPartialMark[] = "~ ";
+  static constexpr size_t kPartialMarkLen = sizeof(kPartialMark) - 1;
+  // SSO-sized for up to five CJK characters; a longer range costs one short allocation per step.
+  std::string probe = phrase;
+  bool partial = false;
+  while (!probe.empty()) {
+    // The whole range was just probed by the step check; only the shorter fallbacks read SD.
+    const auto hit = partial ? Dictionary::probePrefixIn(lookupCtx(), probe.c_str()) : probeRange(lo, hi, probe);
+    // Nothing starts with the whole phrase: that is a miss, not a partial of a shorter word.
+    if (!partial && !hit.isPrefix) return 0;
+    if (hit.exact) {
+      const size_t lead = partial ? kPartialMarkLen : 0;
+      if (partial) memcpy(this->raw, kPartialMark, kPartialMarkLen);
+      const size_t n =
+          DictGloss::readEntryAt(dictFile(), hit.offset, hit.size, this->raw + lead, sizeof(this->raw) - lead);
+      return n > 0 ? n + lead : 0;
+    }
+    // A Latin phrase that misses is simply a miss: trimming "ice cream" a letter at a time
+    // would only find unrelated words.
+    if (!cjk) return 0;
+    size_t cut = probe.size() - 1;
+    while (cut > 0 && (static_cast<unsigned char>(probe[cut]) & 0xC0) == 0x80) cut--;
+    probe.resize(cut);
+    partial = true;
+  }
+  return 0;
+}

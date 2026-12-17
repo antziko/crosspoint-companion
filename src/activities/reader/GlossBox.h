@@ -106,8 +106,8 @@ class GlossBox {
   // The range phrase `result` was peeked for, named in the box when it misses. Empty for a
   // single word.
   char missPhrase[40] = "";
-  int y = 0;                    // top edge the box belongs at for the current selection
-  bool place = false;           // false = neither side fits this selection; show no box
+  int y = 0;               // top edge the box belongs at for the current selection
+  bool place = false;      // false = neither side fits this selection; show no box
   int drawnY = kNotDrawn;  // top edge of the box the framebuffer currently holds
 
   // Fixed for the session by initGloss(): neither orientation nor the page margins can change
@@ -214,6 +214,13 @@ class GlossBox {
   HalFile& dictFile() { return useAlt ? alt->dict : dict; }
   // Points the gloss at the grammar dictionary; false when it is not installed or not plain text.
   bool useGrammarDict();
+
+  // probePrefixIn for the whole range [lo, hi], served from the one-entry probe cache.
+  const Dictionary::PrefixProbe& probeRange(int lo, int hi, const std::string& phrase);
+  // The entry for the multi-word range [lo, hi] (joined as `phrase`) into raw. A CJK phrase that
+  // only begins a longer headword falls back to its longest leading headword, marked "~" as
+  // partial. 0 when nothing starts with the phrase.
+  size_t readPhrase(int lo, int hi, const std::string& phrase, bool cjk);
 
   // The entry for one word into raw: exact, then (Japanese) its dictionary forms, the group's
   // other dictionaries, and a joined name's parts. via/viaForm say how it was found; formNote
