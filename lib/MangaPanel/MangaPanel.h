@@ -118,9 +118,13 @@ class MangaBook {
   bool hasToc() const { return !tocEntries.empty(); }
 
   static bool isMangaFolder(const std::string& folderPath);
+  // A .matcha volume, or a folder holding panels.idx (one SD probe).
+  static bool isMangaBook(const std::string& path);
   // The book's cache directory. A .matcha volume shares it with the folder it was packed from, so
   // replacing one with the other keeps progress and bookmarks.
   static std::string cachePathFor(const std::string& bookPath);
+  // Reading progress 0-100 from progress.bin and the panels.idx header alone; -1 when unread.
+  static int readProgressPercent(const std::string& bookPath);
 
  private:
   std::string folderPath;

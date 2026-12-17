@@ -4,6 +4,7 @@
 #include <FsHelpers.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <MangaPanel.h>
 #include <Memory.h>
 #include <SdDebugLog.h>
 #include <Xtc.h>
@@ -219,6 +220,9 @@ void clearBookCache(const std::string& path) {
     Epub(path, "/.crosspoint").clearCache();
   } else if (FsHelpers::hasXtcExtension(path)) {
     Xtc(path, "/.crosspoint").clearCache();
+  } else if (manga::MangaBook::isMangaBook(path)) {
+    const std::string cache = manga::MangaBook::cachePathFor(path);
+    if (Storage.exists(cache.c_str())) Storage.removeDir(cache.c_str());
   } else {
     return;
   }

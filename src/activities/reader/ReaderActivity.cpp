@@ -236,7 +236,7 @@ void ReaderActivity::onEnter() {
   sdFontSystem.ensureLoaded(renderer);
 
   currentBookPath = initialBookPath;
-  if (MangaReaderActivity::isMangaBook(initialBookPath)) {
+  if (manga::MangaBook::isMangaBook(initialBookPath)) {
     onGoToMangaReader(initialBookPath);
   } else if (isImageFile(initialBookPath)) {
     onGoToBmpViewer(initialBookPath);

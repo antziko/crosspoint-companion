@@ -75,6 +75,11 @@ bool MangaBook::isMangaFolder(const std::string& folderPath) {
   return Storage.exists(idxPath.c_str());
 }
 
+bool MangaBook::isMangaBook(const std::string& path) {
+  if (FsHelpers::hasMatchaExtension(path)) return true;
+  return !path.empty() && isMangaFolder(path);
+}
+
 std::string MangaBook::getTitle() const {
   if (!metaTitle.empty()) return metaTitle;
   auto pos = folderPath.find_last_of('/');
@@ -195,6 +200,28 @@ std::string MangaBook::cachePathFor(const std::string& bookPath) {
   snprintf(buf, sizeof(buf), "/.crosspoint/manga_%zu",
            std::hash<std::string_view>{}(FsHelpers::stripMatchaExtension(bookPath)));
   return std::string(buf);
+}
+
+int MangaBook::readProgressPercent(const std::string& bookPath) {
+  uint8_t data[4];
+  {
+    HalFile f;
+    if (!Storage.openFileForRead("MNG", cachePathFor(bookPath) + "/progress.bin", f) || f.read(data, 4) != 4) {
+      return -1;
+    }
+  }
+  std::string idxPath = bookPath;
+  if (idxPath.back() != '/') idxPath += '/';
+  idxPath += "panels.idx";
+  uint8_t header[8];
+  HalFile f;
+  if (!Storage.openFileForRead("MNG", idxPath, f) || f.read(header, 8) != 8) return -1;
+  const uint32_t count = readU32(header + 4);
+  if (count == 0) return -1;
+  const uint32_t page = readU32(data);
+  // Page N of the book reads as (N + 1) / count, as the reader's status bar shows it; past the end is Finished.
+  if (page >= count) return 100;
+  return static_cast<int>((page + 1) * 100 / count);
 }
 
 bool MangaBook::load() {

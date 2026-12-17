@@ -4,6 +4,7 @@
 #include <FsHelpers.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <MangaPanel.h>
 #include <Memory.h>
 #include <Xtc.h>
 #include <freertos/FreeRTOS.h>
@@ -103,6 +104,11 @@ void walk(WalkState& st, HalFile& dir, const std::string& path, const int depth)
     std::string child = path == "/" ? "/" + std::string(name) : path + "/" + std::string(name);
     if (isDir) {
       if (depth >= MAX_DEPTH || (depth == 0 && isSkippedRoot(name))) continue;
+      // A converted manga folder is one book, not a folder of pages.
+      if (manga::MangaBook::isMangaFolder(child)) {
+        st.books.add(child);
+        continue;
+      }
       // SdFat trims these during path lookup; walk the folder the stored paths will open.
       if (name.front() == ' ' || name.back() == ' ' || name.back() == '.') {
         entry.close();
@@ -164,6 +170,13 @@ RecentBook readMetadata(const std::string& path) {
       book.author = xtc->getAuthor();
       book.coverBmpPath = xtc->getThumbBmpPath();
     }
+  } else if (manga::MangaBook::isMangaBook(path)) {
+    auto manga = makeUniqueNoThrow<manga::MangaBook>(path);
+    if (manga && manga->loadMeta()) {
+      book.title = manga->getTitle();
+      book.author = manga->getAuthor();
+    }
+    if (manga) book.coverBmpPath = manga->getThumbBmpPath();
   }
   if (book.title.empty()) book.title = std::string(libraryorder::Builder::fileStem(path));
   return book;
@@ -183,7 +196,8 @@ bool isBookFile(const std::string_view name) {
     if (equalsLowerAscii(name, file)) return false;
   }
   if (FsHelpers::isTranslationSidecar(name)) return false;
-  return FsHelpers::hasReflowableBookExtension(name) || FsHelpers::hasXtcExtension(name);
+  return FsHelpers::hasReflowableBookExtension(name) || FsHelpers::hasXtcExtension(name) ||
+         FsHelpers::hasMatchaExtension(name);
 }
 
 bool scannedThisSession() { return scanned; }

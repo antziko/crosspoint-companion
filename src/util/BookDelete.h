@@ -1,7 +1,9 @@
 #pragma once
 
+#include <FsHelpers.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <MangaPanel.h>
 
 #include <string>
 
@@ -13,7 +15,9 @@
 inline bool deleteBookFromDevice(const std::string& path) {
   LOG_INF("BOOK", "Deleting %s", path.c_str());
   clearBookCache(path);
-  if (!Storage.remove(path.c_str())) {
+  // A manga folder (panels.idx) is the book itself: its pages go with it.
+  const bool mangaFolder = !FsHelpers::hasMatchaExtension(path) && manga::MangaBook::isMangaFolder(path);
+  if (!(mangaFolder ? Storage.removeDir(path.c_str()) : Storage.remove(path.c_str()))) {
     LOG_ERR("BOOK", "Failed to delete %s", path.c_str());
     return false;
   }

@@ -234,9 +234,11 @@ Rect UITheme::getSafeHeaderRect(const GfxRenderer& renderer) {
 }
 
 namespace {
-// Epub::getThumbBmpPath's gray suffix; only EPUB caches make gray thumbnails.
+// Epub::getThumbBmpPath's gray suffix; EPUB and manga caches make gray thumbnails, XTC does not.
 const char* grayThumbSuffix(const std::string& coverBmpPath) {
-  return coverBmpPath.find("/epub_") != std::string::npos ? Epub::grayThumbSuffix() : "";
+  return coverBmpPath.find("/epub_") != std::string::npos || coverBmpPath.find("/manga_") != std::string::npos
+             ? Epub::grayThumbSuffix()
+             : "";
 }
 }  // namespace
 

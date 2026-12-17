@@ -9,6 +9,7 @@
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <MangaPanel.h>
 #include <Memory.h>
 #include <SdCardFont.h>  // getStats() on each resident SD font, for the HOME paint line
 #include <SdDebugLog.h>
@@ -121,6 +122,8 @@ void HomeActivity::resolveGridCoverPaths() {
         continue;
       }
       book.coverBmpPath = xtc->getThumbBmpPath();
+    } else if (manga::MangaBook::isMangaBook(book.path)) {
+      book.coverBmpPath = manga::MangaBook(book.path).getThumbBmpPath();
     }
   }
 }
@@ -167,6 +170,16 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
       }
       if (xtc->generateThumbBmp(height)) return;
     }
+  } else if (manga::MangaBook::isMangaBook(book.path)) {
+    const manga::MangaBook manga(book.path);
+    book.coverBmpPath = manga.getThumbBmpPath();
+    if (Storage.exists(manga.getThumbBmpPath(height).c_str())) return;
+    if (!showingLoading) {
+      showingLoading = true;
+      popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+      GUI.fillPopupProgress(renderer, popupRect, 0);
+    }
+    if (manga.generateThumbBmp(height)) return;
   }
   book.coverBmpPath.clear();
 }
@@ -281,6 +294,18 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
           coverRendered = false;
           requestUpdate();
         }
+      } else if (manga::MangaBook::isMangaBook(book.path)) {
+        if (!showingLoading) {
+          showingLoading = true;
+          popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+        }
+        GUI.fillPopupProgress(renderer, popupRect, 10 + progress * (90 / recentBooks.size()));
+        const bool ok = manga::MangaBook(book.path).generateThumbBmp(coverHeight);
+        SdDebugLog::log("COVER", "manga thumb %s: free=%u largest=%u path=%s", ok ? "ok" : "FAILED",
+                        (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                        book.path.c_str());
+        coverRendered = false;
+        requestUpdate();
       }
     }
     progress++;

@@ -45,9 +45,7 @@ constexpr const char* PANEL_CROP_SUBDIR = "panels";
 constexpr const char* BOOKMARKS_FILE = "/pagemarks.bin";
 constexpr const char* SOURCE_SIZE_FILE = "/source.size";
 
-uint32_t readU32(const uint8_t* p) {
-  return p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<uint32_t>(p[3]) << 24);
-}
+uint32_t readU32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<uint32_t>(p[3]) << 24); }
 
 void writeU32(uint8_t* p, const uint32_t v) {
   p[0] = v & 0xFF;
@@ -63,11 +61,6 @@ bool isDerivedCacheFile(const char* name) {
 }
 
 }  // namespace
-
-bool MangaReaderActivity::isMangaBook(const std::string& path) {
-  if (FsHelpers::hasMatchaExtension(path)) return true;
-  return !path.empty() && manga::MangaBook::isMangaFolder(path);
-}
 
 MangaReaderActivity::MangaReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string bookPath,
                                          std::unique_ptr<manga::MangaBook> book, const int initialRefreshCountdown)
@@ -109,8 +102,8 @@ void MangaReaderActivity::onEnter() {
   constexpr uint32_t startupFloor = PREFETCH_HEAP_FLOOR + PREFETCH_TASK_STACK + 8 * 1024;
   if (ESP.getFreeHeap() < startupFloor) {
     SdDebugLog::log("MANGA", "prefetch off: free=%u", static_cast<unsigned>(ESP.getFreeHeap()));
-  } else if (xTaskCreate(&prefetchTaskTrampoline, "MangaPrefetch", PREFETCH_TASK_STACK, this, 1,
-                         &prefetchTaskHandle) != pdPASS) {
+  } else if (xTaskCreate(&prefetchTaskTrampoline, "MangaPrefetch", PREFETCH_TASK_STACK, this, 1, &prefetchTaskHandle) !=
+             pdPASS) {
     prefetchTaskHandle = nullptr;
     LOG_ERR("MANGA", "Failed to create prefetch worker");
   }
@@ -502,8 +495,9 @@ void MangaReaderActivity::loop() {
     requestUpdate();
     return;
   }
-  if (ReaderUtils::handleBackNavigation(mappedInput, activityManager, bookPath.c_str(),
-                                        {this, [](void* ctx) { static_cast<MangaReaderActivity*>(ctx)->onGoHome(); }})) {
+  if (ReaderUtils::handleBackNavigation(
+          mappedInput, activityManager, bookPath.c_str(),
+          {this, [](void* ctx) { static_cast<MangaReaderActivity*>(ctx)->onGoHome(); }})) {
     return;
   }
 
@@ -692,8 +686,8 @@ void MangaReaderActivity::ensureBlock(const std::string& key, const std::string&
   if (block && blockKey == key) return;
   block.reset();
   blockKey.clear();
-  block = makeUniqueNoThrow<ImageBlock>(drawSpec.path, std::string(), static_cast<int16_t>(g.w),
-                                        static_cast<int16_t>(g.h));
+  block =
+      makeUniqueNoThrow<ImageBlock>(drawSpec.path, std::string(), static_cast<int16_t>(g.w), static_cast<int16_t>(g.h));
   if (!block) {
     LOG_ERR("MANGA", "OOM: ImageBlock");
     return;
@@ -772,8 +766,8 @@ void MangaReaderActivity::renderPanelZoom() {
   }
   panelPrefetchArmed = true;
 
-  const Geom g = fitPanel(panelDims[panel].w, panelDims[panel].h, baseFrame, turnedFrame,
-                          SETTINGS.rotateMangaPanels != 0);
+  const Geom g =
+      fitPanel(panelDims[panel].w, panelDims[panel].h, baseFrame, turnedFrame, SETTINGS.rotateMangaPanels != 0);
   if (g.rotated) {
     renderer.setOrientation(static_cast<GfxRenderer::Orientation>((renderer.getOrientation() + 3) % 4));
   }
@@ -837,8 +831,8 @@ void MangaReaderActivity::presentView(const bool monochrome, const bool deferGra
   const uint8_t aaMode = SETTINGS.getReaderTextAntiAliasing();
   const bool bwImages = SETTINGS.imageRendering == CrossPointSettings::IMAGES_DISPLAY_BW;
   const bool absolute = !monochrome && ReaderUtils::absoluteGrayImagePage(renderer, /*hasLargeImage=*/true);
-  const bool oneBit = !absolute && (ReaderUtils::oneBitImagePanel(renderer) ||
-                                    aaMode == CrossPointSettings::TEXT_AA_OFF || bwImages);
+  const bool oneBit =
+      !absolute && (ReaderUtils::oneBitImagePanel(renderer) || aaMode == CrossPointSettings::TEXT_AA_OFF || bwImages);
   renderer.setOneBitImages(oneBit);
   cacheMode = CacheMode{oneBit, renderer.imageDitherBlueNoise(), renderer.imageToneGamma()};
   cacheModeKnown.store(true, std::memory_order_release);
@@ -1041,7 +1035,8 @@ void MangaReaderActivity::workerWarm() {
   setPixelToneGamma(job.mode.toneGammaX100);
   if (decoder->decodeToFramebuffer(job.imgPath, renderer, config)) {
     if (!Storage.rename(tmpPath.c_str(), job.cachePath.c_str())) {
-      if (!Storage.exists(job.cachePath.c_str())) LOG_ERR("MANGA", "Prefetch publish failed: %s", job.cachePath.c_str());
+      if (!Storage.exists(job.cachePath.c_str()))
+        LOG_ERR("MANGA", "Prefetch publish failed: %s", job.cachePath.c_str());
       Storage.remove(tmpPath.c_str());
     }
     prefetchResult.completed = true;
@@ -1059,8 +1054,8 @@ std::string MangaReaderActivity::viewText(const bool translation) const {
     if (!out.empty()) out += '\n';
     out += text;
   };
-  const bool onPanel = viewMode == ViewMode::PanelZoom && currentPanel >= 0 &&
-                       currentPanel < static_cast<int>(panels.size());
+  const bool onPanel =
+      viewMode == ViewMode::PanelZoom && currentPanel >= 0 && currentPanel < static_cast<int>(panels.size());
   for (int i = 0; i < static_cast<int>(panels.size()); i++) {
     if (onPanel && i != currentPanel) continue;
     if (translation) {
@@ -1126,8 +1121,8 @@ void MangaReaderActivity::onMenuAction(const int action) {
           [this](const ActivityResult& result) {
             if (!result.isCancelled) {
               if (const auto* pct = std::get_if<PercentResult>(&result.data)) {
-                goToPage(static_cast<uint32_t>(static_cast<uint64_t>(pageCount()) * std::clamp(pct->percent, 0, 100) /
-                                               100));
+                goToPage(
+                    static_cast<uint32_t>(static_cast<uint64_t>(pageCount()) * std::clamp(pct->percent, 0, 100) / 100));
               }
             }
             requestUpdate();

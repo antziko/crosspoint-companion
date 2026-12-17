@@ -35,9 +35,6 @@ class MangaReaderActivity final : public Activity {
   bool preventAutoSleep() override { return automaticPageTurnActive; }
   ScreenshotInfo getScreenshotInfo() const override;
 
-  // A path that opens in this reader: a .matcha volume or a folder with panels.idx.
-  static bool isMangaBook(const std::string& path);
-
  private:
   enum class ViewMode : uint8_t { FullPage, PanelZoom };
 

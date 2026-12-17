@@ -7,6 +7,7 @@
 #include <HalStorage.h>
 #include <I18n.h>
 #include <LibraryText.h>
+#include <MangaPanel.h>
 #include <SdDebugLog.h>
 #include <Utf8.h>
 #include <Xtc.h>
@@ -1502,6 +1503,8 @@ void RecentBooksActivity::loadShelfCovers() {
         GfxRenderer::FrameBufferLoan loan(renderer);
         ok = xtc.generateThumbBmp(coverHeight);
       }
+    } else if (manga::MangaBook::isMangaBook(book.path)) {
+      ok = manga::MangaBook(book.path).generateThumbBmp(coverHeight);
     }
     if (ok) generated++;
     // Deliberately NOT clearing book.coverBmpPath on failure: generation can

@@ -5,6 +5,7 @@
 #include <FsHelpers.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <MangaPanel.h>
 #include <Memory.h>
 #include <Xtc.h>
 
@@ -63,5 +64,6 @@ int loadBookProgress(const std::string& path) {
     if (page >= xtc->getPageCount()) return 100;
     return xtc->calculateProgress(page);
   }
+  if (manga::MangaBook::isMangaBook(path)) return manga::MangaBook::readProgressPercent(path);
   return -1;
 }
