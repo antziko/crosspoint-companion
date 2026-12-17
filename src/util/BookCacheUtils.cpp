@@ -209,10 +209,12 @@ bool isBookCacheDirectoryName(const char* name) {
   constexpr char EPUB_PREFIX[] = "epub_";
   constexpr char TXT_PREFIX[] = "txt_";
   constexpr char XTC_PREFIX[] = "xtc_";
+  constexpr char MANGA_PREFIX[] = "manga_";
 
   return strncmp(name, EPUB_PREFIX, std::size(EPUB_PREFIX) - 1) == 0 ||
          strncmp(name, TXT_PREFIX, std::size(TXT_PREFIX) - 1) == 0 ||
-         strncmp(name, XTC_PREFIX, std::size(XTC_PREFIX) - 1) == 0;
+         strncmp(name, XTC_PREFIX, std::size(XTC_PREFIX) - 1) == 0 ||
+         strncmp(name, MANGA_PREFIX, std::size(MANGA_PREFIX) - 1) == 0;
 }
 
 void clearBookCache(const std::string& path) {
@@ -223,6 +225,9 @@ void clearBookCache(const std::string& path) {
   } else if (manga::MangaBook::isMangaBook(path)) {
     const std::string cache = manga::MangaBook::cachePathFor(path);
     if (Storage.exists(cache.c_str())) Storage.removeDir(cache.c_str());
+    unreadbooks::invalidate();
+    removeCacheLabel(cache.substr(cache.rfind('/') + 1));
+    return;
   } else {
     return;
   }

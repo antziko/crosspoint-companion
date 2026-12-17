@@ -87,6 +87,7 @@ void MangaReaderActivity::onEnter() {
 
   Storage.mkdir(book->getCachePath().c_str());
   dropCachesIfSourceChanged();
+  writeCacheLabel();
 
   {
     std::string subdir = book->getFolder();
@@ -221,6 +222,27 @@ void MangaReaderActivity::dropCachesIfSourceChanged() const {
   writeU32(data, size);
   HalFile out;
   if (Storage.openFileForWrite("MANGA", stampPath, out)) out.write(data, sizeof(data));
+}
+
+// "<manga_hash>--<title>-by-<author>.txt" next to the cache folder, as EPUB writes it: Reading
+// Stats names the book from it.
+void MangaReaderActivity::writeCacheLabel() const {
+  const std::string cachePath = book->getCachePath();
+  const size_t slash = cachePath.rfind('/');
+  if (slash == std::string::npos) return;
+  char titleBuf[80];
+  char authorBuf[64];
+  FsHelpers::sanitizePathComponentForFat32(book->getTitle().c_str(), titleBuf, sizeof(titleBuf));
+  FsHelpers::sanitizePathComponentForFat32(book->getAuthor().c_str(), authorBuf, sizeof(authorBuf));
+  std::string labelPath = cachePath + "--" + (titleBuf[0] != '\0' ? titleBuf : "untitled");
+  if (authorBuf[0] != '\0') {
+    labelPath += "-by-";
+    labelPath += authorBuf;
+  }
+  labelPath += ".txt";
+  if (Storage.exists(labelPath.c_str())) return;
+  HalFile label;
+  Storage.openFileForWrite("MANGA", labelPath, label);  // empty: the name carries it
 }
 
 void MangaReaderActivity::captureFrames() {

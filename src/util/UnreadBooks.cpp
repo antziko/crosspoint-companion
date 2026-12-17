@@ -56,6 +56,7 @@ size_t pathHash(const std::string_view path) { return std::hash<std::string_view
 // The book's cache folder, as its reader creates it.
 std::string cachePathOf(const std::string& path) {
   if (FsHelpers::hasXtcExtension(path)) return Xtc(path, CACHE_DIR).getCachePath();
+  if (manga::MangaBook::isMangaBook(path)) return manga::MangaBook::cachePathFor(path);
   return Epub(path, CACHE_DIR).getCachePath();
 }
 

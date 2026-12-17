@@ -256,6 +256,7 @@ class MangaReaderActivity final : public Activity {
   bool atEndOfBook() const { return currentPage >= pageCount(); }
   void commitOpenBook();
   void dropCachesIfSourceChanged() const;
+  void writeCacheLabel() const;
   void captureFrames();
   void loadCurrentPagePanels();
   std::string panelCropPathExt(uint32_t page, int panelIdx, const char* ext) const;
