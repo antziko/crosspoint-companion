@@ -129,14 +129,31 @@ void MangaReaderActivity::onEnter() {
   loadProgress();
   loadBookmarks();
 
-  // The book's own settings: its dictionary and card style (a first open follows the globals).
+  // The book's own dictionary and card style. Manga has no per-book page settings (its Text
+  // Settings shows only Dictionary and Cards), so margins, Text AA and fonts follow the globals.
   {
-    CrossPointSettings::ReaderOverride bookOverride;
-    if (!ReaderSettingsIO::load(book->getCachePath(), bookOverride)) {
-      bookOverride = ReaderSettingsIO::seedFromGlobals();
-      if (!ReaderSettingsIO::write(book->getCachePath(), bookOverride)) {
-        LOG_ERR("MANGA", "Failed to seed per-book settings");
-      }
+    using RO = CrossPointSettings::ReaderOverride;
+    RO bookOverride = ReaderSettingsIO::seedFromGlobals();
+    RO saved;
+    if (ReaderSettingsIO::load(book->getCachePath(), saved)) {
+      bookOverride.minSessionMinutes = saved.minSessionMinutes;
+      bookOverride.swapWordSelectAxes = saved.swapWordSelectAxes;
+      bookOverride.inlineGlossEnabled = saved.inlineGlossEnabled;
+      bookOverride.dictLineSpacing = saved.dictLineSpacing;
+      bookOverride.dictFontPointSize = saved.dictFontPointSize;
+      bookOverride.dictCharacterSpacing = saved.dictCharacterSpacing;
+      bookOverride.otherDictFontPointSize = saved.otherDictFontPointSize;
+      bookOverride.otherDictLineSpacing = saved.otherDictLineSpacing;
+      bookOverride.otherDictCharSpacing = saved.otherDictCharSpacing;
+      bookOverride.dictParaSpacing = saved.dictParaSpacing;
+      bookOverride.otherDictParaSpacing = saved.otherDictParaSpacing;
+      bookOverride.cardFontPointSize = saved.cardFontPointSize;
+      bookOverride.cardLineSpacingIdx = saved.cardLineSpacingIdx;
+      bookOverride.cardCharSpacingIdx = saved.cardCharSpacingIdx;
+      bookOverride.cardOtherFontPointSize = saved.cardOtherFontPointSize;
+      bookOverride.cardStyle = saved.cardStyle;
+    } else if (!ReaderSettingsIO::write(book->getCachePath(), bookOverride)) {
+      LOG_ERR("MANGA", "Failed to seed per-book settings");
     }
     SETTINGS.setReaderOverride(bookOverride);
   }
