@@ -96,9 +96,13 @@ class FrontlightPanelActivity final : public Activity, private UiAppHost {
   // not use this — it closes the panel and promotes the repaint underneath
   // instead (GfxRenderer::promoteNextRefresh).
   bool cleanRefreshPending = false;
+  // Opened over a picture drawn turned (a manga panel): the sheet is drawn and touched in that
+  // orientation, and the renderer's own is put back on exit. -1 = the renderer's.
+  int drawOrientation = -1;
+  int savedOrientation = -1;
 
  public:
-  explicit FrontlightPanelActivity(GfxRenderer& renderer, MappedInputManager& mappedInput);
+  explicit FrontlightPanelActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, int drawOrientation = -1);
   void onEnter() override;
   void onExit() override;
   void loop() override;

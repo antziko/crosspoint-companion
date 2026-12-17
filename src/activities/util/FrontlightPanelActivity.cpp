@@ -94,14 +94,20 @@ uint8_t percentFromPermille(const int16_t permille) {
 }
 }  // namespace
 
-FrontlightPanelActivity::FrontlightPanelActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
-    : Activity("FrontlightPanel", renderer, mappedInput), UiAppHost(renderer) {
+FrontlightPanelActivity::FrontlightPanelActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+                                                 const int drawOrientation)
+    : Activity("FrontlightPanel", renderer, mappedInput), UiAppHost(renderer), drawOrientation(drawOrientation) {
   // Tile names use the smallest font; nothing else on the sheet draws in the label slot.
   uiTarget.setFont(fui::GfxRendererTarget::FONT_LABEL, SMALL_FONT_ID);
 }
 
 void FrontlightPanelActivity::onEnter() {
   Activity::onEnter();
+  if (drawOrientation >= 0) {
+    RenderLock lock(*this);
+    savedOrientation = renderer.getOrientation();
+    renderer.setOrientation(static_cast<GfxRenderer::Orientation>(drawOrientation));
+  }
 
   // A stored 0% predates the 1% floor (or came from the web settings): show it
   // as the floor rather than a level the slider can no longer produce. onExit
@@ -158,6 +164,10 @@ void FrontlightPanelActivity::persistLightSettings() {
 
 void FrontlightPanelActivity::onExit() {
   persistLightSettings();
+  if (savedOrientation >= 0) {
+    RenderLock lock(*this);
+    renderer.setOrientation(static_cast<GfxRenderer::Orientation>(savedOrientation));
+  }
   Activity::onExit();
 }
 

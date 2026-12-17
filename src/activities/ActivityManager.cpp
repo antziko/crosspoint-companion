@@ -187,7 +187,9 @@ void ActivityManager::loop() {
     // it works from every screen. Suppressed while the panel itself is up, where
     // the same edge would immediately reopen it.
     if (currentActivity->name != "FrontlightPanel" && (headerTap || mappedInput.wasLightPanelGesture())) {
-      pushActivity(std::make_unique<FrontlightPanelActivity>(renderer, mappedInput));
+      // Over a turned picture (a manga panel) the sheet drops from that picture's top.
+      pushActivity(
+          std::make_unique<FrontlightPanelActivity>(renderer, mappedInput, currentActivity->swipeOrientation()));
       return;
     }
 #endif
