@@ -91,6 +91,7 @@ class FlashcardListActivity final : public Activity {
   FlashcardDeck::Entry detail;  // the one resident full card (word+excerpt+chapter)
   int detailSpine = -1;         // spine the detail card was saved on, -1 = unknown (no Go to page)
   float detailProgress = 0.0f;  // its page as a fraction of that chapter
+  int detailPanel = -1;         // page books: the place's panel ("Panel 3 · Page 12"), -1 = whole page
   // The detail card's place on show (FlashcardDeck::placeCount); detail.chapter/excerpt hold it.
   int placeIndex_ = 0;
   int placeCount_ = 1;

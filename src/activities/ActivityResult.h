@@ -151,6 +151,7 @@ struct FlashcardJumpResult {
   std::string word;    // the card, so the reader can save the page it found the word on
   int cardIndex = -1;  // the card's place in the list (newest first), for the reader's Back
   int place = 0;       // which of the card's places (FlashcardDeck::placeCount) the jump opens
+  int panel = -1;      // a manga card saved in panel zoom: the 0-based panel to reopen
 };
 
 // A highlight range stepped past the page's last word: the reader turns the page and opens

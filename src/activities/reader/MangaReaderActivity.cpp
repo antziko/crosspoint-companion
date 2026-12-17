@@ -521,12 +521,18 @@ void MangaReaderActivity::prevPage(const bool keepPanelMode) {
   requestUpdate();
 }
 
-void MangaReaderActivity::goToPage(const uint32_t page) {
+void MangaReaderActivity::goToPage(const uint32_t page, const int panel) {
   currentPage = std::min(page, pageCount() > 0 ? pageCount() - 1 : 0);
   currentPanel = -1;
   viewMode = ViewMode::FullPage;
   openedFinished = false;
   loadCurrentPagePanels();
+  // A card saved in panel zoom reopens its panel, when this conversion still has its crop.
+  if (panel >= 0 && panel < static_cast<int>(panels.size()) && findPanelWithCrop(panel, 1) == panel) {
+    RenderLock lock(*this);
+    currentPanel = panel;
+    viewMode = ViewMode::PanelZoom;
+  }
   requestUpdate();
 }
 
@@ -1521,7 +1527,7 @@ void MangaReaderActivity::openFlashcardList() {
     if (const auto* jump = result.isCancelled ? nullptr : std::get_if<FlashcardJumpResult>(&result.data)) {
       SdDebugLog::log("MANGA", "card go to page %u (%s)", static_cast<unsigned>(jump->spineIndex) + 1,
                       jump->word.c_str());
-      goToPage(jump->spineIndex);
+      goToPage(jump->spineIndex, jump->panel);
       return;
     }
     requestUpdate();
@@ -2247,7 +2253,13 @@ bool MangaReaderActivity::handleLookupEvents() {
         if (b >= 0 && b < static_cast<int>(selectBlockText.size())) excerpt = selectBlockText[b];
       }
       char place[48];
-      snprintf(place, sizeof(place), tr(STR_PAGE_NUMBER_FORMAT), static_cast<unsigned>(currentPage + 1));
+      // A panel place keeps the page as its last number: FlashcardListActivity reads them back that way.
+      if (viewMode == ViewMode::PanelZoom && currentPanel >= 0) {
+        snprintf(place, sizeof(place), tr(STR_PANEL_PLACE_FORMAT), static_cast<unsigned>(currentPanel + 1),
+                 static_cast<unsigned>(currentPage + 1));
+      } else {
+        snprintf(place, sizeof(place), tr(STR_PAGE_NUMBER_FORMAT), static_cast<unsigned>(currentPage + 1));
+      }
       definition->setPageCardContext(lookup->getLookupWord(), std::move(excerpt), place);
       startActivityForResult(std::move(definition), [this](const ActivityResult&) {
         // Back on the page, still selecting: the next word is one press away.

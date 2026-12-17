@@ -377,7 +377,7 @@ class MangaReaderActivity final : public Activity {
   void prevPanel();
   void nextPage(bool keepPanelMode = false);
   void prevPage(bool keepPanelMode = false);
-  void goToPage(uint32_t page);
+  void goToPage(uint32_t page, int panel = -1);
   void toggleAutoPageTurn(uint8_t option);
   bool handleEndOfBookInput();
   void idleWork();

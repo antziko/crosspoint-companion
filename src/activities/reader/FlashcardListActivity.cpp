@@ -175,6 +175,7 @@ void FlashcardListActivity::jumpToDetailPage() {
   }
   jump.cardIndex = selectedIndex;
   jump.place = placeIndex_;
+  jump.panel = detailPanel;
   setResult(ActivityResult{jump});
   finish();
 }
@@ -196,17 +197,26 @@ void FlashcardListActivity::deleteSelected() {
 // the page before the word.
 void FlashcardListActivity::resolveDetailPosition() {
   detailSpine = -1;
+  detailPanel = -1;
   if (pageBook_) {
-    // The place's last number is its 1-based page, whatever words the translation sets round it.
+    // The place's last number is its 1-based page and the number before it, when there is one,
+    // its 1-based panel, whatever words the translation sets round them.
     const std::string& field = detail.chapter;
+    const auto numberBefore = [&field](size_t& end) {
+      while (end > 0 && (field[end - 1] < '0' || field[end - 1] > '9')) end--;
+      size_t start = end;
+      while (start > 0 && field[start - 1] >= '0' && field[start - 1] <= '9' && end - start < 6) start--;
+      const int value = start < end ? atoi(field.substr(start, end - start).c_str()) : 0;
+      end = start;
+      return value;
+    };
     size_t end = field.size();
-    while (end > 0 && (field[end - 1] < '0' || field[end - 1] > '9')) end--;
-    size_t start = end;
-    while (start > 0 && field[start - 1] >= '0' && field[start - 1] <= '9' && end - start < 6) start--;
-    const int page = start < end ? atoi(field.substr(start, end - start).c_str()) : 0;
+    const int page = numberBefore(end);
+    const int panel = numberBefore(end);
     if (page >= 1) {
       detailSpine = page - 1;
       detailProgress = 0.0f;
+      if (panel >= 1) detailPanel = panel - 1;
     }
     return;
   }
