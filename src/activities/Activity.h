@@ -70,6 +70,9 @@ class Activity {
   // for the power button to come up first, so the release cannot answer the prompt; otherwise
   // sleep starts while the button is still held.
   virtual bool wantsManualSleepPrompt() const { return false; }
+  // A prompt the user must answer first: a manual sleep is ignored while this activity is open,
+  // including under a child it opened (the Skip confirmation). Auto-sleep still applies.
+  virtual bool blocksManualSleep() const { return false; }
   virtual bool isReaderActivity() const { return false; }
   // Lays itself out in SETTINGS.displayOrientation (browse/list screens): the Control Center
   // rotate tile turns this setting when opened over one, and onResume applies it.

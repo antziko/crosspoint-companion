@@ -505,10 +505,19 @@ bool ActivityManager::requiresExclusiveStorageLoop() const {
   return currentActivity && currentActivity->requiresExclusiveStorageLoop();
 }
 
-bool ActivityManager::onManualSleepRequested() { return currentActivity && currentActivity->onManualSleepRequested(); }
+bool ActivityManager::manualSleepBlocked() const {
+  if (currentActivity && currentActivity->blocksManualSleep()) return true;
+  return std::any_of(stackActivities.begin(), stackActivities.end(),
+                     [](const auto& activity) { return activity->blocksManualSleep(); });
+}
+
+bool ActivityManager::onManualSleepRequested() {
+  if (manualSleepBlocked()) return true;  // swallowed: the prompt stays up
+  return currentActivity && currentActivity->onManualSleepRequested();
+}
 
 bool ActivityManager::wantsManualSleepPrompt() const {
-  return currentActivity && currentActivity->wantsManualSleepPrompt();
+  return manualSleepBlocked() || (currentActivity && currentActivity->wantsManualSleepPrompt());
 }
 
 void ActivityManager::notifyFramebufferInvalidated() {

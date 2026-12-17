@@ -33,6 +33,8 @@ class ReadingSummaryActivity final : public Activity {
   void onEnter() override;
   void loop() override;
   void render(RenderLock&& lock) override;
+  // Save, Skip or Back answers it; the power button does not sleep past it.
+  bool blocksManualSleep() const override { return true; }
 
  private:
   void cancel();
