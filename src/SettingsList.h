@@ -365,6 +365,7 @@ inline bool finalizeSetting(SettingInfo& s, const SdCardFontRegistry* registry,
   if (id == StrId::STR_PANEL_TILE_WARMTH && (!Frontlight.present() || !Frontlight.hasColorTemperature())) return false;
   if (id == StrId::STR_NIGHT_HELD_DRIVE && !BoardConfig::isEegoA4()) return false;
   if (id == StrId::STR_GRAY_COVERS && !BoardConfig::isEegoA4() && !BoardConfig::isX4Pro()) return false;
+  if (id == StrId::STR_MANGA_GRAY && !BoardConfig::isEegoA4() && !BoardConfig::isX4Pro()) return false;
   if (id == StrId::STR_CLEAN_REFRESH_TEST && !BoardConfig::isEegoA4()) return false;
   // Touch-vs-button setting visibility (#2481, corrected per #2689). Non-touch boards (X3/X4)
   // hide the touch-only control; touch boards hide the front-button orientation follow, having no
@@ -647,6 +648,9 @@ inline void forEachSetting(const SdCardFontRegistry* registry, const DictionaryR
                                   "rotateMangaPanels", StrId::STR_CAT_READER));
   v.push_back(SettingInfo::Toggle(StrId::STR_REVERSE_MANGA_TURN, &CrossPointSettings::reversePageTurn,
                                   "reversePageTurn", StrId::STR_CAT_READER));
+  v.push_back(SettingInfo::Enum(StrId::STR_MANGA_GRAY, &CrossPointSettings::mangaGray,
+                                {StrId::STR_MANGA_GRAY_FULL, StrId::STR_MANGA_GRAY_SOFT}, "mangaGray",
+                                StrId::STR_CAT_READER));
   v.push_back(SettingInfo::Enum(StrId::STR_EXTRA_SPACING, &CrossPointSettings::paragraphSpacing,
                                 {StrId::STR_STATE_OFF, StrId::STR_PARA_SPACING_ZERO, StrId::STR_SMALL,
                                  StrId::STR_NORMAL, StrId::STR_LARGE, StrId::STR_X_LARGE},

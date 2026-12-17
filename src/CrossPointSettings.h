@@ -685,6 +685,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t rotateMangaPanels = 1;
   // Manga reader: the forward key goes back and the back key forward (right-to-left books).
   uint8_t reversePageTurn = 0;
+  // Manga reader, X4 Pro and EEGO with Images = Gray: Full = the panel's 4-gray picture waveform
+  // (flashes); Soft = a fast B/W page plus the reading gray overlay (no flash, fewer tones).
+  enum MANGA_GRAY : uint8_t { MANGA_GRAY_FULL = 0, MANGA_GRAY_SOFT, MANGA_GRAY_COUNT };
+  uint8_t mangaGray = MANGA_GRAY_FULL;
   // Reader word spacing, a percent of the font's natural space advance.
   static constexpr uint8_t WORD_SPACING_MIN = 50;
   static constexpr uint8_t WORD_SPACING_MAX = 200;

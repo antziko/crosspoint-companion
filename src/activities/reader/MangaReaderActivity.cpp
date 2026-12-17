@@ -1158,12 +1158,16 @@ void MangaReaderActivity::presentView(const bool monochrome, const bool deferGra
   // While selecting words the view is drawn 1-bit: the outline and box are updated in place with
   // FAST paints, which would push the 4-gray page's dark B/W base over its grays.
   const bool grayPage = !monochrome && ReaderUtils::absoluteGrayImagePage(renderer, /*hasLargeImage=*/true);
-  const bool absolute = grayPage && !selectionIsCurrent();
-  selectionOneBit = grayPage && !absolute;
+  // Soft: the reading gray overlay over a fast B/W page instead of the flashing picture waveform.
+  const bool soft = grayPage && SETTINGS.mangaGray == CrossPointSettings::MANGA_GRAY_SOFT;
+  const bool absolute = grayPage && !soft && !selectionIsCurrent();
+  selectionOneBit = grayPage && selectionIsCurrent();
   if (selectionOneBit && shownAbsoluteGray) renderer.promoteNextRefresh(HalDisplay::HALF_REFRESH, "manga-select");
   shownAbsoluteGray = false;
+  const bool softGray = soft && !selectionOneBit;
   const bool oneBit =
-      !absolute && (ReaderUtils::oneBitImagePanel(renderer) || aaMode == CrossPointSettings::TEXT_AA_OFF || bwImages);
+      !absolute && !softGray &&
+      (ReaderUtils::oneBitImagePanel(renderer) || aaMode == CrossPointSettings::TEXT_AA_OFF || bwImages);
   renderer.setOneBitImages(oneBit);
   cacheMode = CacheMode{oneBit, renderer.imageDitherBlueNoise(), renderer.imageToneGamma()};
   cacheModeKnown.store(true, std::memory_order_release);
@@ -1187,6 +1191,7 @@ void MangaReaderActivity::presentView(const bool monochrome, const bool deferGra
       }
       renderer.displayGrayBuffer();
       shownAbsoluteGray = true;
+      SdDebugLog::log("MANGA", "gray full page=%u panel=%d", static_cast<unsigned>(currentPage), currentPanel);
       renderer.setRenderMode(GfxRenderer::BW);
       renderer.clearScreen();
       drawView();
@@ -1197,6 +1202,26 @@ void MangaReaderActivity::presentView(const bool monochrome, const bool deferGra
   }
   if (monochrome || oneBit) {
     ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh);
+    return;
+  }
+  if (softGray) {
+    // Base and overlay in one go, as an EPUB page: the base is held for the gray pass where the
+    // panel combines them. Pictures keep both overlay grays where the panel has them (EEGO).
+    struct FullToneScope {
+      ~FullToneScope() { display.setOverlayFullTone(false); }
+    } fullToneScope;
+    display.setOverlayFullTone(true);
+    const int countdown = pagesUntilFullRefresh;
+    const bool combined = renderer.supportsStripGrayscale() && display.combinedGrayscaleBase();
+    if (combined) {
+      ReaderUtils::displayBaseWithRefreshCycle(renderer, pagesUntilFullRefresh);
+    } else {
+      ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh, false, /*grayscaleFollows=*/true);
+    }
+    const bool painted = ReaderUtils::paintGrayPlanes(renderer, &MangaReaderActivity::drawThunk, this);
+    if (!painted && combined) renderer.cleanupGrayscaleWithFrameBuffer();
+    SdDebugLog::log("MANGA", "gray soft page=%u panel=%d combined=%d painted=%d countdown=%d",
+                    static_cast<unsigned>(currentPage), currentPanel, combined ? 1 : 0, painted ? 1 : 0, countdown);
     return;
   }
   if (grayOnly) {
