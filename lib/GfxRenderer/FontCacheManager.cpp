@@ -206,6 +206,16 @@ void FontCacheManager::PrewarmScope::endScanAndPrewarm() {
   manager_->resetScanEntries();
 }
 
+void FontCacheManager::PrewarmScope::endScanAndVisit(const ScanVisitor visit, void* ctx) {
+  manager_->scanMode_ = ScanMode::None;
+  for (const auto& e : manager_->scanEntries_) {
+    if (!e.used || e.text.empty()) continue;
+    visit(ctx, e.fontId, e.styleMask != 0 ? e.styleMask : 1, e.text.c_str());
+  }
+  manager_->resetScanEntries();
+  active_ = false;
+}
+
 FontCacheManager::PrewarmScope::~PrewarmScope() {
   if (active_) {
     endScanAndPrewarm();  // no-op if already called (the scan entries are released there)

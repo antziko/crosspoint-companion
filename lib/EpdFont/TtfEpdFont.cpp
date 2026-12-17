@@ -12,6 +12,7 @@
 #include <esp_heap_caps.h>
 
 #include <algorithm>
+#include <cstring>
 
 namespace {
 
@@ -714,6 +715,75 @@ int TtfEpdFont::liveFaces() const {
   int n = 0;
   for (const Face& f : faces_) n += f.ready ? 1 : 0;
   return n;
+}
+
+uint32_t TtfEpdFont::contentKey() const {
+  uint32_t h = 2166136261u;
+  const auto mix = [&h](const uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+      h ^= (v >> (i * 8)) & 0xFFu;
+      h *= 16777619u;
+    }
+  };
+  mix(size26_6_);
+  mix(static_cast<uint32_t>(static_cast<int32_t>(textWeight_)));
+  for (const Source& s : sources_) {
+    mix(s.present ? 1u : 0u);
+    mix(s.streamed ? static_cast<uint32_t>(s.fileSize) : s.len);
+  }
+  for (const Face& f : faces_) {
+    mix(f.twoBit ? 1u : 0u);
+    mix(f.srcIndex);
+    mix(static_cast<uint32_t>(f.weight));
+    mix(f.wantItalic ? 1u : 0u);
+  }
+  // The regular face's line metrics tell apart two files of the same size.
+  mix(static_cast<uint32_t>(faces_[0].data.ascender));
+  mix(faces_[0].data.advanceY);
+  return h;
+}
+
+void TtfEpdFont::visitCachedGlyphs(const uint8_t style, const uint32_t* cps, const size_t count,
+                                   const GlyphVisitor visit, void* ctx) const {
+  if (!loaded_ || cps == nullptr || style >= 4 || visit == nullptr) return;
+  const Face& f = faces_[style];
+  for (size_t i = 0; i < count; ++i) {
+    const auto it = std::lower_bound(f.cps.begin(), f.cps.end(), cps[i]);
+    if (it == f.cps.end() || *it != cps[i]) continue;
+    const EpdGlyph& g = f.glyphs[f.slot[static_cast<size_t>(it - f.cps.begin())]];
+    visit(ctx, cps[i], g, g.dataLength > 0 ? f.bmp.data() + g.dataOffset : nullptr);
+  }
+}
+
+bool TtfEpdFont::restoreGlyph(const uint8_t style, const uint32_t cp, const EpdGlyph& glyph, const uint8_t* bitmap) {
+  if (!loaded_ || style >= 4 || (glyph.dataLength > 0 && bitmap == nullptr)) return false;
+  Face& f = faces_[style];
+  const auto found = std::lower_bound(f.cps.begin(), f.cps.end(), cp);
+  if (found != f.cps.end() && *found == cp) return true;
+  // Only into free room: a restore never evicts what this session already cached.
+  const size_t bytes = glyph.dataLength;
+  if (f.glyphs.size() >= f.maxGlyphs || f.used + bytes > f.cap) return false;
+  static constexpr size_t kTableStep = 64;
+  if (!reserveChecked(f.glyphs, f.glyphs.size() + 1, kTableStep, f.maxGlyphs) ||
+      !reserveChecked(f.cps, f.cps.size() + 1, kTableStep, f.maxGlyphs) ||
+      !reserveChecked(f.slot, f.slot.size() + 1, kTableStep, f.maxGlyphs)) {
+    return false;
+  }
+  if (bytes > 0) {
+    if (!reserveChecked(f.bmp, f.used + bytes, 4096, f.cap)) return false;
+    if (f.bmp.size() < f.used + bytes) f.bmp.resize(f.used + bytes, 0);
+    memcpy(f.bmp.data() + f.used, bitmap, bytes);
+  }
+  EpdGlyph eg = glyph;
+  eg.dataOffset = static_cast<uint32_t>(f.used);
+  f.used += bytes;
+  f.glyphs.push_back(eg);
+  const uint16_t newIdx = static_cast<uint16_t>(f.glyphs.size() - 1);
+  const auto it = std::lower_bound(f.cps.begin(), f.cps.end(), cp);
+  const size_t pos = static_cast<size_t>(it - f.cps.begin());
+  f.cps.insert(it, cp);
+  f.slot.insert(f.slot.begin() + pos, newIdx);
+  return true;
 }
 
 #endif  // CROSSPOINT_VECTOR_FONTS

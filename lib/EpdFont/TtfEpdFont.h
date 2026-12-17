@@ -105,6 +105,16 @@ class TtfEpdFont {
   size_t cacheBytes() const;
   int liveFaces() const;
 
+  // Page glyph snapshot (PageGlyphSnapshot), so a book's first page after a wake draws without
+  // FreeType. contentKey() changes whenever the bitmaps this font draws could change (sources,
+  // size, weight, bit depth). visitCachedGlyphs() reports each of `cps` already cached for
+  // `style`, with its bitmap as the cache stores it (nullptr when empty); restoreGlyph() inserts
+  // one back, false once the face is full.
+  using GlyphVisitor = void (*)(void* ctx, uint32_t cp, const EpdGlyph& glyph, const uint8_t* bitmap);
+  uint32_t contentKey() const;
+  void visitCachedGlyphs(uint8_t style, const uint32_t* cps, size_t count, GlyphVisitor visit, void* ctx) const;
+  bool restoreGlyph(uint8_t style, uint32_t cp, const EpdGlyph& glyph, const uint8_t* bitmap);
+
  private:
   // A borrowed source file (one per style role that the caller supplies).
   struct Source {

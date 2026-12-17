@@ -1123,6 +1123,11 @@ class EpubReaderActivity final : public Activity {
                               bool marks = true);
   void drawVerticalMarks(const VerticalPage& vpage, int marginLeft, int marginTop);
   bool prewarmVerticalPageGlyphs(const VerticalPage& vpage);
+  // The page's text per style (0-3) as the vertical prewarm loads it; empty for styles not used.
+  static void verticalStyleTexts(const VerticalPage& vpage, std::string (&texts)[4]);
+  // The TTF glyphs of the page the book closes on, kept in its cache for a faster first page.
+  void savePageGlyphSnapshot();
+  void restorePageGlyphSnapshot();
   void presentVerticalPage(const VerticalPage& vpage, bool glyphsWarm);
   static void earlyRenderVerticalPageThunk(void* ctx, const VerticalPage& page, int pageIndex);
   void earlyRenderVerticalPage(const VerticalPage& page, int pageIndex);

@@ -99,6 +99,7 @@
 #include "util/LoanDue.h"
 #include "util/LookupMarks.h"
 #include "util/MissingGlyphReport.h"
+#include "util/PageGlyphSnapshot.h"
 #include "util/PageMarks.h"
 #include "util/PictureOnlyPage.h"
 #include "util/PluginEvents.h"
@@ -635,6 +636,8 @@ void EpubReaderActivity::onEnter() {
   refreshBookScript();
   // The language's default font replaces the seeded one; the language is settled only now.
   if (freshBookSettings) applyBookLanguageFont();
+  // After every font this book draws with is loaded, before the first page renders.
+  restorePageGlyphSnapshot();
 
   // Drop the remembered book before the first layout, and put it back only once a page
   // has rendered (commitOpenBook). A book that cannot be indexed would otherwise be
@@ -707,6 +710,7 @@ void EpubReaderActivity::onEnter() {
 
 void EpubReaderActivity::onExit() {
   Activity::onExit();
+  savePageGlyphSnapshot();                     // before the fonts below reload at the global size
   applyBookDictLang(Dictionary::kNoBookLang);  // screens outside the book see every dictionary
   dropLookupPrescan();
 
@@ -8159,4 +8163,48 @@ void EpubReaderActivity::openTranslationFor(std::string text, const StrId title,
     InflateReader::ensureWindow();
     requestUpdate();
   });
+}
+
+namespace {
+void addScannedText(void* ctx, const int fontId, const uint8_t styleMask, const char* text) {
+  PageGlyphSnapshot::addText(*static_cast<std::vector<PageGlyphSnapshot::Glyph>*>(ctx), fontId, styleMask, text);
+}
+}  // namespace
+
+// Runs from onExit(), which ActivityManager calls holding the render lock.
+void EpubReaderActivity::savePageGlyphSnapshot() {
+#if CROSSPOINT_VECTOR_FONTS
+  auto* fcm = renderer.getFontCacheManager();
+  if (!epub || !fcm || renderer.getTtfFonts().empty()) return;
+  std::vector<PageGlyphSnapshot::Glyph> glyphs;
+  glyphs.reserve(1024);
+  if (verticalSection) {
+    if (verticalSection->isBuilding()) return;
+    const VerticalPage* vpage = verticalSection->getPage();
+    if (!vpage || vpage->isImagePage()) return;
+    std::string texts[4];
+    verticalStyleTexts(*vpage, texts);
+    for (uint8_t style = 0; style < 4; style++) {
+      PageGlyphSnapshot::addText(glyphs, SETTINGS.getReaderFontId(), static_cast<uint8_t>(1u << style),
+                                 texts[style].c_str());
+    }
+  } else if (section && section->pageCount > 0) {
+    const auto page = section->loadPage(section->currentPage);
+    if (!page) return;
+    // A scan pass records every font, style and character the page draws, without drawing.
+    auto scope = fcm->createPrewarmScope();
+    page->render(renderer, SETTINGS.getReaderFontId(), 0, 0);
+    scope.endScanAndVisit(&addScannedText, &glyphs);
+  } else {
+    return;
+  }
+  PageGlyphSnapshot::save(epub->getCachePath(), glyphs, renderer.getTtfFonts());
+#endif
+}
+
+void EpubReaderActivity::restorePageGlyphSnapshot() {
+#if CROSSPOINT_VECTOR_FONTS
+  if (!epub || renderer.getTtfFonts().empty()) return;
+  PageGlyphSnapshot::restore(epub->getCachePath(), renderer.getTtfFonts());
+#endif
 }

@@ -135,6 +135,26 @@ The ESP32-S3 boards with PSRAM also exchange their whole deck through crosspoint
 `GET/PUT /syncs/fcfull/<document>?device=<id>` (plain text, up to 4 MB). The GET returns every
 other device's deck, each after a `#<device_id>` line.
 
+## `pageglyphs.bin`
+
+PSRAM boards only. Lives in the book's cache directory and holds the TTF glyph bitmaps of the page the
+book was closed on (`PageGlyphSnapshot`). Opening the book, including on wake, loads them into the font
+caches, so the first page draws without FreeType. Written on close only when its content changed. At
+most 128 KB.
+
+### Version 1
+
+All values little-endian.
+
+- Header: `u32` magic `PGS1`, `u16` version (1), `u16` section count, `u32` payload length, `u32`
+  FNV-1a of the payload. A file whose length or hash does not match is ignored.
+- One section per font: `i32` font ID, `u32` `TtfEpdFont::contentKey()`, `u16` record count.
+- Per record: `u8` style, `u32` codepoint, `u16` advanceX, `u8` width, `u8` height, `i8` left, `i8` top,
+  `u16` bitmap length, then the bitmap packed as the glyph cache stores it.
+
+A section whose font is not loaded, or whose content key differs (font file, size, text weight or bit
+depth changed), is skipped.
+
 ## `section.bin`
 
 ### Version 120

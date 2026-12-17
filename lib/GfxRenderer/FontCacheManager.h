@@ -50,6 +50,10 @@ class FontCacheManager {
     explicit PrewarmScope(FontCacheManager& manager);
     ~PrewarmScope();
     void endScanAndPrewarm();
+    // Reports each font's recorded text and style mask, then ends the scan without loading
+    // anything: for callers that want the page's glyph list, not a warm cache.
+    using ScanVisitor = void (*)(void* ctx, int fontId, uint8_t styleMask, const char* text);
+    void endScanAndVisit(ScanVisitor visit, void* ctx);
     PrewarmScope(PrewarmScope&& other) noexcept;
     PrewarmScope& operator=(PrewarmScope&&) = delete;
     PrewarmScope(const PrewarmScope&) = delete;

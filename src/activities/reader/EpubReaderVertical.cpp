@@ -158,22 +158,13 @@ ReaderRenderSpec EpubReaderActivity::verticalSpec(const uint16_t viewportWidth, 
   return spec;
 }
 
-bool EpubReaderActivity::prewarmVerticalPageGlyphs(const VerticalPage& vpage) {
-  // Bulk-load every glyph the page needs before drawing: otherwise each uncached kanji is its
-  // own SD round-trip. clearCache() first: a prewarm claims a page slot and never frees it.
-  auto* fcm = renderer.getFontCacheManager();
-  const uint32_t floorBytes =
-      verticalSection && verticalSection->isBuilding() ? kPrewarmMinAllocBuild : kPrewarmMinAllocRead;
-  if (!fcm || ESP.getMaxAllocHeap() < floorBytes) return false;
-  prewarmedVPage_ = -1;
-  fcm->clearCache();
-  // Only the styles present: each requested style claims a slot.
+void EpubReaderActivity::verticalStyleTexts(const VerticalPage& vpage, std::string (&texts)[4]) {
+  // Only the styles present. Each style gets only its own glyphs: a two-glyph bold heading warmed
+  // with the whole page text costs as much as the body. Ruby always draws in the regular style,
+  // so the readings over other-style bases go to the regular text too.
   uint8_t styleMask = 0;
   for (const auto& g : vpage.glyphs) styleMask |= static_cast<uint8_t>(1u << (g.style & 0x03));
   if (styleMask == 0) styleMask = 1u << EpdFontFamily::REGULAR;
-  // Each style gets only its own glyphs: a two-glyph bold heading warmed with the whole page text
-  // costs as much as the body. Ruby always draws in the regular style, so the readings over
-  // other-style bases go to the regular text too.
   std::string otherRuby;
   for (const auto& g : vpage.glyphs) {
     if ((g.style & 0x03) == EpdFontFamily::REGULAR || g.codepoint == 0 || g.renderKind == VerticalGlyph::RotatedRun ||
@@ -184,10 +175,27 @@ bool EpubReaderActivity::prewarmVerticalPageGlyphs(const VerticalPage& vpage) {
   }
   if (!otherRuby.empty()) styleMask |= 1u << EpdFontFamily::REGULAR;
   for (uint8_t style = 0; style < 4; style++) {
+    texts[style].clear();
     if (!(styleMask & (1u << style))) continue;
-    std::string styleText = PageTextExtractor::fromVerticalPage(vpage, style);
-    if (style == EpdFontFamily::REGULAR) styleText += otherRuby;
-    fcm->prewarmCache(SETTINGS.getReaderFontId(), styleText.c_str(), static_cast<uint8_t>(1u << style));
+    texts[style] = PageTextExtractor::fromVerticalPage(vpage, style);
+    if (style == EpdFontFamily::REGULAR) texts[style] += otherRuby;
+  }
+}
+
+bool EpubReaderActivity::prewarmVerticalPageGlyphs(const VerticalPage& vpage) {
+  // Bulk-load every glyph the page needs before drawing: otherwise each uncached kanji is its
+  // own SD round-trip. clearCache() first: a prewarm claims a page slot and never frees it.
+  auto* fcm = renderer.getFontCacheManager();
+  const uint32_t floorBytes =
+      verticalSection && verticalSection->isBuilding() ? kPrewarmMinAllocBuild : kPrewarmMinAllocRead;
+  if (!fcm || ESP.getMaxAllocHeap() < floorBytes) return false;
+  prewarmedVPage_ = -1;
+  fcm->clearCache();
+  std::string texts[4];
+  verticalStyleTexts(vpage, texts);
+  for (uint8_t style = 0; style < 4; style++) {
+    if (texts[style].empty()) continue;
+    fcm->prewarmCache(SETTINGS.getReaderFontId(), texts[style].c_str(), static_cast<uint8_t>(1u << style));
   }
   return true;
 }
