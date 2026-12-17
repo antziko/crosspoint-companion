@@ -160,6 +160,8 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
       addTab(Tab::Cards);
       break;
     case Mode::Picture:
+      addTab(Tab::Family);
+      addTab(Tab::Language);
       addTab(Tab::Dictionary);
       addTab(Tab::Cards);
       break;
@@ -339,7 +341,9 @@ void TextSettingsActivity::rebuildLangRows() {
   for (int r = 0; r < static_cast<int>(LangRow::Count); r++) {
     const auto row = static_cast<LangRow>(r);
     if (row == LangRow::FuriganaSize && !furigana) continue;
-    const bool show = bookLangMode()
+    // A picture book has no text to lay out: only what the dictionary reads.
+    const bool show = mode_ == Mode::Picture ? row == LangRow::Language || (row == LangRow::OtherDict && cjkBook)
+                      : bookLangMode()
                           ? row == LangRow::Language || row == LangRow::FuriganaSize || row == LangRow::OtherSize ||
                                 row == LangRow::OtherLines || row == LangRow::OtherLetters ||
                                 row == LangRow::OtherParas || (row == LangRow::OtherDict && cjkBook)

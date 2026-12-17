@@ -23,6 +23,7 @@
 
 #include "../settings/DictionarySelectActivity.h"
 #include "BookStatsActivity.h"
+#include "CjkBookPrefs.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
 #include "DictNotesActivity.h"
@@ -158,6 +159,9 @@ void MangaReaderActivity::onEnter() {
     RO bookOverride = ReaderSettingsIO::seedFromGlobals();
     RO saved;
     if (ReaderSettingsIO::load(book->getCachePath(), saved)) {
+      // The Font tab: the dictionary's "Same as Book" font and the card font.
+      bookOverride.fontFamily = saved.fontFamily;
+      memcpy(bookOverride.sdFontFamilyName, saved.sdFontFamilyName, sizeof(bookOverride.sdFontFamilyName));
       bookOverride.minSessionMinutes = saved.minSessionMinutes;
       bookOverride.swapWordSelectAxes = saved.swapWordSelectAxes;
       bookOverride.inlineGlossEnabled = saved.inlineGlossEnabled;
@@ -179,6 +183,7 @@ void MangaReaderActivity::onEnter() {
     }
     SETTINGS.setReaderOverride(bookOverride);
   }
+  sdFontSystem.ensureLoaded(renderer);  // this volume's SD family, when it has its own
   applyBookDictLanguage();
   readingStats = BookReadingStats::load(book->getCachePath());
   sessionStartMs = millis();
@@ -237,6 +242,7 @@ void MangaReaderActivity::onExit() {
   discardOverlayPage();
   applyBookDictLang(Dictionary::kNoBookLang);
   SETTINGS.clearReaderOverride();
+  sdFontSystem.ensureLoaded(renderer);  // back to the global family for the screens after
   ReaderStatusBar::unload();
   Activity::onExit();
   if (book && sessionStartMs > 0) {
@@ -1585,8 +1591,12 @@ void MangaReaderActivity::onMenuAction(const int action) {
     }
     case MenuAction::DICT_CARD_STYLE: {
       startActivityForResultNoThrow<TextSettingsActivity>(
-          [this](const ActivityResult&) { requestUpdate(); }, renderer, mappedInput, &sdFontSystem.registry(),
-          TextSettingsActivity::Tab::Dictionary, TextSettingsActivity::Mode::Picture, book->getCachePath());
+          [this](const ActivityResult&) {
+            applyBookDictLanguage();  // the Language row may have changed
+            requestUpdate();
+          },
+          renderer, mappedInput, &sdFontSystem.registry(), TextSettingsActivity::Tab::Dictionary,
+          TextSettingsActivity::Mode::Picture, book->getCachePath());
       return;
     }
     case MenuAction::SET_BOOK_DICTIONARY: {
@@ -2031,8 +2041,10 @@ void appendUtf8(std::string& out, const uint32_t cp) {
 }  // namespace
 
 void MangaReaderActivity::applyBookDictLanguage() const {
-  // Manga without a language tag is read as Japanese.
-  const std::string& tag = book->getLanguage();
+  // The volume's Language choice, else its tag; without either it is read as Japanese.
+  CjkBookPrefs prefs;
+  prefs.load(book->getCachePath());
+  const std::string tag = prefs.effectiveLanguage(book->getLanguage());
   const CjkScript script = tag.empty() ? CjkScript::Japanese : cjk::scriptForLanguage(tag);
   DictIndex::setLanguageFolder(DictIndex::installedFolderFor(cjk::dictFolderFor(tag, script)));
   const DictLang lang = script == CjkScript::Japanese ? DictLang::Japanese
@@ -3232,6 +3244,7 @@ void MangaReaderActivity::activateOverlayRow() {
       // Back from the screen: the View panel again, on this row.
       startActivityForResultNoThrow<TextSettingsActivity>(
           [this, returnRow](const ActivityResult&) {
+            applyBookDictLanguage();  // the Language row may have changed
             openOverlay(Overlay::View);
             RenderLock lock(*this);
             if (overlay != Overlay::View || !toolbarUi || returnRow >= viewRowCount) return;

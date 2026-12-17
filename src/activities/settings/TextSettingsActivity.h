@@ -189,7 +189,7 @@ class TextSettingsActivity final : public UiTabListActivity {
   int tabIndex(Tab tab) const;
   bool bookMode() const { return mode_ != Mode::Settings && mode_ != Mode::Cards && mode_ != Mode::BookFonts; }
   // The Lang tab edits the book's cjk.bin rather than the globals.
-  bool bookLangMode() const { return mode_ == Mode::BookLang || mode_ == Mode::Book; }
+  bool bookLangMode() const { return mode_ == Mode::BookLang || mode_ == Mode::Book || mode_ == Mode::Picture; }
   // Makes the edited book override live (memory only) so the preview and font loader see it.
   void applyBook();
   // Saves the routed fields: the book's override file in a book mode, else the global settings.
