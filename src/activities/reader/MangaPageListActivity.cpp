@@ -81,7 +81,7 @@ void MangaPageListActivity::activateIndex(const int index) {
 void MangaPageListActivity::loop() {
   UiListActivity::loop();
   if (closing || !pagesMode || thumbBox <= 0) return;
-  // One picture a tick, so a press between them is never kept waiting for the whole screen.
+  // Saved pictures load together; a new one is made one a tick, so a press waits for one at most.
   if (fillThumbs()) requestUpdate();
 }
 
@@ -113,7 +113,8 @@ bool MangaPageListActivity::fillThumbs() {
   int first = 0;
   int last = -1;
   {
-    RenderLock lock(*this);  // the render task writes the viewport mid-build
+    RenderLock lock(*this);                // the render task writes the viewport mid-build
+    if (nav.drawnRows <= 0) return false;  // not drawn yet: top is not on the current page
     first = std::max(0, nav.top);
     last = std::min(static_cast<int>(pageCount) - 1, nav.top + std::max(1, nav.pageRows()) - 1);
   }

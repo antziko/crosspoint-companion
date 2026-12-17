@@ -47,7 +47,7 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(GfxRenderer& renderer, MappedInpu
   buildMenuRowItems();
 }
 
-std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildMangaItems(const bool hasToc,
+std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildMangaItems(const bool /*hasToc*/,
                                                                                       const bool hasPanelCrops,
                                                                                       const bool hasTranslation,
                                                                                       const bool hasText) {
