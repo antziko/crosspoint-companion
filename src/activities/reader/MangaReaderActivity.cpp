@@ -312,7 +312,10 @@ void MangaReaderActivity::captureFrames() {
 // board's status offset lowers it (BaseTheme::drawReaderStatusBar).
 void MangaReaderActivity::barReserves(int& top, int& bottom) const {
   const int margin = SETTINGS.getReaderVerticalMargin();
-  const int topBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top);
+  // A hidden top bar keeps a strip so a book's first line clears the edge; a picture needs none,
+  // only its progress bar's room.
+  const int topBar = APP_STATE.topBarHidden ? UITheme::getProgressBarHeight(ReaderStatusBarPosition::Top)
+                                            : UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Top);
   const int bottomBar = UITheme::getReaderStatusBarHeight(ReaderStatusBarPosition::Bottom);
   top = topBar > 0 ? topBar + margin : 0;
   bottom = bottomBar > 0 ? std::max(bottomBar, bottomBar + 4 - UITheme::getStatusBarOffsetY(renderer) +
@@ -654,6 +657,7 @@ void MangaReaderActivity::loop() {
   bool touchMenu = false;
   int holdGlyph = -1;
   int tapGlyph = -1;
+  bool tapOnGloss = false;
   auto selectSwipe = MappedInputManager::SwipeDir::None;
   {
     RenderLock touchLock(RenderLock::Mode::Try);
@@ -671,9 +675,11 @@ void MangaReaderActivity::loop() {
     // In word select a tap on a bubble picks a word (or ends a phrase); read before the page turn.
     int tapX = 0;
     int tapY = 0;
-    if (touchLock.ownsLock() && wordSelect && mappedInput.hasTouch() && mappedInput.wasScreenTapped(tapX, tapY) &&
-        !holdTarget(tapX, tapY, tapGlyph)) {
-      tapGlyph = -1;
+    if (touchLock.ownsLock() && wordSelect && mappedInput.hasTouch() && mappedInput.wasScreenTapped(tapX, tapY)) {
+      // A tap on the gloss box is a tap on the selected word, as in EPUB; the box is drawn in this frame.
+      tapOnGloss = gloss && gloss->drawnY != GlossBox::kNotDrawn && tapX >= gloss->x &&
+                   tapX < gloss->x + gloss->width && tapY >= gloss->drawnY && tapY < gloss->drawnY + gloss->drawnHeight;
+      if (tapOnGloss || !holdTarget(tapX, tapY, tapGlyph)) tapGlyph = -1;
     }
     // The gloss box's word swipe, read in the frame on screen: a turned panel's vertical is the
     // glass's horizontal.
@@ -693,6 +699,10 @@ void MangaReaderActivity::loop() {
     }
     // With the gloss box the hold only selects: the box shows the entry, Confirm opens it whole.
     if (enterWordSelect(holdGlyph) && !gloss) lookUpSelectedWord();
+    return;
+  }
+  if (tapOnGloss && selectionIsCurrent()) {
+    lookUpSelectedWord();
     return;
   }
   if (tapGlyph >= 0 && selectionIsCurrent()) {
@@ -824,7 +834,8 @@ void MangaReaderActivity::loop() {
       nextPage();
     }
   } else {
-    prevPage();
+    // The reverse of forward: back into the previous page's last panel, then its whole page.
+    prevPage(true);
   }
 }
 
