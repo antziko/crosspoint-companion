@@ -44,6 +44,11 @@ class ImageBlock final : public Block {
   // to streaming when it doesn't fit); the reader calls this when the page
   // render completes so nothing stays resident between pages.
   static void releaseRenderCache();
+  // Size stored in a .pxc header; false when the file is missing or truncated.
+  static bool readCachedImageSize(const std::string& cachePath, int& width, int& height);
+  // Draws a .pxc written by a decoder's cachePath at x, y through the same RAM slot as book
+  // images (one SD read per page render); call releaseRenderCache() once the page is done.
+  static bool drawCachedImage(GfxRenderer& renderer, const std::string& cachePath, int x, int y);
   // Scale w x h down (never up) to fit inside availW x availH, preserving aspect ratio and
   // clamping to >= 1. Used by the vertical reader's image-page fit.
   static void fitWithin(int availW, int availH, int& w, int& h);

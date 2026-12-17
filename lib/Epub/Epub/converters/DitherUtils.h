@@ -12,6 +12,12 @@
 //   else         -> plain 4-level quantization (no dither, no curve).
 // `tone` selects the X4 tone curve: None / Brighten (mild, default) / DarkText
 // (strong lift for grey text on dark bg). Ignored on X3 and plain-quantize paths.
+// See RenderConfig::whitenPaper. 1088/1024 approximates 255/240 without a divide.
+inline uint8_t whitenPaper(uint8_t gray) {
+  if (gray >= 240) return 255;
+  return static_cast<uint8_t>((gray * 1088) >> 10);
+}
+
 inline uint8_t ditherPixel(uint8_t gray, int x, int y, bool useDithering, bool oneBit, bool blueNoise,
                            X4Tone tone = X4Tone::Brighten) {
   gray = applyPixelTone(gray);  // Image Tone, ahead of the per-image curve

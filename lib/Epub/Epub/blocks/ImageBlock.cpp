@@ -462,6 +462,27 @@ bool ImageBlock::heapRetryQueued() { return heapRetryPending.load(std::memory_or
 
 void ImageBlock::releaseRenderCache() { releasePxcSlot(); }
 
+bool ImageBlock::readCachedImageSize(const std::string& cachePath, int& width, int& height) {
+  HalFile file;
+  if (!Storage.openFileForRead("IMG", cachePath, file)) return false;
+  uint16_t w = 0, h = 0;
+  if (file.read(&w, 2) != 2 || file.read(&h, 2) != 2 || w == 0 || h == 0) return false;
+  if (file.size() < 4 + (size_t)((w + 3) / 4) * h) return false;
+  width = w;
+  height = h;
+  return true;
+}
+
+bool ImageBlock::drawCachedImage(GfxRenderer& renderer, const std::string& cachePath, const int x, const int y) {
+  if (pxcSlotHash == imagePathHash(cachePath) && pxcSlotWidth != 0) {
+    renderRowsFromPxcSlot(renderer, x, y);
+    return true;
+  }
+  int w = 0, h = 0;
+  if (!readCachedImageSize(cachePath, w, h)) return false;
+  return renderFromCache(renderer, cachePath, x, y, w, h);
+}
+
 void ImageBlock::renderPlaceholder(GfxRenderer& renderer, const int x, const int y) const {
   renderer.fillRect(x, y, width, height, true);
   if (width > 2 && height > 2) {

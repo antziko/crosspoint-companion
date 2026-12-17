@@ -28,6 +28,19 @@ struct RenderConfig {
   bool ditherBlueNoise = true;
   bool useExactDimensions = false;  // If true, use maxWidth/maxHeight as exact output size (no recalculation)
   std::string cachePath;            // If non-empty, decoder will write pixel cache to this path
+  // Maps grays at or above 240 to white before dithering, stretching the rest to match. Scanned
+  // manga rarely has pure white paper, and the dither turns the leftover tint into speckle.
+  bool whitenPaper = false;
+  // Lets a 1-bit BMP be enlarged past 1:1 to fill maxWidth x maxHeight (manga panel zoom).
+  bool allowUpscale = false;
+  // Background prefetch: stream ONLY the pixel cache (cachePath, required) and never touch the
+  // framebuffer or read renderer state, so the decode can run on a worker without the render
+  // lock. JPEG/PNG only.
+  bool cacheOnly = false;
+  // Polled once per decode block or row; true aborts. An aborted decode fails and drops its
+  // partial cache.
+  bool (*shouldCancel)(const void* ctx) = nullptr;
+  const void* cancelCtx = nullptr;
 };
 
 class ImageToFramebufferDecoder {

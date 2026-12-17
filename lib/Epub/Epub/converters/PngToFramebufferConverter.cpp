@@ -53,6 +53,11 @@ struct PngContext {
 
   // Batches finished rows across callbacks into framebuffer bytes on the S3 boards.
   portraitImage::LevelBatch levels;
+
+  // RenderConfig::cacheOnly for this decode.
+  bool cacheOnly{false};
+  // Set when config->shouldCancel asked for an abort.
+  bool cancelled{false};
 };
 
 // File I/O callbacks use pFile->fHandle to access the HalFile*,
@@ -251,6 +256,12 @@ int pngDrawCallback(PNGDRAW* pDraw) {
   PngContext* ctx = reinterpret_cast<PngContext*>(pDraw->pUser);
   if (!ctx || !ctx->config || !ctx->renderer || !ctx->grayLineBuffer) return 0;
 
+  // Polled once per scanline; returning 0 makes PNGdec stop with PNG_QUIT_EARLY.
+  if (ctx->config->shouldCancel && ctx->config->shouldCancel(ctx->config->cancelCtx)) {
+    ctx->cancelled = true;
+    return 0;
+  }
+
   ImageToFramebufferDecoder::yieldDuringDecode(ctx->lastYieldMs);
 
   int srcY = pDraw->y;
@@ -284,10 +295,13 @@ int pngDrawCallback(PNGDRAW* pDraw) {
   bool blueNoise = ctx->config->ditherBlueNoise;
   X4Tone tone = ctx->tone;
   bool caching = ctx->caching;
+  // Cache-only decodes never touch the framebuffer: pw stays uninitialised and every use is guarded.
+  const bool cacheOnly = ctx->cacheOnly;
+  const bool whiten = ctx->config->whitenPaper;
 
   // Pre-compute orientation and render-mode state once per callback.
-  DirectPixelWriter pw;
-  pw.init(*ctx->renderer);
+  DirectPixelWriter pw{};
+  if (!cacheOnly) pw.init(*ctx->renderer);
 
   DirectCacheWriter cw;
   if (caching) {
@@ -306,7 +320,7 @@ int pngDrawCallback(PNGDRAW* pDraw) {
     int outY = ctx->config->y + dstY;
     if (outY >= ctx->screenHeight) continue;
 
-    pw.beginRow(outY);
+    if (!cacheOnly) pw.beginRow(outY);
     if (caching) cw.beginRow(outY, ctx->config->y);
     uint8_t* const levels = ctx->levels.beginRow(pw, outXBase, std::min(dstWidth, screenWidth - outXBase), outY);
 
@@ -317,11 +331,12 @@ int pngDrawCallback(PNGDRAW* pDraw) {
       int outX = outXBase + dstX;
       if (outX < screenWidth) {
         uint8_t gray = ctx->grayLineBuffer[srcX];
+        if (whiten) gray = whitenPaper(gray);
 
         uint8_t ditheredGray = ditherPixel(gray, outX, outY, useDithering, oneBit, blueNoise, tone);
         if (levels)
           levels[outX - outXBase] = ditheredGray;
-        else
+        else if (!cacheOnly)
           pw.writePixel(outX, ditheredGray);
         if (caching) cw.writePixel(outX, ditheredGray);
       }
@@ -475,8 +490,18 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
   PngContext ctx;
   ctx.renderer = &renderer;
   ctx.config = &config;
-  ctx.screenWidth = renderer.getScreenWidth();
-  ctx.screenHeight = renderer.getScreenHeight();
+  ctx.cacheOnly = config.cacheOnly;
+  if (ctx.cacheOnly) {
+    // The cache is the only output, and renderer state must not be read: screen bounds are set to
+    // exact no-clip values once the destination size is known.
+    if (config.cachePath.empty()) {
+      LOG_ERR("PNG", "cacheOnly decode without cachePath: %s", imagePath.c_str());
+      return false;
+    }
+  } else {
+    ctx.screenWidth = renderer.getScreenWidth();
+    ctx.screenHeight = renderer.getScreenHeight();
+  }
   ctx.tone = tone;
 
   int rc = png->open(imagePath.c_str(), pngOpenWithHandle, pngCloseWithHandle, pngReadWithHandle, pngSeekWithHandle,
@@ -522,6 +547,10 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
     ctx.dstHeight = (int)(ctx.srcHeight * ctx.scale);
   }
   ctx.lastDstY = -1;  // Reset row tracking
+  if (ctx.cacheOnly) {
+    ctx.screenWidth = config.x + ctx.dstWidth;
+    ctx.screenHeight = config.y + ctx.dstHeight;
+  }
 
   const int pixelType = png->getPixelType();
   const int bitsPerSample = png->getBpp();
@@ -575,7 +604,9 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
   if (ctx.caching) {
     const size_t cacheSize = (size_t)((ctx.dstWidth + 3) / 4) * ctx.dstHeight;
     const int bandRows = 2 + (ctx.dstHeight + ctx.srcHeight - 1) / ctx.srcHeight;
-    if (cacheSize <= PNG_MAX_FULL_BUFFER_BYTES && ctx.cache.allocate(ctx.dstWidth, ctx.dstHeight, config.x, config.y)) {
+    // A cache-only decode always streams: it runs beside the page render.
+    if (!ctx.cacheOnly && cacheSize <= PNG_MAX_FULL_BUFFER_BYTES &&
+        ctx.cache.allocate(ctx.dstWidth, ctx.dstHeight, config.x, config.y)) {
       // full-buffer path
     } else if (streamCache.begin(config.cachePath, ctx.dstWidth, ctx.dstHeight, config.x, bandRows)) {
       ctx.stream = &streamCache;
@@ -584,18 +615,30 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
       ctx.caching = false;
     }
   }
+  if (ctx.cacheOnly && !ctx.caching) {
+    LOG_ERR("PNG", "cacheOnly: cache stream failed to start, skipping decode");
+    return false;
+  }
 
   unsigned long decodeStart = millis();
   ctx.lastYieldMs = decodeStart;
   // After the cache: that allocation comes first, and this one can fail safely.
-  ctx.levels.allocate(std::min(ctx.dstWidth, ctx.screenWidth - config.x), "PNG");
+  if (!ctx.cacheOnly) ctx.levels.allocate(std::min(ctx.dstWidth, ctx.screenWidth - config.x), "PNG");
   rc = png->decode(&ctx, 0);
   ctx.levels.flush();  // rows still pending when the decode ended, also on failure
   unsigned long decodeTime = millis() - decodeStart;
 
   ctx.grayLineBuffer = nullptr;
 
-  if (rc != PNG_SUCCESS) {
+  if (rc != PNG_SUCCESS || ctx.cancelled) {
+    if (ctx.cancelled) {
+      LOG_DBG("PNG", "Decode cancelled: %s", imagePath.c_str());
+      if (ctx.stream) {
+        streamCache.finish();
+        Storage.remove(config.cachePath.c_str());
+      }
+      return false;
+    }
     LOG_ERR("PNG", "Decode failed: %d", rc);
     SdDebugLog::log("PNG", "decode fail rc=%d %dx%d->%dx%d %s", rc, ctx.srcWidth, ctx.srcHeight, ctx.dstWidth,
                     ctx.dstHeight, imagePath.c_str());
