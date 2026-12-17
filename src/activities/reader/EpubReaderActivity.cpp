@@ -306,95 +306,6 @@ void buildBookmarkSnippet(const Page& page, char* out, const size_t outSize) {
   }
 }
 
-// Persists `sessionSecs` of reading time to both per-book and global stats on exit.
-// `dated` is true when a clock source (X3 DS3231 RTC, or X4 NTP-synced system clock)
-// supplied a calendar date for this session; dated sessions feed the weekly/monthly/
-// yearly/heatmap history, undated ones (no clock available) fall back to
-// `unattributedSeconds` — counted in totals but not dated.
-void recordReadingSession(const std::string& cachePath, BookReadingStats& bookStats, uint32_t sessionSecs, bool dated,
-                          uint16_t year, uint8_t month, uint8_t day, uint8_t dayOfWeek, uint8_t hour, uint8_t minute) {
-  if (sessionSecs > 0) {
-    bookStats.totalReadingSeconds += sessionSecs;
-    if (dated) {
-      // "Last read on ..." stamp for the Vega hero card -- only set on dated
-      // (clock-available) sessions, encoded the same way as ReadingTimeHistory's
-      // heatmapAnchorDay so the UI can reuse its day-index formatting helpers.
-      // An undated session further down leaves this untouched rather than
-      // clobbering a known-good stamp with "unknown".
-      bookStats.lastReadDayIndex = readingHistoryDayIndex(year, month, day);
-      bookStats.lastReadHour = hour;
-      bookStats.lastReadMinute = minute;
-
-      auto bookHistory = makeUniqueNoThrow<ReadingTimeHistory>();
-      if (bookHistory) {
-        const std::string historyPath = cachePath + "/book_time_history.bin";
-        ReadingTimeHistory::load(historyPath, *bookHistory);
-        bookHistory->recordDay(year, month, day, dayOfWeek, sessionSecs);
-        ReadingTimeHistory::save(historyPath, *bookHistory);
-      }
-      DailyReadingLog::add((cachePath + "/book_daily.bin").c_str(), readingHistoryDayIndex(year, month, day),
-                           sessionSecs);
-    } else {
-      bookStats.unattributedSeconds += sessionSecs;
-    }
-
-    auto global = makeUniqueNoThrow<GlobalReadingStats>();
-    if (global) {
-      GlobalReadingStats::load(*global);
-      global->totalReadingSeconds += sessionSecs;
-      if (dated) {
-        global->history.recordDay(year, month, day, dayOfWeek, sessionSecs);
-        DailyReadingLog::add(DailyReadingLog::PATH, readingHistoryDayIndex(year, month, day), sessionSecs);
-      } else {
-        global->unattributedSeconds += sessionSecs;
-      }
-      global->save();
-    }
-  }
-  bookStats.save(cachePath);
-}
-
-// Takes a discarded session's `sessionSecs` back out of the same stores recordReadingSession()
-// added it to. The sync baselines are clamped so "time since last sync" cannot wrap.
-void unrecordReadingSession(const std::string& cachePath, BookReadingStats& bookStats, uint32_t sessionSecs, bool dated,
-                            uint16_t year, uint8_t month, uint8_t day, uint8_t dayOfWeek) {
-  if (sessionSecs == 0) return;
-  const auto takeFrom = [sessionSecs](uint32_t& v) { v = v > sessionSecs ? v - sessionSecs : 0; };
-  takeFrom(bookStats.totalReadingSeconds);
-  bookStats.lastSyncReadingSeconds = std::min(bookStats.lastSyncReadingSeconds, bookStats.totalReadingSeconds);
-  bookStats.lastSyncPromptSkipSeconds = std::min(bookStats.lastSyncPromptSkipSeconds, bookStats.totalReadingSeconds);
-  bookStats.lastInlineReviewSeconds = std::min(bookStats.lastInlineReviewSeconds, bookStats.totalReadingSeconds);
-  if (dated) {
-    auto bookHistory = makeUniqueNoThrow<ReadingTimeHistory>();
-    if (bookHistory) {
-      const std::string historyPath = cachePath + "/book_time_history.bin";
-      ReadingTimeHistory::load(historyPath, *bookHistory);
-      bookHistory->removeDay(year, month, day, dayOfWeek, sessionSecs);
-      ReadingTimeHistory::save(historyPath, *bookHistory);
-    }
-    DailyReadingLog::subtract((cachePath + "/book_daily.bin").c_str(), readingHistoryDayIndex(year, month, day),
-                              sessionSecs);
-  } else {
-    takeFrom(bookStats.unattributedSeconds);
-  }
-
-  auto global = makeUniqueNoThrow<GlobalReadingStats>();
-  if (global) {
-    GlobalReadingStats::load(*global);
-    takeFrom(global->totalReadingSeconds);
-    if (dated) {
-      global->history.removeDay(year, month, day, dayOfWeek, sessionSecs);
-      DailyReadingLog::subtract(DailyReadingLog::PATH, readingHistoryDayIndex(year, month, day), sessionSecs);
-    } else {
-      takeFrom(global->unattributedSeconds);
-    }
-    global->save();
-  } else {
-    LOG_ERR("ERS", "OOM: global stats, skip left global time in place");
-  }
-  bookStats.save(cachePath);
-}
-
 // Chapter image number of the page's first image, UINT16_MAX when it shows none.
 uint16_t firstChapterImageIndex(const Page& page) {
   for (const auto& el : page.elements) {
@@ -687,7 +598,7 @@ void EpubReaderActivity::onEnter() {
   currentPageVisibleMs = 0UL;
   sessionIdleExcessSecs = 0;
   sessionCommittedSecs = 0;
-  for (auto& c : sessionChunks_) c = {};
+  sessionLedger_.reset();
   statsCheckpointPending = false;
   // Start the inline-review clock at this session's zero, with no skips carried in: the first
   // review of a session is always a full interval away, however long the book has been read.
@@ -1300,37 +1211,13 @@ void EpubReaderActivity::commitReadingTime(uint32_t minDeltaSecs) {
   const uint32_t deltaSecs = effectiveSecs - sessionCommittedSecs;
   if (deltaSecs < minDeltaSecs) return;
 
-  // Use the local calendar day (the RTC's UTC resolved through the active timezone
-  // rule), not the RTC's raw date -- a session that starts just after local midnight must be
-  // attributed to "today", not the RTC's still-previous UTC-ish day, or the
-  // weekly/monthly/yearly/heatmap history buckets it under the wrong date.
-  // Evaluated per commit: on X4 a mid-session NTP sync upgrades later deltas
-  // from undated to dated.
-  uint8_t dayOfWeek = 0, day = 0, month = 0, hour = 0, minute = 0;
-  uint16_t year = 0;
-  const bool dated = halClock.isAvailable() && halClock.getLocalDateTime(dayOfWeek, day, month, year, hour, minute);
-  recordReadingSession(epub->getCachePath(), readingStats, deltaSecs, dated, year, month, day, dayOfWeek, hour, minute);
+  sessionLedger_.commit(epub->getCachePath(), readingStats, deltaSecs);
   sessionCommittedSecs += deltaSecs;
-  SessionChunk* chunk = &sessionChunks_[1];
-  for (auto& c : sessionChunks_) {
-    if (!c.used || (c.dated == dated && (!dated || (c.year == year && c.month == month && c.day == day)))) {
-      chunk = &c;
-      break;
-    }
-  }
-  if (!chunk->used) *chunk = {true, dated, year, month, day, dayOfWeek, 0};
-  chunk->seconds += deltaSecs;
 }
 
 void EpubReaderActivity::discardSessionTime() {
   if (!epub) return;
-  uint32_t removed = 0;
-  for (auto& c : sessionChunks_) {
-    if (!c.used || c.seconds == 0) continue;
-    unrecordReadingSession(epub->getCachePath(), readingStats, c.seconds, c.dated, c.year, c.month, c.day, c.dayOfWeek);
-    removed += c.seconds;
-    c = {};
-  }
+  const uint32_t removed = sessionLedger_.discard(epub->getCachePath(), readingStats);
   SdDebugLog::log("ERS", "summary skip: removed %lus committed, total now %lu", static_cast<unsigned long>(removed),
                   static_cast<unsigned long>(readingStats.totalReadingSeconds));
   // A fresh session from here: if the reader stays open (sleep prompt cancelled), only time read

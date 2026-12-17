@@ -25,10 +25,12 @@
 #include "MappedInputManager.h"
 #include "ProgressFile.h"
 #include "ReaderUtils.h"
+#include "ReadingSummaryActivity.h"
 #include "RecentBooksStore.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/ScreenshotUtil.h"
+#include "util/SessionTally.h"
 
 namespace {
 
@@ -92,6 +94,16 @@ void MangaReaderActivity::onEnter() {
   loadProgress();
   loadBookmarks();
 
+  readingStats = BookReadingStats::load(book->getCachePath());
+  sessionStartMs = millis();
+  sessionPauseStartMs = 0UL;
+  sessionCommittedSecs = 0;
+  sessionLedger.reset();
+  SessionTally::get().reset();
+  summaryStartBp = progressBasisPoints();
+  summaryPages = 0;
+  summaryShown = false;
+
   if (!APP_STATE.openEpubPath.empty()) {
     APP_STATE.openEpubPath.clear();
     APP_STATE.saveToFile();
@@ -124,6 +136,11 @@ void MangaReaderActivity::onExit() {
   }
   setPixelToneGamma(100);
   Activity::onExit();
+  if (book && sessionStartMs > 0) {
+    if (sessionPauseStartMs > 0) onResume();
+    commitReadingTime(0);
+    sessionStartMs = 0UL;
+  }
   saveProgress();
   block.reset();
   ImageBlock::releaseRenderCache();
@@ -347,6 +364,8 @@ void MangaReaderActivity::nextPage(const bool keepPanelMode) {
   if (!book) return;
   if (currentPage + 1 < book->getPageCount()) {
     currentPage++;
+    if (summaryPages < UINT16_MAX) ++summaryPages;
+    commitReadingTime(STATS_CHECKPOINT_MIN_SECS);
     currentPanel = -1;
     viewMode = ViewMode::FullPage;
     loadCurrentPagePanels();
@@ -414,7 +433,7 @@ bool MangaReaderActivity::handleEndOfBookInput() {
       activityManager.goToReader(openPath);
       return true;
     case EndOfBookOptions::Action::GoHome:
-      onGoHome();
+      leaveReader([](MangaReaderActivity* self) { self->onGoHome(); });
       return true;
     case EndOfBookOptions::Action::LastPage:
       goToPage(pageCount() > 0 ? pageCount() - 1 : 0);
@@ -495,11 +514,7 @@ void MangaReaderActivity::loop() {
     requestUpdate();
     return;
   }
-  if (ReaderUtils::handleBackNavigation(
-          mappedInput, activityManager, bookPath.c_str(),
-          {this, [](void* ctx) { static_cast<MangaReaderActivity*>(ctx)->onGoHome(); }})) {
-    return;
-  }
+  if (handleBackKey()) return;
 
   auto [prevTriggered, nextTriggered, fromTilt, fromSide] = ReaderUtils::detectPageTurn(mappedInput);
   (void)fromSide;
@@ -516,7 +531,7 @@ void MangaReaderActivity::loop() {
   if (atEndOfBook()) {
     if (endOfBookOptionsReady.load(std::memory_order_acquire) && endOfBookOptions->menuActive()) return;
     if (nextTriggered) {
-      onGoHome();
+      leaveReader([](MangaReaderActivity* self) { self->onGoHome(); });
     } else {
       goToPage(pageCount() > 0 ? pageCount() - 1 : 0);
     }
@@ -1173,7 +1188,7 @@ void MangaReaderActivity::onMenuAction(const int action) {
       onGoHome();
       return;
     case MenuAction::GO_HOME:
-      onGoHome();
+      leaveReader([](MangaReaderActivity* self) { self->onGoHome(); });
       return;
     default:
       break;
@@ -1219,6 +1234,7 @@ void MangaReaderActivity::toggleBookmark() {
     bookmarks.erase(it);
   } else {
     bookmarks.insert(it, currentPage);
+    SessionTally::bump(SessionTally::get().bookmarks);
   }
   saveBookmarks();
   showBookmarkMessage = true;
@@ -1314,4 +1330,103 @@ ScreenshotInfo MangaReaderActivity::getScreenshotInfo() const {
   info.progressPercent = count > 0 ? static_cast<int>((page + 1) * 100 / count) : 0;
   info.endProgressPercent = info.progressPercent;
   return info;
+}
+
+// --- Reading time --------------------------------------------------------------------------
+
+void MangaReaderActivity::onPause() {
+  if (sessionStartMs == 0) return;
+  sessionPauseStartMs = millis();
+}
+
+void MangaReaderActivity::onResume() {
+  if (sessionStartMs == 0 || sessionPauseStartMs == 0) return;
+  sessionStartMs += millis() - sessionPauseStartMs;
+  sessionPauseStartMs = 0UL;
+}
+
+void MangaReaderActivity::commitReadingTime(const uint32_t minDeltaSecs) {
+  if (!book || sessionStartMs == 0 || sessionPauseStartMs != 0) return;
+  const uint32_t sessionSecs = static_cast<uint32_t>((millis() - sessionStartMs) / 1000UL);
+  if (sessionSecs < globalMinSessionSeconds()) return;
+  if (sessionSecs <= sessionCommittedSecs) return;
+  const uint32_t deltaSecs = sessionSecs - sessionCommittedSecs;
+  if (deltaSecs < minDeltaSecs) return;
+  sessionLedger.commit(book->getCachePath(), readingStats, deltaSecs);
+  sessionCommittedSecs += deltaSecs;
+}
+
+void MangaReaderActivity::discardSessionTime() {
+  if (!book) return;
+  const uint32_t removed = sessionLedger.discard(book->getCachePath(), readingStats);
+  SdDebugLog::log("MANGA", "summary skip: removed %lus committed", static_cast<unsigned long>(removed));
+  sessionStartMs = millis();
+  sessionPauseStartMs = 0UL;
+  sessionCommittedSecs = 0;
+}
+
+int MangaReaderActivity::progressBasisPoints() const {
+  const uint32_t count = pageCount();
+  if (count == 0) return -1;
+  const uint32_t page = std::min(currentPage + 1, count);
+  return static_cast<int>(page * 10000ULL / count);
+}
+
+bool MangaReaderActivity::showSessionSummary(void (*then)(MangaReaderActivity*)) {
+  if (summaryShown || !SETTINGS.readingSummary || !book || sessionStartMs == 0) return false;
+  ReadingSummaryActivity::Summary s;
+  s.title = book->getTitle();
+  s.seconds = static_cast<uint32_t>((millis() - sessionStartMs) / 1000UL);
+  s.pages = summaryPages;
+  s.startBp = summaryStartBp;
+  s.endBp = summaryStartBp >= 0 ? progressBasisPoints() : -1;
+  const auto& t = SessionTally::get();
+  s.lookups = t.lookups;
+  s.cardsAdded = t.cardsAdded;
+  s.highlights = t.highlights;
+  s.bookmarks = t.bookmarks;
+  // A glance into the book is not a session worth a screen.
+  const bool worthIt = s.seconds >= 60 || s.pages >= 3 || t.lookups || t.cardsAdded || t.bookmarks;
+  SdDebugLog::log("MANGA", "summary secs=%lu pages=%u bp=%d..%d look=%u cards=%u show=%d",
+                  static_cast<unsigned long>(s.seconds), s.pages, s.startBp, s.endBp, s.lookups, s.cardsAdded,
+                  worthIt ? 1 : 0);
+  if (!worthIt) return false;
+  summaryShown = true;
+  return startActivityForResultNoThrow<ReadingSummaryActivity>(
+      [this, then](const ActivityResult& res) {
+        if (res.isCancelled) {
+          summaryShown = false;
+          requestUpdate();
+          return;
+        }
+        const auto* choice = std::get_if<MenuResult>(&res.data);
+        if (choice && choice->action == ReadingSummaryActivity::ACTION_SKIP) discardSessionTime();
+        then(this);
+      },
+      renderer, mappedInput, std::move(s));
+}
+
+void MangaReaderActivity::leaveReader(void (*leave)(MangaReaderActivity*)) {
+  if (showSessionSummary(leave)) return;
+  leave(this);
+}
+
+bool MangaReaderActivity::handleHomeGesture() {
+  leaveReader([](MangaReaderActivity* self) { self->onGoHome(); });
+  return true;
+}
+
+// ReaderUtils::handleBackNavigation's mapping, routed through the session summary.
+bool MangaReaderActivity::handleBackKey() {
+  if (mappedInput.wasBackGesture()) return false;
+  const auto toBrowser = [](MangaReaderActivity* self) { activityManager.goToFileBrowser(self->bookPath.c_str()); };
+  const auto toHome = [](MangaReaderActivity* self) { self->onGoHome(); };
+  const bool held = mappedInput.isPressed(MappedInputManager::Button::Back) &&
+                    mappedInput.getHeldTime() >= ReaderUtils::GO_BACK_OR_HOME_MS;
+  const bool tapped = mappedInput.wasReleased(MappedInputManager::Button::Back) &&
+                      mappedInput.getHeldTime() < ReaderUtils::GO_BACK_OR_HOME_MS;
+  if (!held && !tapped) return false;
+  const bool home = held != static_cast<bool>(SETTINGS.backShortToFileBrowser);
+  leaveReader(home ? +toHome : +toBrowser);
+  return true;
 }

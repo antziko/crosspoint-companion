@@ -22,6 +22,7 @@
 #include "ProgressMapper.h"
 #include "ReaderSession.h"
 #include "ReaderToolbarUi.h"
+#include "ReadingSessionLedger.h"
 #include "SyncScope.h"
 #include "activities/Activity.h"
 #include "components/OptionPopup.h"
@@ -385,16 +386,8 @@ class EpubReaderActivity final : public Activity {
   // (see commitReadingTime). onExit flushes only the remaining delta, so a crash
   // mid-session loses at most one checkpoint interval, not the whole session.
   uint32_t sessionCommittedSecs = 0;
-  // Where this session's checkpoints went, so the summary's Skip can take them back out. One
-  // entry per (dated, day); a session crossing midnight uses two. A third day folds into the last.
-  struct SessionChunk {
-    bool used = false;
-    bool dated = false;
-    uint16_t year = 0;
-    uint8_t month = 0, day = 0, dayOfWeek = 0;
-    uint32_t seconds = 0;
-  };
-  SessionChunk sessionChunks_[2];
+  // Where this session's checkpoints went, so the summary's Skip can take them back out.
+  ReadingSessionLedger sessionLedger_;
   // --- Inline flashcard review, session-scoped state --------------------------------
   // The review clock counts from the moment this reading session began, not from the book's
   // lifetime odometer: opening a book always buys a full interval of undisturbed reading.

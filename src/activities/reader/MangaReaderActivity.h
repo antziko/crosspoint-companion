@@ -11,8 +11,10 @@
 #include <string>
 #include <vector>
 
+#include "BookReadingStats.h"
 #include "EndOfBookOptions.h"
 #include "OpenBookRecord.h"
+#include "ReadingSessionLedger.h"
 #include "activities/Activity.h"
 
 // Reads a converted manga volume: a .matcha file or a folder holding panels.idx. Each page shows
@@ -33,6 +35,9 @@ class MangaReaderActivity final : public Activity {
   bool isReaderActivity() const override { return true; }
   bool homeKeyLeavesBook() const override { return true; }
   bool preventAutoSleep() override { return automaticPageTurnActive; }
+  void onPause() override;
+  void onResume() override;
+  bool handleHomeGesture() override;
   ScreenshotInfo getScreenshotInfo() const override;
 
  private:
@@ -163,6 +168,25 @@ class MangaReaderActivity final : public Activity {
   OpenBookRecord openBookRecord;
 
   // Book state
+  // Reading time, as the EPUB reader counts it: sub-screen time excluded, committed in
+  // checkpoints of at least a minute once past the Minimum Session setting.
+  static constexpr uint32_t STATS_CHECKPOINT_MIN_SECS = 60;
+  BookReadingStats readingStats;
+  ReadingSessionLedger sessionLedger;
+  unsigned long sessionStartMs = 0UL;
+  unsigned long sessionPauseStartMs = 0UL;
+  uint32_t sessionCommittedSecs = 0;
+  int summaryStartBp = -1;
+  uint16_t summaryPages = 0;
+  bool summaryShown = false;
+  void commitReadingTime(uint32_t minDeltaSecs);
+  void discardSessionTime();
+  int progressBasisPoints() const;
+  // Runs `leave` after the session summary when one is due (Back to the book cancels both).
+  void leaveReader(void (*leave)(MangaReaderActivity*));
+  bool showSessionSummary(void (*then)(MangaReaderActivity*));
+  bool handleBackKey();
+
   uint32_t pageCount() const { return book ? book->getPageCount() : 0; }
   bool atEndOfBook() const { return currentPage >= pageCount(); }
   void commitOpenBook();
