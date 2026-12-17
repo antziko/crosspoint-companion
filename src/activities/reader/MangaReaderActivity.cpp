@@ -2012,6 +2012,11 @@ bool MangaReaderActivity::handleWordSelectInput() {
   (void)fromSide;
   if (SETTINGS.reversePageTurn) std::swap(prev, next);
   int step = next ? 1 : (prev ? -1 : 0);
+  // With the gloss box up a vertical swipe steps a word, as in EPUB: down on, up back.
+  if (step == 0 && gloss && mappedInput.hasTouch() && !mappedInput.wasHomeGesture()) {
+    const auto dir = mappedInput.wasSwipe();
+    step = dir == MappedInputManager::SwipeDir::Down ? 1 : (dir == MappedInputManager::SwipeDir::Up ? -1 : 0);
+  }
   if (step == 0) {
     using B = MappedInputManager::Button;
     if (mappedInput.wasPressed(B::Right)) {
