@@ -724,7 +724,8 @@ void MangaReaderActivity::loop() {
 
 // Idle tick: upgrade a B/W panel to gray, or warm the view most likely next.
 void MangaReaderActivity::idleWork() {
-  if (atEndOfBook()) return;
+  // Selecting: no gray upgrade (the view stays 1-bit) and no prefetch in the selecting cache mode.
+  if (atEndOfBook() || wordSelect) return;
   if (viewMode == ViewMode::FullPage) {
     const unsigned long dwell = millis() - fullPageRenderedMs;
     if (pageHasPanelCrops && !firstPanelPrefetched && dwell > FIRST_PANEL_PREFETCH_DWELL_MS) {
@@ -1032,7 +1033,13 @@ void MangaReaderActivity::presentView(const bool monochrome, const bool deferGra
   renderer.setImageToneGamma(static_cast<uint8_t>(SETTINGS.imageToneGammaX100()));
   const uint8_t aaMode = SETTINGS.getReaderTextAntiAliasing();
   const bool bwImages = SETTINGS.imageRendering == CrossPointSettings::IMAGES_DISPLAY_BW;
-  const bool absolute = !monochrome && ReaderUtils::absoluteGrayImagePage(renderer, /*hasLargeImage=*/true);
+  // While selecting words the view is drawn 1-bit: the outline and box are updated in place with
+  // FAST paints, which would push the 4-gray page's dark B/W base over its grays.
+  const bool grayPage = !monochrome && ReaderUtils::absoluteGrayImagePage(renderer, /*hasLargeImage=*/true);
+  const bool absolute = grayPage && !selectionIsCurrent();
+  selectionOneBit = grayPage && !absolute;
+  if (selectionOneBit && shownAbsoluteGray) renderer.promoteNextRefresh(HalDisplay::HALF_REFRESH, "manga-select");
+  shownAbsoluteGray = false;
   const bool oneBit =
       !absolute && (ReaderUtils::oneBitImagePanel(renderer) || aaMode == CrossPointSettings::TEXT_AA_OFF || bwImages);
   renderer.setOneBitImages(oneBit);
@@ -1057,6 +1064,7 @@ void MangaReaderActivity::presentView(const bool monochrome, const bool deferGra
         }
       }
       renderer.displayGrayBuffer();
+      shownAbsoluteGray = true;
       renderer.setRenderMode(GfxRenderer::BW);
       renderer.clearScreen();
       drawView();
@@ -2004,7 +2012,8 @@ bool MangaReaderActivity::enterWordSelect(const int glyph) {
     selectPanel = currentPanel;
     wordSelect = true;
     automaticPageTurnActive = false;  // a turn would take the selection away
-    outlineOnlyUpdate = true;
+    // A 4-gray page is redrawn 1-bit for selecting (presentView); anything else takes the outline in place.
+    outlineOnlyUpdate = !shownAbsoluteGray;
   }
   requestUpdate();
   return true;
@@ -2014,7 +2023,8 @@ void MangaReaderActivity::exitWordSelect(const bool inPlace) {
   {
     RenderLock lock(*this);
     wordSelect = false;
-    outlineOnlyUpdate = inPlace && !(gloss && gloss->drawnY != GlossBox::kNotDrawn);
+    // A view drawn 1-bit for selecting goes back to its grays.
+    outlineOnlyUpdate = inPlace && !(gloss && gloss->drawnY != GlossBox::kNotDrawn) && !selectionOneBit;
     gloss.reset();
     selectAnchor = -1;
     phraseTapRanging = false;

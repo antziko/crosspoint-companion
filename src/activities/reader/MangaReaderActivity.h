@@ -302,6 +302,8 @@ class MangaReaderActivity final : public Activity {
   uint32_t framebufferPage = UINT32_MAX;
   int framebufferPanel = -1;
   bool outlineOnlyUpdate = false;
+  bool shownAbsoluteGray = false;  // the panel shows a 4-gray image paint (render task)
+  bool selectionOneBit = false;    // the view was drawn 1-bit for selecting in place of 4-gray
   std::unique_ptr<DictionaryLookupController> lookup;
   // The outlined word's dictionary entry in a box (Inline Gloss), open while selecting. Placed at
   // the bottom or top of the frame, clear of the word; a move repaints the page.
