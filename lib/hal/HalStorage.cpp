@@ -2,6 +2,7 @@
 
 #include <FS.h>  // need to be included before SdFat.h for compatibility with FS.h's File class
 #include <Logging.h>
+#include <MatchaContainer.h>
 #include <Memory.h>
 #include <SDCardManager.h>
 #include <esp_heap_caps.h>
@@ -9,6 +10,7 @@
 #include <UsbMassStorage.h>
 #endif
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -346,6 +348,10 @@ class HalFile::Impl {
     file.close();
   }
   FsFile file;
+  // Set for an entry of a .matcha container: the file is the container, read through a window.
+  bool windowed = false;
+  uint32_t windowStart = 0;
+  uint32_t windowLength = 0;
 };
 
 HalFile::HalFile() = default;
@@ -355,6 +361,9 @@ HalFile::HalFile(HalFile&&) = default;
 HalFile& HalFile::operator=(HalFile&&) = default;
 
 HalFile HalStorage::open(const char* path, const oflag_t oflag) {
+  if (std::string container, entry; matcha::splitPath(path, container, entry)) {
+    LOG_ERR("HAL", "open() cannot reach .matcha entries, use openFileForRead: %s", path);
+  }
   StorageLock lock;  // ensure thread safety for the duration of this function
   const bool writes = (oflag & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
   if (writes && guardRefuse("open", path)) return HalFile();
@@ -371,7 +380,22 @@ bool HalStorage::mkdir(const char* path, const bool pFlag) {
   return ok;
 }
 
-bool HalStorage::exists(const char* path) { HAL_STORAGE_WRAPPED_CALL(exists, path); }
+namespace {
+bool readContainerAt(void* ctx, const uint32_t offset, void* buf, const size_t n) {
+  auto& file = *static_cast<HalFile*>(ctx);
+  return file.seekSet(offset) && file.read(buf, n) == static_cast<int>(n);
+}
+}  // namespace
+
+bool HalStorage::exists(const char* path) {
+  std::string container, entry;
+  if (matcha::splitPath(path, container, entry)) {
+    HalFile file;
+    matcha::Entry found;
+    return openFileForRead("HAL", container, file) && matcha::findEntry(readContainerAt, &file, entry, found);
+  }
+  HAL_STORAGE_WRAPPED_CALL(exists, path);
+}
 
 bool HalStorage::remove(const char* path) {
   StorageLock lock;
@@ -405,6 +429,17 @@ bool HalStorage::rmdir(const char* path) {
 }
 
 bool HalStorage::openFileForRead(const char* moduleName, const char* path, HalFile& file) {
+  std::string container, entry;
+  if (matcha::splitPath(path, container, entry)) {
+    matcha::Entry found;
+    if (!openFileForRead(moduleName, container, file) || !matcha::findEntry(readContainerAt, &file, entry, found) ||
+        found.isDirectory() || static_cast<uint64_t>(found.offset) + found.size > file.fileSize64() ||
+        !file.setWindow(found.offset, found.size)) {
+      file = HalFile();
+      return false;
+    }
+    return true;
+  }
   StorageLock lock;  // ensure thread safety for the duration of this function
   FsFile fsFile;
   bool ok = SDCard.openFileForRead(moduleName, path, fsFile);
@@ -514,18 +549,73 @@ void HalFile::flush() {
   Storage.guardNoteWrite("flush", "");
 }
 size_t HalFile::getName(char* name, size_t len) { HAL_FILE_WRAPPED_CALL(getName, name, len); }
-size_t HalFile::size() { HAL_FILE_FORWARD_CALL(size, ); }              // already thread-safe, no need to wrap
-size_t HalFile::fileSize() { HAL_FILE_FORWARD_CALL(fileSize, ); }      // already thread-safe, no need to wrap
-uint64_t HalFile::fileSize64() { HAL_FILE_FORWARD_CALL(fileSize, ); }  // already thread-safe, no need to wrap
-bool HalFile::seek(size_t pos) { HAL_FILE_WRAPPED_CALL(seekSet, pos); }
-bool HalFile::seek64(uint64_t pos) { HAL_FILE_WRAPPED_CALL(seekSet, pos); }
-bool HalFile::seekCur(int64_t offset) { HAL_FILE_WRAPPED_CALL(seekCur, offset); }
-bool HalFile::seekSet(size_t offset) { HAL_FILE_WRAPPED_CALL(seekSet, offset); }
-bool HalFile::truncate(const uint64_t length) { HAL_FILE_GUARDED_WRITE(false, truncate, length); }
-int HalFile::available() const { HAL_FILE_WRAPPED_CALL(available, ); }
-size_t HalFile::position() const { HAL_FILE_WRAPPED_CALL(position, ); }
-int HalFile::read(void* buf, size_t count) { HAL_FILE_WRAPPED_CALL(read, buf, count); }
-int HalFile::read() { HAL_FILE_WRAPPED_CALL(read, ); }
+bool HalFile::setWindow(const uint32_t offset, const uint32_t length) {
+  HalStorage::StorageLock lock;
+  impl->windowed = true;
+  impl->windowStart = offset;
+  impl->windowLength = length;
+  return impl->file.seekSet(offset);
+}
+size_t HalFile::size() {
+  if (impl && impl->windowed) return impl->windowLength;
+  HAL_FILE_FORWARD_CALL(size, );  // already thread-safe, no need to wrap
+}
+size_t HalFile::fileSize() {
+  if (impl && impl->windowed) return impl->windowLength;
+  HAL_FILE_FORWARD_CALL(fileSize, );  // already thread-safe, no need to wrap
+}
+uint64_t HalFile::fileSize64() {
+  if (impl && impl->windowed) return impl->windowLength;
+  HAL_FILE_FORWARD_CALL(fileSize, );  // already thread-safe, no need to wrap
+}
+bool HalFile::seek(size_t pos) { return seekSet(pos); }
+bool HalFile::seek64(uint64_t pos) {
+  if (impl && impl->windowed) return pos <= impl->windowLength && seekSet(static_cast<size_t>(pos));
+  HAL_FILE_WRAPPED_CALL(seekSet, pos);
+}
+bool HalFile::seekCur(int64_t offset) {
+  if (impl && impl->windowed) {
+    const int64_t target = static_cast<int64_t>(position()) + offset;
+    return target >= 0 && seekSet(static_cast<size_t>(target));
+  }
+  HAL_FILE_WRAPPED_CALL(seekCur, offset);
+}
+bool HalFile::seekSet(size_t offset) {
+  if (impl && impl->windowed) {
+    if (offset > impl->windowLength) return false;
+    HalStorage::StorageLock lock;
+    return impl->file.seekSet(impl->windowStart + offset);
+  }
+  HAL_FILE_WRAPPED_CALL(seekSet, offset);
+}
+bool HalFile::truncate(const uint64_t length) {
+  if (impl && impl->windowed) return false;
+  HAL_FILE_GUARDED_WRITE(false, truncate, length);
+}
+int HalFile::available() const {
+  if (impl && impl->windowed) return static_cast<int>(impl->windowLength - position());
+  HAL_FILE_WRAPPED_CALL(available, );
+}
+size_t HalFile::position() const {
+  if (impl && impl->windowed) {
+    HalStorage::StorageLock lock;
+    const uint64_t at = impl->file.position();
+    return at > impl->windowStart ? static_cast<size_t>(at - impl->windowStart) : 0;
+  }
+  HAL_FILE_WRAPPED_CALL(position, );
+}
+int HalFile::read(void* buf, size_t count) {
+  if (impl && impl->windowed) {
+    const size_t left = impl->windowLength - std::min<size_t>(position(), impl->windowLength);
+    if (count > left) count = left;
+    if (count == 0) return 0;
+  }
+  HAL_FILE_WRAPPED_CALL(read, buf, count);
+}
+int HalFile::read() {
+  if (impl && impl->windowed && position() >= impl->windowLength) return -1;
+  HAL_FILE_WRAPPED_CALL(read, );
+}
 
 size_t HalFile::write(const uint8_t* buf, size_t count) { HAL_FILE_GUARDED_WRITE(0, write, buf, count); }
 size_t HalFile::write(const void* buf, size_t count) { HAL_FILE_GUARDED_WRITE(0, write, buf, count); }

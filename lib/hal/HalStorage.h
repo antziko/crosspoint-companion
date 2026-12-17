@@ -66,6 +66,8 @@ class HalStorage {
   bool exists(const char* path);
   bool remove(const char* path);
   bool rename(const char* oldPath, const char* newPath);
+  // Paths inside a .matcha volume ("vol.matcha/page_0001.jpg", see MatchaContainer.h) work only
+  // with exists() and openFileForRead(); every other call sees the real SD card.
   // Move a fully written temp file over `path`, replacing any existing file.
   bool replaceFile(const char* tmpPath, const char* path);
   bool rmdir(const char* path);
@@ -154,6 +156,11 @@ class HalFile : public Print {
   HalFile openNextFile();
   bool isOpen() const;
   operator bool() const;
+
+ private:
+  // Narrows a read-only file to [offset, offset + length): an entry inside a .matcha container
+  // (see MatchaContainer.h). Positions, sizes and reads are then relative to the entry.
+  bool setWindow(uint32_t offset, uint32_t length);
 };
 
 // Downstream code must use Storage instead of SdMan
