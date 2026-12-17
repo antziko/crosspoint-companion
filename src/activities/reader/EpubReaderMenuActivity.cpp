@@ -52,11 +52,14 @@ std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildManga
                                                                                       const bool hasTranslation,
                                                                                       const bool hasText) {
   std::vector<MenuItem> items;
-  items.reserve(15);  // every row below; keep in step with MAX_MENU_ITEMS
+  items.reserve(19);  // every row below; keep in step with MAX_MENU_ITEMS
   if (hasText) items.push_back({MenuAction::LOOKUP, StrId::STR_LOOKUP});
   // Cards saved from any page, so not tied to this view having text.
   items.push_back({MenuAction::FLASHCARDS_LIST, StrId::STR_FLASHCARDS_LIST});
   items.push_back({MenuAction::REVIEW_FLASHCARDS, StrId::STR_FLASHCARDS_REVIEW});
+  items.push_back({MenuAction::DICT_NOTES, StrId::STR_DICT_NOTES});
+  items.push_back({MenuAction::LOOKUP_HISTORY, StrId::STR_LOOKUP_HISTORY});
+  items.push_back({MenuAction::SET_BOOK_DICTIONARY, StrId::STR_BOOK_DICTIONARY});
   if (hasToc) items.push_back({MenuAction::SELECT_CHAPTER, StrId::STR_SELECT_CHAPTER});
   items.push_back({MenuAction::VIEW_BOOKMARKS, StrId::STR_BOOKMARKS});
   items.push_back({MenuAction::BOOKMARK_TOGGLE, StrId::STR_BOOKMARK_OPTION});
@@ -66,6 +69,7 @@ std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildManga
   items.push_back({MenuAction::ROTATE_SCREEN, StrId::STR_ORIENTATION});
   items.push_back({MenuAction::AUTO_PAGE_TURN, StrId::STR_AUTO_TURN_PAGES_PER_MIN});
   if (Frontlight.present()) items.push_back({MenuAction::FRONTLIGHT, StrId::STR_FRONTLIGHT});
+  items.push_back({MenuAction::BOOK_STATS, StrId::STR_BOOK_STATS});
   items.push_back({MenuAction::SCREENSHOT, StrId::STR_SCREENSHOT_BUTTON});
   items.push_back({MenuAction::DELETE_CACHE, StrId::STR_DELETE_CACHE});
   return items;

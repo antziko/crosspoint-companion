@@ -19,14 +19,18 @@
 #include <iterator>
 #include <utility>
 
+#include "../settings/DictionarySelectActivity.h"
+#include "BookStatsActivity.h"
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
+#include "DictNotesActivity.h"
 #include "DictionaryDefinitionActivity.h"
 #include "EpubReaderMenuActivity.h"
 #include "EpubReaderPercentSelectionActivity.h"
 #include "EpubReaderTranslationActivity.h"
 #include "FlashcardListActivity.h"
 #include "FlashcardReviewActivity.h"
+#include "LookedUpWordsActivity.h"
 #include "MangaPageListActivity.h"
 #include "MappedInputManager.h"
 #include "ProgressFile.h"
@@ -37,6 +41,7 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/CjkScript.h"
+#include "util/DictionaryActivityUtils.h"
 #include "util/DictionaryRegistry.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SessionTally.h"
@@ -1261,6 +1266,53 @@ void MangaReaderActivity::onMenuAction(const int action) {
         break;
       }
       startActivityForResult(std::move(review), [this](const ActivityResult&) { requestUpdate(); });
+      return;
+    }
+    case MenuAction::DICT_NOTES: {
+      // Notes belong to the dictionary a lookup here would use, the book's choice included.
+      const std::string dictPath = Dictionary::activeDictPath(book->getCachePath().c_str());
+      auto notes = makeUniqueNoThrow<DictNotesActivity>(renderer, mappedInput, DictUtils::dictHashOfPath(dictPath),
+                                                        DictUtils::dictDisplayName(dictPath), book->getCachePath());
+      if (!notes) {
+        LOG_ERR("MANGA", "OOM: DictNotesActivity");
+        break;
+      }
+      startActivityForResult(std::move(notes), [this](const ActivityResult&) { requestUpdate(); });
+      return;
+    }
+    case MenuAction::LOOKUP_HISTORY: {
+      auto history = makeUniqueNoThrow<LookedUpWordsActivity>(renderer, mappedInput, book->getCachePath());
+      if (!history) {
+        LOG_ERR("MANGA", "OOM: LookedUpWordsActivity");
+        break;
+      }
+      startActivityForResult(std::move(history), [this](const ActivityResult&) { requestUpdate(); });
+      return;
+    }
+    case MenuAction::SET_BOOK_DICTIONARY: {
+      auto dictSelect = makeUniqueNoThrow<DictionarySelectActivity>(renderer, mappedInput, book->getCachePath());
+      if (!dictSelect) {
+        LOG_ERR("MANGA", "OOM: DictionarySelectActivity");
+        break;
+      }
+      startActivityForResult(std::move(dictSelect), [this](const ActivityResult&) {
+        SdDebugLog::log("MANGA", "book dictionary now %s",
+                        Dictionary::activeDictPath(book->getCachePath().c_str()).c_str());
+        requestUpdate();
+      });
+      return;
+    }
+    case MenuAction::BOOK_STATS: {
+      const uint32_t count = pageCount();
+      const int percent = count > 0 ? static_cast<int>(std::min(currentPage + 1, count) * 100ULL / count) : 0;
+      BookStatsActivity::SessionContext session;
+      if (sessionStartMs > 0) {
+        trackViewDwell();
+        session.elapsedSecs = readingSecs();
+      }
+      startActivityForResultNoThrow<BookStatsActivity>([this](const ActivityResult&) { requestUpdate(); }, renderer,
+                                                       mappedInput, book->getTitle(), book->getCachePath(), percent,
+                                                       session);
       return;
     }
     case MenuAction::TRANSLATE_PAGE: {
