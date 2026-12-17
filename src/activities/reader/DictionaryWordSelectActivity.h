@@ -11,6 +11,7 @@
 
 #include "../Activity.h"
 #include "../TouchActionBar.h"
+#include "GlossBox.h"
 #include "WordSelectionScan.h"
 #include "util/CjkWordMerge.h"
 #include "util/DictGloss.h"
@@ -552,8 +553,6 @@ class DictionaryWordSelectActivity final : public Activity {
   std::vector<CjkWordMerge::ScanWord> grammarWords_;
   std::vector<int16_t> grammarFlat_;
   void mapGrammarStops();
-  // Points the gloss at the grammar dictionary; false when it is not installed or not plain text.
-  bool useGrammarGlossDict();
   bool isGrammarStopAt(int flat) const;
   size_t pendingFound_ = 0;   // the scan's selectableGlyphs.size(), compared with mergedScanWords_
   size_t pendingOnPage_ = 0;  // the scan's onPageGlyphCount()
@@ -644,119 +643,7 @@ class DictionaryWordSelectActivity final : public Activity {
   // AFTER extractWords, because the word array is the largest contiguous request this screen
   // makes (WordSelectNavigator.h:28-63) and must have first claim; a failed allocation here
   // just leaves the feature off.
-  // A card's own dictionary, opened only when the selection is a card word saved from a
-  // dictionary other than the book's. One at a time: a different card dictionary replaces it.
-  struct GlossAltDict {
-    Dictionary::LookupCtx ctx;
-    HalFile dict;
-    uint32_t hash = 0;  // registry nameHash this holds (or failed to open)
-    bool ok = false;
-  };
-
-  // A card whose recorded dictionary is not the book's, keyed like LookupMarks (normalised FNV).
-  struct GlossCardDict {
-    uint32_t wordHash;
-    uint32_t dictHash;
-    uint16_t byteLen;
-  };
-  static constexpr int kMaxGlossCardDicts = 32;
-
-  struct GlossState {
-    Dictionary::LookupCtx ctx;  // .idx + page index, open for the whole session
-    HalFile dict;               // .dict, ditto — a member handle, so closed in onExit()
-    uint32_t bookDictHash = 0;  // registry nameHash of ctx's dictionary
-    GlossCardDict cardDicts[kMaxGlossCardDicts] = {};
-    int cardDictCount = 0;
-    std::unique_ptr<GlossAltDict> alt;  // allocated on the first card that needs it
-    bool useAlt = false;                // the current peek reads `alt`, not ctx/dict
-    bool grammarStop = false;           // the current peek is a grammar stop: no enlarged cells
-    uint32_t fallbackHash = 0;          // group dictionary that last answered a book-dictionary miss
-    bool probeAlt = false;              // which dictionary `probe` below was read from
-    DictGloss::GlossResult result;
-    char raw[DictGloss::kPeekBytes] = {};
-
-    int forFlatIdx = -1;    // word `result` describes; -1 = nothing peeked yet
-    int forAnchorIdx = -1;  // other end of the range `result` describes; -1 = one word
-    // Last whole-range probe, keyed by its flat range: the step check and the peek that follows
-    // it ask about the same range, and this makes that one SD scan instead of two.
-    int probeLo = -1;
-    int probeHi = -1;
-    Dictionary::PrefixProbe probe;
-    // The range phrase `result` was peeked for, named in the box when it misses. Empty for a
-    // single word.
-    char missPhrase[40] = "";
-    int y = 0;                    // top edge the box belongs at for the current selection
-    bool place = false;           // false = neither side fits this selection; show no box
-    int drawnY = kGlossNotDrawn;  // top edge of the box the framebuffer currently holds
-
-    // Fixed for the session by initGloss(): neither orientation nor the page margins can change
-    // while this activity is alive.
-    int x = 0;
-    int width = 0;
-    int topY = 0;         // first y the box may occupy
-    int bottomLimit = 0;  // first y the bottom chrome occupies; the box must end above it
-    int minTextRoom = 0;  // page text that must stay visible outside the box (2 reader rows)
-
-    // Follow the definition font, so they are re-derived by resolveGlossFont() rather than
-    // fixed: the size can come and go mid-session (see that function).
-    int fontId = 0;
-    int lineHeight = 0;
-    int8_t tracking = 0;         // getDefinitionCharacterSpacing, resolved with fontId
-    int height = 0;              // the current layout's: baseHeight, or bandHeight for a headword band
-    int baseHeight = 0;          // rows, or taller in a CJK book so a side cell reaches cellInkMax
-    int rowsHeight = 0;          // the definition rows alone (kMaxRows lines)
-    int cellHeight = 0;          // baseHeight a cell of cellInkMax with its reading above needs
-    int bandHeight = 0;          // band + kBandRows rows; 0 = the font's Han ink is not measured yet
-    int drawnHeight = 0;         // height of the box the framebuffer holds at drawnY
-    bool bandPlaceable = false;  // a bandHeight box fits beside this selection
-    int ascender = 0;            // the enlarged cell's own height unit
-    bool fits = false;           // false = the box would not leave enough page visible; draw nothing
-
-    // Enlarged-character columns, re-decided on every peek because they depend on the token as
-    // well as the font. cellInk == 0 is the flowed layout — the whole box is text, exactly as
-    // it was before the columns existed, and every gate below falls back to it.
-    uint32_t tokenCp = 0;    // selected character (first of a 2-character CJK word)
-    uint32_t tokenCp2 = 0;   // second character of a 2-character word, drawn in the same cell
-    uint32_t variantCp = 0;  // the entry's script variant, when it differs and there is room
-    bool dropField = false;  // the entry's headword field is a cell, or repeats the token: not text
-    int cellInk = 0;         // the enlarged character's ink height in px (中's ink box)
-    int cellCount = 0;
-    bool cellPathLogged = false;  // which cell path was taken, logged once per session
-    int cellW = 0;                // one cell; both are drawn the same width so the glyphs line up
-    int textX = 0;                // left edge of the text column
-    int wrapWidth = 0;            // usable width inside it
-    // The entry's reading, drawn above the token cell instead of in the rows when it fits there.
-    char cellReading[96] = "";
-    bool readingInCell = false;
-    // The reading above the cell covers only the characters the cell shows (図書 of 図書館, 商业 of
-    // 商业区); the full reading then stays in the text as well.
-    bool readingPartial = false;
-    int tokenCellW = 0;  // token cell width: cellW, or wider to hold the reading above it
-    // Ink of the reference Han glyph at scale 1, measured once per font so every character of a
-    // session sits at the same height. hanInkHeight == 0 = not measured yet.
-    int hanInkTop = 0;  // ink top above the baseline
-    int hanInkHeight = 0;
-    // The reference glyph comes from a TTF face, so enlarged characters are rasterized at any size;
-    // otherwise only whole multiples of hanInkHeight (pixel replication).
-    bool ttfInk = false;
-    int cellInkMax = 0;  // the largest enlarged size, the same in every book with a TTF face
-
-    // Headword band: a word of 3+ characters (kanji, for a Japanese book) drawn whole across the
-    // top of the box at up to cellInkMax (the strip's height), each character with its own pinyin
-    // syllable above it, and the definition in kBandRows full-width rows below. bandCount == 0 = no band.
-    static constexpr int kMaxBandChars = 8;
-    int bandInk = 0;  // the band's ink height in px
-    static constexpr int kBandRows = 2;
-    uint32_t bandCps[kMaxBandChars] = {};
-    int16_t bandColW[kMaxBandChars] = {};
-    uint8_t sylStart[kMaxBandChars] = {};  // the character's syllable in cellReading; sylLen 0 = none
-    uint8_t sylLen[kMaxBandChars] = {};
-    int bandCount = 0;
-    bool bandMore = false;          // the word ran past the box: an ellipsis follows the last column
-    bool bandWholeReading = false;  // syllables did not pair up: cellReading drawn whole above
-    bool bandPathLogged = false;
-  };
-  std::unique_ptr<GlossState> gloss_;
+  std::unique_ptr<GlossBox> gloss_;
 
   // Page-composition counters filled by extractWords, used by initGloss's CJK gate. Counting
   // there rather than re-scanning costs nothing: the tokeniser already computes both.
@@ -781,7 +668,7 @@ class DictionaryWordSelectActivity final : public Activity {
   // past kMaxGlossRangeChars on a CJK range. Logs the dictionary's verdict on every CJK step.
   bool glossRangeAllowed(int anchor, int cursor);
 
-  // probePrefixIn for the whole range [lo, hi], served from GlossState's one-entry cache.
+  // probePrefixIn for the whole range [lo, hi], served from GlossBox's one-entry cache.
   const Dictionary::PrefixProbe& probeGlossRange(int lo, int hi, const std::string& phrase);
 
   // Read the entry for the multi-token range [lo, hi] (joined as `phrase`) into gloss_->raw. A CJK
@@ -838,39 +725,12 @@ class DictionaryWordSelectActivity final : public Activity {
   void leaveAutoRange();
   // Select the card word under the cursor, if any. True when it did.
   bool maybeAutoSelectCardWord();
-  // Point the peek at the card's dictionary when `token` is such a card's word, else the book's.
-  void selectGlossDict(const std::string& token);
-  bool openGlossAltDict(uint32_t dictHash);
-  // A book-dictionary miss tried in the other dictionaries of its group (Try Other Dictionaries),
-  // in the order the full lookup sweeps them, at most kMaxGlossFallbacks opened. Reads into
-  // gloss_->raw and leaves useAlt set on a hit.
-  size_t readGlossFallback(const std::string& token);
-  Dictionary::LookupCtx& glossCtx() { return gloss_->useAlt ? gloss_->alt->ctx : gloss_->ctx; }
-  HalFile& glossDictFile() { return gloss_->useAlt ? gloss_->alt->dict : gloss_->dict; }
+  Dictionary::LookupCtx& glossCtx() { return gloss_->lookupCtx(); }
+  HalFile& glossDictFile() { return gloss_->dictFile(); }
 
   // Flat index of the page's first word outside a title (a centred or wholly bold line), or -1.
   int findFirstBodyWord() const;
 
-  // Point the box at the definition font (family + the dictionary's own point size) and re-derive
-  // everything that depends on its line height. Called on every peek, not once, because the size
-  // can disappear underneath us — see the comment on the definition.
-  void resolveGlossFont();
-
-  // Decide the enlarged-character columns for the token just peeked: how many cells, at what
-  // size, and what is left for the text column. Sets gloss_->cellInk to 0 —
-  // the flowed layout — for anything that is not a single CJK codepoint, or when the cells
-  // would leave too little width for a definition worth reading.
-  // `entry` is the raw bytes readEntry filled, or nullptr on a miss — the variant is read from
-  // there, and on a miss the buffer still holds the PREVIOUS word's entry.
-  void planGlossCells(const char* token, const char* entry);
-  // Copies the entry's reading into cellReading and returns its drawn width, or 0 when there is
-  // none. planGlossCells then decides whether it goes above the token cell (readingInCell).
-  int prepareCellReading(const char* entry, int maxSyllables = 0);
-  // Measure the reference Han glyph's ink for the current font (once) and derive bandHeight and
-  // cellHeight.
-  bool measureHanInk();
-  // Lay the token out as a headword band (see GlossState). False leaves the side-cell planner to it.
-  bool planGlossBand(const char* token, const char* entry, bool japanese);
   // Set gloss_->y / gloss_->place for a box of height h beside the selection at currIdx.
   void placeGlossBox(int currIdx, int selectionLineHeight, int h);
 
@@ -914,11 +774,6 @@ class DictionaryWordSelectActivity final : public Activity {
   // transitions out of the box; relocations scrub through restoreVacatedGlossStrip. Never on a plain left/right step: a
   // refresh there is a flash in the middle of a stationary box the user is reading.
   void clearGlossGhostOnNextPaint();
-
-  // Width measurement injected into DictGloss::fit. ctx is `this`. isIpa is ignored: the gloss
-  // is drawn entirely in the reader font, which is the CJK-capable one and is already partly
-  // resident from the page render.
-  static int measureGlossWidth(void* ctx, const char* text, EpdFontFamily::Style style, bool isIpa);
 
   // Batched bitmap-glyph prewarm for the word at currIdx, so the upcoming
   // drawText (inside renderHighlightDifferential / renderHighlight) doesn't

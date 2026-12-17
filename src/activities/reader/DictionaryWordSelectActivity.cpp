@@ -42,6 +42,8 @@
 #include "util/LookupMarks.h"
 #include "util/PageTokenScan.h"
 
+using namespace GlossLayout;  // NOLINT: the box chrome constants
+
 // Per-move SD trace for the gloss peek. On for the first device pass — measuring what a probe
 // actually costs on the card is the whole point of it — and off once the numbers are in, at
 // which point the serial LOG_DBG line remains. This is the ONLY per-keypress SD write on the
@@ -51,107 +53,6 @@
 #endif
 
 namespace {
-
-// Gloss box chrome, in pixels: 2 px rounded frame, then padding before the text. Deliberately
-// tight — the box costs page rows, so every pixel of chrome is a pixel of definition not shown.
-// The weight and the corners set it apart from a book's own 1 px square table rules.
-constexpr int kGlossFrame = 2;
-constexpr int kGlossCornerRadius = 6;
-constexpr int kGlossPad = 4;
-// Above the first text row; the row's own leading adds 1-2 px of air over the ink. The box
-// height counts kGlossPad here, so the spare pixel falls to the bottom.
-constexpr int kGlossPadTop = 3;
-// Below this the box cannot hold a useful row, so the feature declines instead.
-constexpr int kGlossMinWidth = 80;
-// Vertical clearance the box keeps from the highlight: 7 px covers HighlightSnapshot's outward
-// byte-alignment (WordSelectNavigator.h:215-231), plus 3 because the box is anchored to the row's
-// y and a word may sit up to 2 px off it (the row-grouping tolerance in
-// WordSelectNavigator.cpp:41).
-constexpr int kGlossClearance = 10;
-// Group dictionaries a gloss miss may open (each open is an SD round trip per cursor move).
-constexpr int kMaxGlossFallbacks = 3;
-
-// Enlarged characters: the definition font's own glyph, rasterized at the size wanted where the
-// face is TTF (GfxRenderer::drawTtfGlyphScaled), each pixel replicated a whole number of times
-// otherwise (drawGlyphScaled). Sizes shared with the flashcard headword (CjkCellSize.h).
-constexpr int kGlossCellInk = CjkCellSize::kInk;
-constexpr int kGlossMinCellInk = CjkCellSize::kMinInk;
-constexpr int kGlossCellInkStep = 2;
-constexpr int kGlossMaxCellScale = CjkCellSize::kMaxScale;
-constexpr int kGlossCellGap = 8;
-// Air between the enlarged character's ink and the box's inner bottom edge (kGlossPad is outside it).
-constexpr int kCellBottomGap = 3;
-// What the text column must keep for the box to still be worth reading, whatever the cells want.
-// Portrait is 480 logical px wide, so two 3x cells would leave ~12 Latin characters per row; the
-// fraction is what pushes that case down to 2x while landscape keeps 3x, with no orientation
-// branch anywhere. The absolute floor covers the smallest box the geometry gates allow.
-constexpr int kGlossTextWidthNum = 3;
-constexpr int kGlossTextWidthDen = 5;
-constexpr int kGlossMinTextWidth = 120;
-// Headword band spacing: pinyin to ink, ink to the rule under the band, and between columns.
-constexpr int kBandInkGap = 2;
-constexpr int kBandRuleGap = 4;
-constexpr int kBandColGap = 6;
-constexpr const char* kBandEllipsis = "\xe2\x80\xa6";  // …
-
-// Height of the band above its rows: a pinyin line (ascent plus a descender allowance), the
-// enlarged ink, and the rule with a gap either side.
-// The pinyin line above enlarged characters: its ascent, a descender (q, g, j, y reach ~30% of the
-// ascent below the baseline; no font exposes the metric) and a gap to the ink.
-int readingLineHeight(const int ascender) { return ascender + (ascender * 3 + 9) / 10 + kBandInkGap; }
-
-int bandStripHeight(const int ascender, const int inkPx) {
-  return readingLineHeight(ascender) + inkPx + kBandRuleGap + 1 + kBandRuleGap;
-}
-
-// The next smaller enlarged size after inkPx, or 0 when none is left: kGlossCellInkStep at a time
-// for a TTF face, the next whole multiple of hanInk (down to 2x) for a replicated one.
-int nextCellInk(const int inkPx, const int hanInk, const bool ttf) {
-  if (ttf) return inkPx - kGlossCellInkStep >= kGlossMinCellInk ? inkPx - kGlossCellInkStep : 0;
-  const int scale = inkPx / hanInk - 1;
-  return scale >= 2 ? scale * hanInk : 0;
-}
-
-// The text as a single CJK codepoint, or 0 when it is anything else — a Latin word, a multi-
-// character token, punctuation.
-uint32_t singleCjkCodepoint(const char* text) {
-  if (text == nullptr || *text == '\0') return 0;
-  const auto* cursor = reinterpret_cast<const unsigned char*>(text);
-  const uint32_t cp = utf8NextCodepoint(&cursor);
-  if (*cursor != '\0') return 0;  // more than one codepoint
-  if (!utf8IsCjkBreakable(cp) || utf8IsCjkPunctuation(cp)) return 0;
-  return cp;
-}
-
-bool isKanaCodepoint(const uint32_t cp) { return cp >= 0x3041 && cp <= 0x30FF; }
-
-// The token as one or two CJK characters (a 2-character word fits a cell too), writing them to
-// out[]; returns how many, or 0 for anything else. With kanjiOnly (a Japanese book) kana are
-// skipped and the first two kanji are taken from a longer word (気持ち -> 気持); *kanjiTotal then
-// counts every kanji, so the caller can tell the cell shows only part of the word.
-int cellCjkCodepoints(const char* text, uint32_t out[2], const bool kanjiOnly, int* kanjiTotal) {
-  if (kanjiTotal != nullptr) *kanjiTotal = 0;
-  if (text == nullptr || *text == '\0') return 0;
-  const auto* cursor = reinterpret_cast<const unsigned char*>(text);
-  int n = 0;
-  int total = 0;
-  while (*cursor != '\0') {
-    const uint32_t cp = utf8NextCodepoint(&cursor);
-    if (kanjiOnly && isKanaCodepoint(cp)) continue;
-    // A name's joiner (弗农·德思礼, 敏西－波平顿) is neither enlarged nor counted.
-    if (n > 0 && BookKatakanaWords::nameJoinerOf(cp) != 0) continue;
-    constexpr uint32_t kIterationMark = 0x3005;  // 々 (人々): a kanji, though it sits in the punctuation block
-    if (!(kanjiOnly && cp == kIterationMark) && (!utf8IsCjkBreakable(cp) || utf8IsCjkPunctuation(cp))) return 0;
-    total++;
-    if (n < 2) {
-      out[n++] = cp;
-    } else if (!kanjiOnly) {
-      return 0;
-    }
-  }
-  if (kanjiTotal != nullptr) *kanjiTotal = total;
-  return n;
-}
 
 // Screen-space vertical extent of one page element, used to decide which elements have to be
 // re-rendered when the box moves off a strip. A PageLine is one line of text (TextBlock.h:12) and
@@ -188,35 +89,6 @@ void elementExtent(const GfxRenderer& renderer, const PageElement& el, int margi
 // is two bits, but UNDERLINE etc. live in higher bits if ever OR'd in.
 constexpr uint8_t styleToBitMask(EpdFontFamily::Style style) {
   return static_cast<uint8_t>(1u << (static_cast<uint8_t>(style) & 0x03));
-}
-
-// Cached answer to initGloss()'s "is this dictionary plain-text?" probe.
-//
-// The probe reads the dictionary's .ifo off the SD card, and device instrumentation measured it
-// at 331ms — a third of the 1226ms it costs to open word-select. It ran on EVERY entry because
-// the activity, and therefore any member cache, is destroyed when the screen closes; the comment
-// at the call site said "once per session", but a session is one entry. For a markup dictionary
-// (the common case, where the answer is "no") that is 331ms spent re-learning the same fact
-// every time the user picks a word.
-//
-// File scope so it outlives the activity, keyed by path so switching dictionaries re-probes.
-// A fixed buffer rather than std::string: it holds at most one path and this is the heap-poorest
-// screen in the app. Paths are built into char[128] elsewhere (buildDictPath), so the width
-// matches; a path that does not fit is simply never cached rather than risking a prefix collision.
-char g_plainProbePath[128] = "";
-bool g_plainProbeIsPlain = false;
-
-// Returns true when `path` has a cached answer, writing it to `out`.
-bool plainDictProbeCached(const char* path, bool& out) {
-  if (g_plainProbePath[0] == '\0' || strcmp(g_plainProbePath, path) != 0) return false;
-  out = g_plainProbeIsPlain;
-  return true;
-}
-
-void rememberPlainDictProbe(const char* path, bool isPlain) {
-  if (strlen(path) >= sizeof(g_plainProbePath)) return;  // would truncate: skip rather than alias
-  snprintf(g_plainProbePath, sizeof(g_plainProbePath), "%s", path);
-  g_plainProbeIsPlain = isPlain;
 }
 
 // Codepoints in s[0, len), spaces left out: the count WordSelectionScan::initFromPage gives a word.
@@ -445,7 +317,7 @@ void DictionaryWordSelectActivity::onExit() {
   // Hand the box's refresh residue to the screen that replaces us, where the collapse is hidden
   // inside a screen change instead of interrupting a scan.
   clearGlossGhostOnNextPaint();
-  // The session's three dictionary handles (.idx, page index, .dict) live inside GlossState, so
+  // The session's three dictionary handles (.idx, page index, .dict) live inside GlossBox, so
   // this is their intended release point — DESTRUCTOR_CLOSES_FILE only covers locals at scope
   // exit, and HalFile's destructor takes the storage mutex before closing.
   gloss_.reset();
@@ -1012,7 +884,7 @@ std::string DictionaryWordSelectActivity::listedKatakanaJoin(const std::string& 
 
 size_t DictionaryWordSelectActivity::readListedWord(const std::string& word) {
   size_t n = DictGloss::readEntry(glossCtx(), glossDictFile(), word.c_str(), gloss_->raw, sizeof(gloss_->raw));
-  if (n == 0 && !gloss_->useAlt && SETTINGS.dictFallbackGroup) n = readGlossFallback(word);
+  if (n == 0 && !gloss_->useAlt && SETTINGS.dictFallbackGroup) n = gloss_->readFallback(word);
   SdDebugLog::log("DWS", "edge listed word '%s' n=%u", word.c_str(), static_cast<unsigned>(n));
   return n;
 }
@@ -2501,329 +2373,6 @@ void DictionaryWordSelectActivity::emitContinueResult() {
 // Inline gloss box
 // ---------------------------------------------------------------------------
 
-int DictionaryWordSelectActivity::measureGlossWidth(void* ctx, const char* text, EpdFontFamily::Style style, bool) {
-  auto* self = static_cast<DictionaryWordSelectActivity*>(ctx);
-  // Only ever called from inside DictGloss::fit, which only runs with a gloss allocated.
-  return self->renderer.getTextAdvanceX(self->gloss_->fontId, text, style, self->gloss_->tracking);
-}
-
-void DictionaryWordSelectActivity::resolveGlossFont() {
-  if (!gloss_) return;
-
-  // "Same as book" follows the reader's FAMILY at the dictionary's own SIZE, and getDefinitionFontId
-  // can only resolve to that size once the family is resident at it — the resolver allocates
-  // nothing itself (CrossPointSettings.cpp:495-499). Same call the definition viewer makes
-  // (DictionaryDefinitionActivity.cpp:257); it declines itself when the size is already resident,
-  // when the family ships no such size, or when the heap is too tight, and we then render at the
-  // reader's size exactly as the definition screen does.
-  if (SETTINGS.dictionaryFontFamily == CrossPointSettings::DICT_FONT_MATCH_READER) {
-    sdFontSystem.ensureFontSize(SETTINGS.getReaderSdFontFamilyName(), SETTINGS.getDefinitionPointSize(), renderer);
-  }
-
-  // Re-resolved on every peek rather than cached once, because the id can go stale underneath
-  // us: DictionaryDefinitionActivity::onExit releases the extra size (its :321), on the
-  // documented assumption that word-select renders through getReaderFontId() only — which stopped
-  // being true when the box moved to the definition font. So after Confirm → definition → Back,
-  // this is what re-establishes the size and picks up whatever id is actually live now.
-  const int fontId = SETTINGS.getDefinitionFontId();
-  // Same row pitch as the definition page (DictionaryDefinitionActivity::getLineHeight).
-  const int lineHeight = renderer.getLineHeight(fontId, SETTINGS.getDefinitionLineCompression());
-  const int8_t tracking = SETTINGS.getDefinitionCharacterSpacing();
-  if (fontId == gloss_->fontId && lineHeight == gloss_->lineHeight && tracking == gloss_->tracking) return;
-
-  gloss_->fontId = fontId;
-  gloss_->tracking = tracking;
-  gloss_->lineHeight = lineHeight;
-  gloss_->hanInkHeight = 0;  // re-measured for the new font by measureHanInk
-  gloss_->bandHeight = 0;
-  gloss_->cellHeight = 0;
-  gloss_->rowsHeight = DictGloss::GlossResult::kDefaultRows * gloss_->lineHeight;
-  gloss_->baseHeight = gloss_->rowsHeight + 2 * (kGlossPad + kGlossFrame);
-  gloss_->height = gloss_->baseHeight;
-  // Height budget for an enlarged cell: the rows it spans, over the font's own ascender, which is
-  // what a Han glyph fills. Width is settled per token in planGlossCells.
-  gloss_->ascender = renderer.getFontAscenderSize(fontId);
-  // A dictionary size well above the reader's can make the box too tall for the page to be worth
-  // reading around; when it is, the box is simply not drawn (see drawGloss). The worst case is
-  // the box plus its clearance plus the selected row and one more row of context still visible —
-  // which is what minTextRoom holds. Per-selection placement is stricter still (placeGloss).
-  gloss_->fits = gloss_->bottomLimit - gloss_->topY >= gloss_->baseHeight + kGlossClearance + gloss_->minTextRoom;
-  // Metrics changed, so the rows wrapped at the old ones are wrong. Forcing a re-peek is cheaper
-  // to reason about than re-wrapping from a buffer fit() has already compacted in place.
-  gloss_->forFlatIdx = -1;
-  LOG_DBG("DGL", "font=%d lh=%d h=%d fits=%d", fontId, gloss_->lineHeight, gloss_->height, gloss_->fits ? 1 : 0);
-}
-
-void DictionaryWordSelectActivity::planGlossCells(const char* token, const char* entry) {
-  const int innerW = gloss_->width - 2 * (kGlossFrame + kGlossPad);
-
-  // Flowed layout is the default and the fallback for every decline below: the whole box is text,
-  // exactly as it was before the columns existed.
-  gloss_->tokenCp = 0;
-  gloss_->tokenCp2 = 0;
-  gloss_->variantCp = 0;
-  gloss_->dropField = false;
-  gloss_->cellInk = 0;
-  gloss_->cellCount = 0;
-  gloss_->cellW = 0;
-  gloss_->textX = gloss_->x + kGlossFrame + kGlossPad;
-  gloss_->wrapWidth = innerW;
-  gloss_->readingInCell = false;
-  gloss_->readingPartial = false;
-  gloss_->cellReading[0] = '\0';
-  gloss_->tokenCellW = 0;
-  gloss_->height = gloss_->baseHeight;
-  gloss_->bandCount = 0;
-  gloss_->bandMore = false;
-  gloss_->bandWholeReading = false;
-  // A grammar pattern (前に) is read as a phrase, not as characters to enlarge.
-  if (gloss_->grammarStop) return;
-
-  uint32_t tokenCps[2] = {};
-  int kanjiTotal = 0;
-  // Both CJK books enlarge at most the word's first two characters (kana skipped): a longer word
-  // keeps its cell instead of losing it, and Chinese text has no kana for the skip to touch.
-  const uint8_t bookLang = Dictionary::bookLang();
-  const bool cjkBook =
-      bookLang == static_cast<uint8_t>(DictLang::Japanese) || bookLang == static_cast<uint8_t>(DictLang::Chinese);
-  const int tokenLen = cellCjkCodepoints(token, tokenCps, cjkBook, &kanjiTotal);
-  if (tokenLen == 0) return;
-  const uint32_t cp = tokenCps[0];
-  if (gloss_->ascender <= 0 || !measureHanInk()) return;
-  const int hanInk = gloss_->hanInkHeight;
-
-  // Only the characters the cell draws, which may be fewer than the token (kana dropped). Measured
-  // off the advance table, which the prewarm has already made resident for this token — no glyph
-  // load, so this costs nothing on the per-keypress path.
-  char cellText[9];
-  int cellBytes = utf8EncodeCodepoint(cp, cellText);
-  if (tokenLen > 1) cellBytes += utf8EncodeCodepoint(tokenCps[1], cellText + cellBytes);
-  cellText[cellBytes] = '\0';
-  const int advance = renderer.getTextAdvanceX(gloss_->fontId, cellText, EpdFontFamily::REGULAR);
-  if (advance <= 0) return;
-
-  // The entry's own headword field — the bytes before the reading — is the script variant. Worth a
-  // column only when it is a single character that differs from the one on the page; when
-  // traditional and simplified coincide, which is most characters, a second cell would just show
-  // the same glyph twice. Anything longer stays in the flowed text (DictGloss::FitOptions).
-  // A 2-character word gets no variant cell (four large glyphs would starve the text); its field
-  // only leaves the text when it repeats the word.
-  uint32_t fieldCp = 0;
-  bool fieldIsToken = false;
-  if (entry != nullptr) {
-    const DictGloss::ReadingSpan reading = DictGloss::findReading(entry);
-    size_t len = reading.found ? reading.start : 0;
-    while (len > 0 && static_cast<unsigned char>(entry[len - 1]) <= 0x20) len--;
-    char field[16];
-    if (len > 0 && len < sizeof(field)) {
-      memcpy(field, entry, len);
-      field[len] = '\0';
-      if (tokenLen == 1) {
-        fieldCp = singleCjkCodepoint(field);
-        fieldIsToken = fieldCp != 0 && fieldCp == cp;
-      } else {
-        fieldIsToken = strcmp(field, token) == 0;
-      }
-    }
-  }
-  const uint32_t variantCp = fieldCp != cp ? fieldCp : 0;
-
-  // 3+ characters: the whole word across the top, when a box that tall fits beside the selection.
-  if (kanjiTotal >= 3 && gloss_->bandPlaceable &&
-      planGlossBand(token, entry, bookLang == static_cast<uint8_t>(DictLang::Japanese))) {
-    gloss_->dropField = fieldIsToken;
-    return;
-  }
-  // A field that merely repeats the character on the page carries nothing, so it comes out of the
-  // text as well as staying out of a cell. A field this could not read as a single character — a
-  // multi-character or Latin headword — is left in the text, where it is the only place it would
-  // appear at all.
-
-  // A cell showing only part of the word (図書館 -> 図書) takes the reading of what it shows: one
-  // syllable per character, in both the pinyin JMdict and CC-CEDICT. The full reading stays in the
-  // text too (readingPartial).
-  const bool partial = kanjiTotal > tokenLen;
-  const int readingW = prepareCellReading(entry, partial ? tokenLen : 0);
-  gloss_->readingPartial = partial && readingW > 0;
-  // The cell spans the box's whole inside, which may be taller than the rows (cellHeight).
-  const int areaHeight = gloss_->baseHeight - 2 * (kGlossPad + kGlossFrame);
-
-  // Widest arrangement that still leaves a definition worth reading, preferring to keep both
-  // characters over keeping them large — a variant shown small beats a variant not shown. The
-  // reading above the character outranks both: the first pass only takes arrangements with room
-  // for it, so a font whose Han ink fills the rows (a GB Kaiti) drops to 2x rather than pushing the
-  // pinyin into the text. The token cell widens to the reading if it needs to.
-  for (int pass = readingW > 0 ? 1 : 0; pass >= 0; pass--) {
-    for (int cells = variantCp != 0 ? 2 : 1; cells >= 1; cells--) {
-      for (int px = gloss_->cellInkMax; px > 0; px = nextCellInk(px, hanInk, gloss_->ttfInk)) {
-        const int cellW = advance * px / hanInk;
-        // Headroom above the ink once the glyph is bottom-aligned in the box: room for the
-        // reading's ascent plus a descender allowance, so a j/g/y cannot touch the character.
-        const bool readingFitsAbove =
-            readingW > 0 && areaHeight - kCellBottomGap - px >= readingLineHeight(gloss_->ascender);
-        if (pass == 1 && !readingFitsAbove) continue;
-        // Without the reading the glyph's whole em (its ascender, scaled) is centred in the box.
-        if (pass == 0 && gloss_->ascender * px / hanInk > areaHeight) continue;
-        for (int withReading = pass; withReading == pass; withReading--) {
-          const int tokenCellW = withReading ? std::max(cellW, readingW) : cellW;
-          const int used = tokenCellW + kGlossCellGap + (cells - 1) * (cellW + kGlossCellGap);
-          const int textW = innerW - used;
-          if (textW < kGlossMinTextWidth) continue;
-          if (textW * kGlossTextWidthDen < innerW * kGlossTextWidthNum) continue;
-
-          gloss_->tokenCp = cp;
-          gloss_->tokenCp2 = tokenLen > 1 ? tokenCps[1] : 0;
-          gloss_->variantCp = cells > 1 ? variantCp : 0;
-          gloss_->dropField = cells > 1 || fieldIsToken;
-          gloss_->cellInk = px;
-          gloss_->cellCount = cells;
-          gloss_->cellW = cellW;
-          gloss_->tokenCellW = tokenCellW;
-          gloss_->readingInCell = withReading != 0;
-          gloss_->textX = gloss_->x + kGlossFrame + kGlossPad + used;
-          gloss_->wrapWidth = textW;
-          return;
-        }
-      }
-    }
-  }
-}
-
-bool DictionaryWordSelectActivity::planGlossBand(const char* token, const char* entry, const bool japanese) {
-  constexpr int kMax = GlossState::kMaxBandChars;
-  if (gloss_->ascender <= 0 || !measureHanInk()) return false;
-  const int hanInk = gloss_->hanInkHeight;
-  const int innerW = gloss_->width - 2 * (kGlossFrame + kGlossPad);
-
-  // Characters and their syllables (host-tested in DictGloss::planBand), then widths here.
-  const int readingW = prepareCellReading(entry, 0);
-  DictGloss::BandPlan plan;
-  if (!DictGloss::planBand(token, japanese, readingW > 0 ? gloss_->cellReading : "", plan)) return false;
-  static_assert(DictGloss::BandPlan::kMaxChars == kMax, "band arrays share one size");
-  int count = plan.count;
-  bool more = plan.more;
-  const bool paired = plan.paired;
-  const int kanjiTotal = plan.kanjiTotal;
-  const int syllables = plan.syllables;
-  int advance[kMax] = {};  // each character at the font's own size
-  int sylW[kMax] = {};
-  for (int i = 0; i < count; i++) {
-    gloss_->bandCps[i] = plan.cps[i];
-    gloss_->sylStart[i] = plan.sylStart[i];
-    gloss_->sylLen[i] = plan.sylLen[i];
-    char one[5];
-    one[utf8EncodeCodepoint(plan.cps[i], one)] = '\0';
-    advance[i] = renderer.getTextAdvanceX(gloss_->fontId, one, EpdFontFamily::REGULAR);
-    if (advance[i] <= 0) return false;
-    if (plan.sylLen[i] > 0) {
-      char* const s = gloss_->cellReading + plan.sylStart[i];
-      const char saved = s[plan.sylLen[i]];
-      s[plan.sylLen[i]] = '\0';
-      sylW[i] = renderer.getTextAdvanceX(gloss_->fontId, s, EpdFontFamily::REGULAR, gloss_->tracking);
-      s[plan.sylLen[i]] = saved;
-    }
-  }
-  const auto setWidths = [&](const int px) {
-    for (int i = 0; i < count; i++) {
-      gloss_->bandColW[i] = static_cast<int16_t>(std::max(advance[i] * px / hanInk, sylW[i]));
-    }
-  };
-  const int ellipsisW = renderer.getTextAdvanceX(gloss_->fontId, kBandEllipsis, EpdFontFamily::REGULAR);
-  const auto widthOf = [&](const int n) {
-    int w = 0;
-    for (int i = 0; i < n; i++) w += gloss_->bandColW[i] + (i > 0 ? kBandColGap : 0);
-    return w;
-  };
-  // The largest size the whole word fits at; at the smallest, columns that do not fit come off
-  // the end, leaving room for an ellipsis.
-  int px = gloss_->cellInkMax;
-  for (int next = px; next > 0; next = nextCellInk(next, hanInk, gloss_->ttfInk)) {
-    px = next;
-    setWidths(px);
-    if (!more && widthOf(count) <= innerW) break;
-  }
-  setWidths(px);
-  while (count > 0 && widthOf(count) + (more ? kBandColGap + ellipsisW : 0) > innerW) {
-    count--;
-    more = true;
-  }
-  if (count < 2) return false;
-  gloss_->bandInk = px;
-
-  gloss_->bandCount = count;
-  gloss_->bandMore = more;
-  gloss_->bandWholeReading = !paired && readingW > 0 && readingW <= innerW;
-  gloss_->readingInCell = paired || gloss_->bandWholeReading;
-  gloss_->readingPartial = false;
-  gloss_->height = gloss_->bandHeight;
-  SdDebugLog::log("DGL", "band n=%d px=%d more=%d syl=%s kanji=%d/%d w=%d h=%d", count, px, more ? 1 : 0,
-                  paired ? "paired" : (gloss_->bandWholeReading ? "whole" : "none"), kanjiTotal, syllables,
-                  widthOf(count), gloss_->height);
-  return true;
-}
-
-bool DictionaryWordSelectActivity::measureHanInk() {
-  if (gloss_->hanInkHeight > 0) return true;
-  constexpr uint8_t kRegularOnly = styleToBitMask(EpdFontFamily::REGULAR);
-  // 中, not 漢: a simplified-Chinese font may lack the traditional 漢, and the fallback glyph's ink
-  // box then placed the enlarged character outside the box (pinyin drawn, no character).
-  renderer.ensureSdCardFontReady(gloss_->fontId, "\xe4\xb8\xad", kRegularOnly);  // 中
-  int left = 0;
-  int width = 0;
-  int top = 0;
-  int height = 0;
-  if (!renderer.getGlyphMetrics(gloss_->fontId, 0x4E2D, EpdFontFamily::REGULAR, &left, &width, &top, &height) ||
-      height <= 0) {
-    return false;
-  }
-  gloss_->hanInkTop = top;
-  gloss_->hanInkHeight = height;
-  gloss_->ttfInk = renderer.isTtfGlyph(gloss_->fontId, 0x4E2D);
-  gloss_->cellInkMax =
-      gloss_->ttfInk ? kGlossCellInk : std::clamp(kGlossCellInk / height, 2, kGlossMaxCellScale) * height;
-  gloss_->bandHeight = bandStripHeight(gloss_->ascender, gloss_->cellInkMax) +
-                       GlossState::kBandRows * gloss_->lineHeight + 2 * (kGlossPad + kGlossFrame);
-  // The cell's ink sits on the box's bottom with the reading above it (see planGlossCells).
-  gloss_->cellHeight =
-      std::max(gloss_->rowsHeight, gloss_->cellInkMax + readingLineHeight(gloss_->ascender) + kCellBottomGap) +
-      2 * (kGlossPad + kGlossFrame);
-  SdDebugLog::log("DGL", "han ink=%d+%d ttf=%d px=%d cell h=%d band h=%d rows h=%d", top, height,
-                  gloss_->ttfInk ? 1 : 0, gloss_->cellInkMax, gloss_->cellHeight, gloss_->bandHeight,
-                  gloss_->baseHeight);
-  return true;
-}
-
-int DictionaryWordSelectActivity::prepareCellReading(const char* entry, const int maxSyllables) {
-  if (entry == nullptr) return 0;
-  const DictGloss::ReadingSpan reading = DictGloss::findReading(entry);
-  if (!reading.found || reading.len < 3) return 0;
-  const size_t len = reading.len - 2;  // between the brackets
-  if (len >= sizeof(gloss_->cellReading)) return 0;
-
-  if (!measureHanInk()) return 0;
-
-  memcpy(gloss_->cellReading, entry + reading.start + 1, len);
-  gloss_->cellReading[len] = '\0';
-  // Only the first maxSyllables space-separated syllables (the characters the cell shows).
-  if (maxSyllables > 0) {
-    int seen = 0;
-    for (size_t i = 0; i < len; i++) {
-      if (gloss_->cellReading[i] != ' ') continue;
-      if (++seen == maxSyllables) {
-        gloss_->cellReading[i] = '\0';
-        break;
-      }
-    }
-  }
-  // As the pinyin JMdict and st-zh-cedict write it, whatever the dictionary: "zhōng1", not "Zhōng1" or "zhōng".
-  DictGloss::normalizeCellPinyin(gloss_->cellReading, sizeof(gloss_->cellReading));
-  const int width =
-      renderer.getTextAdvanceX(gloss_->fontId, gloss_->cellReading, EpdFontFamily::REGULAR, gloss_->tracking);
-  if (width > 0) return width;
-  gloss_->cellReading[0] = '\0';
-  return 0;
-}
-
 void DictionaryWordSelectActivity::initGloss() {
   if (mode_ != Mode::Dictionary) return;  // quote selection looks nothing up
   if (!SETTINGS.getReaderInlineGloss()) return;
@@ -2854,39 +2403,6 @@ void DictionaryWordSelectActivity::initGloss() {
   }
   SdDebugLog::log("DGL", "gloss dict=%s other=%s", dictPath.c_str(), Dictionary::bookOtherDict());
   if (dictPath.empty()) return;
-  const int regIdx = dictionaryRegistry.indexOf(dictPath);
-  bool plainDict = regIdx >= 0 && dictionaryRegistry.getEntries()[regIdx].nameIsSt;
-  if (!plainDict && !plainDictProbeCached(dictPath.c_str(), plainDict)) {
-    // 608 bytes, so heap rather than the 256-byte stack budget (Dictionary.h:130-138). Once per
-    // session, never per cursor move.
-    auto info = makeUniqueNoThrow<DictInfo>();
-    if (!info) {
-      LOG_ERR("DGL", "OOM: DictInfo");
-      return;
-    }
-    if (!Dictionary::readInfoInto(dictPath.c_str(), *info)) return;  // unreadable: do not cache
-    plainDict = info->sametypesequence[0] == 'm';
-    rememberPlainDictProbe(dictPath.c_str(), plainDict);
-  }
-  if (!plainDict) {
-    LOG_DBG("DGL", "off: not a plain-text dictionary");
-    return;
-  }
-
-  // Heap floor. First estimates, same standing as the other gates on this screen
-  // (DictionaryDefinitionActivity.cpp:388): GlossState is ~1.2 KB and the peek allocates only
-  // the transient strings DictLayout's wrapper makes. Tune from the logged values.
-  constexpr size_t kMinFreeForGloss = 8 * 1024;
-  constexpr size_t kMinBlockForGloss = 4 * 1024;
-  const size_t freeHeap = ESP.getFreeHeap();
-  const size_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-  if (freeHeap < kMinFreeForGloss || largestBlock < kMinBlockForGloss) {
-    LOG_ERR("DGL", "off: free=%u largest=%u (need %u/%u)", static_cast<unsigned>(freeHeap),
-            static_cast<unsigned>(largestBlock), static_cast<unsigned>(kMinFreeForGloss),
-            static_cast<unsigned>(kMinBlockForGloss));
-    return;
-  }
-
   // Geometry. Orientation-aware exactly as the definition viewer composes it
   // (DictionaryDefinitionActivity.cpp:347-385): the panel's physical viewable area first, then
   // the reader's own margin, then the button-hint chrome — which is a bottom band in Portrait,
@@ -2920,32 +2436,8 @@ void DictionaryWordSelectActivity::initGloss() {
     return;
   }
 
-  auto state = makeUniqueNoThrow<GlossState>();
-  if (!state) {
-    LOG_ERR("DGL", "OOM: GlossState (%u bytes)", static_cast<unsigned>(sizeof(GlossState)));
-    return;
-  }
-
-  // One ctx for the whole session: .idx and the page index stay open, so a cursor move costs
-  // one seek+scan instead of the four SD opens a fresh locate() pays (Dictionary.h:140-155).
-  if (!Dictionary::openLookupCtxAt(state->ctx, dictPath.c_str())) {
-    LOG_DBG("DGL", "off: dictionary unreadable");
-    return;
-  }
-  // Without a page index, locate() degrades to a full .idx scan. On this synchronous
-  // per-keypress path that is a watchdog risk, not just slow, so decline instead.
-  if (!state->ctx.hasPageIndex) {
-    LOG_DBG("DGL", "off: no page index (.idx.oft/.cspt) — run Prepare on this dictionary");
-    return;
-  }
-  char dictFilePath[160];
-  snprintf(dictFilePath, sizeof(dictFilePath), "%s.dict", state->ctx.base);
-  if (!Storage.openFileForRead("DGL", dictFilePath, state->dict)) {
-    LOG_DBG("DGL", "off: %s will not open", dictFilePath);
-    return;
-  }
-
-  state->bookDictHash = DictUtils::dictHashOfPath(dictPath);
+  auto state = GlossBox::open(renderer, dictPath);
+  if (!state) return;
   state->x = x;
   state->width = width;
   state->topY = topY;
@@ -2955,7 +2447,7 @@ void DictionaryWordSelectActivity::initGloss() {
 
   gloss_ = std::move(state);
   loadGlossCards();
-  resolveGlossFont();
+  gloss_->resolveFont();
 
   // A page that cannot show the box plus two rows of text outside it gets no box at all, rather
   // than one covering everything there is to read.
@@ -3094,18 +2586,18 @@ void DictionaryWordSelectActivity::loadGlossCards() {
       [](void* raw, const char* word, const int wordLen, const uint32_t dictHash) {
         auto* cc = static_cast<Ctx*>(raw);
         auto* self = cc->self;
-        GlossState* g = self->gloss_.get();
+        GlossBox* g = self->gloss_.get();
         if (wordLen <= 0) return true;
         uint16_t byteLen = 0;
         const uint32_t wordHash =
             LookupMarks::hashAppend(LookupMarks::FNV_OFFSET, word, static_cast<size_t>(wordLen), &byteLen);
         if (dictHash != 0 && dictHash != g->bookDictHash) {
-          GlossCardDict& e = g->cardDicts[cc->next];
+          GlossBox::GlossCardDict& e = g->cardDicts[cc->next];
           e.wordHash = wordHash;
           e.byteLen = byteLen;
           e.dictHash = dictHash;
-          cc->next = (cc->next + 1) % kMaxGlossCardDicts;
-          if (g->cardDictCount < kMaxGlossCardDicts) g->cardDictCount++;
+          cc->next = (cc->next + 1) % GlossBox::kMaxGlossCardDicts;
+          if (g->cardDictCount < GlossBox::kMaxGlossCardDicts) g->cardDictCount++;
         }
 
         // Every place this word is printed on the page, as a flat token range of two or more.
@@ -3172,145 +2664,6 @@ void DictionaryWordSelectActivity::leaveAutoRange() {
   }
 }
 
-void DictionaryWordSelectActivity::selectGlossDict(const std::string& token) {
-  gloss_->useAlt = false;
-  if (token.empty()) return;
-  if (gloss_->cardDictCount > 0) {
-    uint16_t len = 0;
-    const uint32_t h = LookupMarks::hashAppend(LookupMarks::FNV_OFFSET, token.c_str(), token.size(), &len);
-    for (int i = 0; i < gloss_->cardDictCount; i++) {
-      const GlossCardDict& e = gloss_->cardDicts[i];
-      if (e.wordHash != h || e.byteLen != len) continue;
-      gloss_->useAlt = openGlossAltDict(e.dictHash);
-      return;
-    }
-  }
-  // A word of a bilingual book's other language reads from that language's dictionary.
-  if (const char* other = Dictionary::otherDictFor(token.c_str())) {
-    const int idx = dictionaryRegistry.indexOf(other);
-    if (idx >= 0) {
-      gloss_->useAlt =
-          openGlossAltDict(DictionaryRegistry::nameHash(dictionaryRegistry.getEntries()[idx].name.c_str()));
-    }
-  }
-}
-
-bool DictionaryWordSelectActivity::useGrammarGlossDict() {
-  const int idx = DictTabs::grammarDictIndex();
-  if (idx < 0) return false;
-  gloss_->useAlt = openGlossAltDict(DictionaryRegistry::nameHash(dictionaryRegistry.getEntries()[idx].name.c_str()));
-  return gloss_->useAlt;
-}
-
-bool DictionaryWordSelectActivity::openGlossAltDict(const uint32_t dictHash) {
-  if (gloss_->alt && gloss_->alt->hash == dictHash) return gloss_->alt->ok;
-  if (!gloss_->alt) {
-    gloss_->alt = makeUniqueNoThrow<GlossAltDict>();
-    if (!gloss_->alt) {
-      LOG_ERR("DGL", "OOM: GlossAltDict (%u bytes)", static_cast<unsigned>(sizeof(GlossAltDict)));
-      return false;
-    }
-  }
-  GlossAltDict& alt = *gloss_->alt;
-  alt.dict.close();  // a member handle being replaced: close before reopening
-  alt.hash = dictHash;
-  alt.ok = false;
-  const int idx = dictionaryRegistry.indexOfHash(dictHash);
-  if (idx < 0) return false;  // the card's dictionary is not installed here
-  const DictionaryEntry& entry = dictionaryRegistry.getEntries()[idx];
-  // The same plain-text gate initGloss applies to the book's dictionary. Not through the
-  // one-entry probe cache, which holds the book's answer for the next session.
-  if (!entry.nameIsSt) {
-    auto info = makeUniqueNoThrow<DictInfo>();
-    if (!info || !Dictionary::readInfoInto(entry.basePath.c_str(), *info) || info->sametypesequence[0] != 'm') {
-      SdDebugLog::log("DGL", "card dict %s: not plain text", entry.name.c_str());
-      return false;
-    }
-  }
-  if (!Dictionary::openLookupCtxAt(alt.ctx, entry.basePath.c_str()) || !alt.ctx.hasPageIndex) return false;
-  char dictFilePath[160];
-  snprintf(dictFilePath, sizeof(dictFilePath), "%s.dict", alt.ctx.base);
-  if (!Storage.openFileForRead("DGL", dictFilePath, alt.dict)) return false;
-  alt.ok = true;
-  SdDebugLog::log("DGL", "card dict %s: open free=%u", entry.name.c_str(), static_cast<unsigned>(ESP.getFreeHeap()));
-  return true;
-}
-
-size_t DictionaryWordSelectActivity::readGlossFallback(const std::string& token) {
-  const int start = dictionaryRegistry.indexOfHash(gloss_->bookDictHash);
-  if (start < 0) return 0;
-  const unsigned long t0 = millis();
-  const auto& entries = dictionaryRegistry.getEntries();
-  // A conjugated Japanese token (気が滅入ってきた) is also tried in its dictionary forms (気が滅入る),
-  // with the checks the definition page's sweep applies. Built once, on the first miss.
-  std::vector<std::string> forms;
-  std::vector<WordCondition> classes;
-  std::vector<uint8_t> mustFit;
-  bool formsBuilt = !DictGloss::endsInHiragana(token);
-  const auto probe = [&](const uint32_t hash) -> size_t {
-    if (hash == gloss_->bookDictHash || !openGlossAltDict(hash)) return 0;
-    const size_t got =
-        DictGloss::readEntry(gloss_->alt->ctx, gloss_->alt->dict, token.c_str(), gloss_->raw, sizeof(gloss_->raw));
-    if (got > 0) return got;
-    if (!formsBuilt) {
-      DictGloss::deinflectedForms(token, forms, classes, mustFit);
-      formsBuilt = true;
-    }
-    for (size_t i = 0; i < forms.size(); i++) {
-      const size_t n =
-          DictGloss::readEntry(gloss_->alt->ctx, gloss_->alt->dict, forms[i].c_str(), gloss_->raw, sizeof(gloss_->raw));
-      if (n == 0 || (mustFit[i] && !DictGloss::entryFitsCondition(gloss_->raw, n, classes[i])) ||
-          DictGloss::kanaTokenHitKanjiWord(forms[i].c_str(), gloss_->raw)) {
-        continue;
-      }
-      return n;
-    }
-    return 0;
-  };
-  // The last dictionary that answered first: its files are still open, so it costs one probe. Not
-  // a names dictionary: after ハリー it would answer 親子 with name readings ahead of JMdict.
-  const int stickyIdx = gloss_->fallbackHash != 0 ? dictionaryRegistry.indexOfHash(gloss_->fallbackHash) : -1;
-  const bool stickyIsNames = stickyIdx >= 0 && entries[stickyIdx].name.find("names") != std::string::npos;
-  if (gloss_->fallbackHash != 0 && !stickyIsNames) {
-    if (const size_t n = probe(gloss_->fallbackHash)) {
-      gloss_->useAlt = true;
-      return n;
-    }
-  }
-  // Book notes first: they hold the book's own names, which the general dictionaries lack, and a
-  // notes dictionary is small, so the probe is cheap. They do not count against the hop limit.
-  for (int idx = dictionaryRegistry.nextEntryIndexInGroup(start); idx >= 0 && idx != start;
-       idx = dictionaryRegistry.nextEntryIndexInGroup(idx)) {
-    if (entries[idx].name.find("booknotes") == std::string::npos) continue;
-    const uint32_t hash = DictionaryRegistry::nameHash(entries[idx].name.c_str());
-    if (hash == gloss_->fallbackHash && !stickyIsNames) continue;  // tried above
-    if (const size_t n = probe(hash)) {
-      gloss_->fallbackHash = hash;
-      gloss_->useAlt = true;
-      SdDebugLog::log("DGL", "fallback %s (notes) %lums", entries[idx].name.c_str(), millis() - t0);
-      return n;
-    }
-  }
-  int tried = 0;
-  for (int idx = start; tried < kMaxGlossFallbacks;) {
-    idx = dictionaryRegistry.nextEntryIndexInGroup(idx);
-    if (idx < 0 || idx == start) break;
-    const uint32_t hash = DictionaryRegistry::nameHash(entries[idx].name.c_str());
-    if ((hash == gloss_->fallbackHash && !stickyIsNames) || entries[idx].name.find("booknotes") != std::string::npos) {
-      continue;
-    }
-    tried++;
-    if (const size_t n = probe(hash)) {
-      gloss_->fallbackHash = hash;
-      gloss_->useAlt = true;
-      SdDebugLog::log("DGL", "fallback %s hop=%d %lums", entries[idx].name.c_str(), tried, millis() - t0);
-      return n;
-    }
-  }
-  SdDebugLog::log("DGL", "fallback miss tried=%d %lums", tried, millis() - t0);
-  return 0;
-}
-
 bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHeight) {
   if (!gloss_) return false;
   if (currIdx < 0 || controller.isActive() || lookupStarting_) {
@@ -3324,7 +2677,7 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
   }
 
   // Before the peek: it decides the wrap width's line count and can force a re-peek.
-  resolveGlossFont();
+  gloss_->resolveFont();
 
   // Placement. Directly above the selected row by preference — that covers rows already read —
   // and directly below when the selection sits too near the top for the box to fit above.
@@ -3352,7 +2705,7 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
   const bool cjkBook =
       bookLang == static_cast<uint8_t>(DictLang::Japanese) || bookLang == static_cast<uint8_t>(DictLang::Chinese);
   gloss_->bandPlaceable = false;
-  if (cjkBook && gloss_->fits && measureHanInk()) {
+  if (cjkBook && gloss_->fits && gloss_->measureHanInk()) {
     // A side cell is drawn at the same size in every book: the box grows to hold it, where the
     // page leaves the room (the same test as fits).
     if (gloss_->baseHeight < gloss_->cellHeight &&
@@ -3384,9 +2737,9 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
     // A range that misses is reported by name, so the user can see which phrase has no entry.
     snprintf(gloss_->missPhrase, sizeof(gloss_->missPhrase), "%s", ranged ? token.c_str() : "");
     HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossProbe);
-    selectGlossDict(token);
+    gloss_->selectDict(token);
     // A grammar stop (前に after 食べる) reads the grammar dictionary, unless a card chose one.
-    gloss_->grammarStop = !ranged && !gloss_->useAlt && isGrammarStopAt(currIdx) && useGrammarGlossDict();
+    gloss_->grammarStop = !ranged && !gloss_->useAlt && isGrammarStopAt(currIdx) && gloss_->useGrammarDict();
     // How the box settled, for the segmentation trace below.
     const char* via = "exact";
     std::string viaForm;
@@ -3420,130 +2773,7 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
       const int hi = std::max(anchor, currIdx);
       n = readGlossPhraseEntry(lo, hi, token, rangeIsCjk(lo, hi));
     } else {
-      n = DictGloss::readEntry(glossCtx(), glossDictFile(), token.c_str(), gloss_->raw, sizeof(gloss_->raw));
-      // A conjugated Japanese word (認めない): its dictionary form, as the full lookup tries it.
-      // Deinflector only -- DictIndex belongs to the page scan here. Also when the exact hit is a
-      // weak one -- a kana token on a kanji word (はいた -> 排他), or a kanji token on a bare
-      // interjection (来た "all right!") -- its form (履く, 来る) wins if there is one.
-      const bool kanjiWordHit = n > 0 && (DictGloss::kanaTokenHitKanjiWord(token.c_str(), gloss_->raw) ||
-                                          DictGloss::kanjiWordHitIsInterjection(token.c_str(), gloss_->raw, n));
-      const uint32_t lastCp = n == 0 || kanjiWordHit ? utf8LastCodepoint(token) : 0;
-      if (lastCp >= 0x3041 && lastCp <= 0x309F) {
-        constexpr size_t kMaxFormProbes = 6;
-        size_t probes = 0;
-        n = 0;
-        // A kana guess that lands on a 【kanji】-labelled entry (とした -> とす -> 賭す) is held back
-        // while a kana-written one (とする) may still turn up.
-        std::string heldForm;
-        // One probe. mustFit: the entry has to carry the class the guess was made as.
-        const auto tryForm = [&](const std::string& form, const WordCondition cond, const bool mustFit) {
-          size_t got =
-              DictGloss::readEntry(glossCtx(), glossDictFile(), form.c_str(), gloss_->raw, sizeof(gloss_->raw));
-          if (got > 0 && mustFit && !DictGloss::entryFitsCondition(gloss_->raw, got, cond)) got = 0;
-          if (got > 0 && DictGloss::kanaTokenHitKanjiWord(form.c_str(), gloss_->raw)) {
-            if (heldForm.empty()) heldForm = form;
-            got = 0;
-          }
-          return got;
-        };
-        static constexpr char kSuru[] = "\xE3\x81\x99\xE3\x82\x8B";  // する
-        // Already a する verb (咳払いする): the deinflector hands back the token itself, which the
-        // loop skips, so its noun (咳払い, tagged +する) is tried here.
-        if (token.size() > 6 && token.compare(token.size() - 6, 6, kSuru) == 0) {
-          const std::string noun = token.substr(0, token.size() - 6);
-          n = tryForm(noun, WordCondition::VS, /*mustFit=*/true);
-          probes++;
-          if (n > 0) {
-            via = "form";
-            viaForm = noun;
-          }
-        }
-        const auto cands = Deinflector::deinflect(token);
-        for (size_t ci = 0; ci < cands.size(); ci++) {
-          const auto& c = cands[ci];
-          if (n > 0) break;
-          if (c.text == token) continue;
-          // On the label path a guess must be the class it was guessed as (はいる is godan).
-          n = tryForm(c.text, c.condition, kanjiWordHit);
-          if (n == 0 && c.condition == WordCondition::VS && c.text.size() > 6 &&
-              c.text.compare(c.text.size() - 6, 6, kSuru) == 0 && ++probes < kMaxFormProbes) {
-            // A する noun (キスして -> キスする -> キス): JMdict lists the noun, tagged +する.
-            const std::string noun = c.text.substr(0, c.text.size() - 6);
-            n = tryForm(noun, WordCondition::VS, /*mustFit=*/true);
-            if (n > 0) {
-              via = "form";
-              viaForm = noun;
-              break;
-            }
-          }
-          if (n > 0) {
-            via = "form";
-            viaForm = c.text;
-            Deinflector::describe(cands, ci, formNote, sizeof(formNote));
-            break;
-          }
-          if (++probes >= kMaxFormProbes) break;
-        }
-        // Honorific お/ご + stem + になる and humble お/ご + stem + する are the verb itself
-        // (お帰りになる -> 帰る, お待ちしております -> 待つ).
-        static constexpr char kNiNaru[] = "\xE3\x81\xAB\xE3\x81\xAA\xE3\x82\x8B";  // になる
-        const bool honorificPrefix =
-            token.size() > 3 && (token.compare(0, 3, "\xE3\x81\x8A") == 0 || token.compare(0, 3, "\xE3\x81\x94") == 0);
-        size_t verbProbes = 0;
-        for (size_t ci = 0; n == 0 && honorificPrefix && !kanjiWordHit && ci < cands.size() && verbProbes < 8; ci++) {
-          const std::string& text = cands[ci].text;
-          const bool naru = text.size() > 9 && text.compare(text.size() - 9, 9, kNiNaru) == 0;
-          const bool suru = !naru && text.size() > 6 && text.compare(text.size() - 6, 6, kSuru) == 0;
-          if (!naru && !suru) continue;
-          const std::string stem = text.substr(3, text.size() - 3 - (naru ? 9 : 6));
-          if (stem.empty()) continue;
-          const auto verbs = Deinflector::deinflect(stem + "\xE3\x81\xBE\xE3\x81\x99");  // ます
-          for (size_t vi = 1; n == 0 && vi < verbs.size() && verbProbes < 8; vi++) {
-            const WordCondition vc = verbs[vi].condition;
-            if (vc != WordCondition::V1 && vc != WordCondition::V5 && vc != WordCondition::VK) continue;
-            verbProbes++;
-            n = tryForm(verbs[vi].text, vc, /*mustFit=*/true);
-            if (n == 0) continue;
-            via = "form";
-            viaForm = verbs[vi].text;
-            char inner[64];
-            Deinflector::describe(cands, ci, inner, sizeof(inner));
-            const char* kind = naru ? "honorific" : "humble";
-            if (std::strncmp(inner, kind, std::strlen(kind)) == 0) {
-              snprintf(formNote, sizeof(formNote), "%s", inner);
-            } else {
-              snprintf(formNote, sizeof(formNote), "%s%s%s", kind, inner[0] ? " \xC2\xB7 " : "", inner);
-            }
-          }
-        }
-        if (n == 0 && !heldForm.empty()) {
-          n = DictGloss::readEntry(glossCtx(), glossDictFile(), heldForm.c_str(), gloss_->raw, sizeof(gloss_->raw));
-          via = "form-label";
-          viaForm = heldForm;
-        }
-        // A rejected guess may have overwritten the buffer: read the exact hit back.
-        if (n == 0 && kanjiWordHit) {
-          n = DictGloss::readEntry(glossCtx(), glossDictFile(), token.c_str(), gloss_->raw, sizeof(gloss_->raw));
-          via = "weak-kept";
-        }
-      }
-      if (n == 0 && !gloss_->useAlt && SETTINGS.dictFallbackGroup) {
-        HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossFallback);
-        n = readGlossFallback(token);
-      }
-      // A joined name no dictionary holds whole (ハリー・ポッター, 弗农·德思礼): its first part with an
-      // entry, as the full lookup falls back to its parts -- after the group, where book notes may
-      // hold the name.
-      const char* joiner = n == 0 ? DictionaryLookupController::nameSeparator(token) : nullptr;
-      const size_t joinerLen = joiner ? strlen(joiner) : 0;
-      for (size_t from = 0; n == 0 && joiner && from < token.size();) {
-        const size_t sep = token.find(joiner, from);
-        const size_t end = sep == std::string::npos ? token.size() : sep;
-        const std::string part = token.substr(from, end - from);
-        from = sep == std::string::npos ? token.size() : sep + joinerLen;
-        if (part.size() < 6) continue;  // a CJK part is 3 bytes a character: two at least
-        n = DictGloss::readEntry(glossCtx(), glossDictFile(), part.c_str(), gloss_->raw, sizeof(gloss_->raw));
-      }
+      n = gloss_->readWord(token, via, viaForm, formNote, sizeof(formNote));
       // The page's last word cut by the page end (立ち止|まっていた): with the next page's text.
       // The first word, when nothing else found it, with the previous page's end.
       if (n == 0) {
@@ -3566,19 +2796,7 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
     }
     // The forms and the grammar mark go at the start of the body, before the warm and the fit
     // read it: "(negative · past) v1 vt. to eat", "Grammar · before ~ing".
-    if (n > 0 && !ranged) {
-      const bool viaForms = std::strcmp(via, "form") == 0 && formNote[0];
-      char note[112] = "";
-      if (gloss_->grammarStop) {
-        snprintf(note, sizeof(note), viaForms ? "%s (%s)" : "%s", tr(STR_GLOSS_GRAMMAR), formNote);
-      } else if (viaForms) {
-        snprintf(note, sizeof(note), "(%s)", formNote);
-      }
-      if (note[0]) n = DictGloss::insertNote(gloss_->raw, n, sizeof(gloss_->raw), note);
-      if (gloss_->grammarStop) SdDebugLog::log("DGL", "grammar stop '%s' note='%s'", token.c_str(), note);
-    } else if (gloss_->grammarStop && n == 0) {
-      SdDebugLog::log("DGL", "grammar stop '%s' not in the grammar dictionary", token.c_str());
-    }
+    if (!ranged) n = gloss_->addNote(n, via, formNote, token);
     const unsigned long tProbe = millis();
     unsigned long tWarm = tProbe;
 
@@ -3603,79 +2821,9 @@ bool DictionaryWordSelectActivity::updateGloss(int currIdx, int selectionLineHei
     // simplified page against an entry whose headword field is the traditional form shares no
     // glyph at all. On a miss nothing else is warmed, so without this the enlarged character
     // would take SdCardFont's ~50 ms per-glyph path on the very frame that reports the miss.
-    constexpr uint8_t kRegularOnly = styleToBitMask(EpdFontFamily::REGULAR);
-    HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossWarmToken);
-    if (!token.empty()) {
-      renderer.ensureSdCardFontReady(gloss_->fontId, token.c_str(), kRegularOnly);
-      if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(gloss_->fontId, token.c_str(), kRegularOnly);
-    }
-    // A word joined across the page edge (业 -> 商业区) shows the whole word's characters in the cell,
-    // so the cell and the reading above it describe the same word.
     const bool edgeWord = std::strncmp(via, "page-", 5) == 0 && !viaForm.empty();
     const std::string& cellWord = edgeWord ? viaForm : token;
-    if (edgeWord) {
-      renderer.ensureSdCardFontReady(gloss_->fontId, cellWord.c_str(), kRegularOnly);
-      if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(gloss_->fontId, cellWord.c_str(), kRegularOnly);
-    }
-
-    if (n == 0) {
-      gloss_->result.reset();
-      // nullptr, not gloss_->raw: readEntry leaves the buffer holding the PREVIOUS word's entry.
-      planGlossCells(token.c_str(), nullptr);
-      tWarm = millis();
-    } else {
-      // Before any measuring, never after: a codepoint that misses here falls through to
-      // SdCardFont's per-glyph path at ~50 ms each, and one CJK gloss is 30-60 glyphs. Same
-      // ordering, and the same two calls, as prebuildAdvanceTable + prewarmHighlightGlyphs
-      // above — advance table first (measurement), bitmaps second (drawing). Against the gloss
-      // font, which is a different size from the page's, so none of the page's warm glyphs count.
-      // This also covers the variant character, which is part of the entry by definition.
-      HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossWarmEntry);
-      renderer.ensureSdCardFontReady(gloss_->fontId, gloss_->raw, kRegularOnly);
-      if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(gloss_->fontId, gloss_->raw, kRegularOnly);
-
-      // The reading renders bold, which is a separate glyph set. Warmed over the bracketed run
-      // ALONE, never the whole entry: bold Han would double the glyph work on the one path that
-      // runs per keypress, for characters that are never drawn bold. The run is ASCII and its
-      // alphabet is tiny, so after the first few words it is permanently warm. Found on the raw
-      // bytes, which is also where fit() decides whether the run is on the first line.
-      const DictGloss::ReadingSpan reading = DictGloss::findReading(gloss_->raw);
-      if (reading.found) {
-        HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossWarmBold);
-        constexpr uint8_t kBoldOnly = styleToBitMask(EpdFontFamily::BOLD);
-        // JMdict's 【furigana】 after the pinyin is bold too: a few kana, warmed with it.
-        const DictGloss::ReadingSpan furigana = DictGloss::findFurigana(gloss_->raw, reading);
-        const size_t runLen = furigana.found ? furigana.start + furigana.len - reading.start : reading.len;
-        char* const run = gloss_->raw + reading.start;
-        const char saved = run[runLen];
-        run[runLen] = '\0';
-        renderer.ensureSdCardFontReady(gloss_->fontId, run, kBoldOnly);
-        if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(gloss_->fontId, run, kBoldOnly);
-        run[runLen] = saved;
-      }
-      tWarm = millis();
-
-      // Before fit(), which compacts the buffer in place and moves every offset in it. The wrap
-      // width it settles is what the entry is then wrapped to.
-      HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossCells);
-      planGlossCells(cellWord.c_str(), gloss_->raw);
-
-      const DictLayout::Measurer measure{this, &DictionaryWordSelectActivity::measureGlossWidth};
-      const DictLayout::WrapMetrics wrapMetrics{gloss_->wrapWidth, 0, 0, gloss_->tracking};
-      // The reading leaves the rows when it is drawn above the cell, and flows inline otherwise. The
-      // variant is dropped from the text exactly when it is being drawn as a cell instead.
-      DictGloss::FitOptions opts;
-      opts.dropLeadingField = gloss_->dropField;
-      opts.omitReading = gloss_->readingInCell && !gloss_->readingPartial;
-      // The box may be taller than the default rows (grown for a cell): fill what fits.
-      opts.maxRows = gloss_->bandCount > 0
-                         ? GlossState::kBandRows
-                         : std::clamp((gloss_->baseHeight - 2 * kGlossFrame - kGlossPadTop - kGlossPad) /
-                                          std::max(1, gloss_->lineHeight),
-                                      1, static_cast<int>(DictGloss::GlossResult::kMaxRows));
-      HangTrace::mark(HangTrace::Render, HangTrace::DwsGlossFit);
-      DictGloss::fit(gloss_->raw, wrapMetrics, measure, gloss_->result, opts);
-    }
+    tWarm = gloss_->fill(token, cellWord, edgeWord, n);
     const unsigned long tFit = millis();
     HangTrace::mark(HangTrace::Render, HangTrace::DwsGloss);
 #if !DICT_GLOSS_TRACE
@@ -3987,205 +3135,12 @@ void DictionaryWordSelectActivity::drawGloss() {
   // all. Whatever was on screen has already been dealt with — the differential path calls
   // restoreVacatedGlossStrip first, and the full-repaint path has just redrawn the page over it.
   if (!gloss_ || !gloss_->place) return;
-  const int y = gloss_->y;
-
-  renderer.clearRect(gloss_->x, y, gloss_->width, gloss_->height);
   // A 4 px frame says a range is open. It eats into kGlossPad only, so the layout is unchanged.
   const int frame = manualRangeActive() ? 4 : kGlossFrame;
-  renderer.drawRoundedRect(gloss_->x, y, gloss_->width, gloss_->height, frame, kGlossCornerRadius, true);
-
-  const int textX = gloss_->textX;
-  int textY = y + kGlossFrame + kGlossPadTop;
-  // The enlarged cell keeps the full pad, so it does not move with the text.
-  const int cellTop = y + kGlossFrame + kGlossPad;
-
-  // Enlarged character column(s), each closed by a rule so the eye reads them as cells rather
-  // than as oversized text that happens to precede the definition. Centred on the rows they span:
-  // the scale was chosen to fit that height, so it always leaves a little slack. With the reading
-  // above, the ink sits on the rows' bottom instead and the reading takes the headroom.
-  if (gloss_->bandCount > 0) {
-    // Headword band: syllables on the first line, the enlarged word under them, a rule, then the
-    // definition rows at full width.
-    // The strip is sized for cellInkMax; a word drawn smaller sits at the strip's middle.
-    const int px = gloss_->bandInk;
-    const int hanInk = gloss_->hanInkHeight;
-    const int asc = gloss_->ascender;
-    const int stripTopY = textY + readingLineHeight(asc);
-    const int stripBottomY = stripTopY + gloss_->cellInkMax;
-    const int inkTopY = stripTopY + (gloss_->cellInkMax - px) / 2;
-    const int glyphTop = inkTopY - (asc - gloss_->hanInkTop) * px / hanInk;
-    const int inkBottomY = inkTopY + px;
-    const int x0 = gloss_->x + kGlossFrame + kGlossPad;
-    int bandW = 0;
-    for (int i = 0; i < gloss_->bandCount; i++) bandW += gloss_->bandColW[i] + (i > 0 ? kBandColGap : 0);
-    if (gloss_->bandWholeReading) {
-      const int w =
-          renderer.getTextAdvanceX(gloss_->fontId, gloss_->cellReading, EpdFontFamily::REGULAR, gloss_->tracking);
-      renderer.drawText(gloss_->fontId, x0 + std::max(0, (bandW - w) / 2), textY, gloss_->cellReading, true,
-                        EpdFontFamily::REGULAR, BidiUtils::BidiBaseDir::AUTO, gloss_->tracking);
-    }
-    const unsigned long tBand = millis();
-    int colX = x0;
-    for (int i = 0; i < gloss_->bandCount; i++) {
-      const int colW = gloss_->bandColW[i];
-      if (gloss_->sylLen[i] > 0) {
-        char* const syl = gloss_->cellReading + gloss_->sylStart[i];
-        const char saved = syl[gloss_->sylLen[i]];
-        syl[gloss_->sylLen[i]] = '\0';
-        const int w = renderer.getTextAdvanceX(gloss_->fontId, syl, EpdFontFamily::REGULAR, gloss_->tracking);
-        renderer.drawText(gloss_->fontId, colX + std::max(0, (colW - w) / 2), textY, syl, true, EpdFontFamily::REGULAR,
-                          BidiUtils::BidiBaseDir::AUTO, gloss_->tracking);
-        syl[gloss_->sylLen[i]] = saved;
-      }
-      char one[5];
-      one[utf8EncodeCodepoint(gloss_->bandCps[i], one)] = '\0';
-      const int adv = renderer.getTextAdvanceX(gloss_->fontId, one, EpdFontFamily::REGULAR) * px / hanInk;
-      const int gx = colX + std::max(0, (colW - adv) / 2);
-      if (renderer.drawTtfGlyphScaled(gloss_->fontId, gloss_->bandCps[i], gx, glyphTop, px, true, hanInk) <= 0) {
-        renderer.drawGlyphScaled(gloss_->fontId, gloss_->bandCps[i], gx, glyphTop, px / hanInk, true);
-      }
-      colX += colW + kBandColGap;
-    }
-    if (gloss_->bandMore) {
-      constexpr uint8_t kRegularOnly = styleToBitMask(EpdFontFamily::REGULAR);
-      renderer.ensureSdCardFontReady(gloss_->fontId, kBandEllipsis, kRegularOnly);
-      renderer.drawText(gloss_->fontId, colX, (inkTopY + inkBottomY) / 2 - asc, kBandEllipsis, true);
-    }
-    const int ruleY = stripBottomY + kBandRuleGap;
-    renderer.drawLine(gloss_->x + kGlossFrame, ruleY, gloss_->x + gloss_->width - kGlossFrame - 1, ruleY, true);
-    textY = ruleY + 1 + kBandRuleGap;
-    const unsigned long bandMs = millis() - tBand;
-    if (!gloss_->bandPathLogged || bandMs > 150) {
-      gloss_->bandPathLogged = true;
-      SdDebugLog::log("DGL", "band draw n=%d px=%d ms=%lu ink=%d+%d asc=%d top=%d rule=%d box=%d+%d", gloss_->bandCount,
-                      px, bandMs, gloss_->hanInkTop, hanInk, asc, glyphTop, ruleY, y, gloss_->height);
-    }
-  } else if (gloss_->cellInk > 0 && gloss_->tokenCp != 0) {
-    const int areaHeight = gloss_->baseHeight - 2 * (kGlossPad + kGlossFrame);
-    const int px = gloss_->cellInk;
-    const int hanInk = gloss_->hanInkHeight;
-    const int glyphTop = gloss_->readingInCell ? cellTop + areaHeight - kCellBottomGap - px -
-                                                     (gloss_->ascender - gloss_->hanInkTop) * px / hanInk
-                                               : cellTop + (areaHeight - gloss_->ascender * px / hanInk) / 2;
-    const unsigned long tCells = millis();
-    int ttfCells = 0;
-    int cellX = gloss_->x + kGlossFrame + kGlossPad;
-    if (gloss_->readingInCell) {
-      const int w =
-          renderer.getTextAdvanceX(gloss_->fontId, gloss_->cellReading, EpdFontFamily::REGULAR, gloss_->tracking);
-      renderer.drawText(gloss_->fontId, cellX + std::max(0, (gloss_->tokenCellW - w) / 2), textY, gloss_->cellReading,
-                        true, EpdFontFamily::REGULAR, BidiUtils::BidiBaseDir::AUTO, gloss_->tracking);
-    }
-
-    const uint32_t cells[2] = {gloss_->tokenCp, gloss_->variantCp};
-    for (int i = 0; i < gloss_->cellCount; i++) {
-      if (cells[i] == 0) break;
-      // cellW is the token's own scaled advance and Han advances are uniform, so the glyphs line
-      // up without measuring the second one. A 2-character word shares the first cell (cellW is
-      // the whole word's advance). The token cell can be wider than its glyph, to hold a long
-      // reading; the glyph is centred under it.
-      const int boxW = i == 0 ? gloss_->tokenCellW : gloss_->cellW;
-      const int gx = cellX + (boxW - gloss_->cellW) / 2;
-      const uint32_t second = i == 0 ? gloss_->tokenCp2 : 0;
-      // The TTF face rasterized at the cell's size where the glyph is vector; pixel replication
-      // of the cached glyph otherwise.
-      int drawn = renderer.drawTtfGlyphScaled(gloss_->fontId, cells[i], gx, glyphTop, px, true, hanInk);
-      if (drawn > 0) {
-        ttfCells++;
-        if (second != 0) renderer.drawTtfGlyphScaled(gloss_->fontId, second, gx + drawn, glyphTop, px, true, hanInk);
-      } else {
-        drawn = renderer.drawGlyphScaled(gloss_->fontId, cells[i], gx, glyphTop, px / hanInk, true);
-        if (second != 0) {
-          renderer.drawGlyphScaled(gloss_->fontId, second, gx + (drawn > 0 ? drawn : gloss_->cellW / 2), glyphTop,
-                                   px / hanInk, true);
-        }
-      }
-      cellX += boxW + kGlossCellGap;
-      renderer.drawLine(cellX - kGlossCellGap / 2, y + kGlossFrame, cellX - kGlossCellGap / 2,
-                        y + gloss_->height - kGlossFrame - 1, true);
-    }
-    const unsigned long cellMs = millis() - tCells;
-    const auto* fcm = renderer.getFontCacheManager();
-    const bool scanning = fcm != nullptr && fcm->isScanning();
-    if (!scanning && (!gloss_->cellPathLogged || cellMs > 150)) {
-      if (!gloss_->cellPathLogged) sdFontSystem.logFontMemory("gloss-cell");
-      gloss_->cellPathLogged = true;
-      // ink/asc/top/box place the enlarged character: a glyphTop outside [box, box+h] draws it unseen.
-      SdDebugLog::log("DGL", "cell %s px=%d cells=%d two=%d rc=%d ms=%lu ink=%d+%d asc=%d top=%d box=%d+%d",
-                      ttfCells > 0 ? "ttf" : "scaled", px, gloss_->cellCount, gloss_->tokenCp2 != 0 ? 1 : 0,
-                      gloss_->readingInCell ? 1 : 0, cellMs, gloss_->hanInkTop, gloss_->hanInkHeight, gloss_->ascender,
-                      glyphTop, y, gloss_->height);
-    }
-  }
-
-  if (gloss_->result.found) {
-    for (int i = 0; i < gloss_->result.rowCount; i++) {
-      char* row = gloss_->result.rows[i];
-      const uint8_t boldStart = gloss_->result.boldStart[i];
-      const uint8_t boldLen = gloss_->result.boldLen[i];
-      if (boldLen > 0) {
-        // Head, reading, tail. drawText takes a NUL-terminated C string and one style, so each
-        // piece is drawn with the terminator moved onto its end byte and put straight back — no
-        // second buffer on a path that runs per cursor move. x advances by the measured width of
-        // what was just drawn, so the row still reads as one continuous line.
-        // No tracking across the style joins: the wrapper measured each style's run on its own.
-        const int8_t tr = gloss_->tracking;
-        int x = textX;
-        if (boldStart > 0) {
-          const char saved = row[boldStart];
-          row[boldStart] = '\0';
-          renderer.drawText(gloss_->fontId, x, textY, row, true, EpdFontFamily::REGULAR, BidiUtils::BidiBaseDir::AUTO,
-                            tr);
-          x += renderer.getTextAdvanceX(gloss_->fontId, row, EpdFontFamily::REGULAR, tr);
-          row[boldStart] = saved;
-        }
-        char* const run = row + boldStart;
-        const char saved = run[boldLen];
-        run[boldLen] = '\0';
-        renderer.drawText(gloss_->fontId, x, textY, run, true, EpdFontFamily::BOLD, BidiUtils::BidiBaseDir::AUTO, tr);
-        x += renderer.getTextAdvanceX(gloss_->fontId, run, EpdFontFamily::BOLD, tr);
-        run[boldLen] = saved;
-        renderer.drawText(gloss_->fontId, x, textY, run + boldLen, true, EpdFontFamily::REGULAR,
-                          BidiUtils::BidiBaseDir::AUTO, tr);
-      } else {
-        renderer.drawText(gloss_->fontId, textX, textY, row, true, EpdFontFamily::REGULAR, BidiUtils::BidiBaseDir::AUTO,
-                          gloss_->tracking);
-      }
-      textY += gloss_->lineHeight;
-    }
-  } else if (gloss_->missPhrase[0] != '\0') {
-    // A range names the phrase that missed: its characters are not in the box otherwise.
-    char line[96];
-    snprintf(line, sizeof(line), "%s: %s", gloss_->missPhrase, tr(STR_DICT_NOT_FOUND));
-    constexpr uint8_t kRegularOnly = styleToBitMask(EpdFontFamily::REGULAR);
-    renderer.ensureSdCardFontReady(gloss_->fontId, line, kRegularOnly);
-    if (auto* fcm = renderer.getFontCacheManager()) fcm->prewarmCache(gloss_->fontId, line, kRegularOnly);
-    renderer.drawText(gloss_->fontId, textX, textY, line, true);
-  } else {
-    // Say so rather than showing an empty frame: while scanning, "looked up, absent" is
-    // information, and a blank box reads as a bug.
-    renderer.drawText(gloss_->fontId, textX, textY, tr(STR_DICT_NOT_FOUND), true);
-  }
-
-  // Word grouping still running, or ended short of the page: a black tag in the box's top-right
-  // corner, inside the frame so the box's refresh always covers it. A miss or a lone character
-  // then is not yet the final answer.
+  // Word grouping still running, or ended short of the page: a tag in the box's corner.
   const uint8_t note = glossNote_.load();
-  if (note != kNoteNone) {
-    const char* text = note == kNoteReopen ? tr(STR_GLOSS_REOPEN) : "...";
-    const int w = renderer.getTextWidth(SMALL_FONT_ID, text);
-    const int tagW = w + 2 * kGlossPad;
-    const int tagH = renderer.getLineHeight(SMALL_FONT_ID);
-    const int tagX = gloss_->x + gloss_->width - kGlossFrame - tagW;
-    const int tagY = y + kGlossFrame;
-    // Its top-right corner follows the frame's inner curve.
-    renderer.fillRoundedRect(tagX, tagY, tagW, tagH, kGlossCornerRadius - kGlossFrame, false, true, false, false,
-                             Color::Black);
-    renderer.drawText(SMALL_FONT_ID, tagX + kGlossPad, tagY, text, false);
-  }
+  gloss_->draw(frame, note == kNoteNone ? nullptr : note == kNoteReopen ? tr(STR_GLOSS_REOPEN) : "...");
   glossNoteDrawn_.store(note);
-  gloss_->drawnY = y;
-  gloss_->drawnHeight = gloss_->height;
 }
 
 void DictionaryWordSelectActivity::clearGlossGhostOnNextPaint() {
