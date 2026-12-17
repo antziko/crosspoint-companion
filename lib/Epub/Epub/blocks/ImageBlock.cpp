@@ -42,6 +42,8 @@ bool ImageBlock::imageExists() const { return Storage.exists(imagePath.c_str());
 
 namespace {
 
+std::string cachePathFromStem(std::string path, bool oneBit, bool blueNoise, const char* tag, int toneGammaX100);
+
 std::string getCachePath(const std::string& imagePath, bool oneBit, bool blueNoise, const char* tag,
                          const int toneGammaX100) {
   // Replace extension with the pixel-cache suffix. Different render paths
@@ -57,9 +59,14 @@ std::string getCachePath(const std::string& imagePath, bool oneBit, bool blueNoi
   // clear .crosspoint/ to reclaim that space.)
   // A tagged block (the image viewer) draws the same source at another size, so it keeps its own
   // cache rather than evicting the page's.
-  const char* suffix = oneBit ? (blueNoise ? ".px7n" : ".px7b") : (blueNoise ? ".px13n" : ".px13b");
   size_t dotPos = imagePath.rfind('.');
   std::string path = dotPos != std::string::npos ? imagePath.substr(0, dotPos) : imagePath;
+  return cachePathFromStem(std::move(path), oneBit, blueNoise, tag, toneGammaX100);
+}
+
+std::string cachePathFromStem(std::string path, const bool oneBit, const bool blueNoise, const char* tag,
+                              const int toneGammaX100) {
+  const char* suffix = oneBit ? (blueNoise ? ".px7n" : ".px7b") : (blueNoise ? ".px13n" : ".px13b");
   if (tag) {
     path += '.';
     path += tag;
@@ -421,9 +428,19 @@ bool renderFromCache(GfxRenderer& renderer, const std::string& cachePath, int x,
 
 }  // namespace
 
+std::string ImageBlock::cachePathFor(const bool oneBit, const bool blueNoise, const int toneGammaX100) const {
+  return cacheStem.empty() ? getCachePath(imagePath, oneBit, blueNoise, cacheTag, toneGammaX100)
+                           : cachePathFromStem(cacheStem, oneBit, blueNoise, cacheTag, toneGammaX100);
+}
+
+std::string ImageBlock::stemCachePath(const std::string& stem, const bool oneBit, const bool blueNoise,
+                                      const int toneGammaX100) {
+  return cachePathFromStem(stem, oneBit, blueNoise, nullptr, toneGammaX100);
+}
+
 bool ImageBlock::hasValidCache(const GfxRenderer& renderer) const {
-  const auto cachePath = getCachePath(imagePath, renderer.oneBitImages(), renderer.imageDitherBlueNoise(), cacheTag,
-                                      renderer.imageToneGamma());
+  const auto cachePath =
+      cachePathFor(renderer.oneBitImages(), renderer.imageDitherBlueNoise(), renderer.imageToneGamma());
   HalFile cacheFile;
   if (!Storage.openFileForRead("IMG", cachePath, cacheFile)) {
     return false;
@@ -545,7 +562,7 @@ void ImageBlock::render(GfxRenderer& renderer, const int x, const int y) {
   }
 
   // Try to render from cache first
-  std::string cachePath = getCachePath(imagePath, oneBit, blueNoise, cacheTag, renderer.imageToneGamma());
+  std::string cachePath = cachePathFor(oneBit, blueNoise, renderer.imageToneGamma());
   if (renderFromCache(renderer, cachePath, x, y, width, height)) {
     renderer.preserveImagePolarity(x, y, width, height);
     return;  // Successfully rendered from cache
@@ -606,6 +623,7 @@ void ImageBlock::render(GfxRenderer& renderer, const int x, const int y) {
   config.performanceMode = false;
   config.useExactDimensions = true;  // Use pre-calculated dimensions to avoid rounding mismatches
   config.cachePath = cachePath;      // Enable caching during decode
+  config.whitenPaper = whitenPaper;
 
   ImageToFramebufferDecoder* decoder = ImageDecoderFactory::getDecoder(imagePath);
   if (!decoder) {

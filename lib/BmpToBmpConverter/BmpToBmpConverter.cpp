@@ -34,8 +34,8 @@ void writeBmpHeader1bit(Print& out, const int width, const int height, const boo
   out.write('B');
   out.write('M');
   write32(out, 62 + imageSize);
-  write32(out, THUMB_BMP_FORMAT);  // bfReserved1, bfReserved2 = 0
-  write32(out, 62);                // 14 (file header) + 40 (DIB header) + 8 (palette)
+  write32(out, 0);   // bfReserved1, bfReserved2
+  write32(out, 62);  // 14 (file header) + 40 (DIB header) + 8 (palette)
 
   write32(out, 40);
   write32(out, static_cast<uint32_t>(width));
@@ -52,6 +52,39 @@ void writeBmpHeader1bit(Print& out, const int width, const int height, const boo
   const uint8_t palette[8] = {0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00};  // BGRA: 0 black, 1 white
   for (const uint8_t b : palette) out.write(b);
 }
+
+// 1-bit Floyd-Steinberg over one row of error at a time (the whole error passes on, so midtones
+// survive the downscale).
+class OneBitDitherer {
+ public:
+  explicit OneBitDitherer(const int width) : width(width) {
+    if (width > 0) rows = makeUniqueNoThrow<int16_t[]>(static_cast<size_t>(width + 2) * 2);
+    if (rows) memset(rows.get(), 0, static_cast<size_t>(width + 2) * 2 * sizeof(int16_t));
+  }
+  bool isValid() const { return rows != nullptr; }
+  // True for white.
+  bool processPixel(const int gray, const int x) {
+    int16_t* cur = rows.get() + (flip ? width + 2 : 0);
+    int16_t* next = rows.get() + (flip ? 0 : width + 2);
+    const int adjusted = std::clamp(gray + cur[x + 1], 0, 255);
+    const bool white = adjusted >= 128;
+    const int error = adjusted - (white ? 255 : 0);
+    cur[x + 2] += static_cast<int16_t>(error * 7 / 16);
+    next[x] += static_cast<int16_t>(error * 3 / 16);
+    next[x + 1] += static_cast<int16_t>(error * 5 / 16);
+    next[x + 2] += static_cast<int16_t>(error / 16);
+    return white;
+  }
+  void nextRow() {
+    memset(rows.get() + (flip ? width + 2 : 0), 0, static_cast<size_t>(width + 2) * sizeof(int16_t));
+    flip = !flip;
+  }
+
+ private:
+  int width;
+  bool flip = false;
+  std::unique_ptr<int16_t[]> rows;
+};
 
 }  // namespace
 
@@ -95,7 +128,7 @@ bool BmpToBmpConverter::bmpFileTo1BitBmpStreamWithSize(HalFile& srcFile, Print& 
     LOG_ERR("BMP", "OOM building %dx%d thumbnail", targetWidth, targetHeight);
     return false;
   }
-  FloydSteinberg1BitDitherer dither(targetWidth);
+  OneBitDitherer dither(targetWidth);
   if (!dither.isValid()) {
     LOG_ERR("BMP", "OOM allocating dither rows for %d px", targetWidth);
     return false;

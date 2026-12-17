@@ -32,6 +32,40 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(GfxRenderer& renderer, MappedInpu
   buildMenuRowItems();
 }
 
+EpubReaderMenuActivity::EpubReaderMenuActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+                                               const std::string& title, const int currentPage, const int totalPages,
+                                               const int bookProgressPercent, const uint8_t currentOrientation,
+                                               std::vector<MenuItem> items, const bool panelsOnly)
+    : UiListActivity("EpubReaderMenu", renderer, mappedInput),
+      menuItems(std::move(items)),
+      title(title),
+      pendingOrientation(currentOrientation),
+      currentPage(currentPage),
+      totalPages(totalPages),
+      bookProgressPercent(bookProgressPercent),
+      panelsOnly(panelsOnly) {
+  buildMenuRowItems();
+}
+
+std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildMangaItems(const bool hasToc,
+                                                                                      const bool hasPanelCrops,
+                                                                                      const bool hasTranslation) {
+  std::vector<MenuItem> items;
+  items.reserve(12);  // every row below; keep in step with MAX_MENU_ITEMS
+  if (hasToc) items.push_back({MenuAction::SELECT_CHAPTER, StrId::STR_SELECT_CHAPTER});
+  items.push_back({MenuAction::VIEW_BOOKMARKS, StrId::STR_BOOKMARKS});
+  items.push_back({MenuAction::BOOKMARK_TOGGLE, StrId::STR_BOOKMARK_OPTION});
+  items.push_back({MenuAction::GO_TO_PERCENT, StrId::STR_GO_TO_PERCENT});
+  if (hasPanelCrops) items.push_back({MenuAction::TOGGLE_PANELS_ONLY, StrId::STR_PANELS_ONLY});
+  if (hasTranslation) items.push_back({MenuAction::TRANSLATE_PAGE, StrId::STR_MANGA_TRANSLATION});
+  items.push_back({MenuAction::ROTATE_SCREEN, StrId::STR_ORIENTATION});
+  items.push_back({MenuAction::AUTO_PAGE_TURN, StrId::STR_AUTO_TURN_PAGES_PER_MIN});
+  if (Frontlight.present()) items.push_back({MenuAction::FRONTLIGHT, StrId::STR_FRONTLIGHT});
+  items.push_back({MenuAction::SCREENSHOT, StrId::STR_SCREENSHOT_BUTTON});
+  items.push_back({MenuAction::DELETE_CACHE, StrId::STR_DELETE_CACHE});
+  return items;
+}
+
 // Populates menuRowItems's labels/actionValue from menuItems. Called once
 // here since menuItems (and thus which rows exist) never changes after
 // construction; buildScreen() only touches the two rows with a live value.
@@ -271,6 +305,8 @@ void EpubReaderMenuActivity::buildScreen(UiScreen& screen) {
       menuRowItems[i].value = I18N.get(orientationLabels[pendingOrientation]);
     } else if (action == MenuAction::AUTO_PAGE_TURN) {
       menuRowItems[i].value = pageTurnLabels[selectedPageTurnOption];
+    } else if (action == MenuAction::TOGGLE_PANELS_ONLY) {
+      GUI.setCheckboxRow(menuRowItems[i], panelsOnly);
     } else if (action == MenuAction::SET_BOOK_DICTIONARY && !activeDictName.empty()) {
       // LOCAL(feat): third live-value row — the book's active dictionary. Upstream
       // has no such row, so its buildScreen() refreshes only the two above and the

@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "Block.h"
 
@@ -20,6 +21,13 @@ class ImageBlock final : public Block {
   // A short name for a pixel cache kept apart from the page's (".<tag>.px13n"); not serialized.
   // Must outlive the block (a string literal).
   void setCacheTag(const char* tag) { cacheTag = tag; }
+  // Pixel cache at stem + suffix instead of beside the image (a manga page inside a .matcha, which
+  // is read-only); not serialized.
+  void setCacheStem(std::string stem) { cacheStem = std::move(stem); }
+  // RenderConfig::whitenPaper for this image's decode; not serialized.
+  void setWhitenPaper(bool on) { whitenPaper = on; }
+  // The cache path a block with this stem (and no tag) uses for these image settings.
+  static std::string stemCachePath(const std::string& stem, bool oneBit, bool blueNoise, int toneGammaX100);
   int16_t getHeight() const { return height; }
 
   bool imageExists() const;
@@ -86,6 +94,9 @@ class ImageBlock final : public Block {
   // the life of this block (the current section view), so we retry at most once.
   bool decodeFailed = false;
   const char* cacheTag = nullptr;
+  std::string cacheStem;
+  bool whitenPaper = false;
+  std::string cachePathFor(bool oneBit, bool blueNoise, int toneGammaX100) const;
 
   static void* extractCtx;
   static ExtractFn extractFn;

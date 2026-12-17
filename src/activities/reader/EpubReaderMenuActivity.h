@@ -39,7 +39,8 @@ class EpubReaderMenuActivity final : public UiListActivity {
     BOOK_STATS,
     ADD_HIGHLIGHT,
     FRONTLIGHT,
-    MORE  // list menu only: opens the rarely used rows in a popup
+    MORE,               // list menu only: opens the rarely used rows in a popup
+    TOGGLE_PANELS_ONLY  // manga: zoomed panels only, no full-page overview
   };
 
   explicit EpubReaderMenuActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& title,
@@ -48,6 +49,12 @@ class EpubReaderMenuActivity final : public UiListActivity {
                                   const bool hasDictionary = false, std::string activeDictName = "",
                                   std::string loanLine = "", bool hasImage = false, bool hasPageList = false,
                                   bool canTranslate = true);
+
+  struct MenuItem;
+  // Manga reader menu: the caller's rows (buildMangaItems) instead of the book rows.
+  EpubReaderMenuActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& title,
+                         int currentPage, int totalPages, int bookProgressPercent, uint8_t currentOrientation,
+                         std::vector<MenuItem> items, bool panelsOnly);
 
   void render(RenderLock&&) override;
   bool handleHomeGesture() override;
@@ -70,6 +77,7 @@ class EpubReaderMenuActivity final : public UiListActivity {
   // The list menu's rows: buildMenuItems() with the rare rows folded into one MORE row.
   static std::vector<MenuItem> buildListRows(bool hasFootnotes, bool hasDictionary, bool hasImage, bool hasPageList,
                                              bool canTranslate);
+  static std::vector<MenuItem> buildMangaItems(bool hasToc, bool hasPanelCrops, bool hasTranslation);
 
  private:
   // Row storage: menuItems is at most MAX_MENU_ITEMS (12 always-present rows +
@@ -118,4 +126,5 @@ class EpubReaderMenuActivity final : public UiListActivity {
   std::string activeDictName;
   // Loan due-date line under the progress summary; empty when not on loan.
   std::string loanLine;
+  bool panelsOnly = false;
 };
