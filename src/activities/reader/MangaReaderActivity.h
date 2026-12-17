@@ -41,6 +41,9 @@ class MangaReaderActivity final : public Activity {
   void onFramebufferInvalidated() override { pageInFramebuffer = false; }
   void onResume() override;
   bool handleHomeGesture() override;
+  // A sleep asks the session summary first: Save or Skip sleeps, Back keeps reading.
+  bool wantsManualSleepPrompt() const override { return sessionSummaryPending(); }
+  bool onManualSleepRequested() override;
   ScreenshotInfo getScreenshotInfo() const override;
 
  private:
@@ -194,7 +197,8 @@ class MangaReaderActivity final : public Activity {
   int progressBasisPoints() const;
   // Runs `leave` after the session summary when one is due (Back to the book cancels both).
   void leaveReader(void (*leave)(MangaReaderActivity*));
-  bool showSessionSummary(void (*then)(MangaReaderActivity*));
+  bool sessionSummaryPending() const;
+  bool showSessionSummary(void (*then)(MangaReaderActivity*), bool forSleep = false);
   bool handleBackKey();
 
   // --- Word lookup in speech bubbles --------------------------------------------------------

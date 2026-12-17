@@ -1589,9 +1589,18 @@ int MangaReaderActivity::progressBasisPoints() const {
   return static_cast<int>(page * 10000ULL / count);
 }
 
-bool MangaReaderActivity::showSessionSummary(void (*then)(MangaReaderActivity*)) {
-  if (summaryShown || !SETTINGS.readingSummary || !book || sessionStartMs == 0) return false;
+bool MangaReaderActivity::sessionSummaryPending() const {
+  return !summaryShown && SETTINGS.readingSummary && book && sessionStartMs > 0;
+}
+
+bool MangaReaderActivity::onManualSleepRequested() {
+  return showSessionSummary([](MangaReaderActivity*) { APP_STATE.requestManualSleep = true; }, /*forSleep=*/true);
+}
+
+bool MangaReaderActivity::showSessionSummary(void (*then)(MangaReaderActivity*), const bool forSleep) {
+  if (!sessionSummaryPending()) return false;
   ReadingSummaryActivity::Summary s;
+  s.choiceOnly = forSleep;
   s.title = book->getTitle();
   trackViewDwell();
   s.seconds = readingSecs();
@@ -1605,9 +1614,9 @@ bool MangaReaderActivity::showSessionSummary(void (*then)(MangaReaderActivity*))
   s.bookmarks = t.bookmarks;
   // A glance into the book is not a session worth a screen.
   const bool worthIt = s.seconds >= 60 || s.pages >= 3 || t.lookups || t.cardsAdded || t.bookmarks;
-  SdDebugLog::log("MANGA", "summary secs=%lu pages=%u bp=%d..%d look=%u cards=%u show=%d",
+  SdDebugLog::log("MANGA", "summary secs=%lu pages=%u bp=%d..%d look=%u cards=%u show=%d sleep=%d",
                   static_cast<unsigned long>(s.seconds), s.pages, s.startBp, s.endBp, s.lookups, s.cardsAdded,
-                  worthIt ? 1 : 0);
+                  worthIt ? 1 : 0, forSleep ? 1 : 0);
   if (!worthIt) return false;
   summaryShown = true;
   return startActivityForResultNoThrow<ReadingSummaryActivity>(
