@@ -180,8 +180,16 @@ class MangaReaderActivity final : public Activity {
   // Toolbar reader menu (Reader Menu Style: Toolbar, touch boards), over the page on screen:
   // scrub by page, and Contents / View / Bookmarks / More, as in EPUB.
   enum class Overlay : uint8_t { None, Toolbar, Contents, View, More };
-  enum ViewRow : uint8_t { kViewPanelsOnly, kViewRotatePanels, kViewReverse, kViewTranslation, kViewNight, kViewLight };
-  static constexpr int kMaxViewRows = 6;
+  enum ViewRow : uint8_t {
+    kViewPanelsOnly,
+    kViewRotatePanels,
+    kViewReverse,
+    kViewTranslation,
+    kViewNight,
+    kViewLight,
+    kViewDictCards
+  };
+  static constexpr int kMaxViewRows = 7;
   Overlay overlay = Overlay::None;
   std::unique_ptr<ReaderToolbarUi> toolbarUi;  // ~1 KB, only while the toolbar is open
   OptionPopup overlayPopup;

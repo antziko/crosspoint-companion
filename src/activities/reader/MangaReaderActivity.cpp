@@ -2632,6 +2632,7 @@ void MangaReaderActivity::buildViewRows() {
   if (!viewText(true).empty()) viewRows[viewRowCount++] = kViewTranslation;
   viewRows[viewRowCount++] = kViewNight;
   if (Frontlight.present()) viewRows[viewRowCount++] = kViewLight;
+  viewRows[viewRowCount++] = kViewDictCards;
 }
 
 void MangaReaderActivity::discardOverlayPage() {
@@ -2658,7 +2659,8 @@ void MangaReaderActivity::openOverlay(const Overlay target) {
                                    [](const auto& item) {
                                      return item.action == MA::SELECT_CHAPTER || item.action == MA::VIEW_BOOKMARKS ||
                                             item.action == MA::TOGGLE_PANELS_ONLY ||
-                                            item.action == MA::TRANSLATE_PAGE || item.action == MA::FRONTLIGHT;
+                                            item.action == MA::TRANSLATE_PAGE || item.action == MA::FRONTLIGHT ||
+                                            item.action == MA::DICT_CARD_STYLE;
                                    }),
                     moreItems.end());
   }
@@ -2769,6 +2771,8 @@ void MangaReaderActivity::renderOverlay() {
           return tr(STR_MANGA_TRANSLATION);
         case kViewNight:
           return tr(STR_NIGHT_MODE);
+        case kViewDictCards:
+          return tr(STR_DICT_CARD_STYLE);
         default:
           return tr(STR_FRONTLIGHT);
       }
@@ -3085,6 +3089,27 @@ void MangaReaderActivity::activateOverlayRow() {
       }
       discardOverlayPage();
       onMenuAction(static_cast<int>(MA::TRANSLATE_PAGE));
+      return;
+    }
+    case kViewDictCards: {
+      const int returnRow = panelIndex;
+      {
+        RenderLock lock(*this);
+        overlay = Overlay::None;
+        toolbarUi.reset();
+      }
+      discardOverlayPage();
+      // Back from the screen: the View panel again, on this row.
+      startActivityForResultNoThrow<TextSettingsActivity>(
+          [this, returnRow](const ActivityResult&) {
+            openOverlay(Overlay::View);
+            RenderLock lock(*this);
+            if (overlay != Overlay::View || !toolbarUi || returnRow >= viewRowCount) return;
+            panelIndex = returnRow;
+            toolbarUi->nav().reset(returnRow);
+          },
+          renderer, mappedInput, &sdFontSystem.registry(), TextSettingsActivity::Tab::Dictionary,
+          TextSettingsActivity::Mode::Picture, book->getCachePath());
       return;
     }
     case kViewNight:
