@@ -6,6 +6,7 @@
 #include <Epub/converters/ImageDecoderFactory.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
+#include <HalClock.h>
 #include <HalFrontlight.h>
 #include <HalStorage.h>
 #include <I18n.h>
@@ -37,9 +38,11 @@
 #include "ProgressFile.h"
 #include "ReaderUtils.h"
 #include "ReadingSummaryActivity.h"
+#include "ReadingTimeHistory.h"
 #include "RecentBooksStore.h"
 #include "WordSelectionScan.h"
 #include "activities/TouchFeedback.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/ButtonNavigator.h"
@@ -47,6 +50,7 @@
 #include "util/DictGloss.h"
 #include "util/DictionaryActivityUtils.h"
 #include "util/DictionaryRegistry.h"
+#include "util/FlashcardDeck.h"
 #include "util/ListSwipeScroll.h"
 #include "util/ScreenshotUtil.h"
 #include "util/SessionTally.h"
@@ -134,6 +138,9 @@ void MangaReaderActivity::onEnter() {
   summaryStartBp = progressBasisPoints();
   summaryPages = 0;
   summaryShown = false;
+  inlineReviewBaseSecs = 0;
+  inlineReviewSkips = 0;
+  reviewPromptArmed = SETTINGS.flashcardAskOnOpen != 0;
 
   if (!APP_STATE.openEpubPath.empty()) {
     APP_STATE.openEpubPath.clear();
@@ -565,6 +572,17 @@ void MangaReaderActivity::loop() {
 
   if (handleEndOfBookInput()) return;
 
+  // After the first view has painted, so the page shows before the prompt.
+  if (reviewPromptArmed && (fullPageRenderedMs > 0 || panelRenderedMs > 0) && !atEndOfBook()) {
+    reviewPromptArmed = false;
+    if (showReviewPrompt()) return;
+  }
+  if (showInlineReviewMessage &&
+      (millis() - inlineReviewMessageTime) >= ReaderUtils::INLINE_REVIEW_MESSAGE_DURATION_MS) {
+    showInlineReviewMessage = false;
+    requestUpdate();
+  }
+
   if (showBookmarkMessage && (millis() - bookmarkMessageTime) >= ReaderUtils::BOOKMARK_MESSAGE_DURATION_MS) {
     showBookmarkMessage = false;
     requestUpdate();
@@ -650,6 +668,9 @@ void MangaReaderActivity::loop() {
     }
     return;
   }
+
+  // A due inline review takes the forward press instead of the turn.
+  if (nextTriggered && maybeStartInlineReview()) return;
 
   openedFinished = false;
   if (viewMode == ViewMode::PanelZoom) {
@@ -806,6 +827,7 @@ void MangaReaderActivity::render(RenderLock&&) {
     ScreenshotUtil::takeScreenshot(renderer);
   }
   if (showBookmarkMessage) GUI.drawPopup(renderer, bookmarkRemoved ? tr(STR_BOOKMARK_REMOVED) : tr(STR_BOOKMARK_ADDED));
+  if (showInlineReviewMessage) GUI.drawPopup(renderer, inlineReviewMessage);
 
   // Toolbar menu over the page just drawn; the clean page is parked for panel -> toolbar steps.
   if (overlay != Overlay::None && usesToolbarMenu() && toolbarUi) {
@@ -1608,6 +1630,7 @@ void MangaReaderActivity::discardSessionTime() {
   sessionStartMs = millis();
   sessionPauseStartMs = 0UL;
   sessionCommittedSecs = 0;
+  inlineReviewBaseSecs = 0;  // the session clock restarts
   sessionIdleExcessSecs = 0;
   viewShownMs = sessionStartMs;
 }
@@ -1675,6 +1698,10 @@ bool MangaReaderActivity::handleHomeGesture() {
 
 // ReaderUtils::handleBackNavigation's mapping, routed through the session summary.
 bool MangaReaderActivity::handleBackKey() {
+  if (ignoreBackUntilRelease) {
+    if (!mappedInput.isPressed(MappedInputManager::Button::Back)) ignoreBackUntilRelease = false;
+    return false;
+  }
   if (mappedInput.wasBackGesture()) return false;
   const auto toBrowser = [](MangaReaderActivity* self) { activityManager.goToFileBrowser(self->bookPath.c_str()); };
   const auto toHome = [](MangaReaderActivity* self) { self->onGoHome(); };
@@ -2880,4 +2907,140 @@ void MangaReaderActivity::activateMoreRow(const int row) {
   }
   discardOverlayPage();
   onMenuAction(static_cast<int>(action));
+}
+
+// ---- Flashcard reviews ----
+
+// The inline interval stretched by this session's skips (plus extraSkips); 0 when Off.
+uint16_t MangaReaderActivity::inlineReviewMinutes(const uint16_t extraSkips) const {
+  constexpr size_t kCount = sizeof(CrossPointSettings::FC_INLINE_MINUTES) / sizeof(uint8_t);
+  const uint8_t idx = SETTINGS.flashcardInlineMinutesIdx < kCount ? SETTINGS.flashcardInlineMinutesIdx : 0;
+  const uint16_t minutes = CrossPointSettings::FC_INLINE_MINUTES[idx];
+  const uint16_t mult = std::min<uint16_t>(inlineReviewSkips + 1 + extraSkips, INLINE_REVIEW_MAX_MULTIPLIER);
+  return static_cast<uint16_t>(minutes * mult);
+}
+
+void MangaReaderActivity::recordInlineReview(const bool skipped) {
+  if (skipped && inlineReviewSkips < INLINE_REVIEW_MAX_MULTIPLIER) inlineReviewSkips++;
+  inlineReviewBaseSecs = readingSecs();
+}
+
+bool MangaReaderActivity::maybeStartInlineReview() {
+  const uint16_t minutes = inlineReviewMinutes(0);
+  if (minutes == 0 || automaticPageTurnActive || !book || RenderLock::peek()) return false;
+  if (!halClock.isAvailable()) return false;
+  const uint32_t secs = readingSecs();
+  if (secs <= inlineReviewBaseSecs || secs - inlineReviewBaseSecs < static_cast<uint32_t>(minutes) * 60UL) return false;
+
+  uint8_t dayOfWeek = 0, day = 0, month = 0, hour = 0, minute = 0;
+  uint16_t year = 0;
+  if (!halClock.getLocalDateTime(dayOfWeek, day, month, year, hour, minute)) return false;
+  const uint32_t today = readingHistoryDayIndex(year, month, day);
+  uint16_t dueCheck = 0;
+  const bool checkDue = SETTINGS.flashcardTodayWords() > 0 && FlashcardDeck::hasDueSameDayCheck(millis()) &&
+                        FlashcardDeck::dueSameDayChecks(book->getCachePath(), millis(), &dueCheck, 1) > 0;
+  if (!checkDue && !FlashcardDeck::hasReadyCards(book->getCachePath(), today)) {
+    recordInlineReview(/*skipped=*/false);  // nothing ready: restart the clock, no stretch
+    return false;
+  }
+
+  constexpr size_t kCardCount = sizeof(CrossPointSettings::FC_INLINE_CARDS) / sizeof(uint8_t);
+  const uint8_t cardIdx = SETTINGS.flashcardInlineCardsIdx < kCardCount ? SETTINGS.flashcardInlineCardsIdx : 0;
+  const uint8_t cards = CrossPointSettings::FC_INLINE_CARDS[cardIdx];
+  return startActivityForResultNoThrow<FlashcardReviewActivity>(
+      [this](const ActivityResult& res) {
+        const auto* fc = std::get_if<FlashcardReviewResult>(&res.data);
+        recordInlineReview(res.isCancelled || !fc || fc->skipped);
+        if (fc && fc->reviewed > 0) {
+          if (fc->mastered > 0) {
+            snprintf(inlineReviewMessage, sizeof(inlineReviewMessage), tr(STR_FC_REVIEW_TALLY_MASTERED),
+                     static_cast<int>(fc->correct), static_cast<int>(fc->reviewed), static_cast<int>(fc->mastered));
+          } else {
+            snprintf(inlineReviewMessage, sizeof(inlineReviewMessage), tr(STR_FC_REVIEW_TALLY),
+                     static_cast<int>(fc->correct), static_cast<int>(fc->reviewed));
+          }
+          showInlineReviewMessage = true;
+          inlineReviewMessageTime = millis();
+        }
+        ignoreNextConfirmRelease = mappedInput.isPressed(MappedInputManager::Button::Confirm);
+        ignoreBackUntilRelease = true;
+        requestUpdate();
+      },
+      renderer, mappedInput, book->getCachePath(), cards, minutes, inlineReviewMinutes(1));
+}
+
+bool MangaReaderActivity::showReviewPrompt() {
+  if (!book) return false;
+  uint8_t dayOfWeek = 0, day = 0, month = 0, hour = 0, minute = 0;
+  uint16_t year = 0;
+  if (!halClock.isAvailable() || !halClock.getLocalDateTime(dayOfWeek, day, month, year, hour, minute)) return false;
+  const uint32_t today = readingHistoryDayIndex(year, month, day);
+  const uint32_t nowMin = today * 1440u + hour * 60u + minute;
+
+  // "<wait> <laters>", the EPUB format: a stamp over a day ahead came from a wrong clock.
+  std::string askPath = book->getCachePath() + "/flashcard_ask.txt";
+  uint32_t laters = 0;
+  if (Storage.exists(askPath.c_str())) {
+    char stamp[24] = {};
+    if (Storage.readFileToBuffer(askPath.c_str(), stamp, sizeof(stamp)) > 0) {
+      char* end = nullptr;
+      const uint32_t wait = strtoul(stamp, &end, 10);
+      laters = strtoul(end, nullptr, 10);
+      if (nowMin < wait && wait - nowMin <= 1440u) return false;
+    }
+  }
+
+  const FlashcardDeck::Stats stats = FlashcardDeck::computeStats(book->getCachePath(), today);
+  const int size = SETTINGS.flashcardSessionSize();
+  const int fresh = FlashcardDeck::newWordQuota(size, stats.boxHist[FlashcardDeck::LEARNING_BOX], stats.inboxReady,
+                                                SETTINGS.flashcardLearningLimit());
+  const int cards = fresh + std::min(size - fresh, stats.ready);
+  SdDebugLog::log("MANGA", "review ask cards=%d new=%d ready=%d laters=%u", cards, fresh, stats.ready,
+                  static_cast<unsigned>(laters));
+  if (cards <= 0) return false;
+
+  char body[80];
+  int n = fresh > 0 ? snprintf(body, sizeof(body), tr(STR_FC_ASK_BODY_NEW), cards, fresh)
+                    : snprintf(body, sizeof(body), tr(STR_FC_ASK_BODY), cards);
+  if (laters > 0 && n > 0 && n < static_cast<int>(sizeof(body))) {
+    snprintf(body + n, sizeof(body) - n, tr(STR_FC_ASK_LATER_N), static_cast<int>(laters));
+  }
+  const int hours = SETTINGS.flashcardAskAgainHours();
+  char laterLabel[24];
+  if (hours == 0) {
+    snprintf(laterLabel, sizeof(laterLabel), "%s", tr(STR_TOMORROW));
+  } else {
+    snprintf(laterLabel, sizeof(laterLabel), tr(STR_FC_ASK_LATER_H), hours);
+  }
+  const uint32_t wakeMin = hours == 0 ? (today + 1) * 1440u : nowMin + static_cast<uint32_t>(hours) * 60u;
+  return startActivityForResultNoThrow<ConfirmationActivity>(
+      [this, askPath = std::move(askPath), wakeMin, laters](const ActivityResult& res) {
+        const auto save = [askPath](const uint32_t wake, const uint32_t count) {
+          char line[24];
+          snprintf(line, sizeof(line), "%u %u", static_cast<unsigned>(wake), static_cast<unsigned>(count));
+          Storage.writeFile(askPath.c_str(), String(line));
+        };
+        ignoreNextConfirmRelease = mappedInput.isPressed(MappedInputManager::Button::Confirm);
+        ignoreBackUntilRelease = true;
+        if (res.isCancelled) {
+          save(wakeMin, laters + 1);
+          requestUpdate();
+          return;
+        }
+        save(wakeMin, laters);
+        auto review = makeUniqueNoThrow<FlashcardReviewActivity>(renderer, mappedInput, book->getCachePath());
+        if (!review) {
+          LOG_ERR("MANGA", "OOM: FlashcardReviewActivity");
+          requestUpdate();
+          return;
+        }
+        askReviewGraded = false;
+        review->startOnEnter(&askReviewGraded);
+        startActivityForResult(std::move(review), [this, save, wakeMin](const ActivityResult&) {
+          if (askReviewGraded) save(wakeMin, 0);  // a graded card starts the Later count over
+          ignoreBackUntilRelease = true;
+          requestUpdate();
+        });
+      },
+      renderer, mappedInput, tr(STR_FC_ASK_TITLE), body, laterLabel, tr(STR_FC_ASK_REVIEW), /*requireChoice=*/true);
 }

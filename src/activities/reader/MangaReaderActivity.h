@@ -201,6 +201,18 @@ class MangaReaderActivity final : public Activity {
   unsigned long bookmarkMessageTime = 0;
   bool pendingScreenshot = false;
   bool ignoreNextConfirmRelease = false;
+  bool ignoreBackUntilRelease = false;
+
+  // Flashcards, as in EPUB: the review prompt once the first view is up, and the inline review
+  // that takes a forward turn once the session's reading passes the interval.
+  bool reviewPromptArmed = false;
+  bool askReviewGraded = false;
+  uint32_t inlineReviewBaseSecs = 0;  // readingSecs() at the last review (or session start)
+  uint16_t inlineReviewSkips = 0;     // each skip stretches the interval for the session
+  static constexpr uint16_t INLINE_REVIEW_MAX_MULTIPLIER = 6;
+  bool showInlineReviewMessage = false;
+  unsigned long inlineReviewMessageTime = 0;
+  char inlineReviewMessage[64] = {};
 
   std::unique_ptr<EndOfBookOptions> endOfBookOptions;
   std::atomic<bool> endOfBookOptionsReady{false};
@@ -225,6 +237,10 @@ class MangaReaderActivity final : public Activity {
   bool summaryShown = false;
   void trackViewDwell();
   uint32_t readingSecs() const;
+  bool showReviewPrompt();
+  uint16_t inlineReviewMinutes(uint16_t extraSkips) const;
+  void recordInlineReview(bool skipped);
+  bool maybeStartInlineReview();
   void commitReadingTime(uint32_t minDeltaSecs);
   void discardSessionTime();
   int progressBasisPoints() const;
