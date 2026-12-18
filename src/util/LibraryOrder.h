@@ -17,10 +17,10 @@ namespace libraryorder {
 enum class Sort : uint8_t { Recent = 0, Title = 1, Author = 2 };
 constexpr uint8_t SORT_COUNT = 3;
 
-// Two or more books by one author, in Author order; in Recent and Title order, two or more
-// volumes of one manga series (MangaSeries.h), gathered where the series' first volume falls and
-// in volume order. Single books get no group. The display name is not kept: the screen reads it
-// from the group's first book when it shows the header, so a long library costs no name pool.
+// Two or more books by one author, in Author order; in every order, two or more volumes of one
+// manga series (MangaSeries.h), gathered where the series' first volume falls (in Author order,
+// where its name falls among the authors) and in volume order. Single books get no group. The display name is not kept:
+// the screen reads it from the group's first book when it shows the header, so a long library costs no name pool.
 struct Group {
   uint32_t key = 0;     // identity: hash of LibraryText::authorKey (0 for no author), or the series key
   uint16_t first = 0;   // index into the built order
@@ -83,7 +83,7 @@ class Builder {
     uint32_t key;  // MangaSeries key, 0 for none
     uint32_t vol;  // volume number
   };
-  std::vector<SeriesTag> tags;  // by seq; Recent and Title order only
+  std::vector<SeriesTag> tags;  // by seq
   // Regroups `seqs` (book seqs in display order) so each series sits together; appends its groups.
   void gatherSeries(std::vector<uint16_t>& seqs, std::vector<Group>* groups);
   size_t capacity = 0;

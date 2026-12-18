@@ -86,27 +86,12 @@ void EpubReaderActivity::applyBookLanguageFont() {
   const uint8_t slot = bookScript_ == CjkScript::Japanese ? CrossPointSettings::BOOK_FONT_LANG_JA
                        : bookScript_ == CjkScript::None   ? CrossPointSettings::BOOK_FONT_LANG_OTHER
                                                           : CrossPointSettings::BOOK_FONT_LANG_ZH;
-  const char* key = SETTINGS.bookLangFont[slot];
-  if (key[0] == '\0') return;
   CrossPointSettings::ReaderOverride ov = SETTINGS.getReaderOverride();
-  char sdName[sizeof(ov.sdFontFamilyName)] = "";
-  if (strncmp(key, "@s", 2) == 0) {
-    if (!sdFontSystem.registry().findFamily(key + 2)) {
-      LOG_INF("ERS", "Book font %s not installed, keeping the default", key);
-      return;
-    }
-    strncpy(sdName, key + 2, sizeof(sdName) - 1);
-  } else if (strcmp(key, "@b1") != 0) {
-    return;
-  }
-  if (strcmp(sdName, ov.sdFontFamilyName) == 0) return;  // already the seeded font (Noto Sans is the one built-in)
-  ov.fontFamily = CrossPointSettings::NOTOSANS;
-  memcpy(ov.sdFontFamilyName, sdName, sizeof(sdName));
-  ov.fontPointSize = snapToNearestPointSize(readerFontPointSizes(&sdFontSystem.registry(), sdName), ov.fontPointSize);
+  if (!ReaderSettingsIO::applyLanguageFont(slot, ov)) return;
   if (!ReaderSettingsIO::write(epub->getCachePath(), ov)) LOG_ERR("ERS", "Failed to save the book's language font");
   SETTINGS.setReaderOverride(ov);
   sdFontSystem.ensureLoaded(renderer);
-  LOG_INF("ERS", "Book font for language slot %u: %s", slot, key);
+  LOG_INF("ERS", "Book font for language slot %u: %s", slot, SETTINGS.bookLangFont[slot]);
 }
 
 void EpubReaderActivity::sniffLanguageIfNeeded() {

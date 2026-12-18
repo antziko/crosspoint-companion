@@ -154,6 +154,7 @@ class MangaReaderActivity final : public Activity {
     std::string chapterTitle;
     std::string bookTitle;
     std::string autoTurn;
+    int8_t swipeHint = -1;  // the next-view swipe in the bar's frame (ReaderStatusBarContent::swipeHint)
   } drawSpec;
 
   // Deferred gray in panel zoom: B/W first, the gray planes after a dwell.
@@ -442,6 +443,7 @@ class MangaReaderActivity final : public Activity {
   void openMenu();
   void onMenuAction(int action);
   std::string viewText(bool translation) const;
+  static bool canTranslateLive();
   void openPageList(bool toc);
   void openFlashcardList();
   void toggleBookmark();

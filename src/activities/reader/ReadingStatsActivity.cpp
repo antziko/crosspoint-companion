@@ -9,12 +9,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "BookReadingStats.h"
 #include "DailyReadingLog.h"
+#include "MangaSeriesStats.h"
 #include "MappedInputManager.h"
 #include "ReaderUtils.h"
 #include "RecentBooksStore.h"
@@ -23,6 +25,7 @@
 #include "fontIds.h"
 #include "util/BookCacheUtils.h"
 #include "util/BookDisplayTitle.h"
+#include "util/MangaSeries.h"
 
 namespace {
 constexpr int SUMMARY_LINES = 1;
@@ -36,14 +39,16 @@ int bookRowHeight(GfxRenderer& renderer) { return renderer.getLineHeight(UI_10_F
 // dir name when no matching label exists — rare, since the label is written when
 // book.bin is first built. Author is dropped at the last "-by-" so titles that
 // happen to contain "-by-" still keep everything up to the author.
-std::string titleFromLabel(const std::string& dirName, const std::vector<std::string>& labelNames) {
+// keepBy: the label is a folder name (a manga series), not "Title-by-Author".
+std::string titleFromLabel(const std::string& dirName, const std::vector<std::string>& labelNames,
+                           const bool keepBy = false) {
   const std::string prefix = dirName + "--";
   for (const auto& ln : labelNames) {
     if (ln.size() > prefix.size() && ln.compare(0, prefix.size(), prefix) == 0) {
       std::string t = ln.substr(prefix.size());
       if (t.size() >= 4 && t.compare(t.size() - 4, 4, ".txt") == 0) t.erase(t.size() - 4);
       const size_t by = t.rfind("-by-");
-      if (by != std::string::npos && by > 0) t.erase(by);
+      if (!keepBy && by != std::string::npos && by > 0) t.erase(by);
       return t.empty() ? dirName : t;
     }
   }
@@ -97,6 +102,8 @@ void ReadingStatsActivity::buildBookBreakdown() {
   // BookCacheUtils::scanOrphanCaches).
   std::vector<std::string> dirNames;
   std::vector<std::string> labelNames;
+  std::vector<std::string> seriesDirNames;
+  static constexpr char kSeriesPrefix[] = "series_";
   {
     HalFile dir = Storage.open(STATS_CACHE_BASE_DIR);
     if (!dir || !dir.isDirectory()) return;
@@ -106,16 +113,44 @@ void ReadingStatsActivity::buildBookBreakdown() {
       char name[160];
       if (f.getName(name, sizeof(name)) == 0) continue;
       if (f.isDirectory()) {
-        if (isBookCacheDirectoryName(name)) dirNames.emplace_back(name);
+        if (isBookCacheDirectoryName(name)) {
+          dirNames.emplace_back(name);
+        } else if (strncmp(name, kSeriesPrefix, sizeof(kSeriesPrefix) - 1) == 0) {
+          seriesDirNames.emplace_back(name);
+        }
       } else if (strstr(name, "--") != nullptr) {
         labelNames.emplace_back(name);  // candidate cache label (joined by prefix below)
       }
     }
   }
 
-  bookRows.reserve(dirNames.size());
+  // A manga series is one row with its summed time; the volumes it counts get no row of their own.
+  std::vector<uint32_t> seriesVolumes;
+  for (const auto& dirName : seriesDirNames) {
+    const std::string cachePath = std::string(STATS_CACHE_BASE_DIR) + "/" + dirName;
+    std::vector<uint32_t> volumes;
+    MangaSeriesStats::volumeHashes(cachePath, volumes);
+    seriesVolumes.insert(seriesVolumes.end(), volumes.begin(), volumes.end());
+  }
+  std::sort(seriesVolumes.begin(), seriesVolumes.end());
+
+  bookRows.reserve(dirNames.size() + seriesDirNames.size());
+  for (const auto& dirName : seriesDirNames) {
+    const std::string cachePath = std::string(STATS_CACHE_BASE_DIR) + "/" + dirName;
+    const uint32_t secs = BookReadingStats::load(cachePath).displayTotalSeconds();
+    if (secs == 0) continue;
+    const uint32_t key = static_cast<uint32_t>(strtoul(dirName.c_str() + sizeof(kSeriesPrefix) - 1, nullptr, 16));
+    BookStatRow row{titleFromLabel(dirName, labelNames, /*keepBy=*/true), secs, dirName};
+    row.seriesKey = key;
+    bookRows.push_back(std::move(row));
+    booksSumSeconds += secs;
+  }
   for (const auto& dirName : dirNames) {
     const std::string cachePath = std::string(STATS_CACHE_BASE_DIR) + "/" + dirName;
+    if (!seriesVolumes.empty() && strncmp(dirName.c_str(), "manga_", 6) == 0 &&
+        std::binary_search(seriesVolumes.begin(), seriesVolumes.end(), MangaSeriesStats::volumeHash(cachePath))) {
+      continue;
+    }
     const uint32_t secs = BookReadingStats::load(cachePath).displayTotalSeconds();
     if (secs == 0) continue;  // only books actually read (this device or another)
     bookRows.push_back({titleFromLabel(dirName, labelNames), secs, dirName});
@@ -133,6 +168,14 @@ void ReadingStatsActivity::buildBookBreakdown() {
       [](void* ctx, const std::string_view path, uint32_t) {
         auto* sc = static_cast<SidecarScan*>(ctx);
         const std::string p(path);
+        // A series written before its label existed is named from a volume's folder.
+        if (const uint32_t key = mangaseries::isVolumePath(path) ? mangaseries::seriesKey(path) : 0) {
+          for (auto& row : *sc->rows) {
+            if (row.seriesKey == key && row.title == row.dirName)
+              row.title = std::string(mangaseries::seriesName(path));
+          }
+          return true;
+        }
         if (!FsHelpers::isTranslationSidecar(p)) return true;
         const std::string dir = "epub_" + std::to_string(std::hash<std::string>{}(p));
         for (auto& row : *sc->rows) {
@@ -173,6 +216,8 @@ void ReadingStatsActivity::scrollSelectedBookIntoView(const Rect& content) {
 
 void ReadingStatsActivity::promptDeleteBook() {
   if (booksSelectedIndex < 0 || booksSelectedIndex >= static_cast<int>(bookRows.size())) return;
+  // A series is rebuilt from its volumes on the next open, so it has nothing of its own to forget.
+  if (bookRows[booksSelectedIndex].seriesKey != 0) return;
   // Copy by value: the row is erased inside the handler, so it can't be referenced then.
   const std::string dirName = bookRows[booksSelectedIndex].dirName;
   const std::string title = bookRows[booksSelectedIndex].title;
@@ -211,7 +256,24 @@ void ReadingStatsActivity::promptDeleteBook() {
 
 void ReadingStatsActivity::openSelectedBook() {
   if (booksSelectedIndex < 0 || booksSelectedIndex >= static_cast<int>(bookRows.size())) return;
-  const std::string bookPath = recordedBookPathForCache(bookRows[booksSelectedIndex].dirName);
+  std::string bookPath;
+  if (const uint32_t key = bookRows[booksSelectedIndex].seriesKey) {
+    // A series opens its most recently read volume.
+    struct Find {
+      uint32_t key;
+      std::string* path;
+    } find{key, &bookPath};
+    RECENT_BOOKS.scan(
+        [](void* ctx, const std::string_view path, uint32_t) {
+          auto* f = static_cast<Find*>(ctx);
+          if (!mangaseries::isVolumePath(path) || mangaseries::seriesKey(path) != f->key) return true;
+          f->path->assign(path.data(), path.size());
+          return false;
+        },
+        &find);
+  } else {
+    bookPath = recordedBookPathForCache(bookRows[booksSelectedIndex].dirName);
+  }
 
   // No fingerprint (legacy cache) or the file has since been deleted/moved off the card.
   // Toast rather than navigate: goToReader() replaces this screen, and a failed load only

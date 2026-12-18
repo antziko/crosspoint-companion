@@ -50,7 +50,8 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(GfxRenderer& renderer, MappedInpu
 std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildMangaItems(const bool /*hasToc*/,
                                                                                       const bool hasPanelCrops,
                                                                                       const bool hasTranslation,
-                                                                                      const bool hasText) {
+                                                                                      const bool hasText,
+                                                                                      const bool canTranslateLive) {
   std::vector<MenuItem> items;
   items.reserve(20);  // every row below; keep in step with MAX_MENU_ITEMS
   if (hasText) items.push_back({MenuAction::LOOKUP, StrId::STR_LOOKUP});
@@ -67,7 +68,12 @@ std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildManga
   items.push_back({MenuAction::BOOKMARK_TOGGLE, StrId::STR_BOOKMARK_OPTION});
   items.push_back({MenuAction::GO_TO_PERCENT, StrId::STR_GO_TO_PERCENT});
   if (hasPanelCrops) items.push_back({MenuAction::TOGGLE_PANELS_ONLY, StrId::STR_PANELS_ONLY});
-  if (hasTranslation) items.push_back({MenuAction::TRANSLATE_PAGE, StrId::STR_MANGA_TRANSLATION});
+  // The converter's stored translation, else a new one when Gemini is set up.
+  if (hasTranslation) {
+    items.push_back({MenuAction::TRANSLATE_PAGE, StrId::STR_MANGA_TRANSLATION});
+  } else if (canTranslateLive) {
+    items.push_back({MenuAction::TRANSLATE_PAGE, StrId::STR_TRANSLATE_PAGE});
+  }
   items.push_back({MenuAction::ROTATE_SCREEN, StrId::STR_ORIENTATION});
   items.push_back({MenuAction::AUTO_PAGE_TURN, StrId::STR_AUTO_TURN_PAGES_PER_MIN});
   if (Frontlight.present()) items.push_back({MenuAction::FRONTLIGHT, StrId::STR_FRONTLIGHT});

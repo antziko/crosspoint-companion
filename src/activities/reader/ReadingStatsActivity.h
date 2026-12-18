@@ -39,6 +39,7 @@ class ReadingStatsActivity final : public Activity {
     std::string title;
     uint32_t allDevicesSeconds = 0;  // BookReadingStats::displayTotalSeconds()
     std::string dirName;             // cache dir under /.crosspoint (delete target)
+    uint32_t seriesKey = 0;          // a manga series row (series_<key>): its volumes are summed in
   };
 
   // ~1.7 KB (embeds two ReadingTimeHistory: local + remote snapshot) —

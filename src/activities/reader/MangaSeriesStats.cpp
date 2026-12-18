@@ -156,7 +156,22 @@ void backfill(const std::string& seriesCache, const std::string& seriesFolder, B
 
 }  // namespace
 
+// "series_<key>--<folder name>.txt" next to the series folder, as a volume's label: Reading Stats
+// names the series from it.
+void writeLabel(const std::string& seriesCache, const std::string& seriesFolder) {
+  const size_t slash = seriesFolder.rfind('/');
+  const std::string folderName = slash == std::string::npos ? seriesFolder : seriesFolder.substr(slash + 1);
+  char nameBuf[80];
+  FsHelpers::sanitizePathComponentForFat32(folderName.c_str(), nameBuf, sizeof(nameBuf));
+  if (nameBuf[0] == '\0') return;
+  const std::string labelPath = seriesCache + "--" + nameBuf + ".txt";
+  if (Storage.exists(labelPath.c_str())) return;
+  HalFile label;
+  Storage.openFileForWrite("MSER", labelPath, label);  // empty: the name carries it
+}
+
 void ensure(const std::string& seriesCache, const std::string& seriesFolder, BookReadingStats& out) {
+  writeLabel(seriesCache, seriesFolder);
   if (Storage.exists((seriesCache + "/stats.bin").c_str())) {
     out = BookReadingStats::load(seriesCache);
     return;
@@ -164,6 +179,10 @@ void ensure(const std::string& seriesCache, const std::string& seriesFolder, Boo
   Storage.mkdir(seriesCache.c_str());
   backfill(seriesCache, seriesFolder, out);
 }
+
+void volumeHashes(const std::string& seriesCache, std::vector<uint32_t>& out) { readVolumes(seriesCache, out); }
+
+uint32_t volumeHash(const std::string& volumeCache) { return pathHash(volumeCache); }
 
 uint16_t noteVolume(const std::string& seriesCache, const std::string& volumeCache) {
   std::vector<uint32_t> volumes;

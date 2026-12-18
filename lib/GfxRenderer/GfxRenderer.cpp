@@ -3950,11 +3950,13 @@ void GfxRenderer::getOrientedViewableTRBL(int* outTop, int* outRight, int* outBo
       *outBottom = vi.bottom;
       *outLeft = vi.left;
       break;
+    // Landscape sides never get less than the portrait side insets: the portrait top and bottom
+    // insets are sized for chrome that sits on those edges, not for content running beside them.
     case LandscapeClockwise:
       *outTop = vi.left;
-      *outRight = vi.top;
+      *outRight = std::max(vi.top, vi.right);
       *outBottom = vi.right;
-      *outLeft = vi.bottom;
+      *outLeft = std::max(vi.bottom, vi.left);
       break;
     case PortraitInverted:
       *outTop = vi.bottom;
@@ -3964,9 +3966,9 @@ void GfxRenderer::getOrientedViewableTRBL(int* outTop, int* outRight, int* outBo
       break;
     case LandscapeCounterClockwise:
       *outTop = vi.right;
-      *outRight = vi.bottom;
+      *outRight = std::max(vi.bottom, vi.right);
       *outBottom = vi.left;
-      *outLeft = vi.top;
+      *outLeft = std::max(vi.top, vi.left);
       break;
   }
 }

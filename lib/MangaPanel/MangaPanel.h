@@ -126,6 +126,8 @@ class MangaBook {
   // The book's cache directory. A .matcha volume shares it with the folder it was packed from, so
   // replacing one with the other keeps progress and bookmarks.
   static std::string cachePathFor(const std::string& bookPath);
+  // The saved page (past the end = finished) and the page count; false when either is missing.
+  static bool readProgressPage(const std::string& bookPath, uint32_t& page, uint32_t& count);
   // Reading progress 0-100 from progress.bin and the panels.idx header alone; -1 when unread.
   static int readProgressPercent(const std::string& bookPath);
 

@@ -70,7 +70,8 @@ class UITheme {
   static int getStatusBarHeight(ReaderStatusBarPosition position = ReaderStatusBarPosition::Bottom);
   static int getProgressBarHeight(ReaderStatusBarPosition position = ReaderStatusBarPosition::Bottom);
   static int getReaderStatusBarHeight(ReaderStatusBarPosition position = ReaderStatusBarPosition::Bottom);
-  static const ReaderStatusBarConfig& readerStatusBar(ReaderStatusBarPosition position);
+  // The saved bar with the open book's text size and font applied.
+  static ReaderStatusBarConfig readerStatusBar(ReaderStatusBarPosition position);
   // top: the config is the top bar's, so its own Toggle Top Bar state applies.
   static int getStatusBarHeight(const ReaderStatusBarConfig& config, bool top = false);
   // The font a reader bar's text draws in: its Text Size, or the small font when that size is not loaded.

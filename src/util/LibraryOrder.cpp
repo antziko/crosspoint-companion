@@ -4,6 +4,7 @@
 #include <Memory.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 #include "MangaSeries.h"
@@ -66,7 +67,7 @@ size_t Builder::seriesBytesFor(const size_t cap) {
 
 bool Builder::begin(const Sort sortOrder, const std::string_view query, const size_t cap, const bool series) {
   sort = sortOrder;
-  withSeries = series && sortOrder != Sort::Author;
+  withSeries = series;
   foldedQuery = query.empty() ? std::string() : library::fold(query);
   capacity = cap;
   count = 0;
@@ -107,6 +108,21 @@ bool Builder::add(const uint32_t offset, const std::string_view path, std::strin
   e.rank = 0;
   e.authorHash = 0;
   size_t n = 0;
+  if (sort == Sort::Author && withSeries && tags.back().key != 0) {
+    // A series volume groups under its series, placed by the series name as if it were the
+    // author, its volumes in number order.
+    n = copyPrefix(e.key, SURNAME_BYTES, library::fold(mangaseries::seriesName(path)));
+    e.authorHash = tags.back().key;
+    e.key[n++] = '\x01';
+    // Six digits fit the room a full series prefix leaves in the smallest key.
+    static_assert(KEY_BYTES - 1 - SURNAME_BYTES - 1 >= 6, "volume digits must fit the key");
+    char vol[7];
+    snprintf(vol, sizeof(vol), "%06lu", static_cast<unsigned long>(std::min<uint32_t>(tags.back().vol, 999999)));
+    n += copyPrefix(e.key + n, KEY_BYTES - 1 - n, vol);
+    e.key[n] = '\0';
+    count++;
+    return true;
+  }
   if (sort == Sort::Author) {
     const std::string name = library::cleanPersonName(author);
     if (name.empty()) {
@@ -210,6 +226,7 @@ void Builder::finish(const bool reverse, std::vector<uint32_t>& order, std::vect
       if (j - i >= 2) {
         Group g;
         g.key = begin[i].authorHash;
+        g.series = withSeries && tags[begin[i].seq].key != 0 && tags[begin[i].seq].key == g.key;
         g.first = static_cast<uint16_t>(i);
         g.count = static_cast<uint16_t>(j - i);
         groups->push_back(g);
@@ -218,6 +235,7 @@ void Builder::finish(const bool reverse, std::vector<uint32_t>& order, std::vect
     }
   }
 
+  tags.clear();
   entries.reset();
   count = 0;
 }

@@ -24,6 +24,7 @@
 #include "components/themes/roundedraff/RoundedRaffTheme.h"
 #include "components/themes/vega/VegaTheme.h"
 #include "fontIds.h"
+#include "util/ReaderStatusBar.h"
 
 // main.cpp's renderer singleton; the compact header height is a font metric, and
 // MappedInputManager.cpp reaches it the same way.
@@ -264,8 +265,9 @@ UIIcon UITheme::getFileIcon(const std::string& filename) {
   return filename.back() == '/' ? Folder : None;
 }
 
-const ReaderStatusBarConfig& UITheme::readerStatusBar(const ReaderStatusBarPosition position) {
-  return position == ReaderStatusBarPosition::Top ? SETTINGS.topStatusBar : SETTINGS.bottomStatusBar;
+ReaderStatusBarConfig UITheme::readerStatusBar(const ReaderStatusBarPosition position) {
+  const bool top = position == ReaderStatusBarPosition::Top;
+  return ReaderStatusBar::effective(top ? SETTINGS.topStatusBar : SETTINGS.bottomStatusBar, top);
 }
 
 int UITheme::getStatusBarHeight(const ReaderStatusBarPosition position) {

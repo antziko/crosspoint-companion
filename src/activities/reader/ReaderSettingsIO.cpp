@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <cstring>
 
+#include "ReaderFontSizes.h"
+#include "SdCardFontSystem.h"
+
 namespace {
 
 // On-disk layout version for reader_settings.bin. Bump when the field layout below
@@ -326,6 +329,28 @@ bool write(const std::string& cachePath, const CrossPointSettings::ReaderOverrid
   serialization::writePod(f, ov.cardCharSpacingIdx);
   serialization::writePod(f, ov.cardOtherFontPointSize);
   serialization::writePod(f, ov.cardStyle);
+  return true;
+}
+
+bool applyLanguageFont(const uint8_t slot, CrossPointSettings::ReaderOverride& ov) {
+  if (slot >= CrossPointSettings::BOOK_FONT_LANG_COUNT) return false;
+  const char* key = SETTINGS.bookLangFont[slot];
+  if (key[0] == '\0') return false;
+  char sdName[sizeof(ov.sdFontFamilyName)] = "";
+  if (strncmp(key, "@s", 2) == 0) {
+    if (!sdFontSystem.registry().findFamily(key + 2)) {
+      LOG_INF("RSIO", "Language font %s not installed, keeping the default", key);
+      return false;
+    }
+    strncpy(sdName, key + 2, sizeof(sdName) - 1);
+  } else if (strcmp(key, "@b1") != 0) {
+    return false;
+  }
+  if (strcmp(sdName, ov.sdFontFamilyName) == 0)
+    return false;  // already the seeded font (Noto Sans is the one built-in)
+  ov.fontFamily = CrossPointSettings::NOTOSANS;
+  memcpy(ov.sdFontFamilyName, sdName, sizeof(sdName));
+  ov.fontPointSize = snapToNearestPointSize(readerFontPointSizes(&sdFontSystem.registry(), sdName), ov.fontPointSize);
   return true;
 }
 

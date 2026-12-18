@@ -445,6 +445,8 @@ void EpubReaderActivity::onEnter() {
 
   // Also layout math (the hidden band's strip goes to the page), so before any render too.
   ReaderStatusBar::load(epub->getCachePath());
+  // The book's own bar text size or font.
+  if (ReaderStatusBar::textOverridden()) sdFontSystem.syncStatusBarFonts(renderer);
 
   // Configure screen orientation for this book.
   // NOTE: This affects layout math and must be applied before any render calls.
@@ -655,7 +657,11 @@ void EpubReaderActivity::onExit() {
   renderer.setOrientation(GfxRenderer::Orientation::Portrait);
   // Restore the global-default invariant for non-reader UI.
   APP_STATE.activeOrientation = SETTINGS.orientation;
-  ReaderStatusBar::unload();
+  {
+    const bool barTextOwn = ReaderStatusBar::textOverridden();
+    ReaderStatusBar::unload();
+    if (barTextOwn) sdFontSystem.syncStatusBarFonts(renderer);
+  }
 
   APP_STATE.readerActivityLoadCount = 0;
   APP_STATE.saveToFile();

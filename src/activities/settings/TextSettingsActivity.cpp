@@ -4,6 +4,7 @@
 #include <GfxRenderer.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <SdDebugLog.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include "util/ButtonNavigator.h"
 #include "util/Dictionary.h"
 #include "util/DictionaryRegistry.h"
+#include "util/ReaderStatusBar.h"
 
 namespace fui = freeink::ui;
 
@@ -37,7 +39,9 @@ constexpr StrId TAB_NAME_IDS[] = {StrId::STR_FONT,         StrId::STR_TS_TAB_PAG
 constexpr StrId LAYOUT_ROW_NAME_IDS[] = {
     StrId::STR_TS_FONT_SIZE,      StrId::STR_LINE_SPACING,    StrId::STR_WORD_SPACING,
     StrId::STR_TS_LETTER_SPACING, StrId::STR_TS_PARA_SPACING, StrId::STR_TS_INDENT,
-    StrId::STR_ALIGNMENT,         StrId::STR_TS_MARGIN,       StrId::STR_TS_MARGIN_VERTICAL};
+    StrId::STR_ALIGNMENT,         StrId::STR_TS_MARGIN,       StrId::STR_TS_MARGIN_VERTICAL,
+    StrId::STR_TOP_BAR_TEXT_SIZE, StrId::STR_TOP_BAR_FONT,    StrId::STR_BOTTOM_BAR_TEXT_SIZE,
+    StrId::STR_BOTTOM_BAR_FONT};
 constexpr StrId STYLE_ROW_NAME_IDS[] = {StrId::STR_FOCUS_READING,    StrId::STR_TS_HYPHENS,
                                         StrId::STR_TS_BOOK_STYLE,    StrId::STR_PUBLISHER_FONTS,
                                         StrId::STR_TS_ANTI_ALIASING, StrId::STR_TS_TEXT_WEIGHT};
@@ -161,6 +165,7 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
       break;
     case Mode::Picture:
       addTab(Tab::Family);
+      if (ReaderStatusBar::hasBook()) addTab(Tab::Layout);  // the bar rows only
       addTab(Tab::Language);
       addTab(Tab::Dictionary);
       addTab(Tab::Cards);
@@ -174,6 +179,16 @@ TextSettingsActivity::TextSettingsActivity(GfxRenderer& renderer, MappedInputMan
   }
   for (int r = 0; r < static_cast<int>(LayoutRow::Count); r++) {
     const auto row = static_cast<LayoutRow>(r);
+    if (barRow(row)) {
+      // A book's own bar text; the font choice needs a UI Font board, as in Settings > Status Bar.
+      if (!bookMode() || !ReaderStatusBar::hasBook()) continue;
+      if ((row == LayoutRow::TopBarFont || row == LayoutRow::BottomBarFont) && !SdCardFontSystem::uiFontSupported()) {
+        continue;
+      }
+      addLayout(row);
+      continue;
+    }
+    if (mode_ == Mode::Picture) continue;  // a manga page has no text layout
     // The Text panel carries these for the narrower book screens; the full one has them all.
     if (bookMode() && mode_ != Mode::Book &&
         (row == LayoutRow::FontSize || row == LayoutRow::LineSpacing || row == LayoutRow::Alignment)) {
@@ -916,7 +931,107 @@ void TextSettingsActivity::applySize(int listIndex) {
   sdFontSystem.ensureLoaded(renderer);
 }
 
+bool TextSettingsActivity::barRow(const LayoutRow row) {
+  return row == LayoutRow::TopBarSize || row == LayoutRow::TopBarFont || row == LayoutRow::BottomBarSize ||
+         row == LayoutRow::BottomBarFont;
+}
+
+int TextSettingsActivity::barSizeChoices(uint8_t* out) {
+  int n = 0;
+  for (const uint8_t pt : ReaderStatusBarConfig::TEXT_SIZES) {
+    if (pt < ReaderStatusBarConfig::DEFAULT_TEXT_SIZE && !SdCardFontSystem::uiFontSupported()) continue;
+    out[n++] = pt;
+  }
+  return n;
+}
+
+namespace {
+constexpr int kBarSizeMax = static_cast<int>(std::size(ReaderStatusBarConfig::TEXT_SIZES));
+
+std::string barSizeLabel(const uint8_t pt) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), tr(STR_POINT_SIZE_VALUE_FORMAT), static_cast<unsigned>(pt));
+  return buf;
+}
+
+const char* barFontLabel(const uint8_t font) {
+  return I18N.get(font == ReaderStatusBarConfig::FONT_BOOK ? StrId::STR_BAR_FONT_BOOK : StrId::STR_UI_FONT);
+}
+
+std::string globalLabel(const std::string& value) {
+  char buf[48];
+  snprintf(buf, sizeof(buf), tr(STR_GLOBAL_VALUE_FMT), value.c_str());
+  return buf;
+}
+}  // namespace
+
+std::string TextSettingsActivity::barValueText(const LayoutRow row) const {
+  const bool top = row == LayoutRow::TopBarSize || row == LayoutRow::TopBarFont;
+  const ReaderStatusBarConfig& global = top ? SETTINGS.topStatusBar : SETTINGS.bottomStatusBar;
+  const ReaderStatusBar::BookText own = ReaderStatusBar::bookText(top);
+  if (row == LayoutRow::TopBarSize || row == LayoutRow::BottomBarSize) {
+    return own.size == ReaderStatusBar::BookText::GLOBAL ? globalLabel(barSizeLabel(global.textSize))
+                                                         : barSizeLabel(own.size);
+  }
+  return own.font == ReaderStatusBar::BookText::GLOBAL ? globalLabel(barFontLabel(global.font))
+                                                       : std::string(barFontLabel(own.font));
+}
+
+void TextSettingsActivity::confirmBarRow(const LayoutRow row) {
+  const bool top = row == LayoutRow::TopBarSize || row == LayoutRow::TopBarFont;
+  const bool sizeRow = row == LayoutRow::TopBarSize || row == LayoutRow::BottomBarSize;
+  const ReaderStatusBarConfig& global = top ? SETTINGS.topStatusBar : SETTINGS.bottomStatusBar;
+  const ReaderStatusBar::BookText own = ReaderStatusBar::bookText(top);
+  std::vector<std::string> options;
+  int current = 0;
+  if (sizeRow) {
+    uint8_t sizes[kBarSizeMax];
+    const int n = barSizeChoices(sizes);
+    options.reserve(n + 1);
+    options.push_back(globalLabel(barSizeLabel(global.textSize)));
+    for (int i = 0; i < n; ++i) {
+      options.push_back(barSizeLabel(sizes[i]));
+      if (sizes[i] == own.size) current = i + 1;
+    }
+  } else {
+    options.reserve(3);
+    options.push_back(globalLabel(barFontLabel(global.font)));
+    options.emplace_back(barFontLabel(ReaderStatusBarConfig::FONT_UI));
+    options.emplace_back(barFontLabel(ReaderStatusBarConfig::FONT_BOOK));
+    if (own.font == ReaderStatusBarConfig::FONT_UI) current = 1;
+    if (own.font == ReaderStatusBarConfig::FONT_BOOK) current = 2;
+  }
+  const auto rowIndex = static_cast<int>(row);
+  optionPopup_.show(LAYOUT_ROW_NAME_IDS[rowIndex], options, current, [this, top, sizeRow](int idx) {
+    ReaderStatusBar::BookText text = ReaderStatusBar::bookText(top);
+    if (sizeRow) {
+      uint8_t sizes[kBarSizeMax];
+      const int n = barSizeChoices(sizes);
+      if (idx < 0 || idx > n) return;
+      text.size = idx == 0 ? ReaderStatusBar::BookText::GLOBAL : sizes[idx - 1];
+    } else {
+      if (idx < 0 || idx > 2) return;
+      text.font = idx == 0   ? ReaderStatusBar::BookText::GLOBAL
+                  : idx == 1 ? ReaderStatusBarConfig::FONT_UI
+                             : ReaderStatusBarConfig::FONT_BOOK;
+    }
+    {
+      // The bar faces are swapped under the lock: the render task may be drawing with one.
+      RenderLock lock;
+      ReaderStatusBar::setBookText(top, text, /*save=*/false);
+      sdFontSystem.syncStatusBarFonts(renderer);
+    }
+    ReaderStatusBar::setBookText(top, text);  // SD write outside the lock
+    SdDebugLog::log("TXS", "book bar %s size=%u font=%u", top ? "top" : "bottom", text.size, text.font);
+  });
+  requestUpdate();
+}
+
 void TextSettingsActivity::confirmLayoutRow(int row) {
+  if (barRow(static_cast<LayoutRow>(row))) {
+    confirmBarRow(static_cast<LayoutRow>(row));
+    return;
+  }
   switch (static_cast<LayoutRow>(row)) {
     case LayoutRow::FontSize: {
       std::vector<std::string> names;
@@ -1021,6 +1136,7 @@ void TextSettingsActivity::confirmLayoutRow(int row) {
 }
 
 std::string TextSettingsActivity::layoutValueText(int row) const {
+  if (barRow(static_cast<LayoutRow>(row))) return barValueText(static_cast<LayoutRow>(row));
   switch (static_cast<LayoutRow>(row)) {
     case LayoutRow::FontSize:
       return currentSizeIndex_ >= 0 && currentSizeIndex_ < static_cast<int>(sizes_.size())
@@ -1761,6 +1877,7 @@ void TextSettingsActivity::confirmCardRow(const int r) {
 bool TextSettingsActivity::focusedRowHasNoPreview() const {
   if (ringPos() == 0) return false;
   if (tab_ == Tab::Dictionary || tab_ == Tab::Cards || tab_ == Tab::Language) return true;
+  if (tab_ == Tab::Layout) return barRow(static_cast<LayoutRow>(layoutRowAt(ringPos() - 1)));
   if (tab_ != Tab::Style) return false;
   const StyleRow row = static_cast<StyleRow>(styleRowAt(ringPos() - 1));
   return row == StyleRow::Hyphenation || row == StyleRow::EmbeddedStyle || row == StyleRow::PublisherFonts ||

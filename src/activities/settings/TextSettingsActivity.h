@@ -72,6 +72,11 @@ class TextSettingsActivity final : public UiTabListActivity {
     Alignment,
     ScreenMargin,
     ScreenMarginVertical,
+    // The open book's own reader-bar text (book modes only; Global follows Settings > Status Bar).
+    TopBarSize,
+    TopBarFont,
+    BottomBarSize,
+    BottomBarFont,
     Count
   };
   enum class StyleRow { FocusReading, Hyphenation, EmbeddedStyle, PublisherFonts, AntiAliasing, TextWeight, Count };
@@ -142,6 +147,11 @@ class TextSettingsActivity final : public UiTabListActivity {
   // installed point sizes. Call after any family change.
   void rebuildSizeList();
   void confirmLayoutRow(int row);
+  // Bar rows: option 0 = Global, then sizes (UI fonts below 8 pt need a UI Font) or UI / Book font.
+  static bool barRow(LayoutRow row);
+  static int barSizeChoices(uint8_t* out);
+  void confirmBarRow(LayoutRow row);
+  std::string barValueText(LayoutRow row) const;
   void confirmStyleRow(int row);
   void confirmDictRow(int row);
   void confirmCardRow(int row);

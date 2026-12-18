@@ -13,6 +13,7 @@
 #include <Logging.h>
 #include <Memory.h>
 #include <SdDebugLog.h>
+#include <SdSystemDir.h>
 #include <Utf8.h>
 
 #include <algorithm>
@@ -57,6 +58,7 @@
 #include "util/DictionaryActivityUtils.h"
 #include "util/DictionaryRegistry.h"
 #include "util/FlashcardDeck.h"
+#include "util/HomeButtonInput.h"
 #include "util/ListSwipeScroll.h"
 #include "util/MangaSeries.h"
 #include "util/OrientationScope.h"
@@ -137,14 +139,18 @@ void MangaReaderActivity::onEnter() {
   loadBookmarks();
   // This volume's own top/bottom bar toggles (Home key), as EPUB keeps them.
   ReaderStatusBar::load(book->getCachePath());
+  // The book's own bar text size or font.
+  if (ReaderStatusBar::textOverridden()) sdFontSystem.syncStatusBarFonts(renderer);
 
   // The book's own dictionary and card style. Manga has no per-book page settings (its Text
   // Settings shows only Dictionary and Cards), so margins, Text AA and fonts follow the globals.
   {
     using RO = CrossPointSettings::ReaderOverride;
-    RO bookOverride = ReaderSettingsIO::seedFromGlobals();
+    const RO globals = ReaderSettingsIO::seedFromGlobals();
+    RO bookOverride = globals;
     RO saved;
-    if (ReaderSettingsIO::load(book->getCachePath(), saved)) {
+    const bool hasSaved = ReaderSettingsIO::load(book->getCachePath(), saved);
+    if (hasSaved) {
       // The Font tab: the dictionary's "Same as Book" font and the card font.
       bookOverride.fontFamily = saved.fontFamily;
       memcpy(bookOverride.sdFontFamilyName, saved.sdFontFamilyName, sizeof(bookOverride.sdFontFamilyName));
@@ -164,9 +170,18 @@ void MangaReaderActivity::onEnter() {
       bookOverride.cardCharSpacingIdx = saved.cardCharSpacingIdx;
       bookOverride.cardOtherFontPointSize = saved.cardOtherFontPointSize;
       bookOverride.cardStyle = saved.cardStyle;
-    } else if (!ReaderSettingsIO::write(book->getCachePath(), bookOverride)) {
+    }
+    // Manga is Japanese: a volume whose font still follows the global one takes Settings' Japanese
+    // default font. A font picked for the volume (one other than the global) is kept.
+    const bool fontFollowsGlobal = !hasSaved || (saved.fontFamily == globals.fontFamily &&
+                                                 strcmp(saved.sdFontFamilyName, globals.sdFontFamilyName) == 0);
+    const bool langFont =
+        fontFollowsGlobal && ReaderSettingsIO::applyLanguageFont(CrossPointSettings::BOOK_FONT_LANG_JA, bookOverride);
+    if ((!hasSaved || langFont) && !ReaderSettingsIO::write(book->getCachePath(), bookOverride)) {
       LOG_ERR("MANGA", "Failed to seed per-book settings");
     }
+    SdDebugLog::log("MANGA", "font family=%u sd=%s ja=%d", static_cast<unsigned>(bookOverride.fontFamily),
+                    bookOverride.sdFontFamilyName, langFont ? 1 : 0);
     SETTINGS.setReaderOverride(bookOverride);
   }
   sdFontSystem.ensureLoaded(renderer);  // this volume's SD family, when it has its own
@@ -229,7 +244,11 @@ void MangaReaderActivity::onExit() {
   applyBookDictLang(Dictionary::kNoBookLang);
   SETTINGS.clearReaderOverride();
   sdFontSystem.ensureLoaded(renderer);  // back to the global family for the screens after
-  ReaderStatusBar::unload();
+  {
+    const bool barTextOwn = ReaderStatusBar::textOverridden();
+    ReaderStatusBar::unload();
+    if (barTextOwn) sdFontSystem.syncStatusBarFonts(renderer);
+  }
   Activity::onExit();
   if (book && sessionStartMs > 0) {
     if (sessionPauseStartMs > 0) onResume();
@@ -387,6 +406,16 @@ void MangaReaderActivity::fillBarSpec(const uint32_t page, const int panel) {
   drawSpec.bookmarked = std::binary_search(bookmarks.begin(), bookmarks.end(), page);
   drawSpec.bookTitle = displayTitle;
   drawSpec.chapterTitle = book->hasToc() ? book->getToc()[static_cast<size_t>(currentTocIndex())].title : std::string();
+  // The swipe to the next view, drawn in the upright bar. Swipes are read in the frame on screen,
+  // where left (right when reversed) is next; a turned view's left edge is the upright top.
+  drawSpec.swipeHint = -1;
+  if (mappedInput.hasTouch() && SETTINGS.touchReaderControls &&
+      ReaderUtils::gestureAllowsSwipe(SETTINGS.pageTurnGesture)) {
+    constexpr int8_t kLeft = 3;
+    constexpr int8_t kRight = 1;
+    const int8_t onScreen = SETTINGS.reversePageTurn ? kRight : kLeft;
+    drawSpec.swipeHint = displayedRotated ? static_cast<int8_t>((onScreen + 1) % 4) : onScreen;
+  }
   drawSpec.autoTurn.clear();
   if (automaticPageTurnActive && pageTurnDuration > 0) {
     drawSpec.autoTurn = tr(STR_AUTO_TURN_ENABLED) + std::to_string(60 * 1000 / pageTurnDuration);
@@ -420,6 +449,7 @@ void MangaReaderActivity::drawReaderBars() {
   content.bookTitle = drawSpec.bookTitle.c_str();
   content.chapterTitle = drawSpec.chapterTitle.c_str();
   if (!drawSpec.autoTurn.empty()) content.autoTurnLabel = drawSpec.autoTurn.c_str();
+  content.swipeHint = drawSpec.swipeHint;
   GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Top, content);
   content.bookmarked = drawSpec.bookmarked;
   GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Bottom, content);
@@ -696,6 +726,12 @@ void MangaReaderActivity::loop() {
     return;
   }
 
+  // The Home key's Translation action, as in EPUB: the view's stored translation or a new one.
+  if (mappedInput.homeButtonAction() == HomeButtonAction::Translation) {
+    onMenuAction(static_cast<int>(EpubReaderMenuActivity::MenuAction::TRANSLATE_PAGE));
+    return;
+  }
+
   ReaderUtils::TouchPageTurn touch{};
   bool touchMenu = false;
   int holdGlyph = -1;
@@ -935,12 +971,19 @@ MangaReaderActivity::Geom MangaReaderActivity::fitFullPage(const int imgW, const
 
 MangaReaderActivity::Geom MangaReaderActivity::fitPanel(const int imgW, const int imgH, const Frame& base,
                                                         const Frame& turned, const bool rotatePanels) {
+  // A turned panel is read with the device turned, so a crop only turns when that draws it clearly
+  // larger: a near-square crop stays upright.
+  static constexpr float kTurnMinGain = 1.25f;
+  const auto fitScale = [imgW, imgH](const Frame& fr) {
+    return std::min(static_cast<float>(fr.width) / static_cast<float>(imgW),
+                    static_cast<float>(fr.height) / static_cast<float>(imgH));
+  };
   Geom g;
-  g.rotated = rotatePanels && (base.height > base.width) == (imgW > imgH);
+  g.rotated =
+      rotatePanels && (base.height > base.width) == (imgW > imgH) && fitScale(turned) >= fitScale(base) * kTurnMinGain;
   const Frame& f = g.rotated ? turned : base;
   // Crops are enlarged to fill the frame as far as their shape allows.
-  const float scale =
-      std::min(static_cast<float>(f.width) / static_cast<float>(imgW), static_cast<float>(f.height) / imgH);
+  const float scale = fitScale(f);
   g.w = std::clamp(static_cast<int>(imgW * scale + 0.5f), 1, f.width);
   g.h = std::clamp(static_cast<int>(imgH * scale + 0.5f), 1, f.height);
   g.x = f.left + (f.width - g.w) / 2;
@@ -1148,6 +1191,8 @@ void MangaReaderActivity::renderPanelZoom() {
 
   const Geom g =
       fitPanel(panelDims[panel].w, panelDims[panel].h, baseFrame, turnedFrame, SETTINGS.rotateMangaPanels != 0);
+  SdDebugLog::log("MANGA", "panel fit page=%d panel=%d crop=%dx%d drawn=%dx%d turned=%d", currentPage, panel,
+                  panelDims[panel].w, panelDims[panel].h, g.w, g.h, g.rotated ? 1 : 0);
   {
     const auto& p = panels[panel];
     displayedMap = HoldMap{p.cropW > 0 && p.cropH > 0, g.x, g.y, g.w, g.h, p.cropX, p.cropY, p.cropW, p.cropH};
@@ -1473,12 +1518,19 @@ std::string MangaReaderActivity::viewText(const bool translation) const {
   return out;
 }
 
+// A Gemini key is what a new translation needs.
+bool MangaReaderActivity::canTranslateLive() {
+  std::string keyPath;
+  return sdsystem::findExistingUserFile("gemini.key", keyPath);
+}
+
 void MangaReaderActivity::launchMenu() {
   const int total = static_cast<int>(pageCount());
   const int page = static_cast<int>(std::min(currentPage, pageCount() > 0 ? pageCount() - 1 : 0)) + 1;
   const int percent = total > 0 ? page * 100 / total : 0;
+  const bool hasText = !viewText(false).empty();
   auto items = EpubReaderMenuActivity::buildMangaItems(book->hasToc(), bookHasPanelCrops, !viewText(true).empty(),
-                                                       !viewText(false).empty());
+                                                       hasText, hasText && canTranslateLive());
   startActivityForResultNoThrow<EpubReaderMenuActivity>(
       [this](const ActivityResult& result) {
         const auto* menu = std::get_if<MenuResult>(&result.data);
@@ -1624,12 +1676,16 @@ void MangaReaderActivity::onMenuAction(const int action) {
       return;
     }
     case MenuAction::TRANSLATE_PAGE: {
+      // The converter's stored translation when there is one, else a new one of the view's text.
       std::string source = viewText(false);
       std::string translated = viewText(true);
-      if (!translated.empty()) {
+      const bool stored = !translated.empty();
+      SdDebugLog::log("MANGA", "translate page=%u panel=%d src=%u stored=%d", static_cast<unsigned>(currentPage),
+                      currentPanel, static_cast<unsigned>(source.size()), stored ? 1 : 0);
+      if (stored || (!source.empty() && canTranslateLive())) {
         startActivityForResultNoThrow<EpubReaderTranslationActivity>(
             [this](const ActivityResult&) { requestUpdate(); }, renderer, mappedInput, std::move(source),
-            std::move(translated), false, StrId::STR_MANGA_TRANSLATION);
+            std::move(translated), false, stored ? StrId::STR_MANGA_TRANSLATION : StrId::STR_TRANSLATE_PAGE);
         return;
       }
       break;
@@ -1795,8 +1851,11 @@ void MangaReaderActivity::saveProgress() const {
   if (!book) return;
   const uint32_t count = book->getPageCount();
   const bool finished = currentPage >= count || (openedFinished && count > 0 && currentPage == count - 1);
-  uint8_t data[8];
+  // Bytes 8-11: the page count, so screens without the open book (Home, Library) can show
+  // progress for a .matcha zip, whose panels.idx is not a file on the card.
+  uint8_t data[12];
   writeU32(data, finished ? count : currentPage);
+  writeU32(data + 8, count);
   const auto panelVal = static_cast<int16_t>(currentPanel);
   memcpy(data + 4, &panelVal, sizeof(panelVal));
   data[6] = panelsOnlyMode ? 1 : 0;
@@ -2760,7 +2819,9 @@ void MangaReaderActivity::buildViewRows() {
   if (bookHasPanelCrops) viewRows[viewRowCount++] = kViewPanelsOnly;
   viewRows[viewRowCount++] = kViewRotatePanels;
   viewRows[viewRowCount++] = kViewReverse;
-  if (!viewText(true).empty()) viewRows[viewRowCount++] = kViewTranslation;
+  if (!viewText(true).empty() || (!viewText(false).empty() && canTranslateLive())) {
+    viewRows[viewRowCount++] = kViewTranslation;
+  }
   viewRows[viewRowCount++] = kViewNight;
   if (Frontlight.present()) viewRows[viewRowCount++] = kViewLight;
   viewRows[viewRowCount++] = kViewDictCards;
@@ -2902,7 +2963,7 @@ void MangaReaderActivity::renderOverlay() {
         case kViewReverse:
           return tr(STR_REVERSE_MANGA_TURN);
         case kViewTranslation:
-          return tr(STR_MANGA_TRANSLATION);
+          return viewText(true).empty() ? tr(STR_TRANSLATE_PAGE) : tr(STR_MANGA_TRANSLATION);
         case kViewNight:
           return tr(STR_NIGHT_MODE);
         case kViewDictCards:

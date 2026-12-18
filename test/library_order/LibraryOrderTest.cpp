@@ -181,10 +181,14 @@ TEST(LibraryOrder, TitleGathersSeries) {
   EXPECT_EQ(groups[0].first, 1);
 }
 
-TEST(LibraryOrder, AuthorLeavesSeriesToAuthorGroups) {
+TEST(LibraryOrder, AuthorGroupsSeriesUnderSeriesName) {
   std::vector<Group> groups;
-  buildManga(Sort::Author, false, &groups);
-  for (const auto& g : groups) EXPECT_FALSE(g.series);
+  // austen (emma), kingdom-raw (9, 10, 897), solo (a series of one: no group), then no author.
+  EXPECT_EQ(buildManga(Sort::Author, false, &groups), (std::vector<uint32_t>{1, 4, 2, 0, 5, 3}));
+  ASSERT_EQ(groups.size(), 1u);
+  EXPECT_TRUE(groups[0].series);
+  EXPECT_EQ(groups[0].first, 1);
+  EXPECT_EQ(groups[0].count, 3);
 }
 
 TEST(LibraryOrder, SearchGroupsOnlyMatchingVolumes) {

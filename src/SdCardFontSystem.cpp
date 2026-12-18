@@ -17,6 +17,7 @@
 
 #include "CrossPointSettings.h"
 #include "ReaderFontSizes.h"
+#include "components/UITheme.h"
 #include "fontIds.h"
 
 namespace {
@@ -1438,7 +1439,9 @@ void SdCardFontSystem::syncBookBarFaces(GfxRenderer& renderer) {
   uint8_t wanted[2] = {};
   if (uiFontSupported() && ttf_ && ttfFontId_ != 0) {
     int n = 0;
-    for (const ReaderStatusBarConfig* bar : {&SETTINGS.topStatusBar, &SETTINGS.bottomStatusBar}) {
+    const ReaderStatusBarConfig bars[] = {UITheme::readerStatusBar(ReaderStatusBarPosition::Top),
+                                          UITheme::readerStatusBar(ReaderStatusBarPosition::Bottom)};
+    for (const ReaderStatusBarConfig* bar : {&bars[0], &bars[1]}) {
       if (bar->font != ReaderStatusBarConfig::FONT_BOOK) continue;
       if (n == 1 && wanted[0] == bar->textSize) continue;
       wanted[n++] = bar->textSize;
@@ -1504,7 +1507,9 @@ void SdCardFontSystem::syncStatusBarFonts(GfxRenderer& renderer) {
   static constexpr uint16_t kMaxGlyphs = 160;
   bool wanted[kBarFaceCount] = {};
   if (uiBlob_[0] >= 0 && uiBuiltinIds_[0] != 0) {
-    for (const ReaderStatusBarConfig* bar : {&SETTINGS.topStatusBar, &SETTINGS.bottomStatusBar}) {
+    const ReaderStatusBarConfig bars[] = {UITheme::readerStatusBar(ReaderStatusBarPosition::Top),
+                                          UITheme::readerStatusBar(ReaderStatusBarPosition::Bottom)};
+    for (const ReaderStatusBarConfig* bar : {&bars[0], &bars[1]}) {
       const int i = static_cast<int>(bar->textSize) - kBarMinPt;
       if (i >= 0 && i < kBarFaceCount) wanted[i] = true;
     }

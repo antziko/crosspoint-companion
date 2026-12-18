@@ -6,6 +6,7 @@
 #include <HalClock.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <MangaPanel.h>
 #include <Memory.h>
 
 #include <algorithm>
@@ -35,6 +36,7 @@
 #include "components/icons/transfer.h"
 #include "fontIds.h"
 #include "util/LoanDue.h"
+#include "util/MangaSeries.h"
 
 namespace {
 
@@ -94,6 +96,7 @@ void formatLastRead(uint32_t dayIndex, uint8_t hour, uint8_t minute, char* buf, 
 // "Last read" is format-agnostic in BookReadingStats but in practice is only ever
 // populated by EPUB sessions (EpubReaderActivity is the sole writer).
 struct HeroDetails {
+  std::string title;  // replaces the recent entry's title when set (a manga volume shows its series)
   bool hasProgress = false;
   int progressPercent = 0;
   std::string chapterTitle;
@@ -109,15 +112,13 @@ struct HeroDetails {
   char loanDueText[64] = {};
 };
 
-HeroDetails loadHeroDetails(const RecentBook& book) {
-  HeroDetails details;
-  if (!FsHelpers::hasReflowableBookExtension(book.path)) {
-    return details;
-  }
+// EPUB progress, chapter and loan; false when the book cannot be opened.
+bool loadEpubDetails(const RecentBook& book, HeroDetails& details, std::string& statsCache) {
   Epub epub(book.path, "/.crosspoint");
   if (!epub.load(false, true)) {
-    return details;
+    return false;
   }
+  statsCache = epub.getCachePath();
 
   details.hasLoanDue = loandue::describe(epub.getLoanExpiresAt(), details.loanDueText, sizeof(details.loanDueText));
 
@@ -132,8 +133,12 @@ HeroDetails loadHeroDetails(const RecentBook& book) {
       details.chapterTitle = epub.getTocItem(tocIndex).title;
     }
   }
+  return true;
+}
 
-  const BookReadingStats stats = BookReadingStats::load(epub.getCachePath());
+// Reading time, estimate, last read and today, from the stats in `statsCache`.
+void fillStatsDetails(HeroDetails& details, const std::string& statsCache, const bool estimate) {
+  const BookReadingStats stats = BookReadingStats::load(statsCache);
   // Cross-device total (local counter + last-synced remote sum from KOReader stats sync).
   if (stats.displayTotalSeconds() > 0) {
     BookReadingStats::formatDuration(stats.displayTotalSeconds(), details.durationText, sizeof(details.durationText));
@@ -141,7 +146,8 @@ HeroDetails loadHeroDetails(const RecentBook& book) {
   }
   // Mirrors BookStatsActivity's "Est. left" estimate (BookStatsActivity.cpp:145-159):
   // cross-device total time projected across the remaining progress.
-  if (details.hasProgress && details.hasDuration && details.progressPercent > 0 && details.progressPercent < 100) {
+  if (estimate && details.hasProgress && details.hasDuration && details.progressPercent > 0 &&
+      details.progressPercent < 100) {
     const uint64_t remaining =
         (static_cast<uint64_t>(stats.displayTotalSeconds()) * static_cast<uint64_t>(100 - details.progressPercent)) /
         static_cast<uint64_t>(details.progressPercent);
@@ -178,7 +184,7 @@ HeroDetails loadHeroDetails(const RecentBook& book) {
         const uint32_t todayIdx = readingHistoryDayIndex(year, month, day);
         auto history = makeUniqueNoThrow<ReadingTimeHistory>();
         if (history) {
-          ReadingTimeHistory::load(epub.getCachePath() + "/book_time_history.bin", *history);
+          ReadingTimeHistory::load(statsCache + "/book_time_history.bin", *history);
           if (history->heatmapAnchorDay == todayIdx && history->heatmapAnchorSeconds > 0) {
             BookReadingStats::formatDuration(history->heatmapAnchorSeconds, details.todayDurationText,
                                              sizeof(details.todayDurationText));
@@ -187,7 +193,47 @@ HeroDetails loadHeroDetails(const RecentBook& book) {
       }
     }
   }
+}
 
+// A manga volume: its series as the title, the volume and page beneath, the series' reading time.
+void loadMangaDetails(const RecentBook& book, HeroDetails& details, std::string& statsCache) {
+  statsCache = manga::MangaBook::cachePathFor(book.path);
+  uint32_t page = 0;
+  uint32_t count = 0;
+  const bool hasPage = manga::MangaBook::readProgressPage(book.path, page, count);
+  if (hasPage) {
+    details.progressPercent = page >= count ? 100 : static_cast<int>((page + 1) * 100 / count);
+    details.hasProgress = true;
+  }
+  const std::string_view volume = mangaseries::volumeName(book.path);
+  const uint32_t key = mangaseries::seriesKey(book.path);
+  if (key == 0) return;
+  details.title = std::string(mangaseries::seriesName(book.path));
+  details.chapterTitle.assign(volume.data(), volume.size());
+  if (hasPage) {
+    char pageBuf[32];
+    snprintf(pageBuf, sizeof(pageBuf), " \xC2\xB7 %u/%u", static_cast<unsigned>(std::min(page + 1, count)),
+             static_cast<unsigned>(count));
+    details.chapterTitle += pageBuf;
+  }
+  // The series' summed time, once a volume has been read since series stats began.
+  const std::string seriesCache = mangaseries::cachePath(key);
+  if (Storage.exists((seriesCache + "/stats.bin").c_str())) statsCache = seriesCache;
+}
+
+HeroDetails loadHeroDetails(const RecentBook& book) {
+  HeroDetails details;
+  std::string statsCache;
+  bool estimate = true;
+  if (FsHelpers::hasReflowableBookExtension(book.path)) {
+    if (!loadEpubDetails(book, details, statsCache)) return details;
+  } else if (manga::MangaBook::isMangaBook(book.path)) {
+    loadMangaDetails(book, details, statsCache);
+    estimate = statsCache == manga::MangaBook::cachePathFor(book.path);  // series time spans other volumes
+  } else {
+    return details;
+  }
+  fillStatsDetails(details, statsCache, estimate);
   return details;
 }
 
@@ -395,7 +441,8 @@ void VegaTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
     const int titleMaxLines = std::min(kHeroTitleMaxLines, dynamicTitleMaxLines);
 
     // Draw book name (top-aligned)
-    const std::string& heroTitle = hero.title.empty() ? hero.path : hero.title;
+    const std::string& heroTitle =
+        !details.title.empty() ? details.title : (hero.title.empty() ? hero.path : hero.title);
     const auto titleLines = renderer.wrappedText(UI_10_FONT_ID, heroTitle.c_str(), textW, titleMaxLines);
     for (const auto& line : titleLines) {
       renderer.drawText(UI_10_FONT_ID, textX, textY, line.c_str(), true, EpdFontFamily::BOLD);

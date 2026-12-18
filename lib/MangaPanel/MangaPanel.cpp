@@ -91,7 +91,8 @@ std::string MangaBook::getTitle() const {
 }
 
 std::string MangaBook::findCoverImage(const std::string& folderPath, BmpConvertCancelFn shouldCancel, void* cancelCtx) {
-  static constexpr const char* kCanonicalCovers[] = {"/page_0000.jpg", "/page_0000.bmp", "/page_0000.png"};
+  static constexpr const char* kCanonicalCovers[] = {"/page_0000.jpg", "/page_0000.jpeg", "/page_0000.bmp",
+                                                     "/page_0000.png"};
   for (const char* suffix : kCanonicalCovers) {
     if (shouldCancel && shouldCancel(cancelCtx)) return "";
     const std::string path = folderPath + suffix;
@@ -235,12 +236,18 @@ std::string MangaBook::cachePathFor(const std::string& bookPath) {
   return std::string(buf);
 }
 
-int MangaBook::readProgressPercent(const std::string& bookPath) {
-  uint8_t data[4];
+bool MangaBook::readProgressPage(const std::string& bookPath, uint32_t& page, uint32_t& count) {
+  uint8_t data[12];
   {
     HalFile f;
-    if (!Storage.openFileForRead("MNG", cachePathFor(bookPath) + "/progress.bin", f) || f.read(data, 4) != 4) {
-      return -1;
+    if (!Storage.openFileForRead("MNG", cachePathFor(bookPath) + "/progress.bin", f)) return false;
+    const int got = f.read(data, sizeof(data));
+    if (got < 4) return false;
+    page = readU32(data);
+    // Files saved since the page count was added carry it; older ones read the folder's panels.idx.
+    if (got >= 12) {
+      count = readU32(data + 8);
+      return count != 0;
     }
   }
   std::string idxPath = bookPath;
@@ -248,10 +255,15 @@ int MangaBook::readProgressPercent(const std::string& bookPath) {
   idxPath += "panels.idx";
   uint8_t header[8];
   HalFile f;
-  if (!Storage.openFileForRead("MNG", idxPath, f) || f.read(header, 8) != 8) return -1;
-  const uint32_t count = readU32(header + 4);
-  if (count == 0) return -1;
-  const uint32_t page = readU32(data);
+  if (!Storage.openFileForRead("MNG", idxPath, f) || f.read(header, 8) != 8) return false;
+  count = readU32(header + 4);
+  return count != 0;
+}
+
+int MangaBook::readProgressPercent(const std::string& bookPath) {
+  uint32_t page = 0;
+  uint32_t count = 0;
+  if (!readProgressPage(bookPath, page, count)) return -1;
   // Page N of the book reads as (N + 1) / count, as the reader's status bar shows it; past the end is Finished.
   if (page >= count) return 100;
   return static_cast<int>((page + 1) * 100 / count);
@@ -334,7 +346,8 @@ bool MangaBook::buildCanonicalPageList() {
   std::string dirPath = folderPath;
   if (dirPath.empty() || dirPath.back() != '/') dirPath += '/';
 
-  static constexpr const char* kExts[] = {".jpg", ".bmp", ".png"};
+  // ".jpeg": the converter keeps a source page's own JPEG extension.
+  static constexpr const char* kExts[] = {".jpg", ".jpeg", ".bmp", ".png"};
   char name[32];
   for (const char* ext : kExts) {
     snprintf(name, sizeof(name), "page_%04u%s", 0u, ext);

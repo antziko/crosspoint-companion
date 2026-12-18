@@ -1755,6 +1755,26 @@ void BaseTheme::drawReaderStatusBar(GfxRenderer& renderer, const ReaderStatusBar
     renderer.drawText(barFont, x, textY - c.textYOffset, label.c_str());
     return;
   }
+  if (!top && c.swipeHint >= 0 && c.swipeHint <= 3) {
+    // The way to swipe for the next view: a solid triangle pointing that way, about a text line tall.
+    const int len = std::min(lineHeight - 4, centerSpace);
+    if (len < 6) return;
+    const int cx = std::clamp(screenWidth / 2, placement.centerLeft + len / 2, placement.centerRight - len / 2);
+    const int cy = textY + lineHeight / 2;
+    const int depth = len * 2 / 5;  // tip to base, each side of the centre
+    const int half = len / 2;       // half the base
+    // Unit direction (dx, dy) and its normal (nx, ny).
+    static constexpr int kDx[] = {0, 1, 0, -1};
+    static constexpr int kDy[] = {-1, 0, 1, 0};
+    const int dx = kDx[c.swipeHint];
+    const int dy = kDy[c.swipeHint];
+    const int nx = -dy;
+    const int ny = dx;
+    const int xs[] = {cx + dx * depth, cx - dx * depth + nx * half, cx - dx * depth - nx * half};
+    const int ys[] = {cy + dy * depth, cy - dy * depth + ny * half, cy - dy * depth - ny * half};
+    renderer.fillPolygon(xs, ys, 3, true);
+    return;
+  }
   const auto centerItem = config.slots[ReaderStatusBarConfig::CENTER];
   const int width = measureItem(centerItem, centerSpace);
   if (width <= 0) return;

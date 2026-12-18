@@ -23,4 +23,8 @@ CrossPointSettings::ReaderOverride seedFromGlobals();
 // Writes `ov` to reader_settings.bin in `cachePath`. Returns true on success.
 bool write(const std::string& cachePath, const CrossPointSettings::ReaderOverride& ov);
 
+// Puts the Settings default font for language `slot` (CrossPointSettings::BOOK_FONT_LANG_*) into
+// `ov`. False when that slot has no font, its SD family is not installed, or `ov` already has it.
+bool applyLanguageFont(uint8_t slot, CrossPointSettings::ReaderOverride& ov);
+
 }  // namespace ReaderSettingsIO

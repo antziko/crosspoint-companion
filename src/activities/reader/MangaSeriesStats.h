@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct BookReadingStats;
 
@@ -17,5 +18,9 @@ void ensure(const std::string& seriesCache, const std::string& seriesFolder, Boo
 uint16_t noteVolume(const std::string& seriesCache, const std::string& volumeCache);
 // Volumes counted so far, plus `volumeCache` (the open volume) when it is not counted yet.
 uint16_t volumeCount(const std::string& seriesCache, const std::string& volumeCache);
+// The cache-path hashes of the volumes counted in the series (volumes.bin).
+void volumeHashes(const std::string& seriesCache, std::vector<uint32_t>& out);
+// The hash volumes.bin keys a volume's cache path ("/.crosspoint/manga_<n>") by.
+uint32_t volumeHash(const std::string& volumeCache);
 
 }  // namespace MangaSeriesStats
