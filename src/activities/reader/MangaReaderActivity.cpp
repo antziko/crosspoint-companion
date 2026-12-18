@@ -2397,6 +2397,16 @@ bool isBang(const uint32_t cp) { return cp == '!' || cp == '?' || cp == 0xFF01 |
 
 // Start offsets (within `line`) of the cells manga lettering sets the line in: one per character,
 // except that a short run of Latin letters/digits ("360") or a doubled !/? is set upright in one cell.
+// The length a line's cells are spread over. A vertical column is set in square cells, so its
+// length is at least its cells at about its width each: OCR boxes often stop short of the last
+// characters, and an even split of a short box puts every character higher than printed, more so
+// down the column. A long box is kept (its pitch may be looser than square).
+int lineSpread(const manga::TextBlock& block, const manga::LineBox& lb, const int cells) {
+  if (!block.vertical) return std::max(1, static_cast<int>(lb.w));
+  const int square = cells * static_cast<int>(lb.w) * 95 / 100;
+  return std::max({1, static_cast<int>(lb.h), square});
+}
+
 std::vector<size_t> lineCells(const std::vector<uint32_t>& line) {
   std::vector<size_t> cells;
   cells.reserve(line.size());
@@ -2514,7 +2524,7 @@ bool MangaReaderActivity::holdTarget(const int x, const int y, int& glyph) const
 
   const auto cells = lineCells(line);
   const int along = block.vertical ? py - lb.y : px - lb.x;
-  const int length = std::max(1, block.vertical ? static_cast<int>(lb.h) : static_cast<int>(lb.w));
+  const int length = lineSpread(block, lb, static_cast<int>(cells.size()));
   const int cell =
       std::clamp(static_cast<int>(static_cast<int64_t>(along) * static_cast<int64_t>(cells.size()) / length), 0,
                  static_cast<int>(cells.size()) - 1);
@@ -2548,10 +2558,11 @@ bool MangaReaderActivity::buildViewCells(const std::vector<const manga::TextBloc
           cell.block = static_cast<int16_t>(b);
           cell.line = static_cast<int16_t>(lineIndex);
           if (block.vertical) {
+            const int spread = lineSpread(block, lb, n);
             cell.x = lb.x;
             cell.w = lb.w;
-            cell.y = static_cast<uint16_t>(lb.y + k * lb.h / n);
-            cell.h = static_cast<uint16_t>(std::max(1, (k + 1) * lb.h / n - k * lb.h / n));
+            cell.y = static_cast<uint16_t>(lb.y + k * spread / n);
+            cell.h = static_cast<uint16_t>(std::max(1, (k + 1) * spread / n - k * spread / n));
           } else {
             cell.y = lb.y;
             cell.h = lb.h;
