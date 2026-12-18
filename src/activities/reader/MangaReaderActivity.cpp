@@ -415,15 +415,18 @@ void MangaReaderActivity::fillBarSpec(const uint32_t page, const int panel) {
   drawSpec.backLabel = canJumpBack();
   drawSpec.bookTitle = displayTitle;
   drawSpec.chapterTitle = book->hasToc() ? book->getToc()[static_cast<size_t>(currentTocIndex())].title : std::string();
-  // The swipe to the next view, drawn in the upright bar. Swipes are read in the frame on screen,
-  // where left (right when reversed) is next; a turned view's left edge is the upright top.
+  // The swipe to the next view, drawn in the upright bar only when it is up: on a turned view,
+  // whose left edge is the upright top. Swipes are read in the frame on screen, where left (right
+  // when reversed) is next; the usual sideways swipe needs no hint.
   drawSpec.swipeHint = -1;
   if (mappedInput.hasTouch() && SETTINGS.touchReaderControls &&
       ReaderUtils::gestureAllowsSwipe(SETTINGS.pageTurnGesture)) {
+    constexpr int8_t kUp = 0;
     constexpr int8_t kLeft = 3;
     constexpr int8_t kRight = 1;
     const int8_t onScreen = SETTINGS.reversePageTurn ? kRight : kLeft;
-    drawSpec.swipeHint = displayedRotated ? static_cast<int8_t>((onScreen + 1) % 4) : onScreen;
+    const int8_t upright = displayedRotated ? static_cast<int8_t>((onScreen + 1) % 4) : onScreen;
+    if (upright == kUp) drawSpec.swipeHint = kUp;
   }
   drawSpec.autoTurn.clear();
   if (automaticPageTurnActive && pageTurnDuration > 0) {
@@ -458,7 +461,6 @@ void MangaReaderActivity::drawReaderBars() {
   content.bookTitle = drawSpec.bookTitle.c_str();
   content.chapterTitle = drawSpec.chapterTitle.c_str();
   if (!drawSpec.autoTurn.empty()) content.autoTurnLabel = drawSpec.autoTurn.c_str();
-  content.swipeHint = drawSpec.swipeHint;
   // Page Marks may sit in either bar.
   content.bookmarked = drawSpec.bookmarked;
   content.translatedMark = drawSpec.translatedMark;
@@ -560,7 +562,7 @@ void MangaReaderActivity::loadCurrentPagePanels() {
     firstPanelPrefetched = !armFirst;
     nextPanelPrefetched = true;
     // A conversion without whole pages, or Panels Only: start on the first crop.
-    if ((!currentPageHasImage || panelsOnlyMode) && firstPanelWithCrop >= 0) {
+    if ((!currentPageHasImage || panelsOnly()) && firstPanelWithCrop >= 0) {
       if (currentPanel < 0 || currentPanel >= static_cast<int>(panels.size())) currentPanel = firstPanelWithCrop;
       viewMode = ViewMode::PanelZoom;
     }
@@ -598,7 +600,7 @@ void MangaReaderActivity::nextPanel() {
     return;
   }
   // Normal mode shows each page whole before its panels; Panels Only stays in panels.
-  nextPage(panelsOnlyMode || !currentPageHasImage);
+  nextPage(panelsOnly() || !currentPageHasImage);
 }
 
 void MangaReaderActivity::prevPanel() {
@@ -607,7 +609,7 @@ void MangaReaderActivity::prevPanel() {
   if (currentPanel > firstPanelWithCrop) {
     currentPanel--;
     requestUpdate();
-  } else if (!panelsOnlyMode && currentPageHasImage) {
+  } else if (!panelsOnly() && currentPageHasImage) {
     currentPanel = -1;
     viewMode = ViewMode::FullPage;
     requestUpdate();
@@ -626,7 +628,7 @@ void MangaReaderActivity::nextPage(const bool keepPanelMode) {
     currentPanel = -1;
     viewMode = ViewMode::FullPage;
     loadCurrentPagePanels();
-    if ((keepPanelMode || panelsOnlyMode) && pageHasPanelCrops) {
+    if ((keepPanelMode || panelsOnly()) && pageHasPanelCrops && !pageOnly()) {
       currentPanel = firstPanelWithCrop;
       viewMode = ViewMode::PanelZoom;
     }
@@ -646,7 +648,7 @@ void MangaReaderActivity::prevPage(const bool keepPanelMode) {
   currentPanel = -1;
   viewMode = ViewMode::FullPage;
   loadCurrentPagePanels();
-  if ((keepPanelMode || panelsOnlyMode) && pageHasPanelCrops) {
+  if ((keepPanelMode || panelsOnly()) && pageHasPanelCrops && !pageOnly()) {
     const int lastCrop = findPanelWithCrop(static_cast<int>(panels.size()) - 1, -1);
     if (lastCrop >= 0) {
       currentPanel = lastCrop;
@@ -662,8 +664,9 @@ void MangaReaderActivity::goToPage(const uint32_t page, const int panel) {
   viewMode = ViewMode::FullPage;
   openedFinished = false;
   loadCurrentPagePanels();
-  // A card saved in panel zoom reopens its panel, when this conversion still has its crop.
-  if (panel >= 0 && panel < static_cast<int>(panels.size()) && findPanelWithCrop(panel, 1) == panel) {
+  // A card saved in panel zoom reopens its panel, when this conversion still has its crop; Page
+  // Only shows its page whole.
+  if (!pageOnly() && panel >= 0 && panel < static_cast<int>(panels.size()) && findPanelWithCrop(panel, 1) == panel) {
     RenderLock lock(*this);
     currentPanel = panel;
     viewMode = ViewMode::PanelZoom;
@@ -1015,7 +1018,7 @@ void MangaReaderActivity::loop() {
     return;
   }
   // Back from a panel goes to its whole page; otherwise the usual reader Back.
-  if (viewMode == ViewMode::PanelZoom && currentPageHasImage && !panelsOnlyMode &&
+  if (viewMode == ViewMode::PanelZoom && currentPageHasImage && !panelsOnly() &&
       mappedInput.wasReleased(MappedInputManager::Button::Back) && !mappedInput.wasBackGesture() &&
       mappedInput.getHeldTime() < ReaderUtils::GO_BACK_OR_HOME_MS) {
     panelGrayPending = false;
@@ -1099,8 +1102,8 @@ void MangaReaderActivity::loop() {
     return;
   }
   if (nextTriggered) {
-    // Into the page's panels when it has crops; a cover or splash page turns straight on.
-    if (pageHasPanelCrops) {
+    // Into the page's panels when it has crops; a cover or splash page, or Page Only, turns on.
+    if (pageHasPanelCrops && !pageOnly()) {
       panelGrayPending = false;
       panelGrayUpgrade = false;
       currentPanel = firstPanelWithCrop;
@@ -1111,7 +1114,7 @@ void MangaReaderActivity::loop() {
     }
   } else {
     // The reverse of forward: back into the previous page's last panel, then its whole page.
-    prevPage(true);
+    prevPage(!pageOnly());
   }
 }
 
@@ -1121,7 +1124,7 @@ void MangaReaderActivity::idleWork() {
   if (atEndOfBook() || wordSelect) return;
   if (viewMode == ViewMode::FullPage) {
     const unsigned long dwell = millis() - fullPageRenderedMs;
-    if (pageHasPanelCrops && !firstPanelPrefetched && dwell > FIRST_PANEL_PREFETCH_DWELL_MS) {
+    if (pageHasPanelCrops && !pageOnly() && !firstPanelPrefetched && dwell > FIRST_PANEL_PREFETCH_DWELL_MS) {
       prefetchPanelCache(firstPanelWithCrop);
     } else if (!nextPagePrefetched && dwell > PREFETCH_DWELL_MS) {
       prefetchNextPageCache();
@@ -1434,10 +1437,27 @@ void MangaReaderActivity::drawView() {
   } else if (block) {
     block->render(renderer, g.x, g.y);
   }
+  // The B/W pass holds the picture alone: measure where the lettering is printed before anything
+  // is drawn over it, and move what was laid out from the OCR boxes onto it.
+  if (renderer.getRenderMode() == GfxRenderer::BW && measureViewInk()) {
+    layoutCardUnderlines();
+    if (wordSelect && selectPage == currentPage && selectPanel == currentPanel) {
+      std::string text;
+      std::vector<uint32_t> cps;
+      std::vector<GlyphCell> cells;
+      std::vector<std::string> blockText;
+      buildViewCells(viewTextBlocks(), text, cps, cells, blockText);
+      if (cells.size() == selectCells.size()) selectCells = std::move(cells);
+    }
+  }
   // Only into the B/W frame: the gray planes never carry the outline, so inverting it again
   // restores the page exactly.
-  if (renderer.getRenderMode() == GfxRenderer::BW) drawWordOutline();
+  if (renderer.getRenderMode() == GfxRenderer::BW) {
+    drawWordOutline();
+    if (!wordSelect) invertBoxes(landingBoxes);
+  }
   drawCardUnderlines();
+  drawSwipeHandle();
 
   drawReaderBars();
   drawGlossBox();
@@ -1750,7 +1770,13 @@ void MangaReaderActivity::launchMenu() {
         requestUpdate();
       },
       renderer, mappedInput, displayTitle, page, total, percent, static_cast<uint8_t>(SETTINGS.orientation),
-      std::move(items), panelsOnlyMode);
+      std::move(items), panelViewLabel());
+}
+
+StrId MangaReaderActivity::panelViewLabel() const {
+  return panelView == kPanelsOnly ? StrId::STR_PANELS_ONLY
+         : panelView == kPageOnly ? StrId::STR_PAGE_ONLY
+                                  : StrId::STR_PAGE_AND_PANELS;
 }
 
 void MangaReaderActivity::onMenuAction(const int action) {
@@ -1782,11 +1808,13 @@ void MangaReaderActivity::onMenuAction(const int action) {
       return;
     }
     case MenuAction::TOGGLE_PANELS_ONLY:
-      panelsOnlyMode = !panelsOnlyMode;
-      if (panelsOnlyMode && pageHasPanelCrops) {
-        currentPanel = firstPanelWithCrop;
+      // Page & Panels -> Panels Only -> Page Only. Panels Only goes into the panels; the others
+      // show the page whole.
+      panelView = static_cast<uint8_t>((panelView + 1) % (kPageOnly + 1));
+      if (panelsOnly() && pageHasPanelCrops) {
+        currentPanel = currentPanel >= 0 ? currentPanel : firstPanelWithCrop;
         viewMode = ViewMode::PanelZoom;
-      } else if (!panelsOnlyMode && currentPageHasImage) {
+      } else if (!panelsOnly() && currentPageHasImage) {
         currentPanel = -1;
         viewMode = ViewMode::FullPage;
       }
@@ -1926,6 +1954,13 @@ void MangaReaderActivity::openFlashcardList() {
     if (const auto* jump = result.isCancelled ? nullptr : std::get_if<FlashcardJumpResult>(&result.data)) {
       SdDebugLog::log("MANGA", "card go to page %u (%s)", static_cast<unsigned>(jump->spineIndex) + 1,
                       jump->word.c_str());
+      {
+        RenderLock lock(*this);
+        landingCard = jump->word;
+        landingPage = jump->spineIndex;
+        landingPanel = -2;
+        cardMarksStale = true;
+      }
       jumpTo(jump->spineIndex, jump->panel);
       return;
     }
@@ -2180,7 +2215,7 @@ void MangaReaderActivity::saveProgress() const {
   writeU32(data + 8, count);
   const auto panelVal = static_cast<int16_t>(currentPanel);
   memcpy(data + 4, &panelVal, sizeof(panelVal));
-  data[6] = panelsOnlyMode ? 1 : 0;
+  data[6] = panelView;
   data[7] = panelPrefetchArmed ? 1 : 0;
   if (!ProgressFile::writeAtomic(book->getCachePath(), data, sizeof(data))) {
     LOG_ERR("MANGA", "Failed to save progress: page %u", static_cast<unsigned>(currentPage));
@@ -2197,8 +2232,10 @@ void MangaReaderActivity::loadProgress() {
   int16_t panelVal = 0;
   memcpy(&panelVal, data + 4, sizeof(panelVal));
   currentPanel = panelVal;
-  panelsOnlyMode = bytesRead >= 7 && data[6] != 0;
-  panelPrefetchArmed = (bytesRead >= 8 && data[7] != 0) || panelsOnlyMode || currentPanel >= 0;
+  panelView = bytesRead >= 7 && data[6] <= kPageOnly ? data[6] : kPagesAndPanels;
+  // Page Only opens the page whole (a page without a whole image still opens on its panel).
+  if (panelView == kPageOnly) currentPanel = -1;
+  panelPrefetchArmed = (bytesRead >= 8 && data[7] != 0) || panelsOnly() || currentPanel >= 0;
   openedFinished = currentPage >= pageCount();
   if (openedFinished) {
     currentPage = pageCount() > 0 ? pageCount() - 1 : 0;
@@ -2390,31 +2427,34 @@ std::vector<uint32_t> decodeUtf8(const std::string& s) {
   return out;
 }
 
-bool isUprightAlnum(const uint32_t cp) {
-  return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
-}
+bool isUprightDigit(const uint32_t cp) { return cp >= '0' && cp <= '9'; }
 bool isBang(const uint32_t cp) { return cp == '!' || cp == '?' || cp == 0xFF01 || cp == 0xFF1F; }
 
 // Start offsets (within `line`) of the cells manga lettering sets the line in: one per character,
-// except that a short run of Latin letters/digits ("360") or a doubled !/? is set upright in one cell.
-// The length a line's cells are spread over. A vertical column is set in square cells, so its
-// length is at least its cells at about its width each: OCR boxes often stop short of the last
-// characters, and an even split of a short box puts every character higher than printed, more so
-// down the column. A long box is kept (its pitch may be looser than square).
-int lineSpread(const manga::TextBlock& block, const manga::LineBox& lb, const int cells) {
-  if (!block.vertical) return std::max(1, static_cast<int>(lb.w));
-  const int square = cells * static_cast<int>(lb.w) * 95 / 100;
-  return std::max({1, static_cast<int>(lb.h), square});
+// except that in a vertical line a short run of digits ("360") or a doubled !/? is set
+// upright in one cell.
+// The length a line's cells are spread over when the view's ink was not measured: the OCR box. Its
+// width is no guide to the pitch (it often carries slack either side of the lettering).
+int lineSpread(const manga::TextBlock& block, const manga::LineBox& lb, const int /*cells*/) {
+  return std::max(1, static_cast<int>(block.vertical ? lb.h : lb.w));
 }
 
-std::vector<size_t> lineCells(const std::vector<uint32_t>& line) {
+// Sentence punctuation in a vertical line inks only the top of its cell, so a line ending in one
+// ends its ink about half a cell early.
+bool isHalfInkPunct(const uint32_t cp) {
+  return cp == 0x3001 || cp == 0x3002 || cp == 0xFF0C || cp == 0xFF0E || cp == 0xFF61 || cp == 0xFF64;
+}
+
+std::vector<size_t> lineCells(const std::vector<uint32_t>& line, const bool vertical) {
   std::vector<size_t> cells;
   cells.reserve(line.size());
   for (size_t i = 0; i < line.size();) {
     cells.push_back(i);
-    if (isUprightAlnum(line[i])) {
+    if (!vertical) {
+      i++;  // a horizontal line is set letter by letter
+    } else if (isUprightDigit(line[i])) {
       size_t j = i;
-      while (j < line.size() && j - i < 4 && isUprightAlnum(line[j])) j++;
+      while (j < line.size() && j - i < 3 && isUprightDigit(line[j])) j++;
       i = j;
     } else if (isBang(line[i]) && i + 1 < line.size() && isBang(line[i + 1])) {
       i += 2;
@@ -2463,7 +2503,21 @@ std::vector<const manga::TextBlock*> MangaReaderActivity::viewTextBlocks() const
       viewMode == ViewMode::PanelZoom && currentPanel >= 0 && currentPanel < static_cast<int>(panels.size());
   for (int i = 0; i < static_cast<int>(panels.size()); i++) {
     if (onPanel && i != currentPanel) continue;
-    for (const auto& tb : panels[i].textBlocks) blocks.push_back(&tb);
+    const auto& panel = panels[static_cast<size_t>(i)];
+    for (const auto& tb : panel.textBlocks) {
+      // The converter can give a panel a block from outside it (a caption along the page edge):
+      // on the zoomed panel that text is off the picture, so it cannot be held or stepped to.
+      // Block boxes are page rects only from v3, which also records the crop.
+      if (onPanel && panel.cropW > 0 && panel.cropH > 0) {
+        const int cx = tb.x + tb.w / 2;
+        const int cy = tb.y + tb.h / 2;
+        if (cx < panel.cropX || cy < panel.cropY || cx >= panel.cropX + panel.cropW ||
+            cy >= panel.cropY + panel.cropH) {
+          continue;
+        }
+      }
+      blocks.push_back(&tb);
+    }
   }
   return blocks;
 }
@@ -2478,18 +2532,33 @@ bool MangaReaderActivity::holdTarget(const int x, const int y, int& glyph) const
   const auto blocks = viewTextBlocks();
   int bestBlock = -1;
   int bestLine = -1;
+  size_t bestFlat = 0;
   int bestDistance = INT_MAX;
+  size_t flat = 0;
   for (size_t b = 0; b < blocks.size(); b++) {
     const auto& lines = blocks[b]->lines;
-    for (size_t l = 0; l < lines.size(); l++) {
+    for (size_t l = 0; l < lines.size(); l++, flat++) {
       const auto& lb = lines[l];
-      const int ddx = px < lb.x ? lb.x - px : (px >= lb.x + lb.w ? px - (lb.x + lb.w - 1) : 0);
-      const int ddy = py < lb.y ? lb.y - py : (py >= lb.y + lb.h ? py - (lb.y + lb.h - 1) : 0);
+      // A measured column reaches as far as its ink, which may run past its OCR box.
+      int top = lb.y;
+      int bottom = lb.y + lb.h;
+      int left = lb.x;
+      int right = lb.x + lb.w;
+      int measured = 0;
+      if (const uint16_t* ink = inkBoundsFor(flat, measured)) {
+        int& lo = blocks[b]->vertical ? top : left;
+        int& hi = blocks[b]->vertical ? bottom : right;
+        lo = std::min<int>(lo, ink[0]);
+        hi = std::max<int>(hi, ink[measured]);
+      }
+      const int ddx = px < left ? left - px : (px >= right ? px - (right - 1) : 0);
+      const int ddy = py < top ? top - py : (py >= bottom ? py - (bottom - 1) : 0);
       const int distance = std::max(ddx, ddy);
       if (distance < bestDistance) {
         bestDistance = distance;
         bestBlock = static_cast<int>(b);
         bestLine = static_cast<int>(l);
+        bestFlat = flat;
       }
     }
   }
@@ -2522,24 +2591,35 @@ bool MangaReaderActivity::holdTarget(const int x, const int y, int& glyph) const
   }
   if (line.empty()) return false;
 
-  const auto cells = lineCells(line);
-  const int along = block.vertical ? py - lb.y : px - lb.x;
-  const int length = lineSpread(block, lb, static_cast<int>(cells.size()));
-  const int cell =
-      std::clamp(static_cast<int>(static_cast<int64_t>(along) * static_cast<int64_t>(cells.size()) / length), 0,
-                 static_cast<int>(cells.size()) - 1);
+  const auto cells = lineCells(line, block.vertical);
+  int measured = static_cast<int>(cells.size());
+  const uint16_t* ink = inkBoundsFor(bestFlat, measured);
+  int cell = 0;
+  if (ink) {
+    const int along = block.vertical ? py : px;
+    while (cell + 1 < measured && along >= ink[cell + 1]) cell++;
+  } else {
+    const int along = block.vertical ? py - lb.y : px - lb.x;
+    const int length = lineSpread(block, lb, static_cast<int>(cells.size()));
+    cell = std::clamp(static_cast<int>(static_cast<int64_t>(along) * static_cast<int64_t>(cells.size()) / length), 0,
+                      static_cast<int>(cells.size()) - 1);
+  }
   glyph = base + static_cast<int>(cells[cell]);
   return true;
 }
 
 bool MangaReaderActivity::buildViewCells(const std::vector<const manga::TextBlock*>& blocks, std::string& text,
                                          std::vector<uint32_t>& cps, std::vector<GlyphCell>& cells,
-                                         std::vector<std::string>& blockText) {
-  // Every character gets the cell it is set in: a line's length split evenly into its cells.
+                                         std::vector<std::string>& blockText, const bool withInk) const {
+  // Every character gets the cell it is set in: the measured ink when there is some, else a
+  // line's length split evenly into its cells.
   blockText.reserve(blocks.size());
   bool anyGeometry = false;
+  size_t flatBase = 0;
   for (size_t b = 0; b < blocks.size(); b++) {
     const auto& block = *blocks[b];
+    const size_t blockFlat = flatBase;
+    flatBase += block.lines.size();
     if (!text.empty()) text += WordSelectionScan::kBlockSeparator;
     text += block.text;
     std::string flat;
@@ -2548,7 +2628,7 @@ bool MangaReaderActivity::buildViewCells(const std::vector<const manga::TextBloc
     auto flushLine = [&] {
       if (line.empty()) return;
       const bool hasBox = lineIndex < static_cast<int>(block.lines.size());
-      const auto starts = lineCells(line);
+      const auto starts = lineCells(line, block.vertical);
       const int n = static_cast<int>(starts.size());
       for (int k = 0; k < n; k++) {
         const size_t end = k + 1 < n ? starts[k + 1] : line.size();
@@ -2557,7 +2637,19 @@ bool MangaReaderActivity::buildViewCells(const std::vector<const manga::TextBloc
           const auto& lb = block.lines[lineIndex];
           cell.block = static_cast<int16_t>(b);
           cell.line = static_cast<int16_t>(lineIndex);
-          if (block.vertical) {
+          int measured = n;
+          const uint16_t* ink = withInk ? inkBoundsFor(blockFlat + static_cast<size_t>(lineIndex), measured) : nullptr;
+          if (ink && !block.vertical) {
+            cell.y = lb.y;
+            cell.h = lb.h;
+            cell.x = ink[k];
+            cell.w = static_cast<uint16_t>(std::max(1, ink[k + 1] - ink[k]));
+          } else if (ink) {
+            cell.x = lb.x;
+            cell.w = lb.w;
+            cell.y = ink[k];
+            cell.h = static_cast<uint16_t>(std::max(1, ink[k + 1] - ink[k]));
+          } else if (block.vertical) {
             const int spread = lineSpread(block, lb, n);
             cell.x = lb.x;
             cell.w = lb.w;
@@ -2614,9 +2706,19 @@ bool isCjk(const uint32_t cp) { return cp >= 0x3040 && cp <= 0x9FFF; }
 }  // namespace
 
 void MangaReaderActivity::refreshCardMarks(const uint32_t page, const int panel) {
-  if (!SETTINGS.lookupUnderline || !book) {
+  // The landing frame lasts for the view the jump opened.
+  if (!landingCard.empty()) {
+    if (page != landingPage || (landingPanel != -2 && landingPanel != panel)) {
+      landingCard.clear();
+      landingBoxes.clear();
+    } else {
+      landingPanel = panel;
+    }
+  }
+  if ((!SETTINGS.lookupUnderline && landingCard.empty()) || !book) {
     cardMarks.clear();
     cardUnderlines.clear();
+    landingBoxes.clear();
     return;
   }
   if (!cardMarksStale.exchange(false) && cardMarksPage == page && cardMarksPanel == panel) {
@@ -2695,9 +2797,14 @@ void MangaReaderActivity::refreshCardMarks(const uint32_t page, const int panel)
                     static_cast<unsigned>(ctx.found.size()), static_cast<unsigned>(cardMarks.size()));
   }
 
-  // Screen rects: a line along each line the word is set on, right of a vertical column and
+  layoutCardUnderlines();
+}
+
+void MangaReaderActivity::layoutCardUnderlines() {
+  // Screen rects: a line along each line the word is set on, left of a vertical column and
   // under a horizontal line.
   cardUnderlines.clear();
+  landingBoxes.clear();
   const HoldMap& m = displayedMap;
   if (cardMarks.empty() || !m.valid || m.sw <= 0 || m.sh <= 0) return;
   const auto blocks = viewTextBlocks();
@@ -2708,19 +2815,20 @@ void MangaReaderActivity::refreshCardMarks(const uint32_t page, const int panel)
   if (!buildViewCells(blocks, text, cps, cells, blockText)) return;
   auto toX = [&](int px) { return m.dx + static_cast<int>(static_cast<int64_t>(px - m.sx) * m.dw / m.sw); };
   auto toY = [&](int py) { return m.dy + static_cast<int>(static_cast<int64_t>(py - m.sy) * m.dh / m.sh); };
-  constexpr int kGap = 2;
+  constexpr int kGap = 1;
   constexpr int kThick = 2;
-  // The nearest edge of any other line of the view past `edge` (right of a vertical column, below
-  // a horizontal line) that overlaps [lo, hi) across it; -1 = none.
+  // The nearest edge of any other line of the view past `edge` (left of a vertical column, below a
+  // horizontal line) that overlaps [lo, hi) across it; -1 = none.
   const auto nextLineEdge = [&blocks](const bool vertical, const int edge, const int lo, const int hi) {
     int best = -1;
     for (const auto* block : blocks) {
       for (const auto& lb : block->lines) {
-        const int near = vertical ? lb.x : lb.y;
+        const int near = vertical ? lb.x + lb.w : lb.y;
         const int a = vertical ? lb.y : lb.x;
         const int b = a + (vertical ? lb.h : lb.w);
-        if (near < edge || b <= lo || a >= hi) continue;
-        if (best < 0 || near < best) best = near;
+        if (b <= lo || a >= hi) continue;
+        if (vertical ? near > edge : near < edge) continue;
+        if (best < 0 || (vertical ? near > best : near < best)) best = near;
       }
     }
     return best;
@@ -2745,47 +2853,71 @@ void MangaReaderActivity::refreshCardMarks(const uint32_t page, const int panel)
       }
       const bool vertical = blocks[static_cast<size_t>(first.block)]->vertical;
       const int sx1 = toX(x1), sy1 = toY(y1), sx2 = toX(x2), sy2 = toY(y2);
-      // Where the line goes across the text: past the word's own line, centred in the gap to the
-      // next line when there is one; 1 px when the gap is narrow, dotted when it is narrower still.
-      const int next = vertical ? nextLineEdge(true, x2, y1, y2) : nextLineEdge(false, y2, x1, x2);
-      const int from = vertical ? sx2 : sy2;
-      int pos = from + kGap;
+      if (!landingCard.empty() && mark.word == landingCard) {
+        constexpr int kPad = 3;  // as the selection outline
+        landingBoxes.push_back({static_cast<int16_t>(sx1 - kPad), static_cast<int16_t>(sy1 - kPad),
+                                static_cast<int16_t>(sx2 - sx1 + 2 * kPad),
+                                static_cast<int16_t>(sy2 - sy1 + 2 * kPad)});
+      }
+      // Beside the word as the book reader marks it (VerticalPageMarks, PageMarks): left of a
+      // vertical column, clear of its furigana on the right, and under a horizontal line; 1 px
+      // from the text, or centred in the gap to the next line when that is narrow.
+      const int next = vertical ? nextLineEdge(true, x1, y1, y2) : nextLineEdge(false, y2, x1, x2);
       int thick = kThick;
-      bool dotted = false;
+      int pos = vertical ? sx1 - kGap - thick : sy2 + kGap;
       if (next >= 0) {
-        const int gap = (vertical ? toX(next) : toY(next)) - from;
-        thick = gap >= 5 ? 2 : 1;
-        dotted = gap < 3;
-        pos = from + std::max(0, gap - thick) / 2;
+        const int gap = vertical ? sx1 - toX(next) : toY(next) - sy2;
+        if (gap < kGap * 2 + thick + 2) {
+          thick = gap >= 5 ? 2 : 1;
+          pos = vertical ? toX(next) + std::max(0, gap - thick) / 2 : sy2 + std::max(0, gap - thick) / 2;
+        }
       }
       if (vertical) {
         cardUnderlines.push_back({static_cast<int16_t>(pos), static_cast<int16_t>(sy1), static_cast<int16_t>(thick),
-                                  static_cast<int16_t>(std::max(1, sy2 - sy1)), dotted});
+                                  static_cast<int16_t>(std::max(1, sy2 - sy1))});
       } else {
         cardUnderlines.push_back({static_cast<int16_t>(sx1), static_cast<int16_t>(pos),
-                                  static_cast<int16_t>(std::max(1, sx2 - sx1)), static_cast<int16_t>(thick), dotted});
+                                  static_cast<int16_t>(std::max(1, sx2 - sx1)), static_cast<int16_t>(thick)});
       }
       g = h;
     }
   }
 }
 
+// The next view is a swipe up: a grab handle over the bottom of the picture, where the next view
+// comes from, as a phone marks a sheet pulled up from its edge. Only a turned view swipes up, and
+// its renderer is turned, so the upright bottom edge is the right one here. A white halo keeps it
+// clear on dark art.
+void MangaReaderActivity::drawSwipeHandle() const {
+  const HoldMap& m = displayedMap;
+  if (drawSpec.swipeHint != 0 || !displayedRotated || !m.valid || m.dw <= 0 || m.dh <= 0) return;
+  constexpr int kLen = 96;
+  constexpr int kThick = 5;
+  constexpr int kInset = 6;  // from the picture's edge
+  constexpr int kHalo = 2;
+  const int len = std::min(kLen, m.dh / 2);
+  const int y = m.dy + (m.dh - len) / 2;
+  const int x = m.dx + m.dw - kInset - kThick;
+  renderer.fillRoundedRect(x - kHalo, y - kHalo, kThick + 2 * kHalo, len + 2 * kHalo, (kThick + 2 * kHalo) / 2, White);
+  renderer.fillRoundedRect(x, y, kThick, len, kThick / 2, Black);
+}
+
 void MangaReaderActivity::drawCardUnderlines() const {
   // A turned view's renderer is already turned: the rects are in its frame, as the outline's are.
-  constexpr int kDot = 2;  // dotted: 2 px on, 2 px off
+  // Dotted as the EPUB reader marks looked-up words (PageMarks): 2 px on, 2 px off.
+  constexpr int kDot = 2;
+  // Over a picture night mode stores inverted, black is drawn as white so it shows black.
+  const bool ink = !renderer.picturesPreInverted();
+  if (!SETTINGS.lookupUnderline) return;  // marks found only for a card's landing frame
   for (const auto& r : cardUnderlines) {
-    if (!r.dotted) {
-      renderer.fillRect(r.x, r.y, r.w, r.h, true);
-      continue;
-    }
     const bool alongY = r.h > r.w;
     const int length = alongY ? r.h : r.w;
     for (int at = 0; at < length; at += 2 * kDot) {
       const int run = std::min(kDot, length - at);
       if (alongY) {
-        renderer.fillRect(r.x, r.y + at, r.w, run, true);
+        renderer.fillRect(r.x, r.y + at, r.w, run, ink);
       } else {
-        renderer.fillRect(r.x + at, r.y, run, r.h, true);
+        renderer.fillRect(r.x + at, r.y, run, r.h, ink);
       }
     }
   }
@@ -2848,6 +2980,360 @@ void MangaReaderActivity::deleteCardWord(const std::string& word, const std::str
   cardMarksStale = true;
 }
 
+MangaReaderActivity::InkKey MangaReaderActivity::currentInkKey() const {
+  const bool onPanel =
+      viewMode == ViewMode::PanelZoom && currentPanel >= 0 && currentPanel < static_cast<int>(panels.size());
+  const HoldMap& m = displayedMap;
+  InkKey key;
+  key.page = currentPage;
+  key.panel = onPanel ? currentPanel : -1;
+  key.dx = m.dx;
+  key.dy = m.dy;
+  key.dw = m.dw;
+  key.dh = m.dh;
+  return key;
+}
+
+const uint16_t* MangaReaderActivity::inkBoundsFor(const size_t flatLine, int& cells) const {
+  if (flatLine >= inkLineAt.size() || inkLineAt[flatLine] == kNoInk || !(inkKey == currentInkKey())) return nullptr;
+  const uint16_t* at = inkBounds.data() + inkLineAt[flatLine];
+  if (cells > 0 && cells != at[0]) return nullptr;
+  cells = at[0];
+  return at + 1;
+}
+
+bool MangaReaderActivity::measureViewInk() {
+  const HoldMap& m = displayedMap;
+  if (!m.valid || m.sw <= 0 || m.sh <= 0 || m.dw <= 0 || m.dh <= 0) return false;
+  const InkKey key = currentInkKey();
+  if (key == inkKey) return false;
+  inkKey = key;
+  SdDebugLog::log("MANGA", "INKDIAG measure map d=%d,%d %dx%d s=%d,%d %dx%d orient=%d flipped=%d", m.dx, m.dy, m.dw,
+                  m.dh, m.sx, m.sy, m.sw, m.sh, static_cast<int>(renderer.getOrientation()),
+                  renderer.picturesPreInverted() ? 1 : 0);
+  inkLineAt.clear();
+  inkBounds.clear();
+  const auto blocks = viewTextBlocks();
+  size_t lineCount = 0;
+  for (const auto* block : blocks) lineCount += block->lines.size();
+  if (lineCount == 0 || lineCount >= kNoInk) return true;
+  inkLineAt.assign(lineCount, kNoInk);
+  inkBounds.reserve(lineCount * 12);
+
+  const auto toX = [&](int px) { return m.dx + static_cast<int>(static_cast<int64_t>(px - m.sx) * m.dw / m.sw); };
+  const auto toY = [&](int py) { return m.dy + static_cast<int>(static_cast<int64_t>(py - m.sy) * m.dh / m.sh); };
+  const auto toPageY = [&](int sy) { return m.sy + static_cast<int>(static_cast<int64_t>(sy - m.dy) * m.sh / m.dh); };
+  const auto toPageX = [&](int sx) { return m.sx + static_cast<int>(static_cast<int64_t>(sx - m.dx) * m.sw / m.dw); };
+  std::vector<uint8_t> profile;  // black pixels per screen row across the column
+  const bool flipped = renderer.picturesPreInverted();
+  int measuredLines = 0;
+  int verticalLines = 0;
+
+  // A vertical line's ink: the rows of the column the lettering darkens inside the OCR box, followed
+  // past its ends (OCR boxes often stop a character short) by at most about a character, across gaps
+  // shorter than half a character, then cut at the emptiest row near each step.
+  const auto measure = [&](const manga::LineBox& lb, const std::vector<uint32_t>& line,
+                           const std::vector<size_t>& starts, const size_t flat) {
+    verticalLines++;
+    const int n = static_cast<int>(starts.size());
+    const int cx1 = toX(lb.x);
+    const int cx2 = toX(lb.x + lb.w);
+    const int colW = cx2 - cx1;
+    if (n <= 0 || colW < 6) return;
+    const int xa = cx1 + colW / 10;
+    const int xb = std::min(cx2 - colW / 10, xa + 255);
+    const int boxTop = std::max(m.dy, toY(lb.y));
+    const int boxBottom = std::min(m.dy + m.dh, toY(lb.y + lb.h));
+    if (boxBottom - boxTop < n * 2) return;
+    const int boxPitch = std::max((boxBottom - boxTop) / n, colW / 2);
+    const int reach = boxPitch * 13 / 10;
+    const int maxGap = std::max(2, boxPitch * 9 / 20);
+    const int ya = std::max(m.dy, boxTop - reach - maxGap);
+    const int yb = std::min(m.dy + m.dh, boxBottom + reach + maxGap);
+    const int rows = yb - ya;
+    if (rows < 4) return;
+    profile.assign(static_cast<size_t>(rows), 0);
+    for (int r = 0; r < rows; r++) {
+      int count = 0;
+      for (int x = xa; x < xb; x++) count += renderer.readPixel(x, ya + r) != flipped ? 1 : 0;
+      profile[static_cast<size_t>(r)] = static_cast<uint8_t>(count);
+    }
+    const int inkMin = std::max(1, (xb - xa) / 12);
+    const auto inked = [&](const int r) { return profile[static_cast<size_t>(r)] >= inkMin; };
+    int s = -1;
+    int e = -1;
+    for (int r = boxTop - ya; r < boxBottom - ya; r++) {
+      if (!inked(r)) continue;
+      if (s < 0) s = r;
+      e = r + 1;
+    }
+    if (s < 0 || e - s < n * 2) {
+      SdDebugLog::log("MANGA", "INKDIAG line=%u n=%d box=%d..%d no ink", static_cast<unsigned>(flat), n, boxTop,
+                      boxBottom);
+      return;
+    }
+    // Each run of ink past the box is taken only when it is glyph tall: a bubble's edge or a speed
+    // line crossing the column is a few rows.
+    const int minRun = std::max(3, boxPitch / 4);
+    for (int r = e, gap = 0; r < std::min(rows, boxBottom - ya + reach) && gap <= maxGap;) {
+      if (!inked(r)) {
+        gap++;
+        r++;
+        continue;
+      }
+      int q = r;
+      while (q < rows && inked(q)) q++;
+      if (q - r < minRun) break;
+      e = q;
+      r = q;
+      gap = 0;
+    }
+    for (int r = s - 1, gap = 0; r >= std::max(0, boxTop - ya - reach) && gap <= maxGap;) {
+      if (!inked(r)) {
+        gap++;
+        r--;
+        continue;
+      }
+      int q = r;
+      while (q >= 0 && inked(q)) q--;
+      if (r - q < minRun) break;
+      s = q + 1;
+      r = q;
+      gap = 0;
+    }
+
+    inkLineAt[flat] = static_cast<uint16_t>(inkBounds.size());
+    inkBounds.push_back(static_cast<uint16_t>(n));
+    inkBounds.push_back(static_cast<uint16_t>(std::max(0, toPageY(ya + s))));
+    // Weights in half cells: a closing 。 or 、 inks half its cell.
+    const auto weight = [&](const int k) {
+      const size_t at = starts[static_cast<size_t>(k)];
+      const bool single = (k + 1 < n ? starts[static_cast<size_t>(k + 1)] : line.size()) == at + 1;
+      return single && isHalfInkPunct(line[at]) ? 1 : 2;
+    };
+    int weightLeft = 0;
+    for (int k = 0; k < n; k++) weightLeft += weight(k);
+    int prev = s;
+    for (int k = 1; k < n; k++) {
+      // What is left of the line shared among the cells left by weight, the cut at the emptiest row
+      // near that step (the middle of an empty run), so a narrow っ does not push the rest.
+      const int w = weight(k - 1);
+      const int pitch = (e - prev) * w / std::max(1, weightLeft);
+      weightLeft -= w;
+      const int ideal = prev + pitch;
+      const int window = std::max(1, pitch * 2 / 5);
+      const int lo = std::max(prev + std::max(1, pitch / 3), ideal - window);
+      const int hi = std::min(e - 1, ideal + window);
+      int best = std::clamp(ideal, prev + 1, std::max(prev + 1, e - 1));
+      if (lo <= hi) {
+        int bestInk = INT_MAX;
+        int bestDistance = INT_MAX;
+        for (int r = lo; r <= hi; r++) {
+          const int ink = profile[static_cast<size_t>(r)];
+          const int distance = std::abs(r - ideal);
+          if (ink < bestInk || (ink == bestInk && distance < bestDistance)) {
+            bestInk = ink;
+            bestDistance = distance;
+            best = r;
+          }
+        }
+        int runLo = best;
+        int runHi = best;
+        while (runLo - 1 >= lo && profile[static_cast<size_t>(runLo - 1)] == bestInk) runLo--;
+        while (runHi + 1 <= hi && profile[static_cast<size_t>(runHi + 1)] == bestInk) runHi++;
+        best = (runLo + runHi + 1) / 2;
+      }
+      inkBounds.push_back(static_cast<uint16_t>(std::max(0, toPageY(ya + best))));
+      prev = best;
+    }
+    inkBounds.push_back(static_cast<uint16_t>(std::max(0, toPageY(ya + e))));
+    measuredLines++;
+    {
+      char cuts[160];
+      int used = 0;
+      const uint16_t* at = inkBounds.data() + inkLineAt[flat] + 1;
+      for (int k = 0; k <= n && used < static_cast<int>(sizeof(cuts)) - 8; k++) {
+        used += snprintf(cuts + used, sizeof(cuts) - used, "%d,", toY(at[k]));
+      }
+      SdDebugLog::log("MANGA", "INKDIAG line=%u n=%d colW=%d x=%d..%d box=%d..%d ink=%d..%d cuts=%s",
+                      static_cast<unsigned>(flat), n, colW, xa, xb, boxTop, boxBottom, ya + s, ya + e, cuts);
+    }
+  };
+
+  // A horizontal line's words: the columns its lettering darkens, split at the widest blank runs,
+  // one per space. Lettering is proportional, so only the words are placed by ink; the letters of
+  // a word share its span evenly.
+  std::vector<uint16_t> colProfile;  // black pixels per screen column across the line
+  std::vector<int16_t> gapAt;        // blank runs: start, end (screen x), pairs
+  int horizontalLines = 0;
+  const auto measureHorizontal = [&](const manga::LineBox& lb, const std::vector<uint32_t>& line, const size_t flat) {
+    horizontalLines++;
+    const int n = static_cast<int>(line.size());
+    if (n == 0 || line.front() == ' ' || line.back() == ' ') return;
+    const int bx1 = std::max(m.dx, toX(lb.x));
+    const int bx2 = std::min(m.dx + m.dw, toX(lb.x + lb.w));
+    const int by1 = toY(lb.y);
+    const int lineH = toY(lb.y + lb.h) - by1;
+    if (lineH < 5 || bx2 - bx1 < n) return;
+    // The middle rows only: ascenders and descenders of the lines above and below stay out.
+    const int ya = by1 + lineH / 5;
+    const int yb = std::min(by1 + lineH - lineH / 5, ya + 255);
+    const int reach = lineH;
+    const int maxGap = std::max(2, lineH * 2 / 5);
+    const int xa = std::max(m.dx, bx1 - reach);
+    const int xb = std::min(m.dx + m.dw, bx2 + reach);
+    const int cols = xb - xa;
+    if (cols < 4) return;
+    colProfile.assign(static_cast<size_t>(cols), 0);
+    for (int c = 0; c < cols; c++) {
+      int count = 0;
+      for (int y = ya; y < yb; y++) count += renderer.readPixel(xa + c, y) != flipped ? 1 : 0;
+      colProfile[static_cast<size_t>(c)] = static_cast<uint16_t>(count);
+    }
+    const auto inked = [&](const int c) { return colProfile[static_cast<size_t>(c)] > 0; };
+    int s = -1;
+    int e = -1;
+    for (int c = bx1 - xa; c < bx2 - xa; c++) {
+      if (!inked(c)) continue;
+      if (s < 0) s = c;
+      e = c + 1;
+    }
+    if (s < 0) return;
+    for (int c = e, gap = 0; c < cols && gap <= maxGap; c++) {
+      if (inked(c)) {
+        e = c + 1;
+        gap = 0;
+      } else {
+        gap++;
+      }
+    }
+    for (int c = s - 1, gap = 0; c >= 0 && gap <= maxGap; c--) {
+      if (inked(c)) {
+        s = c;
+        gap = 0;
+      } else {
+        gap++;
+      }
+    }
+    // Words: runs of characters between spaces (a run of spaces is one gap).
+    int words = 0;
+    for (int i = 0; i < n; i++) {
+      if (line[static_cast<size_t>(i)] != ' ' && (i == 0 || line[static_cast<size_t>(i - 1)] == ' ')) words++;
+    }
+    const int needed = words - 1;
+    gapAt.clear();
+    if (needed > 0) {
+      // The blank runs inside the ink, widest first; the gaps between words must stand clear of
+      // the widest gap inside a word, or the split is a guess.
+      std::vector<int16_t> runs;  // width, start, end triples
+      runs.reserve(static_cast<size_t>(n) * 3);
+      for (int c = s; c < e;) {
+        if (inked(c)) {
+          c++;
+          continue;
+        }
+        int q = c;
+        while (q < e && !inked(q)) q++;
+        runs.push_back(static_cast<int16_t>(q - c));
+        runs.push_back(static_cast<int16_t>(c));
+        runs.push_back(static_cast<int16_t>(q));
+        c = q;
+      }
+      const int runCount = static_cast<int>(runs.size() / 3);
+      if (runCount < needed) return;
+      std::vector<int> order(static_cast<size_t>(runCount));
+      for (int i = 0; i < runCount; i++) order[static_cast<size_t>(i)] = i;
+      std::stable_sort(order.begin(), order.end(), [&runs](const int a, const int b) {
+        return runs[static_cast<size_t>(a) * 3] > runs[static_cast<size_t>(b) * 3];
+      });
+      const int narrowestChosen = runs[static_cast<size_t>(order[static_cast<size_t>(needed - 1)]) * 3];
+      const int widestOther = runCount > needed ? runs[static_cast<size_t>(order[static_cast<size_t>(needed)]) * 3] : 0;
+      if (narrowestChosen < std::max(2, lineH / 6) || narrowestChosen <= widestOther) {
+        SdDebugLog::log("MANGA", "INKDIAG hline=%u words=%d gaps=%d narrowest=%d other=%d REJECT",
+                        static_cast<unsigned>(flat), words, runCount, narrowestChosen, widestOther);
+        return;
+      }
+      std::sort(order.begin(), order.begin() + needed);  // run order is left to right
+      for (int i = 0; i < needed; i++) {
+        const size_t at = static_cast<size_t>(order[static_cast<size_t>(i)]) * 3;
+        gapAt.push_back(runs[at + 1]);
+        gapAt.push_back(runs[at + 2]);
+      }
+    }
+    // Cell bounds: each word's letters share its span, each gap's spaces share the gap.
+    inkLineAt[flat] = static_cast<uint16_t>(inkBounds.size());
+    inkBounds.push_back(static_cast<uint16_t>(n));
+    const auto push = [&](const int screenX) {
+      inkBounds.push_back(static_cast<uint16_t>(std::max(0, toPageX(xa + screenX))));
+    };
+    int i = 0;
+    int spanStart = s;
+    for (int w = 0; w < words; w++) {
+      int j = i;
+      while (j < n && line[static_cast<size_t>(j)] != ' ') j++;
+      const int spanEnd = w + 1 < words ? gapAt[static_cast<size_t>(w) * 2] : e;
+      for (int k = i; k < j; k++) push(spanStart + (spanEnd - spanStart) * (k - i) / (j - i));
+      if (w + 1 == words) break;
+      int k = j;
+      while (k < n && line[static_cast<size_t>(k)] == ' ') k++;
+      const int gapEnd = gapAt[static_cast<size_t>(w) * 2 + 1];
+      for (int t = j; t < k; t++) push(spanEnd + (gapEnd - spanEnd) * (t - j) / (k - j));
+      spanStart = gapEnd;
+      i = k;
+    }
+    push(e);
+    measuredLines++;
+  };
+
+  size_t flatBase = 0;
+  for (const auto* blockPtr : blocks) {
+    const auto& block = *blockPtr;
+    if (!block.vertical) {
+      std::vector<uint32_t> line;
+      int lineIndex = 0;
+      for (const uint32_t cp : decodeUtf8(block.text)) {
+        if (cp == '\n') {
+          if (lineIndex < static_cast<int>(block.lines.size())) {
+            measureHorizontal(block.lines[static_cast<size_t>(lineIndex)], line,
+                              flatBase + static_cast<size_t>(lineIndex));
+          }
+          line.clear();
+          lineIndex++;
+        } else {
+          line.push_back(cp);
+        }
+      }
+      if (!line.empty() && lineIndex < static_cast<int>(block.lines.size())) {
+        measureHorizontal(block.lines[static_cast<size_t>(lineIndex)], line, flatBase + static_cast<size_t>(lineIndex));
+      }
+    }
+    if (block.vertical) {
+      std::vector<uint32_t> line;
+      int lineIndex = 0;
+      const auto flush = [&] {
+        if (!line.empty() && lineIndex < static_cast<int>(block.lines.size())) {
+          measure(block.lines[static_cast<size_t>(lineIndex)], line, lineCells(line, true),
+                  flatBase + static_cast<size_t>(lineIndex));
+        }
+        line.clear();
+      };
+      for (const uint32_t cp : decodeUtf8(block.text)) {
+        if (cp == '\n') {
+          flush();
+          lineIndex++;
+        } else {
+          line.push_back(cp);
+        }
+      }
+      flush();
+    }
+    flatBase += block.lines.size();
+  }
+  SdDebugLog::log("MANGA", "ink cells page=%u panel=%d vertical=%d horizontal=%d measured=%d",
+                  static_cast<unsigned>(key.page), key.panel, verticalLines, horizontalLines, measuredLines);
+  return true;
+}
+
 bool MangaReaderActivity::enterWordSelect(const int glyph) {
   if (!displayedMap.valid) return false;
   const auto blocks = viewTextBlocks();
@@ -2855,7 +3341,8 @@ bool MangaReaderActivity::enterWordSelect(const int glyph) {
   std::vector<uint32_t> cps;
   std::vector<GlyphCell> cells;
   std::vector<std::string> blockText;
-  if (!buildViewCells(blocks, text, cps, cells, blockText)) return false;
+  // The measured cells are the render task's: they are taken under the lock below.
+  if (!buildViewCells(blocks, text, cps, cells, blockText, /*withInk=*/false)) return false;
 
   // The words come from the same segmentation EPUB word select uses, so what is outlined is what
   // Confirm looks up. A view is a few bubbles: scanning it all is quick.
@@ -2868,7 +3355,7 @@ bool MangaReaderActivity::enterWordSelect(const int glyph) {
   scan->initFromUtf8Text(text);
   while (!scan->isDone()) scan->step(50);
   std::vector<SelectWord> words;
-  words.reserve(scan->selectToAllIdx.size());
+  words.reserve(scan->selectToAllIdx.size() + cps.size() / 4);  // Latin words are added below
   int cursor = 0;
   for (size_t i = 0; i < scan->selectToAllIdx.size(); i++) {
     const size_t start = scan->selectToAllIdx[i];
@@ -2881,6 +3368,39 @@ bool MangaReaderActivity::enterWordSelect(const int glyph) {
                                scan->grammarStopsEnabled() && scan->isGrammarCell(start)});
   }
   scan.reset();
+  // The scan finds dictionary words in CJK text only. A run of Latin letters on one line (an
+  // apostrophe inside it included: HUNTER'S) is one word, as EPUB selects English.
+  const auto latin = [](const uint32_t cp) {
+    return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+           (cp >= 0xC0 && cp <= 0x24F && cp != 0xD7 && cp != 0xF7);
+  };
+  const size_t scanned = words.size();
+  for (size_t i = 0; i < cps.size() && i < cells.size();) {
+    if (!latin(cps[i]) || cells[i].block < 0) {
+      i++;
+      continue;
+    }
+    size_t j = i + 1;
+    while (j < cps.size() && j < cells.size() && cells[j].block == cells[i].block && cells[j].line == cells[i].line &&
+           (latin(cps[j]) || ((cps[j] == '\'' || cps[j] == 0x2019) && j + 1 < cps.size() && latin(cps[j + 1])))) {
+      j++;
+    }
+    if (i <= UINT16_MAX) {
+      words.push_back(SelectWord{static_cast<uint16_t>(i), static_cast<uint8_t>(std::min<size_t>(j - i, 255)), false});
+    }
+    i = j;
+  }
+  if (words.size() > scanned) {
+    std::stable_sort(words.begin(), words.end(),
+                     [](const SelectWord& a, const SelectWord& b) { return a.glyph < b.glyph; });
+    cursor = 0;
+    for (size_t i = 0; i < words.size(); i++) {
+      if (glyph >= words[i].glyph && glyph < words[i].glyph + words[i].len) {
+        cursor = static_cast<int>(i);
+        break;
+      }
+    }
+  }
   if (words.empty()) return false;
   if (glyph >= 0 && (glyph < words[cursor].glyph || glyph >= words[cursor].glyph + words[cursor].len)) {
     // No word starts over the held character: the nearest one before it.
@@ -2904,6 +3424,14 @@ bool MangaReaderActivity::enterWordSelect(const int glyph) {
     selectAnchor = -1;
     phraseTapRanging = false;
     confirmRangeHeld = false;
+    {
+      std::string inkText;
+      std::vector<uint32_t> inkCps;
+      std::vector<GlyphCell> inkCells;
+      std::vector<std::string> inkBlockText;
+      buildViewCells(blocks, inkText, inkCps, inkCells, inkBlockText);
+      if (inkCells.size() == cells.size()) cells = std::move(inkCells);
+    }
     selectCps = std::move(cps);
     selectCells = std::move(cells);
     selectWords = std::move(words);
@@ -3163,6 +3691,23 @@ void MangaReaderActivity::outlineBoxes(const int lo, const int hi, std::vector<O
     out.push_back({static_cast<int16_t>(sx1), static_cast<int16_t>(sy1), static_cast<int16_t>(toX(x2) + kPad - sx1),
                    static_cast<int16_t>(toY(y2) + kPad - sy1)});
     g = h;
+  }
+  {
+    const auto& w0 = selectWords[static_cast<size_t>(lo)];
+    const auto& w1 = selectWords[static_cast<size_t>(hi)];
+    const size_t g0 = w0.glyph;
+    const size_t g1 = std::min(selectCells.size(), static_cast<size_t>(w1.glyph) + w1.len);
+    char ys[160];
+    int used = 0;
+    for (size_t g = g0; g < g1 && used < static_cast<int>(sizeof(ys)) - 16; g++) {
+      used +=
+          snprintf(ys + used, sizeof(ys) - used, "%d+%d/l%d,", selectCells[g].y, selectCells[g].h, selectCells[g].line);
+    }
+    const bool inkLive = inkKey == currentInkKey();
+    SdDebugLog::log("MANGA", "INKDIAG outline glyph=%u..%u inkLive=%d cells=%s box=%d,%d %dx%d",
+                    static_cast<unsigned>(g0), static_cast<unsigned>(g1), inkLive ? 1 : 0, ys,
+                    out.empty() ? -1 : out[0].x, out.empty() ? -1 : out[0].y, out.empty() ? -1 : out[0].w,
+                    out.empty() ? -1 : out[0].h);
   }
 }
 
@@ -3556,10 +4101,13 @@ void MangaReaderActivity::renderOverlay() {
   } else if (overlay == Overlay::View) {
     model.panelTitle = tr(STR_TOOL_VIEW);
     model.itemCount = viewRowCount;
+    model.rowValue = [this](int i) -> std::string {
+      return viewRows[i] == kViewPanelsOnly ? std::string(I18N.get(panelViewLabel())) : std::string();
+    };
     model.rowText = [this](int i) -> std::string {
       switch (viewRows[i]) {
         case kViewPanelsOnly:
-          return tr(STR_PANELS_ONLY);
+          return tr(STR_MANGA_SHOW);
         case kViewRotatePanels:
           return tr(STR_ROTATE_MANGA_PANELS);
         case kViewReverse:
@@ -3578,9 +4126,6 @@ void MangaReaderActivity::renderOverlay() {
     model.rowCheckbox = [](void* ctx, int i, freeink::ui::ListItem& item) {
       const auto* self = static_cast<MangaReaderActivity*>(ctx);
       switch (self->viewRows[i]) {
-        case kViewPanelsOnly:
-          GUI.setCheckboxRow(item, self->panelsOnlyMode);
-          break;
         case kViewRotatePanels:
           GUI.setCheckboxRow(item, SETTINGS.rotateMangaPanels != 0);
           break;

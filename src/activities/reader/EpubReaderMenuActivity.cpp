@@ -35,7 +35,7 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(GfxRenderer& renderer, MappedInpu
 EpubReaderMenuActivity::EpubReaderMenuActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                                const std::string& title, const int currentPage, const int totalPages,
                                                const int bookProgressPercent, const uint8_t currentOrientation,
-                                               std::vector<MenuItem> items, const bool panelsOnly)
+                                               std::vector<MenuItem> items, const StrId panelViewLabel)
     : UiListActivity("EpubReaderMenu", renderer, mappedInput),
       menuItems(std::move(items)),
       title(title),
@@ -43,7 +43,7 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(GfxRenderer& renderer, MappedInpu
       currentPage(currentPage),
       totalPages(totalPages),
       bookProgressPercent(bookProgressPercent),
-      panelsOnly(panelsOnly) {
+      panelViewLabel(panelViewLabel) {
   buildMenuRowItems();
 }
 
@@ -67,7 +67,7 @@ std::vector<EpubReaderMenuActivity::MenuItem> EpubReaderMenuActivity::buildManga
   items.push_back({MenuAction::VIEW_BOOKMARKS, StrId::STR_BOOKMARKS});
   items.push_back({MenuAction::BOOKMARK_TOGGLE, StrId::STR_BOOKMARK_OPTION});
   items.push_back({MenuAction::GO_TO_PERCENT, StrId::STR_GO_TO_PERCENT});
-  if (hasPanelCrops) items.push_back({MenuAction::TOGGLE_PANELS_ONLY, StrId::STR_PANELS_ONLY});
+  if (hasPanelCrops) items.push_back({MenuAction::TOGGLE_PANELS_ONLY, StrId::STR_MANGA_SHOW});
   // The converter's stored translation, else a new one when Gemini is set up.
   if (hasTranslation) {
     items.push_back({MenuAction::TRANSLATE_PAGE, StrId::STR_MANGA_TRANSLATION});
@@ -323,7 +323,7 @@ void EpubReaderMenuActivity::buildScreen(UiScreen& screen) {
     } else if (action == MenuAction::AUTO_PAGE_TURN) {
       menuRowItems[i].value = pageTurnLabels[selectedPageTurnOption];
     } else if (action == MenuAction::TOGGLE_PANELS_ONLY) {
-      GUI.setCheckboxRow(menuRowItems[i], panelsOnly);
+      menuRowItems[i].value = I18N.get(panelViewLabel);
     } else if (action == MenuAction::SET_BOOK_DICTIONARY && !activeDictName.empty()) {
       // LOCAL(feat): third live-value row — the book's active dictionary. Upstream
       // has no such row, so its buildScreen() refreshes only the two above and the

@@ -490,6 +490,11 @@ class GfxRenderer {
   // Flip every pixel of the rectangle in the framebuffer (logical coords, clipped to the panel).
   // Highlights content that cannot simply be redrawn white-on-black, such as a vertical column.
   void invertRect(int x, int y, int width, int height) const;
+  // True when (x, y) is black in the B/W framebuffer; false off screen or while a strip band renders.
+  bool readPixel(int x, int y) const;
+  // True while a picture drawn now lands in the framebuffer inverted (night mode, see
+  // preserveImagePolarity): readPixel then reads its black as white.
+  bool picturesPreInverted() const;
   // Fast path for unrotated glyphs: same result as drawPixel() per ink pixel, clipped and rotated once per glyph.
   void drawGlyphBitmap(const uint8_t* bitmap, int width, int height, const glyphBitmap::Frame& frame, bool twoBit,
                        RenderMode mode, bool state) const;

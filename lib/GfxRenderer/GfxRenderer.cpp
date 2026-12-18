@@ -846,6 +846,19 @@ void GfxRenderer::invertRect(const int x, const int y, const int width, const in
   }
 }
 
+bool GfxRenderer::picturesPreInverted() const {
+  return (renderMode == BW || absoluteGrayPlanes) && display.isInverted() && !_stripActive && frameBuffer;
+}
+
+bool GfxRenderer::readPixel(const int x, const int y) const {
+  if (!frameBuffer || _stripActive) return false;
+  int phyX = 0;
+  int phyY = 0;
+  rotateCoordinates(orientation, x, y, &phyX, &phyY, panelWidth, panelHeight);
+  if (phyX < 0 || phyX >= panelWidth || phyY < 0 || phyY >= panelHeight) return false;
+  return (frameBuffer[static_cast<uint32_t>(phyY) * panelWidthBytes + (phyX / 8)] & (1u << (7 - phyX % 8))) == 0;
+}
+
 int GfxRenderer::drawGlyphScaled(const int fontId, const uint32_t cp, const int x, const int yTop, const int scale,
                                  const bool black, const EpdFontFamily::Style style) const {
   if (scale < 1 || cp == 0) return 0;

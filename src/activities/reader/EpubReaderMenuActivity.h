@@ -40,7 +40,7 @@ class EpubReaderMenuActivity final : public UiListActivity {
     ADD_HIGHLIGHT,
     FRONTLIGHT,
     MORE,                // list menu only: opens the rarely used rows in a popup
-    TOGGLE_PANELS_ONLY,  // manga: zoomed panels only, no full-page overview
+    TOGGLE_PANELS_ONLY,  // manga: cycles Page & Panels / Panels Only / Page Only
     DICT_CARD_STYLE      // manga: the book's dictionary and card style (Text Settings, two tabs)
   };
 
@@ -55,7 +55,7 @@ class EpubReaderMenuActivity final : public UiListActivity {
   // Manga reader menu: the caller's rows (buildMangaItems) instead of the book rows.
   EpubReaderMenuActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const std::string& title,
                          int currentPage, int totalPages, int bookProgressPercent, uint8_t currentOrientation,
-                         std::vector<MenuItem> items, bool panelsOnly);
+                         std::vector<MenuItem> items, StrId panelViewLabel);
 
   void render(RenderLock&&) override;
   bool handleHomeGesture() override;
@@ -128,5 +128,5 @@ class EpubReaderMenuActivity final : public UiListActivity {
   std::string activeDictName;
   // Loan due-date line under the progress summary; empty when not on loan.
   std::string loanLine;
-  bool panelsOnly = false;
+  StrId panelViewLabel = StrId::STR_PAGE_AND_PANELS;
 };

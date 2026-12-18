@@ -111,7 +111,15 @@ class MangaReaderActivity final : public Activity {
   uint32_t currentPage = 0;
   int currentPanel = -1;
   ViewMode viewMode = ViewMode::FullPage;
-  bool panelsOnlyMode = false;
+  // What a step shows, per volume (progress.bin byte 6): each page whole then its panels, the
+  // panels alone, or whole pages alone. A conversion without whole pages always shows panels.
+  static constexpr uint8_t kPagesAndPanels = 0;
+  static constexpr uint8_t kPanelsOnly = 1;
+  static constexpr uint8_t kPageOnly = 2;
+  uint8_t panelView = kPagesAndPanels;
+  bool panelsOnly() const { return panelView == kPanelsOnly; }
+  bool pageOnly() const { return panelView == kPageOnly && currentPageHasImage; }
+  StrId panelViewLabel() const;
   bool panelPrefetchArmed = false;
   // Opened on the end-of-book page: the book stays Finished while the last page shows.
   bool openedFinished = false;
@@ -245,11 +253,18 @@ class MangaReaderActivity final : public Activity {
     std::string excerpt;  // the place's sentence: picks the place to remove
   };
   std::vector<CardMark> cardMarks;
+  // A card's Go to page frames its word on the view it opens, as the EPUB reader frames it,
+  // until another view is drawn. landingPanel is the opened view's panel once drawn (-2 before).
+  std::string landingCard;
+  uint32_t landingPage = UINT32_MAX;
+  int landingPanel = -2;
   uint32_t cardMarksPage = UINT32_MAX;
   int cardMarksPanel = -2;
   std::atomic<bool> cardMarksStale{true};
   void refreshCardMarks(uint32_t page, int panel);
+  void layoutCardUnderlines();
   void drawCardUnderlines() const;
+  void drawSwipeHandle() const;
   int cardMarkAt(int glyph) const;
   // Hold on a card word: Look Up, or Delete the card (its place on this page when it has others).
   void promptCardWord(int mark, int glyph);
@@ -369,13 +384,12 @@ class MangaReaderActivity final : public Activity {
   struct OutlineBox {
     int16_t x, y, w, h;
   };
-  // A card word's line in screen pixels: solid, or dotted where the gap to the next line is too
-  // narrow for a solid one to read apart from the text.
+  // A card word's dotted line in screen pixels.
   struct CardLine {
     int16_t x, y, w, h;
-    bool dotted;
   };
   std::vector<CardLine> cardUnderlines;  // for the view drawn
+  std::vector<OutlineBox> landingBoxes;  // the landed card word's frame, for the view drawn
   // Word selection on the page: an XOR outline around one word, stepped with the page keys;
   // Confirm looks it up. Main task writes under RenderLock; render() reads.
   bool wordSelect = false;
@@ -417,9 +431,30 @@ class MangaReaderActivity final : public Activity {
   std::vector<const manga::TextBlock*> viewTextBlocks() const;
   // Every character of the blocks with the page cell it is set in (a line's length split evenly
   // into its cells), in the order hold and select index them. False when no line has geometry.
-  static bool buildViewCells(const std::vector<const manga::TextBlock*>& blocks, std::string& text,
-                             std::vector<uint32_t>& cps, std::vector<GlyphCell>& cells,
-                             std::vector<std::string>& blockText);
+  bool buildViewCells(const std::vector<const manga::TextBlock*>& blocks, std::string& text, std::vector<uint32_t>& cps,
+                      std::vector<GlyphCell>& cells, std::vector<std::string>& blockText, bool withInk = true) const;
+  // Vertical lines' cell bounds measured from the ink drawn on screen, so a character's cell is
+  // where it is printed rather than an even share of an OCR box. Render task writes (drawView,
+  // B/W pass); read under the lock. Per view line (blocks in viewTextBlocks order): the offset of
+  // its cells+1 page-y bounds in inkBounds, or kNoInk.
+  static constexpr uint16_t kNoInk = UINT16_MAX;
+  std::vector<uint16_t> inkLineAt;
+  std::vector<uint16_t> inkBounds;
+  struct InkKey {
+    uint32_t page = UINT32_MAX;
+    int panel = -2;
+    int dx = 0, dy = 0, dw = 0, dh = 0;
+    bool operator==(const InkKey& o) const {
+      return page == o.page && panel == o.panel && dx == o.dx && dy == o.dy && dw == o.dw && dh == o.dh;
+    }
+  };
+  InkKey inkKey;
+  InkKey currentInkKey() const;
+  // Measures the view's lines in the framebuffer just drawn; true when the bounds changed.
+  bool measureViewInk();
+  // View line `flatLine`'s measured page-y cell bounds (cells+1 of them), or null when it has none
+  // for the view on screen. `cells` > 0 must match the measured count; it is set to that count.
+  const uint16_t* inkBoundsFor(size_t flatLine, int& cells) const;
   // A hold at (x, y) in the drawn frame: the view character under it. False away from any line.
   bool holdTarget(int x, int y, int& glyph) const;
   // Builds the view's words and cells and enters selection on the word holding `glyph` (or the
