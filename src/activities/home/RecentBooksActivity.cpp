@@ -36,6 +36,7 @@
 #include "util/BookDelete.h"
 #include "util/BookOpenPopup.h"
 #include "util/LoanExpiry.h"
+#include "util/MangaSeries.h"
 #include "util/PageTranslationStore.h"
 #include "util/RecentBooksLine.h"
 #include "util/StringUtils.h"
@@ -197,15 +198,15 @@ RecentBook RecentBooksActivity::headerBook(const uint32_t group) const {
   RecentBook book;
   if (group >= groups.size()) return book;
   const libraryorder::Group& g = groups[group];
-  if (g.authorHash != 0 && g.first < bookOrder.size()) {
+  if (g.key != 0 && g.first < bookOrder.size()) {
     RecentBook first;
     if (RecentBooksStore::readAtFile(listFile(), bookOrder[g.first], first)) {
-      book.title = library::cleanPersonName(first.author);
+      book.title = g.series ? std::string(mangaseries::seriesName(first.path)) : library::cleanPersonName(first.author);
     }
   }
   if (book.title.empty()) book.title = tr(STR_UNKNOWN_AUTHOR);
   char count[32];
-  snprintf(count, sizeof(count), tr(STR_BOOKS_COUNT), static_cast<int>(g.count));
+  snprintf(count, sizeof(count), g.series ? tr(STR_VOLUMES_COUNT) : tr(STR_BOOKS_COUNT), static_cast<int>(g.count));
   book.author = std::string(g.collapsed ? "+ " : "- ") + count;
   return book;
 }
@@ -241,8 +242,8 @@ void RecentBooksActivity::toggleGroup(const int index) {
     if (group >= groups.size()) return;
     libraryorder::Group& g = groups[group];
     g.collapsed = !g.collapsed;
-    const auto it = std::find(expandedGroups.begin(), expandedGroups.end(), g.authorHash);
-    if (!g.collapsed && it == expandedGroups.end()) expandedGroups.push_back(g.authorHash);
+    const auto it = std::find(expandedGroups.begin(), expandedGroups.end(), g.key);
+    if (!g.collapsed && it == expandedGroups.end()) expandedGroups.push_back(g.key);
     if (g.collapsed && it != expandedGroups.end()) expandedGroups.erase(it);
     closeRouting();
     rebuildRows();
@@ -337,18 +338,23 @@ void RecentBooksActivity::rescan() {
     LOG_ERR("RBA", "Low heap for sorting %u books, showing list order", static_cast<unsigned>(capacity));
     sort = libraryorder::Sort::Recent;
   }
+  // The series pass's lists also use plain new.
+  const bool series = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >=
+                      libraryorder::Builder::seriesBytesFor(capacity) + SORT_HEAP_MARGIN;
+  if (!series) LOG_ERR("RBA", "Low heap for series groups of %u books", static_cast<unsigned>(capacity));
+#else
+  constexpr bool series = true;
 #endif
-  if (!builder.begin(sort, searchQuery, capacity)) {
+  if (!builder.begin(sort, searchQuery, capacity, series)) {
     LOG_ERR("RBA", "OOM: sort keys for %u books, showing list order", static_cast<unsigned>(capacity));
     sort = libraryorder::Sort::Recent;
-    builder.begin(sort, searchQuery, capacity);
+    builder.begin(sort, searchQuery, capacity, series);
   }
   ctx.counting = false;
   scanList();
-  builder.finish(reverse, bookOrder, sort == libraryorder::Sort::Author ? &groups : nullptr);
-  if (sort != libraryorder::Sort::Author) groups.clear();
+  builder.finish(reverse, bookOrder, &groups);
   for (auto& g : groups) {
-    g.collapsed = std::find(expandedGroups.begin(), expandedGroups.end(), g.authorHash) == expandedGroups.end();
+    g.collapsed = std::find(expandedGroups.begin(), expandedGroups.end(), g.key) == expandedGroups.end();
   }
   rebuildRows();
 

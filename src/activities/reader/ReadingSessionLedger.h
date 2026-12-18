@@ -16,8 +16,16 @@ class ReadingSessionLedger {
   // Takes every committed second back out; returns how many.
   uint32_t discard(const std::string& cachePath, BookReadingStats& bookStats);
   void reset();
+  // A second book target for the per-book part (a manga series' summed stats); global stats are
+  // still recorded once. Null clears it. `stats` must outlive the ledger's use of it.
+  void setSeries(const std::string& path, BookReadingStats* stats) {
+    seriesPath_ = path;
+    seriesStats_ = stats;
+  }
 
  private:
+  std::string seriesPath_;
+  BookReadingStats* seriesStats_ = nullptr;
   // One entry per (dated, day); a session crossing midnight uses two. A third day folds into the last.
   struct Chunk {
     bool used = false;

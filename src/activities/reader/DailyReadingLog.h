@@ -24,4 +24,9 @@ bool subtract(const char* path, uint32_t dayIndex, uint32_t seconds);
 // Seconds for the 7 days starting at `firstDay`; 0 for days outside the window. Seeks to
 // each slot, so no buffer beyond `out`. Returns false when there is no log.
 bool readWeek(const char* path, uint32_t firstDay, uint16_t out[7]);
+// The whole ring in one read: `slots` (DAYS entries, day d in slot d % DAYS) and its anchor day.
+// False when there is no log; `slots` is then zeroed.
+bool readAll(const char* path, uint32_t& anchorDay, uint16_t* slots);
+// Writes a whole ring, as readAll returns it.
+bool writeAll(const char* path, uint32_t anchorDay, const uint16_t* slots);
 }  // namespace DailyReadingLog

@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "src/activities/reader/DailyReadingLog.h"
 
@@ -55,4 +56,30 @@ TEST(DailyReadingLog, NoFileReadsAsEmpty) {
   uint16_t week[7] = {1, 1, 1, 1, 1, 1, 1};
   EXPECT_FALSE(DailyReadingLog::readWeek(tempPath("daily_none.bin").c_str(), 100, week));
   EXPECT_EQ(week[3], 0);
+}
+
+TEST(DailyReadingLog, ReadAllAndWriteAllRoundTripTheRing) {
+  const std::string path = tempPath("daily_all.bin");
+  std::remove(path.c_str());
+  ASSERT_TRUE(DailyReadingLog::add(path.c_str(), 9000, 300));
+  ASSERT_TRUE(DailyReadingLog::add(path.c_str(), 9002, 450));
+
+  std::vector<uint16_t> slots(DailyReadingLog::DAYS, 7);
+  uint32_t anchor = 0;
+  ASSERT_TRUE(DailyReadingLog::readAll(path.c_str(), anchor, slots.data()));
+  EXPECT_EQ(anchor, 9002u);
+  EXPECT_EQ(slots[9000 % DailyReadingLog::DAYS], 300);
+  EXPECT_EQ(slots[9002 % DailyReadingLog::DAYS], 450);
+  EXPECT_EQ(slots[9001 % DailyReadingLog::DAYS], 0);
+
+  const std::string copy = tempPath("daily_all_copy.bin");
+  ASSERT_TRUE(DailyReadingLog::writeAll(copy.c_str(), anchor, slots.data()));
+  uint16_t week[7];
+  ASSERT_TRUE(DailyReadingLog::readWeek(copy.c_str(), 9000, week));
+  EXPECT_EQ(week[0], 300);
+  EXPECT_EQ(week[2], 450);
+
+  EXPECT_FALSE(DailyReadingLog::readAll(tempPath("daily_all_none.bin").c_str(), anchor, slots.data()));
+  EXPECT_EQ(anchor, 0u);
+  EXPECT_EQ(slots[9000 % DailyReadingLog::DAYS], 0);
 }

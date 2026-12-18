@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "MangaSeries.h"
+
 namespace libraryorder {
 
 namespace {
@@ -53,17 +55,25 @@ uint32_t Builder::authorHash(const std::string_view author) {
 }
 
 size_t Builder::bytesFor(const size_t cap) {
-  // Entries, the rank index, the built order and (worst case) one group per two books.
-  return cap * (sizeof(Entry) + sizeof(uint16_t) + sizeof(uint32_t)) + (cap / 2 + 1) * sizeof(Group);
+  // Entries, the rank index, the built order, the series tags and their working lists, and
+  // (worst case) one group per two books.
+  return cap * (sizeof(Entry) + sizeof(uint16_t) + sizeof(uint32_t)) + seriesBytesFor(cap);
 }
 
-bool Builder::begin(const Sort sortOrder, const std::string_view query, const size_t cap) {
+size_t Builder::seriesBytesFor(const size_t cap) {
+  return cap * (sizeof(SeriesTag) + 3 * sizeof(uint16_t) + sizeof(uint32_t)) + (cap / 2 + 1) * sizeof(Group);
+}
+
+bool Builder::begin(const Sort sortOrder, const std::string_view query, const size_t cap, const bool series) {
   sort = sortOrder;
+  withSeries = series && sortOrder != Sort::Author;
   foldedQuery = query.empty() ? std::string() : library::fold(query);
   capacity = cap;
   count = 0;
   plain.clear();
+  tags.clear();
   entries.reset();
+  if (withSeries) tags.reserve(cap);
   if (sort == Sort::Recent) {
     plain.reserve(cap);
     return true;
@@ -84,6 +94,7 @@ bool Builder::add(const uint32_t offset, const std::string_view path, std::strin
     }
     if (!library::matchesQuery(hay, foldedQuery)) return false;
   }
+  if (withSeries) tags.push_back({mangaseries::seriesKey(path), mangaseries::volumeNumber(path)});
   if (sort == Sort::Recent) {
     plain.push_back(offset);
     count++;
@@ -118,9 +129,14 @@ void Builder::finish(const bool reverse, std::vector<uint32_t>& order, std::vect
   if (groups) groups->clear();
 
   if (sort == Sort::Recent) {
-    order.swap(plain);
-    if (reverse) std::reverse(order.begin(), order.end());
+    std::vector<uint16_t> seqs(count);
+    for (size_t i = 0; i < count; i++) seqs[i] = static_cast<uint16_t>(reverse ? count - 1 - i : i);
+    gatherSeries(seqs, groups);
+    order.reserve(count);
+    for (const uint16_t s : seqs) order.push_back(plain[s]);
     plain.clear();
+    tags.clear();
+    count = 0;
     return;
   }
 
@@ -160,6 +176,21 @@ void Builder::finish(const bool reverse, std::vector<uint32_t>& order, std::vect
   }
   if (reverse) std::reverse(begin, end);
   order.reserve(count);
+  if (sort == Sort::Title) {
+    std::vector<uint32_t> offsetOf(count);
+    std::vector<uint16_t> seqs;
+    seqs.reserve(count);
+    for (const Entry* e = begin; e != end; ++e) {
+      offsetOf[e->seq] = e->offset;
+      seqs.push_back(e->seq);
+    }
+    gatherSeries(seqs, groups);
+    for (const uint16_t s : seqs) order.push_back(offsetOf[s]);
+    tags.clear();
+    entries.reset();
+    count = 0;
+    return;
+  }
   for (const Entry* e = begin; e != end; ++e) order.push_back(e->offset);
 
   if (sort == Sort::Author && groups) {
@@ -178,7 +209,7 @@ void Builder::finish(const bool reverse, std::vector<uint32_t>& order, std::vect
       while (j < count && sameGroup(begin[j], begin[i])) j++;
       if (j - i >= 2) {
         Group g;
-        g.authorHash = begin[i].authorHash;
+        g.key = begin[i].authorHash;
         g.first = static_cast<uint16_t>(i);
         g.count = static_cast<uint16_t>(j - i);
         groups->push_back(g);
@@ -189,6 +220,59 @@ void Builder::finish(const bool reverse, std::vector<uint32_t>& order, std::vect
 
   entries.reset();
   count = 0;
+}
+
+void Builder::gatherSeries(std::vector<uint16_t>& seqs, std::vector<Group>* groups) {
+  if (!groups || !withSeries || tags.size() != count) return;
+  // Every book in a series, sorted by (series, volume, list order): each series' run is its
+  // volumes in reading order.
+  std::vector<uint16_t> members;
+  members.reserve(count);
+  for (size_t s = 0; s < count; s++) {
+    if (tags[s].key != 0) members.push_back(static_cast<uint16_t>(s));
+  }
+  if (members.size() < 2) return;
+  std::sort(members.begin(), members.end(), [this](const uint16_t a, const uint16_t b) {
+    if (tags[a].key != tags[b].key) return tags[a].key < tags[b].key;
+    if (tags[a].vol != tags[b].vol) return tags[a].vol < tags[b].vol;
+    return a < b;
+  });
+  // runOf[seq]: start of the seq's run in `members` when the run has two or more volumes.
+  constexpr uint16_t NONE = 0xFFFF;
+  std::vector<uint16_t> runOf(count, NONE);
+  bool any = false;
+  for (size_t i = 0; i < members.size();) {
+    size_t j = i + 1;
+    while (j < members.size() && tags[members[j]].key == tags[members[i]].key) j++;
+    if (j - i >= 2) {
+      for (size_t k = i; k < j; k++) runOf[members[k]] = static_cast<uint16_t>(i);
+      any = true;
+    }
+    i = j;
+  }
+  if (!any) return;
+
+  std::vector<uint16_t> out;
+  out.reserve(count);
+  for (const uint16_t s : seqs) {
+    const uint16_t run = runOf[s];
+    if (run == NONE) {
+      out.push_back(s);
+      continue;
+    }
+    if (tags[members[run]].key == 0) continue;  // already emitted (marked below)
+    Group g;
+    g.key = tags[members[run]].key;
+    g.series = true;
+    g.first = static_cast<uint16_t>(out.size());
+    size_t k = run;
+    while (k < members.size() && runOf[members[k]] == run) out.push_back(members[k++]);
+    g.count = static_cast<uint16_t>(k - run);
+    groups->push_back(g);
+    // Marks the run emitted: the sort above is done with the keys.
+    tags[members[run]].key = 0;
+  }
+  seqs.swap(out);
 }
 
 }  // namespace libraryorder

@@ -102,6 +102,10 @@ class MangaReaderActivity final : public Activity {
 
   std::string bookPath;
   std::unique_ptr<manga::MangaBook> book;
+  // The volume's file name inside a series folder (MangaSeries.h), else the book's title.
+  std::string displayTitle;
+  // The series this volume belongs to: 0 for none.
+  uint32_t seriesKey = 0;
 
   uint32_t currentPage = 0;
   int currentPanel = -1;
@@ -249,6 +253,12 @@ class MangaReaderActivity final : public Activity {
   static constexpr uint32_t STATS_CHECKPOINT_MIN_SECS = 60;
   BookReadingStats readingStats;
   ReadingSessionLedger sessionLedger;
+  // The series' summed stats (MangaSeriesStats), loaded or built on first need.
+  BookReadingStats seriesStats;
+  std::string seriesCache;
+  bool seriesReady = false;
+  bool seriesVolumeNoted = false;
+  void ensureSeriesStats();
   unsigned long sessionStartMs = 0UL;
   unsigned long sessionPauseStartMs = 0UL;
   uint32_t sessionCommittedSecs = 0;

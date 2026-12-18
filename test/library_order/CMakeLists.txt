@@ -1,6 +1,7 @@
 add_executable(LibraryOrderTest
   LibraryOrderTest.cpp
   ${REPO_ROOT}/src/util/LibraryOrder.cpp
+  ${REPO_ROOT}/src/util/MangaSeries.cpp
   ${REPO_ROOT}/lib/LibraryText/LibraryText.cpp
   ${REPO_ROOT}/lib/Utf8/Utf8.cpp
 )

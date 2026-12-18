@@ -75,6 +75,33 @@ bool adjust(const char* path, uint32_t dayIndex, uint32_t seconds, bool remove) 
 
 bool add(const char* path, uint32_t dayIndex, uint32_t seconds) { return adjust(path, dayIndex, seconds, false); }
 
+bool readAll(const char* path, uint32_t& anchorDay, uint16_t* slots) {
+  anchorDay = 0;
+  memset(slots, 0, DAYS * sizeof(uint16_t));
+  HalFile f;
+  if (!Storage.openFileForRead("DRL", path, f)) return false;
+  const int want = static_cast<int>(DAYS * sizeof(uint16_t));
+  if (!readHeader(f, anchorDay) || f.read(slots, DAYS * sizeof(uint16_t)) != want) {
+    anchorDay = 0;
+    memset(slots, 0, DAYS * sizeof(uint16_t));
+    return false;
+  }
+  return true;
+}
+
+bool writeAll(const char* path, const uint32_t anchorDay, const uint16_t* slots) {
+  HalFile f;
+  if (!Storage.openFileForWrite("DRL", path, f)) {
+    LOG_ERR("DRL", "Could not write %s", path);
+    return false;
+  }
+  const uint8_t version = FILE_VERSION;
+  f.write(&version, 1);
+  f.write(reinterpret_cast<const uint8_t*>(&anchorDay), sizeof(anchorDay));
+  f.write(reinterpret_cast<const uint8_t*>(slots), DAYS * sizeof(uint16_t));
+  return true;
+}
+
 bool subtract(const char* path, uint32_t dayIndex, uint32_t seconds) { return adjust(path, dayIndex, seconds, true); }
 
 bool readWeek(const char* path, uint32_t firstDay, uint16_t out[7]) {

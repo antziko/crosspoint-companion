@@ -17,13 +17,15 @@ namespace libraryorder {
 enum class Sort : uint8_t { Recent = 0, Title = 1, Author = 2 };
 constexpr uint8_t SORT_COUNT = 3;
 
-// Two or more books by one author, in Author order. Single-book authors get no group. The
-// display name is not kept: the screen reads it from the group's first book when it shows the
-// header, so a long library costs no name pool.
+// Two or more books by one author, in Author order; in Recent and Title order, two or more
+// volumes of one manga series (MangaSeries.h), gathered where the series' first volume falls and
+// in volume order. Single books get no group. The display name is not kept: the screen reads it
+// from the group's first book when it shows the header, so a long library costs no name pool.
 struct Group {
-  uint32_t authorHash = 0;  // identity: hash of LibraryText::authorKey, 0 for no author
-  uint16_t first = 0;       // index into the built order
-  uint16_t count = 0;       // books in the group
+  uint32_t key = 0;     // identity: hash of LibraryText::authorKey (0 for no author), or the series key
+  uint16_t first = 0;   // index into the built order
+  uint16_t count = 0;   // books in the group
+  bool series = false;  // a manga series rather than an author
   bool collapsed = true;
 };
 
@@ -46,10 +48,14 @@ class Builder {
   // Room for `capacity` books. `query` filters by title and author (every typed word must
   // prefix a word of either); empty shows every book. False on OOM, in which case the caller
   // shows list order.
-  bool begin(Sort sort, std::string_view query, size_t capacity);
+  // `series` false skips the manga-series pass (low heap).
+  bool begin(Sort sort, std::string_view query, size_t capacity, bool series = true);
+  // Extra peak heap the series pass takes for `capacity` books.
+  static size_t seriesBytesFor(size_t capacity);
   // Adds the next book in list order. False when the query filters it out or the builder is full.
   bool add(uint32_t offset, std::string_view path, std::string_view title, std::string_view author);
-  // The built order (book offsets), reversed when asked. Author order also yields its groups.
+  // The built order (book offsets), reversed when asked, with its groups (authors in Author
+  // order, manga series otherwise).
   // Frees the working set.
   void finish(bool reverse, std::vector<uint32_t>& order, std::vector<Group>* groups);
 
@@ -64,14 +70,22 @@ class Builder {
   struct Entry {
     uint32_t offset;
     uint32_t authorHash;
-    uint16_t seq;   // position in list order: the tie-break
-    uint16_t rank;  // Author: first sorted position of this author's group
+    uint16_t seq;         // position in list order: the tie-break
+    uint16_t rank;        // Author: first sorted position of this author's group
     char key[KEY_BYTES];  // NUL-terminated: Author = surname key, 0x01, title fold; Title = title fold
   };
   Sort sort = Sort::Recent;
+  bool withSeries = true;
   std::string foldedQuery;
   std::unique_ptr<Entry[]> entries;
   std::vector<uint32_t> plain;  // Recent order: offsets only
+  struct SeriesTag {
+    uint32_t key;  // MangaSeries key, 0 for none
+    uint32_t vol;  // volume number
+  };
+  std::vector<SeriesTag> tags;  // by seq; Recent and Title order only
+  // Regroups `seqs` (book seqs in display order) so each series sits together; appends its groups.
+  void gatherSeries(std::vector<uint16_t>& seqs, std::vector<Group>* groups);
   size_t capacity = 0;
   size_t count = 0;
 };

@@ -190,7 +190,7 @@ class RecentBooksActivity final : public UiListActivity {
   bool canReorder() const;
   // Author order in list view: an author with two or more books gets a header row that
   // collapses and expands their books.
-  bool groupsShown() const { return !isShelf() && sortOrder() == libraryorder::Sort::Author; }
+  bool groupsShown() const { return !isShelf(); }  // empty groups draw nothing
   // Row offsets with this bit set are group headers (the rest of the value indexes groups).
   static constexpr uint32_t HEADER_ROW = 0x80000000u;
   bool isHeaderRow(int index) const;

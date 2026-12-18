@@ -14,6 +14,36 @@
 
 namespace {
 
+// The per-book part of recordReadingSession: stats fields, dated history and daily log. Also
+// applied to a manga series' summed stats.
+void recordBookPart(const std::string& cachePath, BookReadingStats& bookStats, const uint32_t sessionSecs,
+                    const bool dated, const uint16_t year, const uint8_t month, const uint8_t day,
+                    const uint8_t dayOfWeek, const uint8_t hour, const uint8_t minute) {
+  bookStats.totalReadingSeconds += sessionSecs;
+  if (dated) {
+    // "Last read on ..." stamp for the Vega hero card -- only set on dated
+    // (clock-available) sessions, encoded the same way as ReadingTimeHistory's
+    // heatmapAnchorDay so the UI can reuse its day-index formatting helpers.
+    // An undated session further down leaves this untouched rather than
+    // clobbering a known-good stamp with "unknown".
+    bookStats.lastReadDayIndex = readingHistoryDayIndex(year, month, day);
+    bookStats.lastReadHour = hour;
+    bookStats.lastReadMinute = minute;
+
+    auto bookHistory = makeUniqueNoThrow<ReadingTimeHistory>();
+    if (bookHistory) {
+      const std::string historyPath = cachePath + "/book_time_history.bin";
+      ReadingTimeHistory::load(historyPath, *bookHistory);
+      bookHistory->recordDay(year, month, day, dayOfWeek, sessionSecs);
+      ReadingTimeHistory::save(historyPath, *bookHistory);
+    }
+    DailyReadingLog::add((cachePath + "/book_daily.bin").c_str(), readingHistoryDayIndex(year, month, day),
+                         sessionSecs);
+  } else {
+    bookStats.unattributedSeconds += sessionSecs;
+  }
+}
+
 // Persists `sessionSecs` of reading time to both per-book and global stats on exit.
 // `dated` is true when a clock source (X3 DS3231 RTC, or X4 NTP-synced system clock)
 // supplied a calendar date for this session; dated sessions feed the weekly/monthly/
@@ -22,29 +52,7 @@ namespace {
 void recordReadingSession(const std::string& cachePath, BookReadingStats& bookStats, uint32_t sessionSecs, bool dated,
                           uint16_t year, uint8_t month, uint8_t day, uint8_t dayOfWeek, uint8_t hour, uint8_t minute) {
   if (sessionSecs > 0) {
-    bookStats.totalReadingSeconds += sessionSecs;
-    if (dated) {
-      // "Last read on ..." stamp for the Vega hero card -- only set on dated
-      // (clock-available) sessions, encoded the same way as ReadingTimeHistory's
-      // heatmapAnchorDay so the UI can reuse its day-index formatting helpers.
-      // An undated session further down leaves this untouched rather than
-      // clobbering a known-good stamp with "unknown".
-      bookStats.lastReadDayIndex = readingHistoryDayIndex(year, month, day);
-      bookStats.lastReadHour = hour;
-      bookStats.lastReadMinute = minute;
-
-      auto bookHistory = makeUniqueNoThrow<ReadingTimeHistory>();
-      if (bookHistory) {
-        const std::string historyPath = cachePath + "/book_time_history.bin";
-        ReadingTimeHistory::load(historyPath, *bookHistory);
-        bookHistory->recordDay(year, month, day, dayOfWeek, sessionSecs);
-        ReadingTimeHistory::save(historyPath, *bookHistory);
-      }
-      DailyReadingLog::add((cachePath + "/book_daily.bin").c_str(), readingHistoryDayIndex(year, month, day),
-                           sessionSecs);
-    } else {
-      bookStats.unattributedSeconds += sessionSecs;
-    }
+    recordBookPart(cachePath, bookStats, sessionSecs, dated, year, month, day, dayOfWeek, hour, minute);
 
     auto global = makeUniqueNoThrow<GlobalReadingStats>();
     if (global) {
@@ -62,11 +70,10 @@ void recordReadingSession(const std::string& cachePath, BookReadingStats& bookSt
   bookStats.save(cachePath);
 }
 
-// Takes a discarded session's `sessionSecs` back out of the same stores recordReadingSession()
-// added it to. The sync baselines are clamped so "time since last sync" cannot wrap.
-void unrecordReadingSession(const std::string& cachePath, BookReadingStats& bookStats, uint32_t sessionSecs, bool dated,
-                            uint16_t year, uint8_t month, uint8_t day, uint8_t dayOfWeek) {
-  if (sessionSecs == 0) return;
+// The per-book part of unrecordReadingSession.
+void unrecordBookPart(const std::string& cachePath, BookReadingStats& bookStats, const uint32_t sessionSecs,
+                      const bool dated, const uint16_t year, const uint8_t month, const uint8_t day,
+                      const uint8_t dayOfWeek) {
   const auto takeFrom = [sessionSecs](uint32_t& v) { v = v > sessionSecs ? v - sessionSecs : 0; };
   takeFrom(bookStats.totalReadingSeconds);
   bookStats.lastSyncReadingSeconds = std::min(bookStats.lastSyncReadingSeconds, bookStats.totalReadingSeconds);
@@ -85,6 +92,15 @@ void unrecordReadingSession(const std::string& cachePath, BookReadingStats& book
   } else {
     takeFrom(bookStats.unattributedSeconds);
   }
+}
+
+// Takes a discarded session's `sessionSecs` back out of the same stores recordReadingSession()
+// added it to. The sync baselines are clamped so "time since last sync" cannot wrap.
+void unrecordReadingSession(const std::string& cachePath, BookReadingStats& bookStats, uint32_t sessionSecs, bool dated,
+                            uint16_t year, uint8_t month, uint8_t day, uint8_t dayOfWeek) {
+  if (sessionSecs == 0) return;
+  const auto takeFrom = [sessionSecs](uint32_t& v) { v = v > sessionSecs ? v - sessionSecs : 0; };
+  unrecordBookPart(cachePath, bookStats, sessionSecs, dated, year, month, day, dayOfWeek);
 
   auto global = makeUniqueNoThrow<GlobalReadingStats>();
   if (global) {
@@ -116,6 +132,10 @@ void ReadingSessionLedger::commit(const std::string& cachePath, BookReadingStats
   uint16_t year = 0;
   const bool dated = halClock.isAvailable() && halClock.getLocalDateTime(dayOfWeek, day, month, year, hour, minute);
   recordReadingSession(cachePath, bookStats, deltaSecs, dated, year, month, day, dayOfWeek, hour, minute);
+  if (seriesStats_ && deltaSecs > 0) {
+    recordBookPart(seriesPath_, *seriesStats_, deltaSecs, dated, year, month, day, dayOfWeek, hour, minute);
+    seriesStats_->save(seriesPath_);
+  }
   Chunk* chunk = &chunks[1];
   for (auto& c : chunks) {
     if (!c.used || (c.dated == dated && (!dated || (c.year == year && c.month == month && c.day == day)))) {
@@ -132,6 +152,10 @@ uint32_t ReadingSessionLedger::discard(const std::string& cachePath, BookReading
   for (auto& c : chunks) {
     if (!c.used || c.seconds == 0) continue;
     unrecordReadingSession(cachePath, bookStats, c.seconds, c.dated, c.year, c.month, c.day, c.dayOfWeek);
+    if (seriesStats_) {
+      unrecordBookPart(seriesPath_, *seriesStats_, c.seconds, c.dated, c.year, c.month, c.day, c.dayOfWeek);
+      seriesStats_->save(seriesPath_);
+    }
     removed += c.seconds;
     c = {};
   }

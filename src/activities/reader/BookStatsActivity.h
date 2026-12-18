@@ -37,6 +37,14 @@ class BookStatsActivity final : public Activity {
   explicit BookStatsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string bookTitle,
                              std::string cachePath, int progressPercent, SessionContext session);
 
+  // A manga volume in a series: totals, Timeline and Heatmap show the series (its summed stats in
+  // seriesCache), with this volume on its own line. Call before the screen opens.
+  void setSeries(std::string seriesTitle, std::string seriesCache, uint16_t volumes) {
+    this->seriesTitle = std::move(seriesTitle);
+    this->seriesCache = std::move(seriesCache);
+    seriesVolumes = volumes;
+  }
+
   void onEnter() override;
   void onExit() override;
   void loop() override;
@@ -49,6 +57,13 @@ class BookStatsActivity final : public Activity {
   std::string cachePath;
   int progressPercent = 0;
   SessionContext session;
+
+  std::string seriesTitle;
+  std::string seriesCache;  // empty: not a series
+  uint16_t seriesVolumes = 0;
+  std::string headerSubtitle;
+  // The open volume's own stats; `stats` holds the series' when there is one.
+  BookReadingStats volumeStats;
 
   BookReadingStats stats;
   // ~785 bytes — heap-allocated, never a stack local (see ReadingTimeHistory.h).
@@ -66,7 +81,7 @@ class BookStatsActivity final : public Activity {
   // "Time reading", plus a "Read time (all devices)" row only when a sync has
   // pulled in another device's time. Single source of truth so contentRect() and
   // render() reserve the same height.
-  int summaryLineCount() const { return 2 + (stats.remoteOtherSeconds > 0 ? 1 : 0); }
+  int summaryLineCount() const { return 2 + (stats.remoteOtherSeconds > 0 ? 1 : 0) + (seriesCache.empty() ? 0 : 1); }
 
   // Area below the tab bar shared by both tabs; single source of truth so loop()'s
   // scroll clamping and render()'s drawing always agree on available height.

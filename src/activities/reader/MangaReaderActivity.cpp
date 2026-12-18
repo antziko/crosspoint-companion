@@ -35,6 +35,7 @@
 #include "FlashcardReviewActivity.h"
 #include "LookedUpWordsActivity.h"
 #include "MangaPageListActivity.h"
+#include "MangaSeriesStats.h"
 #include "MappedInputManager.h"
 #include "ProgressFile.h"
 #include "ReaderSettingsIO.h"
@@ -57,6 +58,7 @@
 #include "util/DictionaryRegistry.h"
 #include "util/FlashcardDeck.h"
 #include "util/ListSwipeScroll.h"
+#include "util/MangaSeries.h"
 #include "util/OrientationScope.h"
 #include "util/ReaderStatusBar.h"
 #include "util/ScreenshotUtil.h"
@@ -113,6 +115,8 @@ MangaReaderActivity::~MangaReaderActivity() = default;
 void MangaReaderActivity::onEnter() {
   Activity::onEnter();
   if (!book) return;
+  seriesKey = mangaseries::seriesKey(bookPath);
+  displayTitle = seriesKey != 0 ? std::string(mangaseries::volumeName(bookPath)) : book->getTitle();
   ignoreNextConfirmRelease = mappedInput.isPressed(MappedInputManager::Button::Confirm);
 
   Storage.mkdir(book->getCachePath().c_str());
@@ -245,7 +249,7 @@ void MangaReaderActivity::commitOpenBook() {
   if (!book || !openBookRecord.shouldCommit()) return;
   APP_STATE.openEpubPath = bookPath;
   APP_STATE.saveToFile();
-  RECENT_BOOKS.addBook(bookPath, book->getTitle(), book->getAuthor(), book->getThumbBmpPath());
+  RECENT_BOOKS.addBook(bookPath, displayTitle, book->getAuthor(), book->getThumbBmpPath());
 }
 
 // A volume converted again under the same name: its page and panel caches belong to the old
@@ -381,7 +385,7 @@ void MangaReaderActivity::fillBarSpec(const uint32_t page, const int panel) {
     snprintf(drawSpec.panelInfo, sizeof(drawSpec.panelInfo), "%d/%d", panel + 1, static_cast<int>(panels.size()));
   }
   drawSpec.bookmarked = std::binary_search(bookmarks.begin(), bookmarks.end(), page);
-  drawSpec.bookTitle = book->getTitle();
+  drawSpec.bookTitle = displayTitle;
   drawSpec.chapterTitle = book->hasToc() ? book->getToc()[static_cast<size_t>(currentTocIndex())].title : std::string();
   drawSpec.autoTurn.clear();
   if (automaticPageTurnActive && pageTurnDuration > 0) {
@@ -1493,7 +1497,7 @@ void MangaReaderActivity::launchMenu() {
         }
         requestUpdate();
       },
-      renderer, mappedInput, book->getTitle(), page, total, percent, static_cast<uint8_t>(SETTINGS.orientation),
+      renderer, mappedInput, displayTitle, page, total, percent, static_cast<uint8_t>(SETTINGS.orientation),
       std::move(items), panelsOnlyMode);
 }
 
@@ -1605,9 +1609,18 @@ void MangaReaderActivity::onMenuAction(const int action) {
         trackViewDwell();
         session.elapsedSecs = readingSecs();
       }
-      startActivityForResultNoThrow<BookStatsActivity>([this](const ActivityResult&) { requestUpdate(); }, renderer,
-                                                       mappedInput, book->getTitle(), book->getCachePath(), percent,
-                                                       session);
+      auto stats = makeUniqueNoThrow<BookStatsActivity>(renderer, mappedInput, displayTitle, book->getCachePath(),
+                                                        percent, session);
+      if (!stats) {
+        LOG_ERR("MANGA", "OOM: BookStatsActivity");
+        return;
+      }
+      ensureSeriesStats();
+      if (seriesReady) {
+        stats->setSeries(std::string(mangaseries::seriesName(bookPath)), seriesCache,
+                         MangaSeriesStats::volumeCount(seriesCache, book->getCachePath()));
+      }
+      startActivityForResult(std::move(stats), [this](const ActivityResult&) { requestUpdate(); });
       return;
     }
     case MenuAction::TRANSLATE_PAGE: {
@@ -1817,7 +1830,7 @@ ScreenshotInfo MangaReaderActivity::getScreenshotInfo() const {
   ScreenshotInfo info;
   info.readerType = ScreenshotInfo::ReaderType::Xtc;
   if (!book) return info;
-  snprintf(info.title, sizeof(info.title), "%s", book->getTitle().c_str());
+  snprintf(info.title, sizeof(info.title), "%s", displayTitle.c_str());
   const uint32_t count = pageCount();
   const uint32_t page = count > 0 && currentPage >= count ? count - 1 : currentPage;
   info.totalPages = static_cast<int>(count);
@@ -1869,8 +1882,22 @@ void MangaReaderActivity::commitReadingTime(const uint32_t minDeltaSecs) {
   if (sessionSecs <= sessionCommittedSecs) return;
   const uint32_t deltaSecs = sessionSecs - sessionCommittedSecs;
   if (deltaSecs < minDeltaSecs) return;
+  ensureSeriesStats();
   sessionLedger.commit(book->getCachePath(), readingStats, deltaSecs);
   sessionCommittedSecs += deltaSecs;
+  if (seriesReady && !seriesVolumeNoted) {
+    MangaSeriesStats::noteVolume(seriesCache, book->getCachePath());
+    seriesVolumeNoted = true;
+  }
+}
+
+// Built before the first series commit, so the summed past reading never includes this commit.
+void MangaReaderActivity::ensureSeriesStats() {
+  if (seriesReady || seriesKey == 0 || !book) return;
+  seriesCache = mangaseries::cachePath(seriesKey);
+  MangaSeriesStats::ensure(seriesCache, std::string(mangaseries::seriesFolder(bookPath)), seriesStats);
+  sessionLedger.setSeries(seriesCache, &seriesStats);
+  seriesReady = true;
 }
 
 void MangaReaderActivity::discardSessionTime() {
@@ -1904,7 +1931,7 @@ bool MangaReaderActivity::showSessionSummary(void (*then)(MangaReaderActivity*),
   if (!sessionSummaryPending()) return false;
   ReadingSummaryActivity::Summary s;
   s.choiceOnly = forSleep;
-  s.title = book->getTitle();
+  s.title = displayTitle;
   trackViewDwell();
   s.seconds = readingSecs();
   s.pages = summaryPages;
@@ -2841,7 +2868,7 @@ void MangaReaderActivity::renderOverlay() {
   if (overlay == Overlay::Toolbar) {
     const uint32_t count = pageCount();
     const uint32_t page = std::min(currentPage + 1, count);
-    title = book->hasToc() ? book->getToc()[static_cast<size_t>(currentTocIndex())].title : book->getTitle();
+    title = book->hasToc() ? book->getToc()[static_cast<size_t>(currentTocIndex())].title : displayTitle;
     const int percent = count > 0 ? static_cast<int>(page * 100ULL / count) : 0;
     pageInfo = std::to_string(page) + "/" + std::to_string(count) + "   " + std::to_string(percent) + "%";
     model.chapterTitle = title.c_str();

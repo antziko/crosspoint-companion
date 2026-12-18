@@ -22,13 +22,21 @@ BookStatsActivity::BookStatsActivity(GfxRenderer& renderer, MappedInputManager& 
 void BookStatsActivity::onEnter() {
   Activity::onEnter();
 
-  stats = BookReadingStats::load(cachePath);
+  volumeStats = BookReadingStats::load(cachePath);
+  const std::string& source = seriesCache.empty() ? cachePath : seriesCache;
+  stats = seriesCache.empty() ? volumeStats : BookReadingStats::load(seriesCache);
+  headerSubtitle = bookTitle;
+  if (!seriesCache.empty()) {
+    char count[32];
+    snprintf(count, sizeof(count), tr(STR_VOLUMES_COUNT), static_cast<int>(seriesVolumes));
+    headerSubtitle = seriesTitle + " \xC2\xB7 " + count;
+  }
 
   history = makeUniqueNoThrow<ReadingTimeHistory>();
   if (history) {
-    ReadingTimeHistory::load(cachePath + "/book_time_history.bin", *history);
+    ReadingTimeHistory::load(source + "/book_time_history.bin", *history);
     timeline.build(*history);
-    weekPicker.init(cachePath + "/book_daily.bin", false, *history);
+    weekPicker.init(source + "/book_daily.bin", false, *history);
     timeline.scrollToSelection(renderer, contentRect());
   }
 
@@ -210,7 +218,8 @@ void BookStatsActivity::render(RenderLock&&) {
 
   // Landscape: tabs only, so the content keeps its height (see compactLayout).
   if (!StatsTimelineView::compactLayout(renderer)) {
-    GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer), tr(STR_BOOK_STATS), bookTitle.c_str());
+    GUI.drawHeader(renderer, UITheme::getInstance().getSafeHeaderRect(renderer), tr(STR_BOOK_STATS),
+                   headerSubtitle.c_str());
 
     const int leftX = safe.x + metrics.contentSidePadding;
     const int rightEdge = safe.x + safe.width - metrics.contentSidePadding;
@@ -224,13 +233,14 @@ void BookStatsActivity::render(RenderLock&&) {
       std::string sessionLine = std::string(tr(STR_STATS_SESSION_TIME)) + ": " + sessionBuf;
       renderer.drawText(SMALL_FONT_ID, leftX, y, sessionLine.c_str());
     }
-    if (stats.totalReadingSeconds > 0 && progressPercent < 100) {
+    // The estimate is the open volume's: progress is per volume.
+    if (volumeStats.totalReadingSeconds > 0 && progressPercent < 100) {
       std::string estLine = std::string(tr(STR_STATS_EST_REMAINING)) + ": ";
       if (progressPercent > 0) {
         // Use the cross-device total: time spent on other devices counts toward how
         // long this book actually takes, so it sharpens the estimate.
         const uint64_t remaining =
-            (static_cast<uint64_t>(stats.displayTotalSeconds()) * static_cast<uint64_t>(100 - progressPercent)) /
+            (static_cast<uint64_t>(volumeStats.displayTotalSeconds()) * static_cast<uint64_t>(100 - progressPercent)) /
             static_cast<uint64_t>(progressPercent);
         char estBuf[32];
         BookReadingStats::formatDuration(static_cast<uint32_t>(std::min<uint64_t>(remaining, UINT32_MAX)), estBuf,
@@ -275,6 +285,17 @@ void BookStatsActivity::render(RenderLock&&) {
       char allLine[96];
       snprintf(allLine, sizeof(allLine), tr(STR_STATS_ALL_DEVICES_FORMAT), allBuf);
       renderer.drawText(SMALL_FONT_ID, leftX, y, allLine);
+      y += lineHeight;
+    }
+
+    // Series: the open volume's own time under the series totals.
+    if (!seriesCache.empty()) {
+      char volBuf[32];
+      BookReadingStats::formatDuration(volumeStats.totalReadingSeconds, volBuf, sizeof(volBuf));
+      char volLine[160];
+      snprintf(volLine, sizeof(volLine), tr(STR_STATS_THIS_VOLUME), bookTitle.c_str(), volBuf);
+      renderer.drawText(SMALL_FONT_ID, leftX, y,
+                        renderer.truncatedText(SMALL_FONT_ID, volLine, rightEdge - leftX).c_str());
       y += lineHeight;
     }
   }
