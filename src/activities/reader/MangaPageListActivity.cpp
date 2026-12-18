@@ -18,6 +18,7 @@
 #include "MappedInputManager.h"
 #include "SdDebugLog.h"
 #include "activities/RenderLock.h"
+#include "components/ListCursor.h"
 #include "components/UIScale.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -30,6 +31,7 @@ constexpr uint8_t kBlankBit[1] = {0};
 // The inverted copy of a row's picture (night mode, or a selected row drawn in white on black);
 // one row is drawn at a time, so one buffer serves them all.
 constexpr int kThumbBoxMax = 128;
+constexpr unsigned long ENTER_DELETE_MODE_MS = 700;  // as EPUB's bookmark list
 uint8_t invertedScratch[(kThumbBoxMax + 7) / 8 * kThumbBoxMax];
 }  // namespace
 
@@ -60,6 +62,11 @@ void MangaPageListActivity::onEnter() {
     if (pageCount > 0) nav.selected = std::clamp(initialSelected, 0, static_cast<int>(pageCount) - 1);
     return;
   }
+  rebuildRows();
+  if (!entries.empty()) nav.selected = std::clamp(initialSelected, 0, static_cast<int>(entries.size()) - 1);
+}
+
+void MangaPageListActivity::rebuildRows() {
   rowItems.clear();
   rowItems.reserve(entries.size());
   for (const auto& entry : entries) {
@@ -68,7 +75,87 @@ void MangaPageListActivity::onEnter() {
     item.actionValue = static_cast<int16_t>(rowItems.size());
     rowItems.push_back(item);
   }
-  if (!entries.empty()) nav.selected = std::clamp(initialSelected, 0, static_cast<int>(entries.size()) - 1);
+}
+
+void MangaPageListActivity::onRowLongPress(const int index) {
+  if (!deletable() || confirmPopup.isActive() || index < 0 || index >= listCount()) return;
+  app.clearTapFlash();
+  nav.selected = index;
+  ListCursor::reveal();
+  showDeleteConfirmation();
+}
+
+bool MangaPageListActivity::canSwipeDelete(const int /*index*/) const {
+  return deletable() && !confirmPopup.isActive();
+}
+
+void MangaPageListActivity::swipeDelete(const int /*index*/) { showDeleteConfirmation(); }
+
+void MangaPageListActivity::swipeDeleteHeld(const int /*index*/) {
+  if (!confirmPopup.isActive()) deleteSelected();
+}
+
+bool MangaPageListActivity::handleCustomInput() {
+  if (!deletable() && !confirmPopup.isActive() && !popupClosing) return false;
+  if (confirmPopup.handleInput(mappedInput, [this] { requestUpdate(); })) {
+    // The press closed the popup: swallow its release (Back would leave, Confirm would open).
+    popupClosing = !confirmPopup.isActive();
+    return true;
+  }
+  if (popupClosing) {
+    if (mappedInput.isPressed(MappedInputManager::Button::Back) ||
+        mappedInput.isPressed(MappedInputManager::Button::Confirm)) {
+      return true;
+    }
+    popupClosing = false;
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back) ||
+        mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void MangaPageListActivity::showDeleteConfirmation() {
+  if (!deletable() || confirmPopup.isActive()) return;
+  const char* options[] = {tr(STR_CANCEL), tr(STR_DELETE)};
+  listUnderPopupStale.store(true);
+  confirmPopup.show(tr(STR_CONFIRM_DELETE_BOOKMARK), options, 2, 0, [this](const int idx) {
+    if (idx == 1) deleteSelected();
+    requestUpdate();
+  });
+  requestUpdate();
+}
+
+void MangaPageListActivity::deleteSelected() {
+  if (!deletable() || nav.selected < 0 || nav.selected >= listCount()) return;
+  {
+    // rowItems points into entries' labels, read by the render task.
+    RenderLock lock(*this);
+    const auto index = static_cast<size_t>(nav.selected);
+    remover.remove(remover.ctx, entries[index].key);
+    entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(index));
+    rebuildRows();
+    if (nav.selected >= listCount() && nav.selected > 0) nav.selected--;
+    nav.follow(listCount());
+  }
+  requestUpdate(true);
+}
+
+void MangaPageListActivity::render(RenderLock&& lock) {
+  // The popup draws over the list it was opened on; a list changed under it is redrawn first.
+  if (confirmPopup.isActive() && listUnderPopupStale.exchange(false)) {
+    renderListFrame(
+        [](void* ctx) {
+          auto* self = static_cast<MangaPageListActivity*>(ctx);
+          self->renderer.clearScreen();
+          self->drawChrome();
+          self->renderUi();
+        },
+        this);
+  }
+  if (confirmPopup.processRender(renderer, mappedInput)) return;
+  UiListActivity::render(std::move(lock));
 }
 
 void MangaPageListActivity::activateIndex(const int index) {
@@ -76,7 +163,8 @@ void MangaPageListActivity::activateIndex(const int index) {
   if (index < 0 || index >= listCount()) return;
   nav.selected = index;
   closing = true;
-  setResult(PageResult{pagesMode ? static_cast<uint32_t>(index) : entries[index].page});
+  setResult(pagesMode ? PageResult{static_cast<uint32_t>(index)}
+                      : PageResult{entries[index].page, entries[index].panel});
   finish();
 }
 
@@ -233,6 +321,11 @@ bool MangaPageListActivity::handleButtons() {
     activateIndex(nav.selected);
     return true;
   }
+  // Hold Confirm on a bookmark: prompt to delete it.
+  if (deletable() && mappedInput.isPressed(MappedInputManager::Button::Confirm) &&
+      mappedInput.getHeldTime() > ENTER_DELETE_MODE_MS) {
+    showDeleteConfirmation();
+  }
   return false;
 }
 
@@ -275,7 +368,18 @@ void MangaPageListActivity::buildScreen(UiScreen& screen) {
   props.inputMask = fui::InputTouch;
   props.labelText = screen.theme().smallText;
   props.labelText.maxLines = 2;
+  if (deletable()) {
+    props.inputMask = fui::InputTouch | fui::InputLongPress;
+    if (!mappedInput.hasTouch()) {
+      const auto& metrics = UITheme::getInstance().getMetrics();
+      const int helpLineHeight = renderer.getLineHeight(uiScaleSpec().smallFontId);
+      const fui::Rect band = screen.takeBottom(static_cast<int16_t>(helpLineHeight + metrics.verticalSpacing));
+      GUI.drawHelpText(renderer, Rect{band.x, band.y + metrics.verticalSpacing, band.width, helpLineHeight},
+                       tr(STR_HOLD_CONFIRM_TO_DELETE));
+    }
+  }
   syncListViewport(screen, props);
+  if (deletable()) configureSwipeDelete(screen, props);
   screen.list(props);
 }
 

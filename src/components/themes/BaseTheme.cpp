@@ -1760,7 +1760,7 @@ void BaseTheme::drawReaderStatusBar(GfxRenderer& renderer, const ReaderStatusBar
     const int len = std::min(lineHeight - 4, centerSpace);
     if (len < 6) return;
     const int cx = std::clamp(screenWidth / 2, placement.centerLeft + len / 2, placement.centerRight - len / 2);
-    const int cy = textY + lineHeight / 2;
+    const int cy = iconCy;          // level with the marks and the battery, on the digits' middle
     const int depth = len * 2 / 5;  // tip to base, each side of the centre
     const int half = len / 2;       // half the base
     // Unit direction (dx, dy) and its normal (nx, ny).

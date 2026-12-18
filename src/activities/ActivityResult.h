@@ -41,6 +41,7 @@ struct IntervalResult {
 
 struct PageResult {
   uint32_t page = 0;
+  int panel = -1;  // a manga panel to zoom to, -1 for the whole page
 };
 
 struct ProgressChangeResult {

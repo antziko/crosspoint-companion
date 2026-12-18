@@ -397,7 +397,8 @@ std::string PageTranslationStore::companionPath(const std::string& path) {
     return !md.empty() && Storage.exists(md.c_str()) ? md : std::string();
   }
   // The original's extension is not in the name: try the formats the reader translates.
-  static constexpr const char* EXTENSIONS[] = {".epub", ".kepub", ".txt", ".md", ".markdown", ".EPUB", ".TXT", ".MD"};
+  static constexpr const char* EXTENSIONS[] = {".epub",   ".kepub", ".txt", ".md", ".markdown",
+                                               ".matcha", ".EPUB",  ".TXT", ".MD"};
   const std::string stem = path.substr(0, path.size() - (sizeof(kMdExtension) - 1));
   for (const char* ext : EXTENSIONS) {
     std::string book = stem + ext;

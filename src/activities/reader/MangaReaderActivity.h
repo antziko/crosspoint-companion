@@ -21,6 +21,7 @@
 #include "activities/Activity.h"
 #include "components/OptionPopup.h"
 #include "util/DictionaryLookupController.h"
+#include "util/PageTranslationStore.h"
 
 // Reads a converted manga volume: a .matcha file or a folder holding panels.idx. Each page shows
 // whole, then (Next) its panels one by one, zoomed to fill the screen; Panels Only skips the whole
@@ -154,7 +155,9 @@ class MangaReaderActivity final : public Activity {
     std::string chapterTitle;
     std::string bookTitle;
     std::string autoTurn;
-    int8_t swipeHint = -1;  // the next-view swipe in the bar's frame (ReaderStatusBarContent::swipeHint)
+    int8_t swipeHint = -1;       // the next-view swipe in the bar's frame (ReaderStatusBarContent::swipeHint)
+    uint8_t translatedMark = 0;  // ReaderStatusBarContent::translatedMark for the view
+    bool backLabel = false;      // "« Back" leads the bottom bar while a jump can be returned from
   } drawSpec;
 
   // Deferred gray in panel zoom: B/W first, the gray planes after a dwell.
@@ -224,8 +227,64 @@ class MangaReaderActivity final : public Activity {
   unsigned long lastPageTurnTime = 0;
   unsigned long pageTurnDuration = 0;
 
-  // Page bookmarks, sorted; kept in the book's cache folder.
+  // Bookmarks, sorted; kept in the book's cache folder. Each is page << 8 | (panel + 1), and
+  // panel 0 marks the whole page.
   std::vector<uint32_t> bookmarks;
+  static uint32_t bookmarkKey(uint32_t page, int panel) {
+    return page << 8 | static_cast<uint32_t>(panel >= 0 && panel < 254 ? panel + 1 : 0);
+  }
+  bool viewBookmarked(uint32_t page, int panel) const;
+
+  // Flashcard words on the view, underlined as EPUB's are (Underline Lookups): a card whose place
+  // is this page, found in the view's text. Built on the render task when the view changes or a
+  // sub-screen returns (the deck may have changed); hold reads them under RenderLock.
+  struct CardMark {
+    uint16_t glyph = 0;  // flat glyph index, as holdTarget gives
+    uint16_t len = 0;
+    std::string word;     // the card's key
+    std::string excerpt;  // the place's sentence: picks the place to remove
+  };
+  std::vector<CardMark> cardMarks;
+  uint32_t cardMarksPage = UINT32_MAX;
+  int cardMarksPanel = -2;
+  std::atomic<bool> cardMarksStale{true};
+  void refreshCardMarks(uint32_t page, int panel);
+  void drawCardUnderlines() const;
+  int cardMarkAt(int glyph) const;
+  // Hold on a card word: Look Up, or Delete the card (its place on this page when it has others).
+  void promptCardWord(int mark, int glyph);
+  void deleteCardWord(const std::string& word, const std::string& excerpt);
+
+  // Jump marks, as EPUB's: every jump (contents, %, bookmark, card, scrub) leaves the view it came
+  // from, oldest first. Back returns to the newest until SETTINGS.jumpBackPages page turns; the
+  // toolbar shows them all as flags. Kept in the cache across a restart, consumed on open.
+  struct JumpMark {
+    uint32_t page = 0;
+    int16_t panel = -1;
+    uint16_t permille = 0;  // its flag on the toolbar's track
+  };
+  static constexpr int MAX_JUMP_MARKS = 5;
+  JumpMark jumpMarks[MAX_JUMP_MARKS] = {};
+  int jumpMarkCount = 0;
+  int turnsSinceJump = 0;
+  bool jumpBackArmed = false;
+  bool returnedToMark = false;     // settling after a return clears the other marks
+  bool overlayJumpMarked = false;  // a toolbar session's scrubs and steps leave one mark
+  bool canJumpBack() const { return jumpMarkCount > 0 && jumpBackArmed; }
+  uint16_t pagePermille(uint32_t page) const;
+  void pushJumpMark();
+  void dropJumpMarksAt(uint32_t page, int panel);
+  // Leaves a mark on this view, then goes to page (and panel).
+  void jumpTo(uint32_t page, int panel = -1);
+  void jumpBack();
+  void jumpToMark(int recent);
+  void clearJumpMarks();
+  void goToMark(const JumpMark& mark);
+  void notePageTurn();
+  void saveJumpMarks() const;
+  void loadJumpMarks();
+  bool statusBarBackTap() const;
+  static void removeBookmarkFromList(void* ctx, uint32_t key);
   bool showBookmarkMessage = false;
   bool bookmarkRemoved = false;
   unsigned long bookmarkMessageTime = 0;
@@ -310,6 +369,13 @@ class MangaReaderActivity final : public Activity {
   struct OutlineBox {
     int16_t x, y, w, h;
   };
+  // A card word's line in screen pixels: solid, or dotted where the gap to the next line is too
+  // narrow for a solid one to read apart from the text.
+  struct CardLine {
+    int16_t x, y, w, h;
+    bool dotted;
+  };
+  std::vector<CardLine> cardUnderlines;  // for the view drawn
   // Word selection on the page: an XOR outline around one word, stepped with the page keys;
   // Confirm looks it up. Main task writes under RenderLock; render() reads.
   bool wordSelect = false;
@@ -349,6 +415,11 @@ class MangaReaderActivity final : public Activity {
   static constexpr int kMaxGlossRangeChars = 8;        // the gloss box's CJK phrase cap, as in EPUB
 
   std::vector<const manga::TextBlock*> viewTextBlocks() const;
+  // Every character of the blocks with the page cell it is set in (a line's length split evenly
+  // into its cells), in the order hold and select index them. False when no line has geometry.
+  static bool buildViewCells(const std::vector<const manga::TextBlock*>& blocks, std::string& text,
+                             std::vector<uint32_t>& cps, std::vector<GlyphCell>& cells,
+                             std::vector<std::string>& blockText);
   // A hold at (x, y) in the drawn frame: the view character under it. False away from any line.
   bool holdTarget(int x, int y, int& glyph) const;
   // Builds the view's words and cells and enters selection on the word holding `glyph` (or the
@@ -443,6 +514,15 @@ class MangaReaderActivity final : public Activity {
   void openMenu();
   void onMenuAction(int action);
   std::string viewText(bool translation) const;
+  // Saved translations (<volume>.translations.md, as EPUB's): the page is the entry's spine and
+  // its panels the range, a panel [k, k+1) and the whole page [0, panel count).
+  PageTranslationStore xlat;
+  PageTranslationAnchor translationAnchor() const;
+  // The view's saved-translation mark: 0 none, 1 part, 2 whole, 3 an incomplete entry.
+  uint8_t translationCoverage() const;
+  // Shows the view's translation: a saved one, else the converter's, else a new one (saved).
+  // forceLive skips both (Translate again).
+  void openTranslation(bool forceLive);
   static bool canTranslateLive();
   void openPageList(bool toc);
   void openFlashcardList();

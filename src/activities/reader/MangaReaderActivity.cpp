@@ -48,6 +48,7 @@
 #include "WordSelectionScan.h"
 #include "activities/TouchFeedback.h"
 #include "activities/settings/TextSettingsActivity.h"
+#include "activities/util/ChoicePromptActivity.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -83,6 +84,8 @@ constexpr uint32_t PREFETCH_HEAP_FLOOR = 60000;
 constexpr uint32_t PREFETCH_TASK_STACK = 8192;
 constexpr const char* PANEL_CROP_SUBDIR = "panels";
 constexpr const char* BOOKMARKS_FILE = "/pagemarks.bin";
+constexpr uint32_t kBookmarkKeyedFlag = 0x80000000u;
+constexpr const char* JUMP_MARKS_FILE = "/jumpmarks.bin";
 constexpr const char* SOURCE_SIZE_FILE = "/source.size";
 
 uint32_t readU32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<uint32_t>(p[3]) << 24); }
@@ -137,8 +140,10 @@ void MangaReaderActivity::onEnter() {
   captureFrames();
   loadProgress();
   loadBookmarks();
+  loadJumpMarks();
   // This volume's own top/bottom bar toggles (Home key), as EPUB keeps them.
   ReaderStatusBar::load(book->getCachePath());
+  xlat.load(book->getFolder(), book->getCachePath());
   // The book's own bar text size or font.
   if (ReaderStatusBar::textOverridden()) sdFontSystem.syncStatusBarFonts(renderer);
 
@@ -234,6 +239,7 @@ void MangaReaderActivity::onExit() {
     prefetchTaskHandle = nullptr;
   }
   setPixelToneGamma(100);
+  if (book) saveJumpMarks();
   if (lookup) lookup->onExit();  // stops and joins the lookup task
   lookup.reset();
   restoreLookupDict();
@@ -403,7 +409,10 @@ void MangaReaderActivity::fillBarSpec(const uint32_t page, const int panel) {
   if (panel >= 0) {
     snprintf(drawSpec.panelInfo, sizeof(drawSpec.panelInfo), "%d/%d", panel + 1, static_cast<int>(panels.size()));
   }
-  drawSpec.bookmarked = std::binary_search(bookmarks.begin(), bookmarks.end(), page);
+  drawSpec.bookmarked = viewBookmarked(page, panel);
+  drawSpec.translatedMark = translationCoverage();
+  refreshCardMarks(page, panel);
+  drawSpec.backLabel = canJumpBack();
   drawSpec.bookTitle = displayTitle;
   drawSpec.chapterTitle = book->hasToc() ? book->getToc()[static_cast<size_t>(currentTocIndex())].title : std::string();
   // The swipe to the next view, drawn in the upright bar. Swipes are read in the frame on screen,
@@ -450,8 +459,11 @@ void MangaReaderActivity::drawReaderBars() {
   content.chapterTitle = drawSpec.chapterTitle.c_str();
   if (!drawSpec.autoTurn.empty()) content.autoTurnLabel = drawSpec.autoTurn.c_str();
   content.swipeHint = drawSpec.swipeHint;
-  GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Top, content);
+  // Page Marks may sit in either bar.
   content.bookmarked = drawSpec.bookmarked;
+  content.translatedMark = drawSpec.translatedMark;
+  content.backLabel = drawSpec.backLabel ? tr(STR_BACK) : nullptr;
+  GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Top, content);
   GUI.drawReaderStatusBar(renderer, ReaderStatusBarPosition::Bottom, content);
   renderer.setOrientation(drawn);
 }
@@ -609,6 +621,7 @@ void MangaReaderActivity::nextPage(const bool keepPanelMode) {
   if (currentPage + 1 < book->getPageCount()) {
     currentPage++;
     if (summaryPages < UINT16_MAX) ++summaryPages;
+    notePageTurn();
     commitReadingTime(STATS_CHECKPOINT_MIN_SECS);
     currentPanel = -1;
     viewMode = ViewMode::FullPage;
@@ -629,6 +642,7 @@ void MangaReaderActivity::nextPage(const bool keepPanelMode) {
 void MangaReaderActivity::prevPage(const bool keepPanelMode) {
   if (!book || currentPage == 0) return;
   currentPage--;
+  notePageTurn();
   currentPanel = -1;
   viewMode = ViewMode::FullPage;
   loadCurrentPagePanels();
@@ -655,6 +669,158 @@ void MangaReaderActivity::goToPage(const uint32_t page, const int panel) {
     viewMode = ViewMode::PanelZoom;
   }
   requestUpdate();
+}
+
+uint16_t MangaReaderActivity::pagePermille(const uint32_t page) const {
+  // The toolbar knob's formula, so a mark sits under the knob on its page.
+  const uint32_t count = pageCount();
+  return count > 1 ? static_cast<uint16_t>(std::min<uint64_t>(page * 1000ULL / (count - 1), 1000)) : 0;
+}
+
+void MangaReaderActivity::pushJumpMark() {
+  if (!book || atEndOfBook()) return;
+  const int panel = viewMode == ViewMode::PanelZoom ? currentPanel : -1;
+  turnsSinceJump = 0;
+  jumpBackArmed = true;
+  returnedToMark = false;
+  dropJumpMarksAt(currentPage, -1);  // one mark per page: a page left again moves to the newest slot
+  if (jumpMarkCount == MAX_JUMP_MARKS) {
+    std::copy(jumpMarks + 1, jumpMarks + MAX_JUMP_MARKS, jumpMarks);
+    jumpMarkCount--;
+  }
+  jumpMarks[jumpMarkCount++] = {currentPage, static_cast<int16_t>(panel), pagePermille(currentPage)};
+  SdDebugLog::log("MANGA", "jump mark push n=%d page=%u panel=%d", jumpMarkCount, static_cast<unsigned>(currentPage),
+                  panel);
+}
+
+void MangaReaderActivity::dropJumpMarksAt(const uint32_t page, int /*panel*/) {
+  int kept = 0;
+  for (int i = 0; i < jumpMarkCount; ++i) {
+    if (jumpMarks[i].page != page) jumpMarks[kept++] = jumpMarks[i];
+  }
+  jumpMarkCount = kept;
+}
+
+void MangaReaderActivity::jumpTo(const uint32_t page, const int panel) {
+  const uint32_t target = std::min(page, pageCount() > 0 ? pageCount() - 1 : 0);
+  if (target != currentPage) pushJumpMark();
+  goToPage(page, panel);
+}
+
+void MangaReaderActivity::goToMark(const JumpMark& mark) {
+  dropJumpMarksAt(mark.page, -1);  // the page landed on needs no flag
+  goToPage(mark.page, mark.panel);
+}
+
+void MangaReaderActivity::jumpBack() {
+  if (jumpMarkCount <= 0) return;
+  jumpMarkCount--;
+  turnsSinceJump = 0;
+  returnedToMark = true;
+  jumpBackArmed = jumpMarkCount > 0;
+  const JumpMark mark = jumpMarks[jumpMarkCount];
+  SdDebugLog::log("MANGA", "jump back n=%d -> page=%u panel=%d", jumpMarkCount, static_cast<unsigned>(mark.page),
+                  mark.panel);
+  goToMark(mark);
+}
+
+void MangaReaderActivity::jumpToMark(const int recent) {
+  if (recent < 0 || recent >= jumpMarkCount) return;
+  const int index = jumpMarkCount - 1 - recent;
+  const JumpMark mark = jumpMarks[index];
+  std::copy(jumpMarks + index + 1, jumpMarks + jumpMarkCount, jumpMarks + index);
+  jumpMarkCount--;
+  {
+    RenderLock lock(*this);
+    overlay = Overlay::None;
+    toolbarUi.reset();
+  }
+  discardOverlayPage();
+  pushJumpMark();  // the page being left, so the flag tap itself can be undone
+  returnedToMark = true;
+  SdDebugLog::log("MANGA", "jump mark tap #%d -> page=%u n=%d", index + 1, static_cast<unsigned>(mark.page),
+                  jumpMarkCount);
+  goToMark(mark);
+}
+
+void MangaReaderActivity::clearJumpMarks() {
+  SdDebugLog::log("MANGA", "jump marks cleared n=%d", jumpMarkCount);
+  jumpMarkCount = 0;
+  jumpBackArmed = false;
+  returnedToMark = false;
+}
+
+void MangaReaderActivity::notePageTurn() {
+  if (jumpMarkCount <= 0 || !(jumpBackArmed || returnedToMark)) return;
+  if (++turnsSinceJump < SETTINGS.jumpBackPages) return;
+  // Read on from a mark gone back to: the other marks have served. After a plain jump they stay
+  // on the toolbar; only Back stops returning.
+  if (returnedToMark) jumpMarkCount = 0;
+  jumpBackArmed = false;
+  returnedToMark = false;
+}
+
+bool MangaReaderActivity::statusBarBackTap() const {
+  const int barHeight = UITheme::getInstance().getStatusBarHeight(ReaderStatusBarPosition::Bottom);
+  if (barHeight <= 0) return false;
+  int x = 0;
+  int y = 0;
+  if (!mappedInput.wasScreenTapped(x, y)) return false;
+  int marginTop, marginRight, marginBottom, marginLeft;
+  renderer.getOrientedViewableTRBL(&marginTop, &marginRight, &marginBottom, &marginLeft);
+  return y >= renderer.getScreenHeight() - barHeight - marginBottom - 8;
+}
+
+// [count | armed 0x20 | returned 0x10] then count x (page u32, panel i16, permille u16), LE.
+void MangaReaderActivity::saveJumpMarks() const {
+  const std::string path = book->getCachePath() + JUMP_MARKS_FILE;
+  if (jumpMarkCount <= 0) {
+    Storage.remove(path.c_str());
+    return;
+  }
+  uint8_t data[1 + MAX_JUMP_MARKS * 8];
+  size_t size = 0;
+  data[size++] = static_cast<uint8_t>(jumpMarkCount | (jumpBackArmed ? 0x20 : 0) | (returnedToMark ? 0x10 : 0));
+  for (int i = 0; i < jumpMarkCount; i++) {
+    writeU32(data + size, jumpMarks[i].page);
+    size += 4;
+    const auto panel = static_cast<uint16_t>(jumpMarks[i].panel);
+    data[size++] = panel & 0xFF;
+    data[size++] = panel >> 8;
+    data[size++] = jumpMarks[i].permille & 0xFF;
+    data[size++] = jumpMarks[i].permille >> 8;
+  }
+  HalFile f;
+  if (!Storage.openFileForWrite("MANGA", path, f) || f.write(data, size) != size) {
+    LOG_ERR("MANGA", "Failed to save jump marks");
+  }
+}
+
+void MangaReaderActivity::loadJumpMarks() {
+  jumpMarkCount = 0;
+  const std::string path = book->getCachePath() + JUMP_MARKS_FILE;
+  if (!Storage.exists(path.c_str())) return;
+  {
+    HalFile f;
+    uint8_t data[1 + MAX_JUMP_MARKS * 8];
+    if (Storage.openFileForRead("MANGA", path, f)) {
+      const int size = f.read(data, sizeof(data));
+      const int count = size > 0 ? (data[0] & 0x0F) : 0;
+      if (count >= 1 && count <= MAX_JUMP_MARKS && size == 1 + count * 8) {
+        for (int i = 0; i < count; i++) {
+          const uint8_t* p = data + 1 + i * 8;
+          const uint32_t page = readU32(p);
+          if (page >= pageCount()) continue;
+          jumpMarks[jumpMarkCount++] = {page, static_cast<int16_t>(p[4] | (p[5] << 8)),
+                                        static_cast<uint16_t>(p[6] | (p[7] << 8))};
+        }
+        jumpBackArmed = jumpMarkCount > 0 && (data[0] & 0x20) != 0;
+        returnedToMark = jumpMarkCount > 0 && (data[0] & 0x10) != 0;
+      }
+    }
+  }
+  // Consumed once: an unclean shutdown must not bring back a stale set.
+  Storage.remove(path.c_str());
 }
 
 void MangaReaderActivity::toggleAutoPageTurn(const uint8_t option) {
@@ -735,6 +901,7 @@ void MangaReaderActivity::loop() {
   ReaderUtils::TouchPageTurn touch{};
   bool touchMenu = false;
   int holdGlyph = -1;
+  int holdCardMark = -1;
   int tapGlyph = -1;
   bool tapOnGloss = false;
   auto selectSwipe = MappedInputManager::SwipeDir::None;
@@ -750,6 +917,7 @@ void MangaReaderActivity::loop() {
         !holdTarget(holdX, holdY, holdGlyph)) {
       holdGlyph = -1;
     }
+    if (holdGlyph >= 0 && !selectionIsCurrent()) holdCardMark = cardMarkAt(holdGlyph);
     // In word select a tap on a bubble picks a word (or ends a phrase); read before the page turn.
     int tapX = 0;
     int tapY = 0;
@@ -772,6 +940,10 @@ void MangaReaderActivity::loop() {
     // Selecting already: the hold anchors a phrase there, as in EPUB.
     if (selectionIsCurrent()) {
       anchorRangeAt(holdGlyph);
+      return;
+    }
+    if (holdCardMark >= 0) {
+      promptCardWord(holdCardMark, holdGlyph);
       return;
     }
     // With the gloss box the hold only selects: the box shows the entry, Confirm opens it whole.
@@ -835,6 +1007,13 @@ void MangaReaderActivity::loop() {
     return;
   }
 
+  // After a jump, Back (or a tap on the bar's "« Back") returns to where it came from.
+  if (canJumpBack() && ((mappedInput.wasReleased(MappedInputManager::Button::Back) && !mappedInput.wasBackGesture() &&
+                         mappedInput.getHeldTime() < ReaderUtils::GO_BACK_OR_HOME_MS && !ignoreBackUntilRelease) ||
+                        (mappedInput.hasTouch() && statusBarBackTap()))) {
+    jumpBack();
+    return;
+  }
   // Back from a panel goes to its whole page; otherwise the usual reader Back.
   if (viewMode == ViewMode::PanelZoom && currentPageHasImage && !panelsOnlyMode &&
       mappedInput.wasReleased(MappedInputManager::Button::Back) && !mappedInput.wasBackGesture() &&
@@ -849,7 +1028,8 @@ void MangaReaderActivity::loop() {
   if (handleBackKey()) return;
 
   auto [prevTriggered, nextTriggered, fromTilt, fromSide] = ReaderUtils::detectPageTurn(mappedInput);
-  (void)fromSide;
+  // The key pressed, before Reverse swaps reading directions: a Bookmark & Sync hold goes by the key.
+  const bool backKey = prevTriggered;
   // Reverse Manga Page Turn: forward keys go back, for right-to-left reading. Touch already
   // follows the setting (detectTouchPageTurn's rtlBook).
   if (SETTINGS.reversePageTurn) std::swap(prevTriggered, nextTriggered);
@@ -871,8 +1051,27 @@ void MangaReaderActivity::loop() {
   }
 
   const unsigned long heldMs = (touch.prev || touch.next) ? touch.heldMs : mappedInput.getHeldTime();
-  const bool skipPages =
-      !fromTilt && SETTINGS.longPressButtonBehavior == SETTINGS.CHAPTER_SKIP && heldMs >= ReaderUtils::SKIP_HOLD_MS;
+  // Long-press behaviour is set separately for the side and front buttons, as in EPUB.
+  const uint8_t lpBehavior = fromSide ? SETTINGS.sideLongPressButtonBehavior : SETTINGS.longPressButtonBehavior;
+  const bool longPress = !fromTilt && heldMs >= ReaderUtils::SKIP_HOLD_MS;
+  if (longPress && lpBehavior == SETTINGS.BOOKMARK_AND_SYNC) {
+    // Hold back = toggle bookmark. Hold forward syncs in EPUB; a manga has no progress sync.
+    SdDebugLog::log("MANGA", "hold %s side=%d page=%u", backKey || touch.prev ? "back" : "fwd", fromSide ? 1 : 0,
+                    static_cast<unsigned>(currentPage));
+    if (backKey || touch.prev) {
+      toggleBookmark();
+      requestUpdate();
+    }
+    return;
+  }
+  if (longPress && lpBehavior == SETTINGS.ORIENTATION_CHANGE) {
+    const uint8_t count = SETTINGS.ORIENTATION_COUNT;
+    applyMenuOrientation(nextTriggered ? static_cast<uint8_t>((SETTINGS.orientation + count - 1) % count)
+                                       : static_cast<uint8_t>((SETTINGS.orientation + 1) % count));
+    requestUpdate();
+    return;
+  }
+  const bool skipPages = longPress && lpBehavior == SETTINGS.CHAPTER_SKIP;
   if (skipPages) {
     if (prevTriggered) {
       goToPage(currentPage >= SKIP_PAGE_COUNT ? currentPage - SKIP_PAGE_COUNT : 0);
@@ -1238,6 +1437,7 @@ void MangaReaderActivity::drawView() {
   // Only into the B/W frame: the gray planes never carry the outline, so inverting it again
   // restores the page exactly.
   if (renderer.getRenderMode() == GfxRenderer::BW) drawWordOutline();
+  drawCardUnderlines();
 
   drawReaderBars();
   drawGlossBox();
@@ -1572,7 +1772,7 @@ void MangaReaderActivity::onMenuAction(const int action) {
           [this](const ActivityResult& result) {
             if (!result.isCancelled) {
               if (const auto* pct = std::get_if<PercentResult>(&result.data)) {
-                goToPage(
+                jumpTo(
                     static_cast<uint32_t>(static_cast<uint64_t>(pageCount()) * std::clamp(pct->percent, 0, 100) / 100));
               }
             }
@@ -1675,21 +1875,9 @@ void MangaReaderActivity::onMenuAction(const int action) {
       startActivityForResult(std::move(stats), [this](const ActivityResult&) { requestUpdate(); });
       return;
     }
-    case MenuAction::TRANSLATE_PAGE: {
-      // The converter's stored translation when there is one, else a new one of the view's text.
-      std::string source = viewText(false);
-      std::string translated = viewText(true);
-      const bool stored = !translated.empty();
-      SdDebugLog::log("MANGA", "translate page=%u panel=%d src=%u stored=%d", static_cast<unsigned>(currentPage),
-                      currentPanel, static_cast<unsigned>(source.size()), stored ? 1 : 0);
-      if (stored || (!source.empty() && canTranslateLive())) {
-        startActivityForResultNoThrow<EpubReaderTranslationActivity>(
-            [this](const ActivityResult&) { requestUpdate(); }, renderer, mappedInput, std::move(source),
-            std::move(translated), false, stored ? StrId::STR_MANGA_TRANSLATION : StrId::STR_TRANSLATE_PAGE);
-        return;
-      }
-      break;
-    }
+    case MenuAction::TRANSLATE_PAGE:
+      openTranslation(false);
+      return;
     case MenuAction::SCREENSHOT: {
       RenderLock lock(*this);
       pendingScreenshot = true;
@@ -1738,7 +1926,7 @@ void MangaReaderActivity::openFlashcardList() {
     if (const auto* jump = result.isCancelled ? nullptr : std::get_if<FlashcardJumpResult>(&result.data)) {
       SdDebugLog::log("MANGA", "card go to page %u (%s)", static_cast<unsigned>(jump->spineIndex) + 1,
                       jump->word.c_str());
-      goToPage(jump->spineIndex, jump->panel);
+      jumpTo(jump->spineIndex, jump->panel);
       return;
     }
     requestUpdate();
@@ -1752,7 +1940,7 @@ void MangaReaderActivity::openPageList(const bool toc) {
     startActivityForResultNoThrow<MangaPageListActivity>(
         [this](const ActivityResult& result) {
           if (!result.isCancelled) {
-            if (const auto* page = std::get_if<PageResult>(&result.data)) goToPage(page->page);
+            if (const auto* page = std::get_if<PageResult>(&result.data)) jumpTo(page->page);
           }
           requestUpdate();
         },
@@ -1772,34 +1960,164 @@ void MangaReaderActivity::openPageList(const bool toc) {
     }
   } else {
     entries.reserve(bookmarks.size());
-    char label[32];
-    for (const uint32_t page : bookmarks) {
+    char label[48];
+    for (const uint32_t key : bookmarks) {
+      const uint32_t page = key >> 8;
+      const int panel = static_cast<int>(key & 0xFF) - 1;
       if (page <= currentPage) selected = static_cast<int>(entries.size());
-      snprintf(label, sizeof(label), tr(STR_PAGE_NUMBER_FORMAT), static_cast<unsigned>(page + 1));
-      entries.push_back({label, page});
+      if (panel >= 0) {
+        snprintf(label, sizeof(label), tr(STR_PANEL_PLACE_FORMAT), static_cast<unsigned>(panel + 1),
+                 static_cast<unsigned>(page + 1));
+      } else {
+        snprintf(label, sizeof(label), tr(STR_PAGE_NUMBER_FORMAT), static_cast<unsigned>(page + 1));
+      }
+      entries.push_back({label, page, panel, key});
     }
   }
-  startActivityForResultNoThrow<MangaPageListActivity>(
-      [this](const ActivityResult& result) {
-        if (!result.isCancelled) {
-          if (const auto* page = std::get_if<PageResult>(&result.data)) goToPage(page->page);
-        }
-        requestUpdate();
-      },
+  auto list = makeUniqueNoThrow<MangaPageListActivity>(
       renderer, mappedInput, toc ? StrId::STR_SELECT_CHAPTER : StrId::STR_BOOKMARKS,
       toc ? StrId::STR_NO_CHAPTERS : StrId::STR_NO_PAGE_BOOKMARKS, std::move(entries), selected);
+  if (!list) {
+    LOG_ERR("MANGA", "OOM: MangaPageListActivity");
+    requestUpdate();
+    return;
+  }
+  if (!toc) list->setRemover({this, &MangaReaderActivity::removeBookmarkFromList});
+  startActivityForResult(std::move(list), [this](const ActivityResult& result) {
+    if (!result.isCancelled) {
+      if (const auto* page = std::get_if<PageResult>(&result.data)) {
+        jumpTo(page->page, page->panel);
+        return;
+      }
+    }
+    requestUpdate();
+  });
+}
+
+void MangaReaderActivity::removeBookmarkFromList(void* ctx, const uint32_t key) {
+  auto* self = static_cast<MangaReaderActivity*>(ctx);
+  const auto it = std::lower_bound(self->bookmarks.begin(), self->bookmarks.end(), key);
+  if (it == self->bookmarks.end() || *it != key) return;
+  self->bookmarks.erase(it);
+  self->saveBookmarks();
+  SdDebugLog::log("MANGA", "bookmark deleted page=%u panel=%d", static_cast<unsigned>(key >> 8),
+                  static_cast<int>(key & 0xFF) - 1);
+}
+
+bool MangaReaderActivity::viewBookmarked(const uint32_t page, const int panel) const {
+  const auto first = std::lower_bound(bookmarks.begin(), bookmarks.end(), bookmarkKey(page, -1));
+  if (first == bookmarks.end() || (*first >> 8) != page) return false;
+  // A whole page shows its own mark or any of its panels'; a panel its own or the page's.
+  if (panel < 0 || *first == bookmarkKey(page, -1)) return true;
+  return std::binary_search(first, bookmarks.end(), bookmarkKey(page, panel));
+}
+
+PageTranslationAnchor MangaReaderActivity::translationAnchor() const {
+  PageTranslationAnchor anchor;
+  if (!book || atEndOfBook()) return anchor;
+  const auto panelCount = static_cast<uint32_t>(std::max<size_t>(panels.size(), 1));
+  const bool onePanel = viewMode == ViewMode::PanelZoom && currentPanel >= 0;
+  anchor.range = {static_cast<uint16_t>(std::min<uint32_t>(currentPage, 0xFFFF)),
+                  onePanel ? static_cast<uint32_t>(currentPanel) : 0,
+                  onePanel ? static_cast<uint32_t>(currentPanel) + 1 : panelCount};
+  const uint32_t count = book->getPageCount();
+  anchor.page = static_cast<uint16_t>(std::min<uint32_t>(currentPage + 1, 0xFFFF));
+  anchor.pageCount = static_cast<uint16_t>(std::min<uint32_t>(count, 0xFFFF));
+  anchor.percent = count > 0 ? static_cast<uint8_t>(std::min<uint32_t>((currentPage + 1) * 100 / count, 100)) : 0;
+  if (book->hasToc()) anchor.chapter = book->getToc()[static_cast<size_t>(currentTocIndex())].title;
+  anchor.bookPath = book->getFolder();
+  anchor.cachePath = book->getCachePath();
+  anchor.bookTitle = displayTitle;
+  anchor.bookAuthor = book->getAuthor();
+  anchor.language = book->getLanguage();
+  return anchor;
+}
+
+uint8_t MangaReaderActivity::translationCoverage() const {
+  if (xlat.empty()) return 0;
+  const PageTranslationAnchor anchor = translationAnchor();
+  if (!anchor.valid()) return 0;
+  const auto& r = anchor.range;
+  const auto cover = xlat.coverage(r.spine, r.a, r.b);
+  if (cover == page_translation::Coverage::None) return 0;
+  if (xlat.anyIncomplete(r.spine, r.a, r.b)) return 3;
+  return static_cast<uint8_t>(cover);
+}
+
+void MangaReaderActivity::openTranslation(const bool forceLive) {
+  std::string source = viewText(false);
+  std::string stored = forceLive ? std::string() : viewText(true);
+  PageTranslationAnchor anchor = translationAnchor();
+  const auto r = anchor.range;
+  const auto cover = anchor.valid() ? xlat.coverage(r.spine, r.a, r.b) : page_translation::Coverage::None;
+  SdDebugLog::log("MANGA", "translate page=%u panel=%d src=%u stored=%d saved=%d live=%d",
+                  static_cast<unsigned>(currentPage), currentPanel, static_cast<unsigned>(source.size()),
+                  stored.empty() ? 0 : 1, static_cast<int>(cover), forceLive ? 1 : 0);
+  // Back from a saved or new translation: the mark may have changed. Not cancelled = Translate again.
+  const auto afterTranslation = [this](const ActivityResult& result) {
+    if (book) xlat.load(book->getFolder(), book->getCachePath());
+    if (!result.isCancelled) {
+      openTranslation(true);
+      return;
+    }
+    requestUpdate();
+  };
+  if (!forceLive && cover != page_translation::Coverage::None) {
+    std::string original;
+    std::string translated;
+    SavedTranslationInfo info;
+    bool read = false;
+    {
+      RenderLock lock(*this);
+      read = PageTranslationStore::readOverlapping(anchor.bookPath, r.spine, r.a, r.b, original, translated, info);
+    }
+    if (read && !translated.empty()) {
+      startActivityForResultNoThrow<EpubReaderTranslationActivity>(
+          afterTranslation, renderer, mappedInput, source.empty() ? std::move(original) : std::move(source),
+          std::move(translated), false, StrId::STR_TRANSLATE_PAGE, std::move(anchor),
+          cover == page_translation::Coverage::Partial, info);
+      return;
+    }
+  }
+  if (!stored.empty()) {
+    // The converter's translation: shown as it is, not saved again.
+    startActivityForResultNoThrow<EpubReaderTranslationActivity>(
+        [this](const ActivityResult&) { requestUpdate(); }, renderer, mappedInput, std::move(source), std::move(stored),
+        false, StrId::STR_MANGA_TRANSLATION);
+    return;
+  }
+  if (!source.empty() && canTranslateLive()) {
+    startActivityForResultNoThrow<EpubReaderTranslationActivity>(afterTranslation, renderer, mappedInput,
+                                                                 std::move(source), "", false,
+                                                                 StrId::STR_TRANSLATE_PAGE, std::move(anchor));
+    return;
+  }
+  requestUpdate();
 }
 
 void MangaReaderActivity::toggleBookmark() {
   if (atEndOfBook()) return;
-  const auto it = std::lower_bound(bookmarks.begin(), bookmarks.end(), currentPage);
-  bookmarkRemoved = it != bookmarks.end() && *it == currentPage;
+  // Flips what the bar shows: a panel in zoom is marked alone; a whole page drops every mark on it.
+  const int panel = viewMode == ViewMode::PanelZoom ? currentPanel : -1;
+  bookmarkRemoved = viewBookmarked(currentPage, panel);
   if (bookmarkRemoved) {
-    bookmarks.erase(it);
+    const auto first = std::lower_bound(bookmarks.begin(), bookmarks.end(), bookmarkKey(currentPage, -1));
+    if (panel < 0) {
+      auto last = first;
+      while (last != bookmarks.end() && (*last >> 8) == currentPage) ++last;
+      bookmarks.erase(first, last);
+    } else {
+      // The panel's own mark, else the page's that it showed.
+      const auto own = std::lower_bound(first, bookmarks.end(), bookmarkKey(currentPage, panel));
+      bookmarks.erase(own != bookmarks.end() && *own == bookmarkKey(currentPage, panel) ? own : first);
+    }
   } else {
-    bookmarks.insert(it, currentPage);
+    const uint32_t key = bookmarkKey(currentPage, panel);
+    bookmarks.insert(std::lower_bound(bookmarks.begin(), bookmarks.end(), key), key);
     SessionTally::bump(SessionTally::get().bookmarks);
   }
+  SdDebugLog::log("MANGA", "bookmark %s page=%u panel=%d", bookmarkRemoved ? "removed" : "added",
+                  static_cast<unsigned>(currentPage), panel);
   saveBookmarks();
   showBookmarkMessage = true;
   bookmarkMessageTime = millis();
@@ -1811,13 +2129,17 @@ void MangaReaderActivity::loadBookmarks() {
   if (!Storage.openFileForRead("MANGA", book->getCachePath() + BOOKMARKS_FILE, f)) return;
   uint8_t head[4];
   if (f.read(head, sizeof(head)) != sizeof(head)) return;
-  const uint32_t count = std::min<uint32_t>(readU32(head), 4096);
+  // The count's top bit marks panel keys (page << 8 | panel + 1); without it each entry is a page.
+  const uint32_t rawCount = readU32(head);
+  const bool keyed = (rawCount & kBookmarkKeyedFlag) != 0;
+  const uint32_t count = std::min<uint32_t>(rawCount & ~kBookmarkKeyedFlag, 4096);
   bookmarks.reserve(count);
   for (uint32_t i = 0; i < count; i++) {
     uint8_t data[4];
     if (f.read(data, sizeof(data)) != sizeof(data)) break;
-    const uint32_t page = readU32(data);
-    if (page < pageCount()) bookmarks.push_back(page);
+    const uint32_t value = readU32(data);
+    const uint32_t key = keyed ? value : bookmarkKey(value, -1);
+    if ((key >> 8) < pageCount()) bookmarks.push_back(key);
   }
   std::sort(bookmarks.begin(), bookmarks.end());
   bookmarks.erase(std::unique(bookmarks.begin(), bookmarks.end()), bookmarks.end());
@@ -1835,10 +2157,10 @@ void MangaReaderActivity::saveBookmarks() const {
     return;
   }
   uint8_t data[4];
-  writeU32(data, static_cast<uint32_t>(bookmarks.size()));
+  writeU32(data, static_cast<uint32_t>(bookmarks.size()) | kBookmarkKeyedFlag);
   f.write(data, sizeof(data));
-  for (const uint32_t page : bookmarks) {
-    writeU32(data, page);
+  for (const uint32_t key : bookmarks) {
+    writeU32(data, key);
     f.write(data, sizeof(data));
   }
 }
@@ -1908,6 +2230,7 @@ void MangaReaderActivity::onPause() {
 }
 
 void MangaReaderActivity::onResume() {
+  cardMarksStale = true;  // a sub-screen may have added or deleted a card
   if (sessionStartMs == 0 || sessionPauseStartMs == 0) return;
   const unsigned long paused = millis() - sessionPauseStartMs;
   sessionStartMs += paused;
@@ -2199,15 +2522,10 @@ bool MangaReaderActivity::holdTarget(const int x, const int y, int& glyph) const
   return true;
 }
 
-bool MangaReaderActivity::enterWordSelect(const int glyph) {
-  if (!displayedMap.valid) return false;
-  const auto blocks = viewTextBlocks();
-
+bool MangaReaderActivity::buildViewCells(const std::vector<const manga::TextBlock*>& blocks, std::string& text,
+                                         std::vector<uint32_t>& cps, std::vector<GlyphCell>& cells,
+                                         std::vector<std::string>& blockText) {
   // Every character gets the cell it is set in: a line's length split evenly into its cells.
-  std::string text;
-  std::vector<uint32_t> cps;
-  std::vector<GlyphCell> cells;
-  std::vector<std::string> blockText;
   blockText.reserve(blocks.size());
   bool anyGeometry = false;
   for (size_t b = 0; b < blocks.size(); b++) {
@@ -2259,7 +2577,274 @@ bool MangaReaderActivity::enterWordSelect(const int glyph) {
     flushLine();
     blockText.push_back(std::move(flat));
   }
-  if (!anyGeometry) return false;
+  return anyGeometry;
+}
+
+namespace {
+// The place's page and panel: its last number is the 1-based page, the one before it (when there
+// is one) the 1-based panel, whatever words the translation sets round them.
+void parseMangaPlace(const char* field, const int len, int& page, int& panel) {
+  int end = len;
+  const auto numberBefore = [field, &end]() {
+    while (end > 0 && (field[end - 1] < '0' || field[end - 1] > '9')) end--;
+    int start = end;
+    while (start > 0 && field[start - 1] >= '0' && field[start - 1] <= '9' && end - start < 6) start--;
+    int value = 0;
+    for (int i = start; i < end; i++) value = value * 10 + (field[i] - '0');
+    const bool found = start < end;
+    end = start;
+    return found ? value : 0;
+  };
+  page = numberBefore();
+  panel = numberBefore();
+}
+
+bool isCjk(const uint32_t cp) { return cp >= 0x3040 && cp <= 0x9FFF; }
+}  // namespace
+
+void MangaReaderActivity::refreshCardMarks(const uint32_t page, const int panel) {
+  if (!SETTINGS.lookupUnderline || !book) {
+    cardMarks.clear();
+    cardUnderlines.clear();
+    return;
+  }
+  if (!cardMarksStale.exchange(false) && cardMarksPage == page && cardMarksPanel == panel) {
+    // Same view: only the screen mapping may have changed (a turn, a zoom).
+  } else {
+    cardMarksPage = page;
+    cardMarksPanel = panel;
+    cardMarks.clear();
+    struct Ctx {
+      uint32_t page;
+      std::vector<CardMark> found;  // candidates: word + excerpt; matched against the text below
+    } ctx{page, {}};
+    FlashcardDeck::forEachCardAnchor(
+        book->getCachePath(),
+        [](void* raw, const char* word, const int wordLen, const char* title, const int titleLen, int, int,
+           const char* excerpt, const int excerptLen) {
+          auto* c = static_cast<Ctx*>(raw);
+          int placePage = 0;
+          int placePanel = 0;
+          parseMangaPlace(title, titleLen, placePage, placePanel);
+          if (placePage <= 0 || static_cast<uint32_t>(placePage - 1) != c->page || c->found.size() >= 64) return true;
+          CardMark m;
+          m.word.assign(word, static_cast<size_t>(wordLen));
+          m.excerpt.assign(excerpt, static_cast<size_t>(std::max(0, excerptLen)));
+          c->found.push_back(std::move(m));
+          return true;
+        },
+        &ctx);
+    if (!ctx.found.empty()) {
+      std::string text;
+      std::vector<uint32_t> cps;
+      std::vector<GlyphCell> cells;
+      std::vector<std::string> blockText;
+      buildViewCells(viewTextBlocks(), text, cps, cells, blockText);
+      // The card's word as the page prints it: the word itself, else its form in the excerpt, else
+      // (a Japanese word saved in its dictionary form) its stem, down to two characters.
+      const auto findIn = [&](const std::vector<uint32_t>& needle, uint16_t& at) {
+        if (needle.empty() || needle.size() > cps.size()) return false;
+        for (size_t i = 0; i + needle.size() <= cps.size(); i++) {
+          if (!std::equal(needle.begin(), needle.end(), cps.begin() + static_cast<std::ptrdiff_t>(i))) continue;
+          if (cells[i].block != cells[i + needle.size() - 1].block) continue;  // across two bubbles
+          at = static_cast<uint16_t>(i);
+          return true;
+        }
+        return false;
+      };
+      cardMarks.reserve(ctx.found.size());
+      for (auto& m : ctx.found) {
+        std::vector<uint32_t> needle = decodeUtf8(m.word);
+        uint16_t at = 0;
+        bool hit = findIn(needle, at);
+        if (!hit) {
+          int surfaceLen = 0;
+          const char* surface =
+              FlashcardDeck::findSurfaceForm(m.word.c_str(), static_cast<int>(m.word.size()), m.excerpt.c_str(),
+                                             static_cast<int>(m.excerpt.size()), &surfaceLen);
+          if (surface && surfaceLen > 0) {
+            needle = decodeUtf8(std::string(surface, static_cast<size_t>(surfaceLen)));
+            hit = findIn(needle, at);
+          }
+        }
+        if (!hit) {
+          needle = decodeUtf8(m.word);
+          while (!hit && needle.size() > 2 && isCjk(needle.front())) {
+            needle.pop_back();
+            hit = findIn(needle, at);
+          }
+        }
+        if (!hit) continue;
+        m.glyph = at;
+        m.len = static_cast<uint16_t>(needle.size());
+        cardMarks.push_back(std::move(m));
+      }
+    }
+    SdDebugLog::log("MANGA", "card marks page=%u panel=%d candidates=%u shown=%u", static_cast<unsigned>(page), panel,
+                    static_cast<unsigned>(ctx.found.size()), static_cast<unsigned>(cardMarks.size()));
+  }
+
+  // Screen rects: a line along each line the word is set on, right of a vertical column and
+  // under a horizontal line.
+  cardUnderlines.clear();
+  const HoldMap& m = displayedMap;
+  if (cardMarks.empty() || !m.valid || m.sw <= 0 || m.sh <= 0) return;
+  const auto blocks = viewTextBlocks();
+  std::string text;
+  std::vector<uint32_t> cps;
+  std::vector<GlyphCell> cells;
+  std::vector<std::string> blockText;
+  if (!buildViewCells(blocks, text, cps, cells, blockText)) return;
+  auto toX = [&](int px) { return m.dx + static_cast<int>(static_cast<int64_t>(px - m.sx) * m.dw / m.sw); };
+  auto toY = [&](int py) { return m.dy + static_cast<int>(static_cast<int64_t>(py - m.sy) * m.dh / m.sh); };
+  constexpr int kGap = 2;
+  constexpr int kThick = 2;
+  // The nearest edge of any other line of the view past `edge` (right of a vertical column, below
+  // a horizontal line) that overlaps [lo, hi) across it; -1 = none.
+  const auto nextLineEdge = [&blocks](const bool vertical, const int edge, const int lo, const int hi) {
+    int best = -1;
+    for (const auto* block : blocks) {
+      for (const auto& lb : block->lines) {
+        const int near = vertical ? lb.x : lb.y;
+        const int a = vertical ? lb.y : lb.x;
+        const int b = a + (vertical ? lb.h : lb.w);
+        if (near < edge || b <= lo || a >= hi) continue;
+        if (best < 0 || near < best) best = near;
+      }
+    }
+    return best;
+  };
+  for (const auto& mark : cardMarks) {
+    size_t g = mark.glyph;
+    const size_t end = std::min(cells.size(), static_cast<size_t>(mark.glyph) + mark.len);
+    while (g < end) {
+      const GlyphCell& first = cells[g];
+      if (first.block < 0) {
+        g++;
+        continue;
+      }
+      int x1 = first.x, y1 = first.y, x2 = first.x + first.w, y2 = first.y + first.h;
+      size_t h = g + 1;
+      while (h < end && cells[h].block == first.block && cells[h].line == first.line) {
+        x1 = std::min<int>(x1, cells[h].x);
+        y1 = std::min<int>(y1, cells[h].y);
+        x2 = std::max<int>(x2, cells[h].x + cells[h].w);
+        y2 = std::max<int>(y2, cells[h].y + cells[h].h);
+        h++;
+      }
+      const bool vertical = blocks[static_cast<size_t>(first.block)]->vertical;
+      const int sx1 = toX(x1), sy1 = toY(y1), sx2 = toX(x2), sy2 = toY(y2);
+      // Where the line goes across the text: past the word's own line, centred in the gap to the
+      // next line when there is one; 1 px when the gap is narrow, dotted when it is narrower still.
+      const int next = vertical ? nextLineEdge(true, x2, y1, y2) : nextLineEdge(false, y2, x1, x2);
+      const int from = vertical ? sx2 : sy2;
+      int pos = from + kGap;
+      int thick = kThick;
+      bool dotted = false;
+      if (next >= 0) {
+        const int gap = (vertical ? toX(next) : toY(next)) - from;
+        thick = gap >= 5 ? 2 : 1;
+        dotted = gap < 3;
+        pos = from + std::max(0, gap - thick) / 2;
+      }
+      if (vertical) {
+        cardUnderlines.push_back({static_cast<int16_t>(pos), static_cast<int16_t>(sy1), static_cast<int16_t>(thick),
+                                  static_cast<int16_t>(std::max(1, sy2 - sy1)), dotted});
+      } else {
+        cardUnderlines.push_back({static_cast<int16_t>(sx1), static_cast<int16_t>(pos),
+                                  static_cast<int16_t>(std::max(1, sx2 - sx1)), static_cast<int16_t>(thick), dotted});
+      }
+      g = h;
+    }
+  }
+}
+
+void MangaReaderActivity::drawCardUnderlines() const {
+  // A turned view's renderer is already turned: the rects are in its frame, as the outline's are.
+  constexpr int kDot = 2;  // dotted: 2 px on, 2 px off
+  for (const auto& r : cardUnderlines) {
+    if (!r.dotted) {
+      renderer.fillRect(r.x, r.y, r.w, r.h, true);
+      continue;
+    }
+    const bool alongY = r.h > r.w;
+    const int length = alongY ? r.h : r.w;
+    for (int at = 0; at < length; at += 2 * kDot) {
+      const int run = std::min(kDot, length - at);
+      if (alongY) {
+        renderer.fillRect(r.x, r.y + at, r.w, run, true);
+      } else {
+        renderer.fillRect(r.x + at, r.y, run, r.h, true);
+      }
+    }
+  }
+}
+
+int MangaReaderActivity::cardMarkAt(const int glyph) const {
+  for (size_t i = 0; i < cardMarks.size(); i++) {
+    if (glyph >= cardMarks[i].glyph && glyph < cardMarks[i].glyph + cardMarks[i].len) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+void MangaReaderActivity::promptCardWord(const int mark, const int glyph) {
+  std::string word;
+  std::string excerpt;
+  {
+    RenderLock lock(*this);
+    if (mark < 0 || mark >= static_cast<int>(cardMarks.size())) return;
+    word = cardMarks[static_cast<size_t>(mark)].word;
+    excerpt = cardMarks[static_cast<size_t>(mark)].excerpt;
+  }
+  SdDebugLog::log("MANGA", "card word hold: %s", word.c_str());
+  startActivityForResultNoThrow<ChoicePromptActivity>(
+      [this, word, excerpt, glyph](const ActivityResult& result) {
+        const auto* menu = result.isCancelled ? nullptr : std::get_if<MenuResult>(&result.data);
+        if (!menu) {
+          requestUpdate();
+          return;
+        }
+        if (menu->action == ChoicePromptActivity::ACTION_PRIMARY) {
+          if (enterWordSelect(glyph) && !gloss) lookUpSelectedWord();
+          return;
+        }
+        // Delete: a tap on it still asks, as everywhere on the reading side.
+        const bool otherPlaces = FlashcardDeck::placeCount(book->getCachePath(), word) > 1;
+        startActivityForResultNoThrow<ConfirmationActivity>(
+            [this, word, excerpt](const ActivityResult& res) {
+              if (!res.isCancelled) deleteCardWord(word, excerpt);
+              requestUpdate();
+            },
+            renderer, mappedInput, otherPlaces ? tr(STR_REMOVE_PLACE_TITLE) : tr(STR_FLASHCARD_DELETE_TITLE), word);
+      },
+      renderer, mappedInput, word, "", tr(STR_LOOKUP_SHORT), tr(STR_DELETE));
+}
+
+void MangaReaderActivity::deleteCardWord(const std::string& word, const std::string& excerpt) {
+  const std::string cachePath = book->getCachePath();
+  // A card saved on other pages too loses only this page.
+  const int place =
+      FlashcardDeck::placeCount(cachePath, word) > 1
+          ? FlashcardDeck::placeIndexOf(cachePath, word, excerpt.c_str(), static_cast<int>(excerpt.size()))
+          : -1;
+  if (place >= 0 && FlashcardDeck::removePlace(cachePath, word, place)) {
+    SdDebugLog::log("MANGA", "card place %d removed: %s", place, word.c_str());
+  } else {
+    FlashcardDeck::remove(cachePath, word);
+    FlashcardDeck::clearEnrollCooldown();
+    SdDebugLog::log("MANGA", "card deleted: %s", word.c_str());
+  }
+  cardMarksStale = true;
+}
+
+bool MangaReaderActivity::enterWordSelect(const int glyph) {
+  if (!displayedMap.valid) return false;
+  const auto blocks = viewTextBlocks();
+  std::string text;
+  std::vector<uint32_t> cps;
+  std::vector<GlyphCell> cells;
+  std::vector<std::string> blockText;
+  if (!buildViewCells(blocks, text, cps, cells, blockText)) return false;
 
   // The words come from the same segmentation EPUB word select uses, so what is outlined is what
   // Confirm looks up. A view is a few bubbles: scanning it all is quick.
@@ -2835,6 +3420,10 @@ void MangaReaderActivity::discardOverlayPage() {
 
 void MangaReaderActivity::openOverlay(const Overlay target) {
   mappedInput.resetHomeButtonInput();
+  if (target == Overlay::Toolbar) {
+    overlayJumpMarked = false;
+    dropJumpMarksAt(currentPage, -1);  // the page on show needs no flag
+  }
   if (target == Overlay::Contents && !book->hasToc()) {
     // No contents in this volume: its pages are the list.
     closeOverlay();
@@ -2935,6 +3524,8 @@ void MangaReaderActivity::renderOverlay() {
     model.chapterTitle = title.c_str();
     model.pageInfo = pageInfo.c_str();
     model.progressPermille = count > 1 ? static_cast<int>((page - 1) * 1000ULL / (count - 1)) : 0;
+    model.markCount = std::min(jumpMarkCount, ReaderToolbarUi::kMaxMarks);
+    for (int i = 0; i < model.markCount; ++i) model.markPermille[i] = jumpMarks[jumpMarkCount - 1 - i].permille;
     toolbarUi->setModel(model);
     toolbarUi->render();
     return;
@@ -3078,6 +3669,8 @@ void MangaReaderActivity::handleOverlayInput() {
   };
   // Prev/next: a contents entry at a time, or SKIP_PAGE_COUNT pages without contents.
   const auto stepSection = [this](const int dir) {
+    if (!overlayJumpMarked) pushJumpMark();
+    overlayJumpMarked = true;
     if (book->hasToc()) {
       const auto& toc = book->getToc();
       const int index = currentTocIndex();
@@ -3118,10 +3711,20 @@ void MangaReaderActivity::handleOverlayInput() {
         return;
       case ReaderToolbarUi::Event::Scrub: {
         const uint32_t count = pageCount();
-        if (count > 0)
+        if (count > 0) {
+          if (!overlayJumpMarked) pushJumpMark();
+          overlayJumpMarked = true;
           goToPage(static_cast<uint32_t>((static_cast<uint64_t>(routed.permille) * (count - 1) + 500) / 1000));
+        }
         return;
       }
+      case ReaderToolbarUi::Event::JumpMark:
+        jumpToMark(routed.value);
+        return;
+      case ReaderToolbarUi::Event::ClearMarks:
+        clearJumpMarks();
+        fastRedraw();
+        return;
       default:
         break;
     }
@@ -3276,7 +3879,7 @@ void MangaReaderActivity::activateOverlayRow() {
       toolbarUi.reset();
     }
     discardOverlayPage();
-    goToPage(page);
+    jumpTo(page);
     return;
   }
   if (overlay == Overlay::More) {

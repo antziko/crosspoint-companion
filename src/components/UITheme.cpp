@@ -342,11 +342,19 @@ int UITheme::getStatusBarFontId(const ReaderStatusBarConfig& config) {
 }
 
 int UITheme::getStatusBarIconDrop(const ReaderStatusBarConfig& config) {
-  // 6 px is right for the small font; other sizes move by half their ascender difference.
+  // 6 px is right for the small font; another font moves by how far its digits' middle sits from
+  // the small font's. The ascender alone misses fonts whose digits sit higher or lower in the line.
   constexpr int kSmallFontDrop = 6;
-  const int diff =
-      renderer.getFontAscenderSize(getStatusBarFontId(config)) - renderer.getFontAscenderSize(SMALL_FONT_ID);
-  return std::max(0, kSmallFontDrop + diff / 2);
+  const auto digitMiddle = [](const int fontId) {
+    int left = 0, width = 0, top = 0, height = 0;
+    const int ascender = renderer.getFontAscenderSize(fontId);
+    if (renderer.getGlyphMetrics(fontId, '0', EpdFontFamily::REGULAR, &left, &width, &top, &height) && height > 0 &&
+        top > 0 && top <= ascender + 2) {
+      return ascender - top + height / 2;
+    }
+    return ascender / 2;
+  };
+  return std::max(0, kSmallFontDrop + digitMiddle(getStatusBarFontId(config)) - digitMiddle(SMALL_FONT_ID));
 }
 
 int UITheme::getStatusBarOffsetY(const GfxRenderer& renderer) {
