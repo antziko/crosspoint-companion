@@ -210,23 +210,27 @@ void Builder::finish(const bool reverse, std::vector<uint32_t>& order, std::vect
   for (const Entry* e = begin; e != end; ++e) order.push_back(e->offset);
 
   if (sort == Sort::Author && groups) {
-    // Groups: runs of one authorHash; the books with no author form one run of their own.
+    // Groups: runs of one authorHash; the books with no author form one run of their own. A
+    // series is a group from its first volume (outside a search, which shows only what matched).
+    const auto seriesRun = [this](const Entry& e) {
+      return withSeries && tags[e.seq].key != 0 && tags[e.seq].key == e.authorHash;
+    };
     const auto sameGroup = [](const Entry& a, const Entry& b) { return a.authorHash == b.authorHash; };
     size_t runs = 0;
     for (size_t i = 0; i < count;) {
       size_t j = i + 1;
       while (j < count && sameGroup(begin[j], begin[i])) j++;
-      if (j - i >= 2) runs++;
+      if (j - i >= 2 || seriesRun(begin[i])) runs++;
       i = j;
     }
     groups->reserve(runs);
     for (size_t i = 0; i < count;) {
       size_t j = i + 1;
       while (j < count && sameGroup(begin[j], begin[i])) j++;
-      if (j - i >= 2) {
+      if (j - i >= 2 || seriesRun(begin[i])) {
         Group g;
         g.key = begin[i].authorHash;
-        g.series = withSeries && tags[begin[i].seq].key != 0 && tags[begin[i].seq].key == g.key;
+        g.series = seriesRun(begin[i]);
         g.first = static_cast<uint16_t>(i);
         g.count = static_cast<uint16_t>(j - i);
         groups->push_back(g);
@@ -249,20 +253,22 @@ void Builder::gatherSeries(std::vector<uint16_t>& seqs, std::vector<Group>* grou
   for (size_t s = 0; s < count; s++) {
     if (tags[s].key != 0) members.push_back(static_cast<uint16_t>(s));
   }
-  if (members.size() < 2) return;
+  // A series is a group from its first volume, except in a search, which shows only what matched.
+  const size_t minVolumes = foldedQuery.empty() ? 1 : 2;
+  if (members.size() < minVolumes) return;
   std::sort(members.begin(), members.end(), [this](const uint16_t a, const uint16_t b) {
     if (tags[a].key != tags[b].key) return tags[a].key < tags[b].key;
     if (tags[a].vol != tags[b].vol) return tags[a].vol < tags[b].vol;
     return a < b;
   });
-  // runOf[seq]: start of the seq's run in `members` when the run has two or more volumes.
+  // runOf[seq]: start of the seq's run in `members` when the run has minVolumes or more.
   constexpr uint16_t NONE = 0xFFFF;
   std::vector<uint16_t> runOf(count, NONE);
   bool any = false;
   for (size_t i = 0; i < members.size();) {
     size_t j = i + 1;
     while (j < members.size() && tags[members[j]].key == tags[members[i]].key) j++;
-    if (j - i >= 2) {
+    if (j - i >= minVolumes) {
       for (size_t k = i; k < j; k++) runOf[members[k]] = static_cast<uint16_t>(i);
       any = true;
     }

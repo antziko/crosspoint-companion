@@ -46,8 +46,7 @@ struct ReaderStatusBarContent {
   const char* printedPage = nullptr;    // the printed book's page label, when the book has a page list
   const char* pagePrefix = nullptr;     // leads the page count ("3/5 · 12/180": a manga panel, then its page)
   const char* autoTurnLabel = nullptr;  // bottom bar: replaces the centre item while auto-turn runs
-  int8_t swipeHint = -1;            // bottom bar: an arrow replacing the centre item (0 up, 1 right, 2 down, 3 left)
-  const char* backLabel = nullptr;  // bottom bar: leads the left cluster after a followed link
+  const char* backLabel = nullptr;      // bottom bar: leads the left cluster after a followed link
   bool bookmarked = false;
   bool returnMark = false;
   bool quoted = false;

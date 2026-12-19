@@ -415,7 +415,7 @@ void MangaReaderActivity::fillBarSpec(const uint32_t page, const int panel) {
   drawSpec.backLabel = canJumpBack();
   drawSpec.bookTitle = displayTitle;
   drawSpec.chapterTitle = book->hasToc() ? book->getToc()[static_cast<size_t>(currentTocIndex())].title : std::string();
-  // The swipe to the next view, drawn in the upright bar only when it is up: on a turned view,
+  // The swipe to the next view, marked (drawSwipeHandle) only when it is up: on a turned view,
   // whose left edge is the upright top. Swipes are read in the frame on screen, where left (right
   // when reversed) is next; the usual sideways swipe needs no hint.
   drawSpec.swipeHint = -1;
@@ -946,7 +946,7 @@ void MangaReaderActivity::loop() {
       return;
     }
     if (holdCardMark >= 0) {
-      promptCardWord(holdCardMark, holdGlyph);
+      selectCardWord(holdCardMark, holdGlyph);
       return;
     }
     // With the gloss box the hold only selects: the box shows the entry, Confirm opens it whole.
@@ -1452,15 +1452,30 @@ void MangaReaderActivity::drawView() {
   }
   // Only into the B/W frame: the gray planes never carry the outline, so inverting it again
   // restores the page exactly.
-  if (renderer.getRenderMode() == GfxRenderer::BW) {
-    drawWordOutline();
-    if (!wordSelect) invertBoxes(landingBoxes);
-  }
+  if (renderer.getRenderMode() == GfxRenderer::BW) drawWordOutline();
+  if (!wordSelect) drawLandingFrame();
   drawCardUnderlines();
   drawSwipeHandle();
 
   drawReaderBars();
   drawGlossBox();
+}
+
+// A card's Go to page frames its word: black with a white rim, drawn in every pass as the
+// underline is, so a gray page keeps its gray.
+void MangaReaderActivity::drawLandingFrame() const {
+  constexpr int kLine = 2;
+  const bool ink = !renderer.picturesPreInverted();
+  for (const auto& b : landingBoxes) {
+    if (b.w <= 2 * kLine || b.h <= 2 * kLine) continue;
+    for (int i = 0; i < kLine + 2; i++) {
+      // Rim outside and inside the line, then the line.
+      const bool black = i >= 1 && i <= kLine;
+      const int x = b.x - 1 + i, y = b.y - 1 + i, w = b.w + 2 - 2 * i, h = b.h + 2 - 2 * i;
+      if (w <= 0 || h <= 0) break;
+      renderer.drawRect(x, y, w, h, black ? ink : !ink);
+    }
+  }
 }
 
 void MangaReaderActivity::presentView(const bool monochrome, const bool deferGray, const bool grayOnly) {
@@ -1771,6 +1786,13 @@ void MangaReaderActivity::launchMenu() {
       },
       renderer, mappedInput, displayTitle, page, total, percent, static_cast<uint8_t>(SETTINGS.orientation),
       std::move(items), panelViewLabel());
+}
+
+StrId MangaReaderActivity::swipeHintLabel() const {
+  return swipeHintMode == kHintNextOnly   ? StrId::STR_HINT_NEXT_ONLY
+         : swipeHintMode == kHintBackOnly ? StrId::STR_HINT_BACK_ONLY
+         : swipeHintMode == kHintOff      ? StrId::STR_STATE_OFF
+                                          : StrId::STR_HINT_BOTH;
 }
 
 StrId MangaReaderActivity::panelViewLabel() const {
@@ -2203,20 +2225,21 @@ void MangaReaderActivity::saveBookmarks() const {
 // ---- Progress ----
 
 // 8 bytes, as matcha writes them: page u32 (page count = finished), panel i16, Panels Only,
-// panel prefetch armed.
+// panel prefetch armed; then the page count u32 and the Swipe Hint mode.
 void MangaReaderActivity::saveProgress() const {
   if (!book) return;
   const uint32_t count = book->getPageCount();
   const bool finished = currentPage >= count || (openedFinished && count > 0 && currentPage == count - 1);
   // Bytes 8-11: the page count, so screens without the open book (Home, Library) can show
   // progress for a .matcha zip, whose panels.idx is not a file on the card.
-  uint8_t data[12];
+  uint8_t data[13];
   writeU32(data, finished ? count : currentPage);
   writeU32(data + 8, count);
   const auto panelVal = static_cast<int16_t>(currentPanel);
   memcpy(data + 4, &panelVal, sizeof(panelVal));
   data[6] = panelView;
   data[7] = panelPrefetchArmed ? 1 : 0;
+  data[12] = swipeHintMode;
   if (!ProgressFile::writeAtomic(book->getCachePath(), data, sizeof(data))) {
     LOG_ERR("MANGA", "Failed to save progress: page %u", static_cast<unsigned>(currentPage));
   }
@@ -2225,9 +2248,10 @@ void MangaReaderActivity::saveProgress() const {
 void MangaReaderActivity::loadProgress() {
   HalFile f;
   if (!Storage.openFileForRead("MANGA", book->getCachePath() + "/progress.bin", f)) return;
-  uint8_t data[8] = {};
+  uint8_t data[13] = {};
   const int bytesRead = f.read(data, sizeof(data));
   if (bytesRead < 6) return;
+  swipeHintMode = bytesRead >= 13 && data[12] <= kHintOff ? data[12] : kHintBoth;
   currentPage = readU32(data);
   int16_t panelVal = 0;
   memcpy(&panelVal, data + 4, sizeof(panelVal));
@@ -2755,18 +2779,29 @@ void MangaReaderActivity::refreshCardMarks(const uint32_t page, const int panel)
       buildViewCells(viewTextBlocks(), text, cps, cells, blockText);
       // The card's word as the page prints it: the word itself, else its form in the excerpt, else
       // (a Japanese word saved in its dictionary form) its stem, down to two characters.
+      // The bubble the card was saved from: its excerpt is that bubble's text.
+      int homeBlock = -1;
       const auto findIn = [&](const std::vector<uint32_t>& needle, uint16_t& at) {
         if (needle.empty() || needle.size() > cps.size()) return false;
+        bool found = false;
         for (size_t i = 0; i + needle.size() <= cps.size(); i++) {
           if (!std::equal(needle.begin(), needle.end(), cps.begin() + static_cast<std::ptrdiff_t>(i))) continue;
           if (cells[i].block != cells[i + needle.size() - 1].block) continue;  // across two bubbles
-          at = static_cast<uint16_t>(i);
-          return true;
+          if (!found || cells[i].block == homeBlock) at = static_cast<uint16_t>(i);
+          found = true;
+          if (homeBlock < 0 || cells[i].block == homeBlock) return true;
         }
-        return false;
+        return found;
       };
       cardMarks.reserve(ctx.found.size());
       for (auto& m : ctx.found) {
+        homeBlock = -1;
+        for (size_t b = 0; b < blockText.size() && !m.excerpt.empty(); b++) {
+          if (blockText[b] == m.excerpt) {
+            homeBlock = static_cast<int>(b);
+            break;
+          }
+        }
         std::vector<uint32_t> needle = decodeUtf8(m.word);
         uint16_t at = 0;
         bool hit = findIn(needle, at);
@@ -2815,6 +2850,18 @@ void MangaReaderActivity::layoutCardUnderlines() {
   if (!buildViewCells(blocks, text, cps, cells, blockText)) return;
   auto toX = [&](int px) { return m.dx + static_cast<int>(static_cast<int64_t>(px - m.sx) * m.dw / m.sw); };
   auto toY = [&](int py) { return m.dy + static_cast<int>(static_cast<int64_t>(py - m.sy) * m.dh / m.sh); };
+  // A line's ink edge on the underline side, when this view's ink is measured.
+  const bool inkLive = inkKey == currentInkKey();
+  std::vector<uint16_t> lineBase;  // flat index of each block's first line
+  lineBase.reserve(blocks.size());
+  for (size_t b = 0, flat = 0; b < blocks.size(); flat += blocks[b]->lines.size(), b++) {
+    lineBase.push_back(static_cast<uint16_t>(flat));
+  }
+  const auto inkEdge = [&](const int block, const int line) -> int {
+    if (!inkLive || block < 0 || block >= static_cast<int>(lineBase.size()) || line < 0) return -1;
+    const size_t flat = lineBase[static_cast<size_t>(block)] + static_cast<size_t>(line);
+    return flat < inkEdgeAt.size() && inkEdgeAt[flat] != kNoInk ? inkEdgeAt[flat] : -1;
+  };
   constexpr int kGap = 1;
   constexpr int kThick = 2;
   // The nearest edge of any other line of the view past `edge` (left of a vertical column, below a
@@ -2852,12 +2899,20 @@ void MangaReaderActivity::layoutCardUnderlines() {
         h++;
       }
       const bool vertical = blocks[static_cast<size_t>(first.block)]->vertical;
-      const int sx1 = toX(x1), sy1 = toY(y1), sx2 = toX(x2), sy2 = toY(y2);
+      int sx1 = toX(x1), sy1 = toY(y1), sx2 = toX(x2), sy2 = toY(y2);
+      // The OCR box carries slack round the lettering: the line goes beside the printed ink. The
+      // landing frame keeps the box.
+      const int bx1 = sx1, by2 = sy2;
+      const int edgeDiag = inkEdge(first.block, first.line);
+      if (const int edge = edgeDiag; edge >= 0) {
+        if (vertical && toX(edge) > sx1 && toX(edge) < sx2) sx1 = toX(edge);
+        if (!vertical && toY(edge) < sy2 && toY(edge) > sy1) sy2 = toY(edge);
+      }
       if (!landingCard.empty() && mark.word == landingCard) {
         constexpr int kPad = 3;  // as the selection outline
-        landingBoxes.push_back({static_cast<int16_t>(sx1 - kPad), static_cast<int16_t>(sy1 - kPad),
-                                static_cast<int16_t>(sx2 - sx1 + 2 * kPad),
-                                static_cast<int16_t>(sy2 - sy1 + 2 * kPad)});
+        landingBoxes.push_back({static_cast<int16_t>(bx1 - kPad), static_cast<int16_t>(sy1 - kPad),
+                                static_cast<int16_t>(sx2 - bx1 + 2 * kPad),
+                                static_cast<int16_t>(by2 - sy1 + 2 * kPad)});
       }
       // Beside the word as the book reader marks it (VerticalPageMarks, PageMarks): left of a
       // vertical column, clear of its furigana on the right, and under a horizontal line; 1 px
@@ -2872,6 +2927,12 @@ void MangaReaderActivity::layoutCardUnderlines() {
           pos = vertical ? toX(next) + std::max(0, gap - thick) / 2 : sy2 + std::max(0, gap - thick) / 2;
         }
       }
+      SdDebugLog::log("ULDIAG",
+                      "%s v=%d blk=%d ln=%d box=%d,%d-%d,%d edge=%d next=%d pos=%d thick=%d map=%d,%d %dx%d "
+                      "scr=%dx%d rot=%d",
+                      mark.word.c_str(), vertical ? 1 : 0, first.block, first.line, bx1, sy1, sx2, by2,
+                      edgeDiag >= 0 ? (vertical ? toX(edgeDiag) : toY(edgeDiag)) : -1, next, pos, thick, m.dx, m.dy,
+                      m.dw, m.dh, renderer.getScreenWidth(), renderer.getScreenHeight(), displayedRotated ? 1 : 0);
       if (vertical) {
         cardUnderlines.push_back({static_cast<int16_t>(pos), static_cast<int16_t>(sy1), static_cast<int16_t>(thick),
                                   static_cast<int16_t>(std::max(1, sy2 - sy1))});
@@ -2884,22 +2945,38 @@ void MangaReaderActivity::layoutCardUnderlines() {
   }
 }
 
-// The next view is a swipe up: a grab handle over the bottom of the picture, where the next view
-// comes from, as a phone marks a sheet pulled up from its edge. Only a turned view swipes up, and
-// its renderer is turned, so the upright bottom edge is the right one here. A white halo keeps it
-// clear on dark art.
+// A turned view turns up and down: the next view is a swipe up, marked by a solid grab handle over
+// the bottom of the picture, where it comes from, as a phone marks a sheet pulled up from its edge;
+// the way back by a hollow one over the top. The renderer is turned, so the upright bottom is the
+// right edge here and the top the left. A white halo keeps both clear on dark art.
 void MangaReaderActivity::drawSwipeHandle() const {
   const HoldMap& m = displayedMap;
-  if (drawSpec.swipeHint != 0 || !displayedRotated || !m.valid || m.dw <= 0 || m.dh <= 0) return;
+  if (drawSpec.swipeHint != 0 || swipeHintMode == kHintOff || !displayedRotated || !m.valid || m.dw <= 0 || m.dh <= 0) {
+    return;
+  }
   constexpr int kLen = 96;
   constexpr int kThick = 5;
   constexpr int kInset = 6;  // from the picture's edge
   constexpr int kHalo = 2;
   const int len = std::min(kLen, m.dh / 2);
   const int y = m.dy + (m.dh - len) / 2;
-  const int x = m.dx + m.dw - kInset - kThick;
-  renderer.fillRoundedRect(x - kHalo, y - kHalo, kThick + 2 * kHalo, len + 2 * kHalo, (kThick + 2 * kHalo) / 2, White);
-  renderer.fillRoundedRect(x, y, kThick, len, kThick / 2, Black);
+  // Over a picture night mode stores inverted, black is drawn as white so it shows black, as the
+  // card underline is.
+  const bool ink = !renderer.picturesPreInverted();
+  const auto halo = [&](const int x) {
+    renderer.fillRoundedRect(x - kHalo, y - kHalo, kThick + 2 * kHalo, len + 2 * kHalo, (kThick + 2 * kHalo) / 2,
+                             ink ? White : Black);
+  };
+  if (swipeHintMode != kHintBackOnly) {
+    const int x = m.dx + m.dw - kInset - kThick;
+    halo(x);
+    renderer.fillRoundedRect(x, y, kThick, len, kThick / 2, ink ? Black : White);
+  }
+  if (swipeHintMode != kHintNextOnly) {
+    const int x = m.dx + kInset;
+    halo(x);
+    renderer.drawRoundedRect(x, y, kThick, len, 1, kThick / 2, ink);
+  }
 }
 
 void MangaReaderActivity::drawCardUnderlines() const {
@@ -2909,9 +2986,19 @@ void MangaReaderActivity::drawCardUnderlines() const {
   // Over a picture night mode stores inverted, black is drawn as white so it shows black.
   const bool ink = !renderer.picturesPreInverted();
   if (!SETTINGS.lookupUnderline) return;  // marks found only for a card's landing frame
+  const bool diag = renderer.getRenderMode() == GfxRenderer::BW;
   for (const auto& r : cardUnderlines) {
     const bool alongY = r.h > r.w;
     const int length = alongY ? r.h : r.w;
+    if (diag) {
+      int dark = 0;
+      for (int y = r.y; y < r.y + r.h; y++) {
+        for (int x = r.x; x < r.x + r.w; x++) dark += renderer.readPixel(x, y) == ink ? 1 : 0;
+      }
+      SdDebugLog::log("ULDIAG", "draw at=%d,%d %dx%d dark=%d/%d", r.x, r.y, r.w, r.h, dark, r.w * r.h);
+    }
+    // A white rim keeps the dots readable over dark art or a bubble's border.
+    renderer.fillRect(r.x - 1, r.y - 1, r.w + 2, r.h + 2, !ink);
     for (int at = 0; at < length; at += 2 * kDot) {
       const int run = std::min(kDot, length - at);
       if (alongY) {
@@ -2930,54 +3017,32 @@ int MangaReaderActivity::cardMarkAt(const int glyph) const {
   return -1;
 }
 
-void MangaReaderActivity::promptCardWord(const int mark, const int glyph) {
-  std::string word;
-  std::string excerpt;
+// A hold on a card's underlined word selects it whole, as EPUB does, so the gloss box shows the
+// card's entry; the definition page offers Delete.
+void MangaReaderActivity::selectCardWord(const int mark, const int glyph) {
+  int first = -1;
+  int len = 0;
   {
     RenderLock lock(*this);
     if (mark < 0 || mark >= static_cast<int>(cardMarks.size())) return;
-    word = cardMarks[static_cast<size_t>(mark)].word;
-    excerpt = cardMarks[static_cast<size_t>(mark)].excerpt;
+    first = cardMarks[static_cast<size_t>(mark)].glyph;
+    len = cardMarks[static_cast<size_t>(mark)].len;
+    SdDebugLog::log("MANGA", "card word hold: %s", cardMarks[static_cast<size_t>(mark)].word.c_str());
   }
-  SdDebugLog::log("MANGA", "card word hold: %s", word.c_str());
-  startActivityForResultNoThrow<ChoicePromptActivity>(
-      [this, word, excerpt, glyph](const ActivityResult& result) {
-        const auto* menu = result.isCancelled ? nullptr : std::get_if<MenuResult>(&result.data);
-        if (!menu) {
-          requestUpdate();
-          return;
-        }
-        if (menu->action == ChoicePromptActivity::ACTION_PRIMARY) {
-          if (enterWordSelect(glyph) && !gloss) lookUpSelectedWord();
-          return;
-        }
-        // Delete: a tap on it still asks, as everywhere on the reading side.
-        const bool otherPlaces = FlashcardDeck::placeCount(book->getCachePath(), word) > 1;
-        startActivityForResultNoThrow<ConfirmationActivity>(
-            [this, word, excerpt](const ActivityResult& res) {
-              if (!res.isCancelled) deleteCardWord(word, excerpt);
-              requestUpdate();
-            },
-            renderer, mappedInput, otherPlaces ? tr(STR_REMOVE_PLACE_TITLE) : tr(STR_FLASHCARD_DELETE_TITLE), word);
-      },
-      renderer, mappedInput, word, "", tr(STR_LOOKUP_SHORT), tr(STR_DELETE));
-}
-
-void MangaReaderActivity::deleteCardWord(const std::string& word, const std::string& excerpt) {
-  const std::string cachePath = book->getCachePath();
-  // A card saved on other pages too loses only this page.
-  const int place =
-      FlashcardDeck::placeCount(cachePath, word) > 1
-          ? FlashcardDeck::placeIndexOf(cachePath, word, excerpt.c_str(), static_cast<int>(excerpt.size()))
-          : -1;
-  if (place >= 0 && FlashcardDeck::removePlace(cachePath, word, place)) {
-    SdDebugLog::log("MANGA", "card place %d removed: %s", place, word.c_str());
+  if (!enterWordSelect(glyph)) return;
+  const int lo = wordAtGlyph(first);
+  const int hi = wordAtGlyph(first + std::max(1, len) - 1);
+  if (lo >= 0 && hi > lo) {
+    RenderLock lock(*this);
+    selectAnchor = lo;
+    selectCursor = hi;
+    phraseTapRanging = false;
+  }
+  if (gloss) {
+    requestUpdate();
   } else {
-    FlashcardDeck::remove(cachePath, word);
-    FlashcardDeck::clearEnrollCooldown();
-    SdDebugLog::log("MANGA", "card deleted: %s", word.c_str());
+    lookUpSelectedWord();
   }
-  cardMarksStale = true;
 }
 
 MangaReaderActivity::InkKey MangaReaderActivity::currentInkKey() const {
@@ -3008,16 +3073,15 @@ bool MangaReaderActivity::measureViewInk() {
   const InkKey key = currentInkKey();
   if (key == inkKey) return false;
   inkKey = key;
-  SdDebugLog::log("MANGA", "INKDIAG measure map d=%d,%d %dx%d s=%d,%d %dx%d orient=%d flipped=%d", m.dx, m.dy, m.dw,
-                  m.dh, m.sx, m.sy, m.sw, m.sh, static_cast<int>(renderer.getOrientation()),
-                  renderer.picturesPreInverted() ? 1 : 0);
   inkLineAt.clear();
   inkBounds.clear();
+  inkEdgeAt.clear();
   const auto blocks = viewTextBlocks();
   size_t lineCount = 0;
   for (const auto* block : blocks) lineCount += block->lines.size();
   if (lineCount == 0 || lineCount >= kNoInk) return true;
   inkLineAt.assign(lineCount, kNoInk);
+  inkEdgeAt.assign(lineCount, kNoInk);
   inkBounds.reserve(lineCount * 12);
 
   const auto toX = [&](int px) { return m.dx + static_cast<int>(static_cast<int64_t>(px - m.sx) * m.dw / m.sw); };
@@ -3067,11 +3131,7 @@ bool MangaReaderActivity::measureViewInk() {
       if (s < 0) s = r;
       e = r + 1;
     }
-    if (s < 0 || e - s < n * 2) {
-      SdDebugLog::log("MANGA", "INKDIAG line=%u n=%d box=%d..%d no ink", static_cast<unsigned>(flat), n, boxTop,
-                      boxBottom);
-      return;
-    }
+    if (s < 0 || e - s < n * 2) return;
     // Each run of ink past the box is taken only when it is glyph tall: a bubble's edge or a speed
     // line crossing the column is a few rows.
     const int minRun = std::max(3, boxPitch / 4);
@@ -3148,15 +3208,15 @@ bool MangaReaderActivity::measureViewInk() {
     }
     inkBounds.push_back(static_cast<uint16_t>(std::max(0, toPageY(ya + e))));
     measuredLines++;
-    {
-      char cuts[160];
-      int used = 0;
-      const uint16_t* at = inkBounds.data() + inkLineAt[flat] + 1;
-      for (int k = 0; k <= n && used < static_cast<int>(sizeof(cuts)) - 8; k++) {
-        used += snprintf(cuts + used, sizeof(cuts) - used, "%d,", toY(at[k]));
+    // The column's left ink edge, across its measured rows: the first screen column holding a few
+    // black pixels (one is a speck).
+    for (int x = cx1; x < cx2; x++) {
+      int count = 0;
+      for (int y = ya + s; y < ya + e && count < 2; y++) count += renderer.readPixel(x, y) != flipped ? 1 : 0;
+      if (count >= 2) {
+        inkEdgeAt[flat] = static_cast<uint16_t>(std::max(0, toPageX(x)));
+        break;
       }
-      SdDebugLog::log("MANGA", "INKDIAG line=%u n=%d colW=%d x=%d..%d box=%d..%d ink=%d..%d cuts=%s",
-                      static_cast<unsigned>(flat), n, colW, xa, xb, boxTop, boxBottom, ya + s, ya + e, cuts);
     }
   };
 
@@ -3248,11 +3308,7 @@ bool MangaReaderActivity::measureViewInk() {
       });
       const int narrowestChosen = runs[static_cast<size_t>(order[static_cast<size_t>(needed - 1)]) * 3];
       const int widestOther = runCount > needed ? runs[static_cast<size_t>(order[static_cast<size_t>(needed)]) * 3] : 0;
-      if (narrowestChosen < std::max(2, lineH / 6) || narrowestChosen <= widestOther) {
-        SdDebugLog::log("MANGA", "INKDIAG hline=%u words=%d gaps=%d narrowest=%d other=%d REJECT",
-                        static_cast<unsigned>(flat), words, runCount, narrowestChosen, widestOther);
-        return;
-      }
+      if (narrowestChosen < std::max(2, lineH / 6) || narrowestChosen <= widestOther) return;
       std::sort(order.begin(), order.begin() + needed);  // run order is left to right
       for (int i = 0; i < needed; i++) {
         const size_t at = static_cast<size_t>(order[static_cast<size_t>(i)]) * 3;
@@ -3283,6 +3339,16 @@ bool MangaReaderActivity::measureViewInk() {
     }
     push(e);
     measuredLines++;
+    // The line's bottom ink edge across its words: the lowest row holding a few black pixels, so
+    // descenders keep it (the middle-row profile above leaves them out).
+    for (int y = std::min(m.dy + m.dh, by1 + lineH) - 1; y >= by1 + lineH / 2; y--) {
+      int count = 0;
+      for (int c = s; c < e && count < 2; c++) count += renderer.readPixel(xa + c, y) != flipped ? 1 : 0;
+      if (count >= 2) {
+        inkEdgeAt[flat] = static_cast<uint16_t>(std::max(0, toPageY(y + 1)));
+        break;
+      }
+    }
   };
 
   size_t flatBase = 0;
@@ -3606,16 +3672,6 @@ bool MangaReaderActivity::handleLookupEvents() {
   switch (lookup->handleInput()) {
     case DictionaryLookupController::LookupEvent::FoundDefinition: {
       DictIndex::releaseCaches();  // the definition screen needs the heap more; they rebuild
-      auto definition = makeUniqueNoThrow<DictionaryDefinitionActivity>(
-          renderer, mappedInput, lookup->getFoundWord(), lookup->getFoundLocation(), true, book->getCachePath(),
-          lookup->getRecordHistory(), lookup->getLookupWord(),
-          DictionaryLookupController::toHistStatus(lookup->getFoundStatus()));
-      if (!definition) {
-        LOG_ERR("MANGA", "OOM: DictionaryDefinitionActivity");
-        requestUpdate();
-        break;
-      }
-      definition->setDictTabHits(lookup->foundSlots());
       // A card made here keeps the bubble as its excerpt and the page as its place.
       std::string excerpt;
       if (selectionIsCurrent() && !selectWords.empty()) {
@@ -3631,9 +3687,53 @@ bool MangaReaderActivity::handleLookupEvents() {
       } else {
         snprintf(place, sizeof(place), tr(STR_PAGE_NUMBER_FORMAT), static_cast<unsigned>(currentPage + 1));
       }
-      definition->setPageCardContext(lookup->getLookupWord(), std::move(excerpt), place);
+      // As the EPUB reader's word select enrols every lookup (DictionaryWordSelectActivity), with
+      // its re-count window; an English word (all ASCII) is only offered the definition's Add.
+      const std::string& word = lookup->getLookupWord();
+      const bool english =
+          std::all_of(word.begin(), word.end(), [](const char c) { return static_cast<uint8_t>(c) < 0x80; });
+      bool enrolled = false;
+      if (!english) {
+        uint8_t dow = 0, day = 0, month = 0, hour = 0, minute = 0;
+        uint16_t year = 0;
+        const uint32_t today = halClock.isAvailable() && halClock.getLocalDateTime(dow, day, month, year, hour, minute)
+                                   ? readingHistoryDayIndex(year, month, day)
+                                   : 0;
+        const std::string& cachePath = book->getCachePath();
+        // A word already carded from another bubble keeps that one and gains this bubble as a
+        // place, so each bubble it was looked up in stays underlined; the re-enroll still counts
+        // the lookup, without context so the card's own is kept.
+        int placeResult = -1;
+        if (!excerpt.empty() && FlashcardDeck::placeCount(cachePath, word) > 0 &&
+            !FlashcardDeck::hasPlace(cachePath, word, excerpt, place)) {
+          placeResult =
+              static_cast<int>(FlashcardDeck::addPlace(cachePath, word, excerpt, place, /*placeWithoutPage=*/true));
+        }
+        const bool placed = placeResult == static_cast<int>(FlashcardDeck::AddPlaceResult::Added);
+        enrolled = FlashcardDeck::enroll(cachePath, word, placed ? std::string() : excerpt,
+                                         placed ? std::string() : std::string(place),
+                                         DictUtils::activeDictHash(cachePath.c_str()), millis(),
+                                         static_cast<uint32_t>(SETTINGS.flashcardRecountMins) * 60000UL, today);
+        if (enrolled || placed) cardMarksStale = true;  // its underline, once back on the page
+        SdDebugLog::log("MANGA", "card auto-add %s enrolled=%d place=%d", word.c_str(), enrolled ? 1 : 0, placeResult);
+      }
+      auto definition = makeUniqueNoThrow<DictionaryDefinitionActivity>(
+          renderer, mappedInput, lookup->getFoundWord(), lookup->getFoundLocation(), true, book->getCachePath(),
+          lookup->getRecordHistory(), lookup->getLookupWord(),
+          DictionaryLookupController::toHistStatus(lookup->getFoundStatus()),
+          // As EPUB's word select: Delete is offered for the word's card, made here or before.
+          /*allowCardDelete=*/true);
+      if (!definition) {
+        LOG_ERR("MANGA", "OOM: DictionaryDefinitionActivity");
+        requestUpdate();
+        break;
+      }
+      definition->setDictTabHits(lookup->foundSlots());
+      definition->setPageCardContext(lookup->getLookupWord(), std::move(excerpt), place, /*placeWithoutPage=*/true);
       startActivityForResult(std::move(definition), [this](const ActivityResult&) {
-        // Back on the page, still selecting: the next word is one press away.
+        // Back on the page, still selecting: the next word is one press away. A card deleted there
+        // loses its underline.
+        cardMarksStale = true;
         requestUpdate();
       });
       break;
@@ -3691,23 +3791,6 @@ void MangaReaderActivity::outlineBoxes(const int lo, const int hi, std::vector<O
     out.push_back({static_cast<int16_t>(sx1), static_cast<int16_t>(sy1), static_cast<int16_t>(toX(x2) + kPad - sx1),
                    static_cast<int16_t>(toY(y2) + kPad - sy1)});
     g = h;
-  }
-  {
-    const auto& w0 = selectWords[static_cast<size_t>(lo)];
-    const auto& w1 = selectWords[static_cast<size_t>(hi)];
-    const size_t g0 = w0.glyph;
-    const size_t g1 = std::min(selectCells.size(), static_cast<size_t>(w1.glyph) + w1.len);
-    char ys[160];
-    int used = 0;
-    for (size_t g = g0; g < g1 && used < static_cast<int>(sizeof(ys)) - 16; g++) {
-      used +=
-          snprintf(ys + used, sizeof(ys) - used, "%d+%d/l%d,", selectCells[g].y, selectCells[g].h, selectCells[g].line);
-    }
-    const bool inkLive = inkKey == currentInkKey();
-    SdDebugLog::log("MANGA", "INKDIAG outline glyph=%u..%u inkLive=%d cells=%s box=%d,%d %dx%d",
-                    static_cast<unsigned>(g0), static_cast<unsigned>(g1), inkLive ? 1 : 0, ys,
-                    out.empty() ? -1 : out[0].x, out.empty() ? -1 : out[0].y, out.empty() ? -1 : out[0].w,
-                    out.empty() ? -1 : out[0].h);
   }
 }
 
@@ -3958,6 +4041,7 @@ int MangaReaderActivity::currentTocIndex() const {
 void MangaReaderActivity::buildViewRows() {
   viewRowCount = 0;
   if (bookHasPanelCrops) viewRows[viewRowCount++] = kViewPanelsOnly;
+  if (mappedInput.hasTouch()) viewRows[viewRowCount++] = kViewSwipeHint;
   viewRows[viewRowCount++] = kViewRotatePanels;
   viewRows[viewRowCount++] = kViewReverse;
   if (!viewText(true).empty() || (!viewText(false).empty() && canTranslateLive())) {
@@ -4102,12 +4186,16 @@ void MangaReaderActivity::renderOverlay() {
     model.panelTitle = tr(STR_TOOL_VIEW);
     model.itemCount = viewRowCount;
     model.rowValue = [this](int i) -> std::string {
-      return viewRows[i] == kViewPanelsOnly ? std::string(I18N.get(panelViewLabel())) : std::string();
+      if (viewRows[i] == kViewPanelsOnly) return I18N.get(panelViewLabel());
+      if (viewRows[i] == kViewSwipeHint) return I18N.get(swipeHintLabel());
+      return std::string();
     };
     model.rowText = [this](int i) -> std::string {
       switch (viewRows[i]) {
         case kViewPanelsOnly:
           return tr(STR_MANGA_SHOW);
+        case kViewSwipeHint:
+          return tr(STR_SWIPE_HINT);
         case kViewRotatePanels:
           return tr(STR_ROTATE_MANGA_PANELS);
         case kViewReverse:
@@ -4447,6 +4535,11 @@ void MangaReaderActivity::activateOverlayRow() {
   switch (viewRows[panelIndex]) {
     case kViewPanelsOnly:
       onMenuAction(static_cast<int>(MA::TOGGLE_PANELS_ONLY));  // re-renders, the panel stays over it
+      return;
+    case kViewSwipeHint:
+      swipeHintMode = static_cast<uint8_t>((swipeHintMode + 1) % (kHintOff + 1));
+      saveProgress();
+      requestUpdate();
       return;
     case kViewRotatePanels:
       SETTINGS.rotateMangaPanels = SETTINGS.rotateMangaPanels ? 0 : 1;

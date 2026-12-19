@@ -120,6 +120,10 @@ class MangaReaderActivity final : public Activity {
   bool panelsOnly() const { return panelView == kPanelsOnly; }
   bool pageOnly() const { return panelView == kPageOnly && currentPageHasImage; }
   StrId panelViewLabel() const;
+  // Which turn handles a turned view draws (drawSwipeHandle), per volume.
+  static constexpr uint8_t kHintBoth = 0, kHintNextOnly = 1, kHintBackOnly = 2, kHintOff = 3;
+  uint8_t swipeHintMode = kHintBoth;
+  StrId swipeHintLabel() const;
   bool panelPrefetchArmed = false;
   // Opened on the end-of-book page: the book stays Finished while the last page shows.
   bool openedFinished = false;
@@ -163,7 +167,7 @@ class MangaReaderActivity final : public Activity {
     std::string chapterTitle;
     std::string bookTitle;
     std::string autoTurn;
-    int8_t swipeHint = -1;       // the next-view swipe in the bar's frame (ReaderStatusBarContent::swipeHint)
+    int8_t swipeHint = -1;       // the next-view swipe in the upright frame (0 up), for drawSwipeHandle
     uint8_t translatedMark = 0;  // ReaderStatusBarContent::translatedMark for the view
     bool backLabel = false;      // "« Back" leads the bottom bar while a jump can be returned from
   } drawSpec;
@@ -198,6 +202,7 @@ class MangaReaderActivity final : public Activity {
   enum class Overlay : uint8_t { None, Toolbar, Contents, View, More };
   enum ViewRow : uint8_t {
     kViewPanelsOnly,
+    kViewSwipeHint,
     kViewRotatePanels,
     kViewReverse,
     kViewTranslation,
@@ -205,7 +210,7 @@ class MangaReaderActivity final : public Activity {
     kViewLight,
     kViewDictCards
   };
-  static constexpr int kMaxViewRows = 7;
+  static constexpr int kMaxViewRows = 8;
   Overlay overlay = Overlay::None;
   // Opened over a turned view: the toolbar is drawn and touched in that view's orientation
   // (-1 = the renderer's). Fixed while it stays open, so a scrub never changes frame mid-drag.
@@ -265,10 +270,10 @@ class MangaReaderActivity final : public Activity {
   void layoutCardUnderlines();
   void drawCardUnderlines() const;
   void drawSwipeHandle() const;
+  void drawLandingFrame() const;
   int cardMarkAt(int glyph) const;
   // Hold on a card word: Look Up, or Delete the card (its place on this page when it has others).
-  void promptCardWord(int mark, int glyph);
-  void deleteCardWord(const std::string& word, const std::string& excerpt);
+  void selectCardWord(int mark, int glyph);
 
   // Jump marks, as EPUB's: every jump (contents, %, bookmark, card, scrub) leaves the view it came
   // from, oldest first. Back returns to the newest until SETTINGS.jumpBackPages page turns; the
@@ -440,6 +445,9 @@ class MangaReaderActivity final : public Activity {
   static constexpr uint16_t kNoInk = UINT16_MAX;
   std::vector<uint16_t> inkLineAt;
   std::vector<uint16_t> inkBounds;
+  // Per view line, where its lettering's ink starts on the side a card's line is drawn: the left
+  // edge (page x) of a vertical column, the bottom (page y) of a horizontal line; kNoInk unmeasured.
+  std::vector<uint16_t> inkEdgeAt;
   struct InkKey {
     uint32_t page = UINT32_MAX;
     int panel = -2;

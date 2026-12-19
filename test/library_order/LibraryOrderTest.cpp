@@ -143,7 +143,7 @@ const std::vector<Book> kManga = {
     {"/manga/kingdom-raw/kingdom-10.matcha", "kingdom-10", "Hara"},    // 2
     {"/manga/oneshot.matcha", "oneshot", ""},                          // 3: loose, no series
     {"/manga/Kingdom-Raw/kingdom-9.matcha", "kingdom-9", "Hara"},      // 4: same folder, other case
-    {"/manga/solo/solo-1.matcha", "solo-1", ""},                       // 5: one volume, no group
+    {"/manga/solo/solo-1.matcha", "solo-1", ""},                       // 5: one volume, a series of one
 };
 
 std::vector<uint32_t> buildManga(Sort sort, bool reverse, std::vector<Group>* groups, const char* query = "") {
@@ -159,36 +159,44 @@ std::vector<uint32_t> buildManga(Sort sort, bool reverse, std::vector<Group>* gr
 TEST(LibraryOrder, RecentGathersSeriesAtNewestVolumeInVolumeOrder) {
   std::vector<Group> groups;
   EXPECT_EQ(buildManga(Sort::Recent, false, &groups), (std::vector<uint32_t>{4, 2, 0, 1, 3, 5}));
-  ASSERT_EQ(groups.size(), 1u);
+  ASSERT_EQ(groups.size(), 2u);
   EXPECT_TRUE(groups[0].series);
   EXPECT_EQ(groups[0].first, 0);
   EXPECT_EQ(groups[0].count, 3);
+  EXPECT_TRUE(groups[1].series);  // solo: one volume is still a series
+  EXPECT_EQ(groups[1].first, 5);
+  EXPECT_EQ(groups[1].count, 1);
 }
 
 TEST(LibraryOrder, ReversedRecentKeepsVolumeOrder) {
   std::vector<Group> groups;
   // Reversed list: solo, Kingdom-9 (series lands here), oneshot, emma.
   EXPECT_EQ(buildManga(Sort::Recent, true, &groups), (std::vector<uint32_t>{5, 4, 2, 0, 3, 1}));
-  ASSERT_EQ(groups.size(), 1u);
-  EXPECT_EQ(groups[0].first, 1);
+  ASSERT_EQ(groups.size(), 2u);
+  EXPECT_EQ(groups[0].first, 0);  // solo
+  EXPECT_EQ(groups[1].first, 1);
 }
 
 TEST(LibraryOrder, TitleGathersSeries) {
   std::vector<Group> groups;
   // emma, kingdom-10 (series first by title: kingdom-10 < kingdom-897 < kingdom-9), oneshot, solo-1
   EXPECT_EQ(buildManga(Sort::Title, false, &groups), (std::vector<uint32_t>{1, 4, 2, 0, 3, 5}));
-  ASSERT_EQ(groups.size(), 1u);
+  ASSERT_EQ(groups.size(), 2u);
   EXPECT_EQ(groups[0].first, 1);
+  EXPECT_EQ(groups[1].first, 5);
 }
 
 TEST(LibraryOrder, AuthorGroupsSeriesUnderSeriesName) {
   std::vector<Group> groups;
-  // austen (emma), kingdom-raw (9, 10, 897), solo (a series of one: no group), then no author.
+  // austen (emma), kingdom-raw (9, 10, 897), solo (a series of one), then no author.
   EXPECT_EQ(buildManga(Sort::Author, false, &groups), (std::vector<uint32_t>{1, 4, 2, 0, 5, 3}));
-  ASSERT_EQ(groups.size(), 1u);
+  ASSERT_EQ(groups.size(), 2u);
   EXPECT_TRUE(groups[0].series);
   EXPECT_EQ(groups[0].first, 1);
   EXPECT_EQ(groups[0].count, 3);
+  EXPECT_TRUE(groups[1].series);
+  EXPECT_EQ(groups[1].first, 4);
+  EXPECT_EQ(groups[1].count, 1);
 }
 
 TEST(LibraryOrder, SearchGroupsOnlyMatchingVolumes) {

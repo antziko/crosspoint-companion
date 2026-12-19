@@ -183,6 +183,10 @@ class RecentBooksActivity final : public UiListActivity {
   // --- order, groups, search, unread -----------------------------------------
   // The Unread filter (PSRAM boards): the list comes from util/UnreadBooks, not the history.
   bool unreadMode() const;
+  // The Manga filter: every manga volume on the card (unreadbooks::MANGA_LIST_FILE).
+  bool mangaMode() const;
+  // A list the card walk writes (Unread or Manga), rather than the reading history.
+  bool cardListMode() const { return unreadMode() || mangaMode(); }
   const char* listFile() const;
   libraryorder::Sort sortOrder() const;
   // Moving a book rewrites the history order, so it is offered only where the screen shows

@@ -25,6 +25,7 @@ namespace unreadbooks {
 
 namespace {
 constexpr char TMP_FILE[] = "/.crosspoint/unread.tsv.tmp";
+constexpr char MANGA_TMP_FILE[] = "/.crosspoint/manga.tsv.tmp";
 constexpr char CACHE_DIR[] = "/.crosspoint";
 constexpr int MAX_DEPTH = 8;
 constexpr size_t NAME_BYTES = 256;
@@ -239,10 +240,14 @@ bool rebuild(const ProgressFn progress, void* ctx) {
   // Opened = in the recent-books list (opened, maybe no page turned yet) or has progress.
   const std::vector<Known> recent = loadKnown(RecentBooksStore::HISTORY_FILE);
   const std::vector<Known> previous = loadKnown(LIST_FILE);
+  const std::vector<Known> previousManga = loadKnown(MANGA_LIST_FILE);
 
   HalFile out;
   if (!Storage.openFileForWrite("UNREAD", TMP_FILE, out)) return false;
+  HalFile mangaOut;
+  if (!Storage.openFileForWrite("UNREAD", MANGA_TMP_FILE, mangaOut)) return false;
   bool ok = true;
+  int mangaListed = 0;
   bool stopped = false;
   int listed = 0;
   int read = 0;
@@ -252,8 +257,24 @@ bool rebuild(const ProgressFn progress, void* ctx) {
     if (progress && !stopped && (i % 8 == 0) && !progress(ctx, i, total)) stopped = true;
     vTaskDelay(1);
     const size_t hash = pathHash(path);
-    if (findKnown(recent, hash) || bookHasProgress(path)) continue;
+    const bool manga = manga::MangaBook::isMangaBook(path);
+    const Known* opened = findKnown(recent, hash);
     RecentBook book;
+    if (opened || bookHasProgress(path)) {
+      if (!manga) continue;
+      // An opened volume: as the reading history names it, else as the last walk did.
+      const Known* old = findKnown(previousManga, hash);
+      if ((!opened || !RecentBooksStore::readAtFile(RecentBooksStore::HISTORY_FILE, opened->offset, book) ||
+           book.path != path) &&
+          (!old || !RecentBooksStore::readAtFile(MANGA_LIST_FILE, old->offset, book) || book.path != path)) {
+        if (stopped) continue;
+        book = readMetadata(path);
+        read++;
+      }
+      ok = writeLine(mangaOut, book);
+      mangaListed++;
+      continue;
+    }
     const Known* old = findKnown(previous, hash);
     if (!old || !RecentBooksStore::readAtFile(LIST_FILE, old->offset, book) || book.path != path) {
       // Once stopped, the rest of the card only keeps the entries it already had.
@@ -264,18 +285,26 @@ bool rebuild(const ProgressFn progress, void* ctx) {
     }
     ok = writeLine(out, book);
     listed++;
+    if (ok && manga) {
+      ok = writeLine(mangaOut, book);
+      mangaListed++;
+    }
   }
   out.flush();
   out.close();
+  mangaOut.flush();
+  mangaOut.close();
   if (!ok) {
     LOG_ERR("UNREAD", "Failed to write %s", TMP_FILE);
     Storage.remove(TMP_FILE);
+    Storage.remove(MANGA_TMP_FILE);
     return false;
   }
   if (progress && !stopped) progress(ctx, total, total);
-  LOG_INF("UNREAD", "%d books on card, %d unread (%d read new)%s walk=%lums total=%lums", total, listed, read,
-          stopped ? " STOPPED" : "", walked - start, millis() - start);
-  return Storage.replaceFile(TMP_FILE, LIST_FILE) && !stopped;
+  LOG_INF("UNREAD", "%d books on card, %d unread, %d manga (%d read new)%s walk=%lums total=%lums", total, listed,
+          mangaListed, read, stopped ? " STOPPED" : "", walked - start, millis() - start);
+  const bool mangaReplaced = Storage.replaceFile(MANGA_TMP_FILE, MANGA_LIST_FILE);
+  return Storage.replaceFile(TMP_FILE, LIST_FILE) && mangaReplaced && !stopped;
 }
 
 bool forEachUnread(const RecentBooksStore::BookScanFn fn, void* ctx) {
@@ -294,16 +323,22 @@ bool forEachUnread(const RecentBooksStore::BookScanFn fn, void* ctx) {
       &filter);
 }
 
-bool forget(const std::string& path) {
+bool forEachManga(const RecentBooksStore::BookScanFn fn, void* ctx) {
+  return RecentBooksStore::scanFile(MANGA_LIST_FILE, fn, ctx);
+}
+
+namespace {
+bool dropFrom(const char* file, const char* tmpFile, const std::string& path) {
+  if (!Storage.exists(file)) return true;
   HalFile out;
-  if (!Storage.openFileForWrite("UNREAD", TMP_FILE, out)) return false;
+  if (!Storage.openFileForWrite("UNREAD", tmpFile, out)) return false;
   struct Ctx {
     const std::string& path;
     HalFile& out;
     bool ok;
   } c{path, out, true};
   RecentBooksStore::scanFile(
-      LIST_FILE,
+      file,
       [](void* raw, const recentline::Fields& fields, uint32_t) {
         auto& ctx = *static_cast<Ctx*>(raw);
         if (fields.path == ctx.path) return true;
@@ -314,10 +349,16 @@ bool forget(const std::string& path) {
       &c);
   out.close();
   if (!c.ok) {
-    Storage.remove(TMP_FILE);
+    Storage.remove(tmpFile);
     return false;
   }
-  return Storage.replaceFile(TMP_FILE, LIST_FILE);
+  return Storage.replaceFile(tmpFile, file);
+}
+}  // namespace
+
+bool forget(const std::string& path) {
+  const bool unread = dropFrom(LIST_FILE, TMP_FILE, path);
+  return dropFrom(MANGA_LIST_FILE, MANGA_TMP_FILE, path) && unread;
 }
 
 bool markUnread(const RecentBook& shown) {

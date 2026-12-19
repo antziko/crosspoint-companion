@@ -466,9 +466,10 @@ class FlashcardDeck {
   static bool hasPlace(const std::string& cachePath, const std::string& word, const std::string& excerpt,
                        const std::string& chapter);
   // Save this page context as a place of `word`. A card with no page yet takes it as its own
-  // context; a card with MAX_PLACES places drops its oldest extra place.
+  // context; a card with MAX_PLACES places drops its oldest extra place. `placeWithoutPage`: the
+  // card's context is a place even without a page token (manga's "Panel 6 · Page 3").
   static AddPlaceResult addPlace(const std::string& cachePath, const std::string& word, const std::string& excerpt,
-                                 const std::string& chapter);
+                                 const std::string& chapter, bool placeWithoutPage = false);
   // Index of the place whose sentence is exactly `excerpt`, or -1.
   static int placeIndexOf(const std::string& cachePath, const std::string& word, const char* excerpt, int excerptLen);
   // Remove place `index`. Removing place 0 moves the first extra place into the card line.

@@ -55,10 +55,12 @@ class DictionaryDefinitionActivity final : public Activity {
   void setDictTabHits(const uint8_t mask) { tabHits_ = mask; }
   // The reading page's excerpt and "chapter X/Y" for `word`, so an Add on that word makes a card
   // anchored to the page (its underline). A chained word keeps the empty, page-less card.
-  void setPageCardContext(std::string word, std::string excerpt, std::string chapter) {
+  // placeWithoutPage: the reader's places carry no page token (manga), see FlashcardDeck::addPlace.
+  void setPageCardContext(std::string word, std::string excerpt, std::string chapter, bool placeWithoutPage = false) {
     pageCardWord_ = std::move(word);
     pageCardExcerpt_ = std::move(excerpt);
     pageCardChapter_ = std::move(chapter);
+    pagePlaceWithoutPage_ = placeWithoutPage;
   }
 
   void onEnter() override;
@@ -88,6 +90,7 @@ class DictionaryDefinitionActivity final : public Activity {
   // what the user is judging. A review holds newest-first deck indices that FlashcardDeck::remove
   // renumbers, so that caller repairs its session when it sees the card gone -- any new caller
   // passing true owes the same check. The history and flashcard lists have their own delete.
+  bool pagePlaceWithoutPage_ = false;
   bool allowCardDelete_ = false;
   // Cross-definition back-navigation stack (compact: history-index + page per
   // entry, not owned strings). pendingBack_ carries the popped entry from the

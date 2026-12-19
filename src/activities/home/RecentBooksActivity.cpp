@@ -181,13 +181,19 @@ bool RecentBooksActivity::unreadMode() const {
   return unreadbooks::supported() && APP_STATE.recentBooksFolder == unreadbooks::FILTER;
 }
 
+bool RecentBooksActivity::mangaMode() const {
+  return unreadbooks::supported() && APP_STATE.recentBooksFolder == unreadbooks::MANGA_FILTER;
+}
+
 const char* RecentBooksActivity::listFile() const {
-  return unreadMode() ? unreadbooks::LIST_FILE : RecentBooksStore::HISTORY_FILE;
+  return unreadMode()  ? unreadbooks::LIST_FILE
+         : mangaMode() ? unreadbooks::MANGA_LIST_FILE
+                       : RecentBooksStore::HISTORY_FILE;
 }
 
 bool RecentBooksActivity::canReorder() const {
   return sortOrder() == libraryorder::Sort::Recent && !APP_STATE.recentBooksSortReverse && searchQuery.empty() &&
-         !unreadMode();
+         !cardListMode();
 }
 
 bool RecentBooksActivity::isHeaderRow(const int index) const {
@@ -206,7 +212,11 @@ RecentBook RecentBooksActivity::headerBook(const uint32_t group) const {
   }
   if (book.title.empty()) book.title = tr(STR_UNKNOWN_AUTHOR);
   char count[32];
-  snprintf(count, sizeof(count), g.series ? tr(STR_VOLUMES_COUNT) : tr(STR_BOOKS_COUNT), static_cast<int>(g.count));
+  if (g.series && g.count == 1) {
+    snprintf(count, sizeof(count), "%s", tr(STR_ONE_VOLUME));
+  } else {
+    snprintf(count, sizeof(count), g.series ? tr(STR_VOLUMES_COUNT) : tr(STR_BOOKS_COUNT), static_cast<int>(g.count));
+  }
   book.author = std::string(g.collapsed ? "+ " : "- ") + count;
   return book;
 }
@@ -292,11 +302,13 @@ void RecentBooksActivity::rescan() {
   // A filter for a server since renamed or removed falls back to every book.
   std::string& filter = APP_STATE.recentBooksFolder;
   const bool unread = unreadMode();
-  if (!unread && !filter.empty() && std::find(folders.begin(), folders.end(), filter) == folders.end()) {
+  const bool manga = mangaMode();
+  const bool cardList = unread || manga;
+  if (!cardList && !filter.empty() && std::find(folders.begin(), folders.end(), filter) == folders.end()) {
     filter.clear();
     APP_STATE.saveToFile();
   }
-  if (unread && !unreadbooks::scannedThisSession()) pendingUnreadScan = true;
+  if (cardList && !unreadbooks::scannedThisSession()) pendingUnreadScan = true;
 
   // Two passes over the list: the first counts what the folder filter shows, so the sort
   // keys are one allocation of exactly that many entries.
@@ -306,7 +318,7 @@ void RecentBooksActivity::rescan() {
     const std::string* folder;
     size_t count;
     bool counting;
-  } ctx{builder, unread || filter.empty() ? nullptr : &filter, 0, true};
+  } ctx{builder, cardList || filter.empty() ? nullptr : &filter, 0, true};
   const RecentBooksStore::BookScanFn visit = [](void* raw, const recentline::Fields& fields, const uint32_t offset) {
     auto& c = *static_cast<ScanContext*>(raw);
     if (c.folder && recentline::topFolder(fields.path) != *c.folder) return true;
@@ -320,12 +332,14 @@ void RecentBooksActivity::rescan() {
   const auto scanList = [&] {
     if (unread) {
       unreadbooks::forEachUnread(visit, &ctx);
+    } else if (manga) {
+      unreadbooks::forEachManga(visit, &ctx);
     } else {
       RecentBooksStore::scanFile(RecentBooksStore::HISTORY_FILE, visit, &ctx);
     }
   };
   scanList();
-  const size_t limit = unread ? unreadbooks::MAX_BOOKS : static_cast<size_t>(RecentBooksStore::MAX_RECENT_BOOKS);
+  const size_t limit = cardList ? unreadbooks::MAX_BOOKS : static_cast<size_t>(RecentBooksStore::MAX_RECENT_BOOKS);
   const size_t capacity = std::min(ctx.count, limit);
   const bool reverse = APP_STATE.recentBooksSortReverse;
   libraryorder::Sort sort = sortOrder();
@@ -358,7 +372,7 @@ void RecentBooksActivity::rescan() {
   }
   rebuildRows();
 
-  formatSortLabel(sortLabelBuf, sizeof(sortLabelBuf), sort, reverse, unread);
+  formatSortLabel(sortLabelBuf, sizeof(sortLabelBuf), sort, reverse, cardList);
   // Header count, in books (group headers are not books). Empty stays bare -- the body
   // already says the list is empty, so a "(0)" in the title only repeats it.
   // The filter stays in the title even when it empties the list.
@@ -366,8 +380,9 @@ void RecentBooksActivity::rescan() {
   const int books = static_cast<int>(bookOrder.size());
   if (!searchQuery.empty()) {
     snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s \xc2\xb7 \"%s\" (%d)", name, searchQuery.c_str(), books);
-  } else if (unread) {
-    snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s \xc2\xb7 %s (%d)", name, tr(STR_UNREAD), books);
+  } else if (cardList) {
+    snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s \xc2\xb7 %s (%d)", name,
+             unread ? tr(STR_UNREAD) : tr(STR_MANGA), books);
   } else if (!filter.empty()) {
     snprintf(headerTitleBuf, sizeof(headerTitleBuf), "%s \xc2\xb7 %s (%d)", name, filter.c_str(), books);
   } else if (books == 0) {
@@ -689,7 +704,7 @@ void RecentBooksActivity::activateIndex(const int index) {
   if (RecentBooksStore::isMissing(book)) {
     // Moved or deleted outside the File Browser: drop it rather than open nothing.
     LOG_DBG("RBA", "Recent book is gone, removing: %s", book.path.c_str());
-    if (unreadMode()) {
+    if (cardListMode()) {
       unreadbooks::forget(book.path);
     } else {
       RECENT_BOOKS.removeByPath(book.path);
@@ -1094,8 +1109,8 @@ void RecentBooksActivity::showOptionsMenu() {
         applySearch("");
         break;
       case MenuAction::Rescan:
-        // The walk rebuilds the Unread list, so show it.
-        if (!unreadMode()) applyFolder(unreadbooks::FILTER);
+        // The walk rebuilds the Unread and Manga lists, so show one.
+        if (!cardListMode()) applyFolder(unreadbooks::FILTER);
         pendingUnreadScan = true;
         break;
     }
@@ -1107,7 +1122,7 @@ void RecentBooksActivity::showOptionsMenu() {
 // Unread books have no read date, so there the first entry is Folder and a trailing Recent leaves
 // the Unread list for the reading history, newest first.
 void RecentBooksActivity::showSortPicker() {
-  const bool unread = unreadMode();
+  const bool unread = cardListMode();
   std::vector<std::string> options;
   options.reserve(libraryorder::SORT_COUNT + 1);
   options.emplace_back(unread ? tr(STR_SORT_FOLDER) : tr(STR_SORT_RECENT));
@@ -1124,7 +1139,7 @@ void RecentBooksActivity::showSortPicker() {
       APP_STATE.recentBooksSortReverse = false;
       APP_STATE.recentBooksFolder.clear();
       APP_STATE.saveToFile();
-      SdDebugLog::log("RBA", "sort recent: left unread list");
+      SdDebugLog::log("RBA", "sort recent: left card list");
       reloadFromTop();
       return;
     }
@@ -1167,7 +1182,7 @@ void RecentBooksActivity::applySearch(const std::string& query) {
 
 void RecentBooksActivity::runUnreadScan() {
   pendingUnreadScan = false;
-  if (!unreadMode()) return;  // left the Unread filter before the scan started
+  if (!cardListMode()) return;  // left the Unread or Manga filter before the scan started
   struct Progress {
     RecentBooksActivity* self;
     Rect rect;
@@ -1215,18 +1230,23 @@ void RecentBooksActivity::runUnreadScan() {
   requestUpdate(true);
 }
 
-// All / Unread (PSRAM boards) / each OPDS server's folder / Libby.
+// All / Unread / Manga (PSRAM boards) / each OPDS server's folder / Libby.
 void RecentBooksActivity::showFolderPicker() {
   const bool offerUnread = unreadbooks::supported();
-  const int firstFolder = offerUnread ? 2 : 1;
+  const int firstFolder = offerUnread ? 3 : 1;
   std::vector<std::string> options;
-  options.reserve(folders.size() + 2);
+  options.reserve(folders.size() + 3);
   options.emplace_back(tr(STR_RECENT_FOLDER_ALL));
-  if (offerUnread) options.emplace_back(tr(STR_UNREAD));
+  if (offerUnread) {
+    options.emplace_back(tr(STR_UNREAD));
+    options.emplace_back(tr(STR_MANGA));
+  }
   for (const auto& folder : folders) options.push_back(folder);
   int selected = 0;
   if (unreadMode()) {
     selected = 1;
+  } else if (mangaMode()) {
+    selected = 2;
   } else {
     const auto it = std::find(folders.begin(), folders.end(), APP_STATE.recentBooksFolder);
     if (it != folders.end()) selected = firstFolder + static_cast<int>(it - folders.begin());
@@ -1236,6 +1256,8 @@ void RecentBooksActivity::showFolderPicker() {
       applyFolder("");
     } else if (offerUnread && idx == 1) {
       applyFolder(unreadbooks::FILTER);
+    } else if (offerUnread && idx == 2) {
+      applyFolder(unreadbooks::MANGA_FILTER);
     } else if (idx - firstFolder >= 0 && idx - firstFolder < static_cast<int>(folders.size())) {
       applyFolder(folders[idx - firstFolder]);
     }
@@ -1283,7 +1305,7 @@ void RecentBooksActivity::searchIconTrampoline(const fui::ActionEvent&, void* us
 void RecentBooksActivity::rescanIconTrampoline(const fui::ActionEvent&, void* user) {
   auto* self = static_cast<RecentBooksActivity*>(user);
   self->app.clearTapFlash();
-  self->pendingUnreadScan = true;  // the icon exists only in the Unread view
+  self->pendingUnreadScan = true;  // the icon exists only in the Unread and Manga views
 }
 
 int RecentBooksActivity::headerIconCells(const Rect& header, Rect cells[HEADER_ICON_CELLS],
@@ -1301,7 +1323,7 @@ int RecentBooksActivity::headerIconCells(const Rect& header, Rect cells[HEADER_I
     actions[count++] = action;
   };
   add(ACTION_SEARCH_ICON);
-  if (unreadMode()) add(ACTION_RESCAN_ICON);
+  if (cardListMode()) add(ACTION_RESCAN_ICON);
   return count;
 }
 
@@ -1826,6 +1848,7 @@ void RecentBooksActivity::buildScreen(UiScreen& screen) {
   if (listCount() == 0) {
     const StrId empty = !searchQuery.empty() ? StrId::STR_NO_MATCHING_BOOKS
                         : unreadMode()       ? StrId::STR_NO_UNREAD_BOOKS
+                        : mangaMode()        ? StrId::STR_NO_MANGA
                                              : StrId::STR_NO_RECENT_BOOKS;
     screen.centeredText(I18N.get(empty), screen.theme().smallText);
     return;

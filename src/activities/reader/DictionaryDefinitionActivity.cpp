@@ -1994,7 +1994,8 @@ const char* DictionaryDefinitionActivity::addOfferLabel() const {
 bool DictionaryDefinitionActivity::addCurrentCard() {
   if (!addOfferStands()) return false;
   if (currentHasCard_) {
-    const auto r = FlashcardDeck::addPlace(cachePath, currentWord_, pageCardExcerpt_, pageCardChapter_);
+    const auto r =
+        FlashcardDeck::addPlace(cachePath, currentWord_, pageCardExcerpt_, pageCardChapter_, pagePlaceWithoutPage_);
     SdDebugLog::log("DDA", "card place add: %s result=%d chapterBytes=%u", currentWord_.c_str(), static_cast<int>(r),
                     static_cast<unsigned>(pageCardChapter_.size()));
     if (r == FlashcardDeck::AddPlaceResult::Failed) return false;  // offer stays up to be retried

@@ -17,6 +17,10 @@ constexpr const char* LIST_FILE = "/.crosspoint/unread.tsv";
 // The filter value the Library stores in CrossPointState::recentBooksFolder. Not a folder name:
 // FAT names cannot contain ':'.
 constexpr const char* FILTER = ":unread";
+// Every manga volume on the card, opened or not, for the Library's Manga filter: written by the
+// same walk, in the same format, in path order.
+constexpr const char* MANGA_LIST_FILE = "/.crosspoint/manga.tsv";
+constexpr const char* MANGA_FILTER = ":manga";
 // Books the walk lists at most.
 constexpr size_t MAX_BOOKS = 2000;
 
@@ -52,7 +56,10 @@ bool rebuild(ProgressFn progress, void* ctx);
 // list is rewritten only by a walk, so a book opened since is filtered out here).
 bool forEachUnread(RecentBooksStore::BookScanFn fn, void* ctx);
 
-// Drops one book from the list (deleted from the card).
+// fn(ctx, fields, offset) per manga volume the last walk found.
+bool forEachManga(RecentBooksStore::BookScanFn fn, void* ctx);
+
+// Drops one book from the Unread and Manga lists (deleted from the card).
 bool forget(const std::string& path);
 
 // Moves an opened book back to Unread: deletes its saved progress, drops it from the

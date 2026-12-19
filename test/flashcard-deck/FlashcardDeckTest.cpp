@@ -1783,6 +1783,26 @@ TEST_F(FlashcardDeckTest, PlacesAddDedupeAndCap) {
   EXPECT_FALSE(FlashcardDeck::loadPlace(cachePath, "vertical", 5, e));
 }
 
+// Manga places carry no page token: the same panel's two bubbles are two places, and the card's
+// first bubble is kept rather than re-anchored.
+TEST_F(FlashcardDeckTest, PlacesWithoutPageToken) {
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "attack", "attack ready", "Panel 6 · Page 3"));
+  EXPECT_FALSE(FlashcardDeck::hasPlace(cachePath, "attack", "then attack", "Panel 6 · Page 3"));
+  EXPECT_EQ(FlashcardDeck::addPlace(cachePath, "attack", "then attack", "Panel 6 · Page 3", true),
+            FlashcardDeck::AddPlaceResult::Added);
+  EXPECT_EQ(FlashcardDeck::placeCount(cachePath, "attack"), 2);
+  EXPECT_EQ(FlashcardDeck::addPlace(cachePath, "attack", "then attack", "Panel 6 · Page 3", true),
+            FlashcardDeck::AddPlaceResult::AlreadySaved);
+  FlashcardDeck::Entry e;
+  ASSERT_TRUE(findCard(cachePath, "attack", e));
+  EXPECT_EQ(e.excerpt, "attack ready");
+  // Without the flag such a card is taken as having no page yet: re-anchored, as before.
+  ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "guard", "guard one", "Panel 1 · Page 2"));
+  EXPECT_EQ(FlashcardDeck::addPlace(cachePath, "guard", "guard two", "Panel 1 · Page 2"),
+            FlashcardDeck::AddPlaceResult::Added);
+  EXPECT_EQ(FlashcardDeck::placeCount(cachePath, "guard"), 1);
+}
+
 TEST_F(FlashcardDeckTest, PlacesRemoveAndPromote) {
   ASSERT_TRUE(FlashcardDeck::enroll(cachePath, "helix", "a helix here", "A 1/5"));
   EXPECT_FALSE(FlashcardDeck::removePlace(cachePath, "helix", 0));  // only place: delete the card instead

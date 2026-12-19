@@ -2300,7 +2300,8 @@ bool FlashcardDeck::hasPlace(const std::string& cachePath, const std::string& wo
 }
 
 FlashcardDeck::AddPlaceResult FlashcardDeck::addPlace(const std::string& cachePath, const std::string& word,
-                                                      const std::string& excerpt, const std::string& chapter) {
+                                                      const std::string& excerpt, const std::string& chapter,
+                                                      const bool placeWithoutPage) {
   if (word.empty() || cachePath.empty()) return AddPlaceResult::NoCard;
   char ex[EXCERPT_MAX];
   const int exLen = sanitizeField(excerpt, ex, EXCERPT_MAX, /*stripPipe=*/false);
@@ -2310,7 +2311,10 @@ FlashcardDeck::AddPlaceResult FlashcardDeck::addPlace(const std::string& cachePa
   CountCtx cc{&word, 0, false, {}, 0, {}, 0, 0, 0, {}};
   if (!forEachLine(filePath(cachePath), countLine, &cc) || !cc.dupSeen) return AddPlaceResult::NoCard;
   // A card with no page yet: this page becomes its own.
-  if (!parseChapterPage(cc.savedChapter, cc.savedChapterLen, nullptr, nullptr, nullptr)) {
+  const bool anchored = placeWithoutPage
+                            ? cc.savedChapterLen > 0 || cc.savedExcerptLen > 0
+                            : parseChapterPage(cc.savedChapter, cc.savedChapterLen, nullptr, nullptr, nullptr);
+  if (!anchored) {
     if (!replaceCardContext(cachePath, word, ch, chLen, ex, exLen)) return AddPlaceResult::Failed;
     SdDebugLog::log("FCD", "place: '%s' card anchored chapterBytes=%d", word.c_str(), chLen);
     return AddPlaceResult::Added;
