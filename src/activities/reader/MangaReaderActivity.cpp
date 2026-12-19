@@ -3700,22 +3700,12 @@ bool MangaReaderActivity::handleLookupEvents() {
                                    ? readingHistoryDayIndex(year, month, day)
                                    : 0;
         const std::string& cachePath = book->getCachePath();
-        // A word already carded from another bubble keeps that one and gains this bubble as a
-        // place, so each bubble it was looked up in stays underlined; the re-enroll still counts
-        // the lookup, without context so the card's own is kept.
-        int placeResult = -1;
-        if (!excerpt.empty() && FlashcardDeck::placeCount(cachePath, word) > 0 &&
-            !FlashcardDeck::hasPlace(cachePath, word, excerpt, place)) {
-          placeResult =
-              static_cast<int>(FlashcardDeck::addPlace(cachePath, word, excerpt, place, /*placeWithoutPage=*/true));
-        }
-        const bool placed = placeResult == static_cast<int>(FlashcardDeck::AddPlaceResult::Added);
-        enrolled = FlashcardDeck::enroll(cachePath, word, placed ? std::string() : excerpt,
-                                         placed ? std::string() : std::string(place),
-                                         DictUtils::activeDictHash(cachePath.c_str()), millis(),
-                                         static_cast<uint32_t>(SETTINGS.flashcardRecountMins) * 60000UL, today);
-        if (enrolled || placed) cardMarksStale = true;  // its underline, once back on the page
-        SdDebugLog::log("MANGA", "card auto-add %s enrolled=%d place=%d", word.c_str(), enrolled ? 1 : 0, placeResult);
+        // A further bubble becomes a place only by the definition's Add Place, as in EPUB.
+        enrolled =
+            FlashcardDeck::enroll(cachePath, word, excerpt, place, DictUtils::activeDictHash(cachePath.c_str()),
+                                  millis(), static_cast<uint32_t>(SETTINGS.flashcardRecountMins) * 60000UL, today);
+        if (enrolled) cardMarksStale = true;  // its underline, once back on the page
+        SdDebugLog::log("MANGA", "card auto-add %s enrolled=%d", word.c_str(), enrolled ? 1 : 0);
       }
       auto definition = makeUniqueNoThrow<DictionaryDefinitionActivity>(
           renderer, mappedInput, lookup->getFoundWord(), lookup->getFoundLocation(), true, book->getCachePath(),
